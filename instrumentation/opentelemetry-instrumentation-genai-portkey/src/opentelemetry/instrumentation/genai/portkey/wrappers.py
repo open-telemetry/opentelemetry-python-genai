@@ -57,7 +57,7 @@ class ChoiceBuffer:
         self.text_content.append(content)
 
     def _tool_call_index(self, tool_call: Any) -> int:
-        index = get_property_value(tool_call, "index")
+        index = cast("int | None", get_property_value(tool_call, "index"))
         call_id = get_property_value(tool_call, "id")
         # The slot this delta points at: the one its `index` last resolved
         # to, or the last continued call when there is no `index`.
