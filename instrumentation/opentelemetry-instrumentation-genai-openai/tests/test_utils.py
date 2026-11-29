@@ -988,7 +988,6 @@ def test_chat_invocation_records_max_tokens(
         handler,
         {"model": DEFAULT_MODEL, **request_kwargs},
         SimpleNamespace(),
-        capture_content=False,
     )
     invocation.stop()
 
