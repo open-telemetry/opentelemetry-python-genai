@@ -160,7 +160,6 @@ def create_chat_invocation(
     handler: TelemetryHandler,
     kwargs,
     client_instance,
-    capture_content: bool,
 ) -> InferenceInvocation:
     # pylint: disable=too-many-branches
 

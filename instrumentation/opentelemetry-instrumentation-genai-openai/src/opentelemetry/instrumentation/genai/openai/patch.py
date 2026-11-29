@@ -95,9 +95,7 @@ def chat_completions_create_v_new(
         tools_capture = IteratorCapture.from_property(
             kwargs, "tools", capture_content
         )
-        chat_invocation = create_chat_invocation(
-            handler, kwargs, instance, capture_content=capture_content
-        )
+        chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
         with chat_invocation.activate():
             try:
@@ -139,17 +137,13 @@ def async_chat_completions_create_v_new(
         tools_capture = IteratorCapture.from_property(
             kwargs, "tools", capture_content
         )
-        chat_invocation = create_chat_invocation(
-            handler, kwargs, instance, capture_content=capture_content
-        )
+        chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
         with chat_invocation.activate():
             try:
                 result = await wrapped(*args, **kwargs)
             finally:
-                # The SDK has consumed the request iterators by the time
-                # wrapped() returns, even when it raises; extract() never
-                # advances them again and swallows its own errors.
+                # The SDK consumes request iterators even when it raises.
                 chat_invocation.input_messages = (
                     messages_capture.extract(_prepare_input_messages) or []
                 )
