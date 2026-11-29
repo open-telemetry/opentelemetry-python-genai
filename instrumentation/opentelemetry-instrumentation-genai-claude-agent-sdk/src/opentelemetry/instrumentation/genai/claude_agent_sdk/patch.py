@@ -66,6 +66,21 @@ def _input_tokens(usage: dict[str, Any]) -> int | None:
     return sum(component or 0 for component in components)
 
 
+def _resumed_session_id(options: ClaudeAgentOptions | None) -> str | None:
+    """Session a non-forked run continues, for seeding the invocation.
+
+    The SDK reports the session id only once the stream starts, and assigning
+    it later does not reach the invocation's context. A run that continues an
+    existing session already knows the id, so pass it to the factory: telemetry
+    started while the stream is being read then keeps the resumed conversation
+    instead of whatever id the caller's context carries. ``fork_session`` opens
+    a new conversation, so the resumed id no longer applies there.
+    """
+    if options is None or options.fork_session:
+        return None
+    return options.resume or None
+
+
 def _native_tracing_enabled(options: ClaudeAgentOptions | None) -> bool:
     env = {**os.environ, **(options.env if options else {})}
     return (
@@ -218,6 +233,7 @@ def _wrap_query(handler: TelemetryHandler) -> Any:
             request_model=options.model if options else None,
             agent_name=DEFAULT_AGENT_NAME,
             _attach_to_context=False,
+            conversation_id=_resumed_session_id(options),
         )
         prompt = kwargs.get("prompt")
         if isinstance(prompt, str) and invocation.should_capture_content:

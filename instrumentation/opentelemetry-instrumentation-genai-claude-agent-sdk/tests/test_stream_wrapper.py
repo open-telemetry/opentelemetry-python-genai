@@ -25,6 +25,7 @@ from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.util.genai._conversation_context import (
     with_conversation_id,
 )
+from opentelemetry.util.genai.handler import TelemetryHandler
 
 from ._replay import (
     ReplayTransport,
@@ -252,6 +253,104 @@ def test_sdk_session_id_overrides_inherited_conversation_id(
 
     span = agent_spans(span_exporter)[0]
     assert span.attributes["gen_ai.conversation.id"] == "session-1"
+
+
+class _NestedTelemetryTransport(ReplayTransport):
+    """Starts an instrumented call on every read of the stream.
+
+    Stands in for a hook or a nested library that emits telemetry while the
+    caller is consuming ``query()``.
+    """
+
+    def __init__(self, messages: list[dict[str, Any]], handler: Any) -> None:
+        super().__init__(messages)
+        self._handler = handler
+
+    def read_messages(self):
+        inner = super().read_messages()
+
+        async def gen():
+            async for message in inner:
+                invocation = self._handler.invoke_local_agent(
+                    agent_name="nested"
+                )
+                invocation.stop()
+                yield message
+
+        return gen()
+
+
+def _run_with_nested_telemetry(
+    messages: list[dict[str, Any]], options: Any, handler: Any
+) -> None:
+    async def _run() -> None:
+        stream = claude_agent_sdk.query(
+            prompt="continue",
+            options=options,
+            transport=_NestedTelemetryTransport(messages, handler),
+        )
+        async for _ in stream:
+            pass
+
+    anyio.run(_run)
+
+
+def _nested_conversation_ids(span_exporter) -> set[Any]:
+    nested = [
+        span
+        for span in agent_spans(span_exporter)
+        if span.attributes.get("gen_ai.agent.name") == "nested"
+    ]
+    assert nested
+    return {span.attributes["gen_ai.conversation.id"] for span in nested}
+
+
+def _resumed_messages() -> list[dict[str, Any]]:
+    return [
+        _message(session_id="session-resumed"),
+        assistant(
+            [{"type": "text", "text": "hi"}], session_id="session-resumed"
+        ),
+        result(session_id="session-resumed"),
+    ]
+
+
+def test_resumed_session_scopes_nested_telemetry(
+    span_exporter, tracer_provider, instrument_claude_agent_sdk
+) -> None:
+    # A resumed run continues a known session, so telemetry started while its
+    # stream is read belongs to that session rather than to an ambient one.
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    token = otel_context.attach(with_conversation_id("ambient-conversation"))
+    try:
+        _run_with_nested_telemetry(
+            _resumed_messages(),
+            ClaudeAgentOptions(resume="session-resumed"),
+            handler,
+        )
+    finally:
+        otel_context.detach(token)
+
+    assert _nested_conversation_ids(span_exporter) == {"session-resumed"}
+
+
+def test_forked_session_does_not_take_the_resumed_id(
+    span_exporter, tracer_provider, instrument_claude_agent_sdk
+) -> None:
+    # fork_session starts a new conversation, so the resumed session's id
+    # must not be pushed onto telemetry of the forking run.
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    token = otel_context.attach(with_conversation_id("ambient-conversation"))
+    try:
+        _run_with_nested_telemetry(
+            _resumed_messages(),
+            ClaudeAgentOptions(resume="session-resumed", fork_session=True),
+            handler,
+        )
+    finally:
+        otel_context.detach(token)
+
+    assert _nested_conversation_ids(span_exporter) == {"ambient-conversation"}
 
 
 def test_usage_comes_from_result_message(
