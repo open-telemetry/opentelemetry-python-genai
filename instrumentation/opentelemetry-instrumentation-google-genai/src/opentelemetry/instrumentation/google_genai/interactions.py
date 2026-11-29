@@ -219,10 +219,7 @@ def _apply_interaction_response_attributes(
     streamed_parts: list[MessagePart] | None = None,
     hop_usages: Sequence[Usage] | None = None,
 ) -> None:
-    if isinstance(invocation, InferenceInvocation):
-        invocation.response_model_name = response.model
-        if getattr(response, "id", None):
-            invocation.response_id = response.id
+    _apply_response_identity(invocation, response)
 
     if hop_usages is None:
         hop_usages = [response.usage] if response.usage is not None else []
@@ -241,6 +238,16 @@ def _apply_interaction_response_attributes(
             invocation.output_messages = _interactions_response_to_messages(
                 response, finish_reason=None
             )
+
+
+def _apply_response_identity(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    interaction: Interaction,
+) -> None:
+    if isinstance(invocation, InferenceInvocation):
+        invocation.response_model_name = interaction.model
+        if interaction.id:
+            invocation.response_id = interaction.id
 
 
 def _apply_usage(
@@ -760,6 +767,10 @@ class _CreateStreamMixin(_InteractionStreamMixin):
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        if self._self_last_interaction is not None:
+            _apply_response_identity(
+                self._self_invocation, self._self_last_interaction
+            )
         _apply_usage(self._self_invocation, self._self_hop_usages)
         # Only closed hops: output after the last hop boundary is regenerated
         # when the caller resumes from its continuation token.
@@ -1367,6 +1378,7 @@ def _record_interrupted_hops(
     partial = error.partial_interaction
     if partial is None:
         return
+    _apply_response_identity(invocation, partial)
     if partial.usage is not None:
         _apply_usage(invocation, [partial.usage])
     if telemetry_handler.should_capture_content() and (

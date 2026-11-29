@@ -433,6 +433,11 @@ async def test_interrupted_continuation_keeps_completed_hops(
     )
     assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    # The completed hop's id is the one the caller resumes from.
+    assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
+    assert (
+        attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL] == "gemini-2.5-flash"
+    )
     if content_mode == "NO_CONTENT":
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attributes
         return
