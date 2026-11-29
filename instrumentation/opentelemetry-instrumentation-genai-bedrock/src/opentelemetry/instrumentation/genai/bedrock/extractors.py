@@ -81,17 +81,15 @@ _DOC_MIME_TYPES: dict[str, str] = {
 
 
 def _safe_int(val: Any) -> int | None:
-    """Safely convert a value to int or return None.
-
-    ``OverflowError`` is caught as well: a JSON body can carry a number too
-    large for a float (``1e1000`` parses to ``inf``), and extraction must not
-    raise — it runs while the provider's own exception may be in flight.
-    """
+    """Safely convert a value to int or return None."""
     if val is None:
         return None
     try:
         return int(val)
     except (ValueError, TypeError, OverflowError):
+        # A JSON body can carry a number too large for a float (``1e1000``
+        # parses to ``inf``); extraction runs while the provider's own
+        # exception may be in flight, so it must not raise.
         return None
 
 

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import io
 
+import pytest
+
 from opentelemetry.instrumentation.genai.bedrock._body_capture import (
     BodyCapture,
     capture_body,
@@ -190,3 +192,28 @@ def test_the_proxy_is_transparent() -> None:
     assert capture.tell() == 4
     assert capture.seek(0) == 0
     assert hasattr(capture, "getvalue")
+
+
+def test_a_failing_read_is_raised_unchanged() -> None:
+    """A body that stops reading raises its own error through the proxy."""
+
+    class BreakingBody(RecordingBody):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.reads = 0
+
+        def read(self, size: int | None = -1) -> bytes:
+            if self.reads:
+                raise OSError("body is not readable")
+            self.reads = 1
+            return super().read(size)
+
+    body = BreakingBody(DATA)
+    capture = capture_body(body)
+    assert capture is not None
+    capture.seek(0)
+    assert capture.read(4) == DATA[:4]
+
+    with pytest.raises(OSError, match="body is not readable"):
+        capture.read(len(DATA))
+    assert capture.snapshot() is None
