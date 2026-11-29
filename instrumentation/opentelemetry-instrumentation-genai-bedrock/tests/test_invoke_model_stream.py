@@ -336,6 +336,47 @@ def test_stream_wrapper_nova_text_and_tool_call(
     )
 
 
+def test_stream_wrapper_nova_cache_token_counts(
+    tracer_provider,
+    span_exporter,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="amazon.nova-lite-v1:0",
+    )
+    chunks = [
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {
+                    "inputTokens": 7,
+                    "outputTokens": 4,
+                    "cacheReadInputTokenCount": 5,
+                    "cacheWriteInputTokenCount": 3,
+                }
+            },
+        },
+    ]
+    events = [
+        {"chunk": {"bytes": json.dumps(chunk).encode("utf-8")}}
+        for chunk in chunks
+    ]
+    wrapper = BedrockInvokeModelStreamWrapper(
+        stream=events,  # type: ignore[arg-type]
+        invocation=invocation,
+        capture_content=False,
+    )
+    list(wrapper)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 5
+    )
+    assert span.attributes["gen_ai.usage.cache_write.input_tokens"] == 3
+
+
 def test_stream_wrapper_llama_and_mistral(
     tracer_provider,
     span_exporter,

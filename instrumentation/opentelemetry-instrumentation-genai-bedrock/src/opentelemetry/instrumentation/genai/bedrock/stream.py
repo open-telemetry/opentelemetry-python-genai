@@ -158,14 +158,14 @@ def _process_converse_event(
             stream._self_input_tokens = _safe_int(usage["inputTokens"])
         if "outputTokens" in usage:
             stream._self_output_tokens = _safe_int(usage["outputTokens"])
-        if "cacheReadInputTokens" in usage:
-            stream._self_cache_read_input_tokens = _safe_int(
-                usage["cacheReadInputTokens"]
-            )
-        if "cacheWriteInputTokens" in usage:
-            stream._self_cache_write_input_tokens = _safe_int(
-                usage["cacheWriteInputTokens"]
-            )
+        # Converse streams name these ...InputTokens; Nova invoke streams
+        # name them ...InputTokenCount.
+        for key in ("cacheReadInputTokens", "cacheReadInputTokenCount"):
+            if key in usage:
+                stream._self_cache_read_input_tokens = _safe_int(usage[key])
+        for key in ("cacheWriteInputTokens", "cacheWriteInputTokenCount"):
+            if key in usage:
+                stream._self_cache_write_input_tokens = _safe_int(usage[key])
 
 
 class _BedrockConverseStreamMixin:
