@@ -133,11 +133,7 @@ class RawResponseProxy(_ObjectProxy):
             detach(token)
 
     def _fail(self, error: BaseException) -> None:
-        """Finalize this response with a caller-side failure, once.
-
-        Finalizing needs no scope of its own: the invocation runs the
-        completion hook and emits the event under its own span.
-        """
+        """Finalize this response with a caller-side failure, once."""
         if self._self_stream_wrapper is not None:
             self._self_stream_wrapper._finalize_failure(error)
             return
