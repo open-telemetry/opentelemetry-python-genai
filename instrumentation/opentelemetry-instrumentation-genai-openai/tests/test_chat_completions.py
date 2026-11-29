@@ -2309,7 +2309,17 @@ def test_chat_completion_tools_generator_reaches_sdk(
     assert seen["body"]["tools"] == [test_tool]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert "gen_ai.tool.definitions" in spans[0].attributes
+    assert_messages_attribute(
+        spans[0].attributes["gen_ai.tool.definitions"],
+        [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Get the weather",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
 
 
 def test_chat_completion_generator_no_content_transparency(
@@ -2318,9 +2328,6 @@ def test_chat_completion_generator_no_content_transparency(
     """When content capture is disabled, generator inputs must reach the SDK
     unmaterialized by instrumentation and recorded spans must not contain content attributes."""
     seen = {}
-    test_messages = [
-        {"role": "user", "content": "Hello without capture"},
-    ]
     test_tool = {
         "type": "function",
         "function": {
@@ -2329,6 +2336,12 @@ def test_chat_completion_generator_no_content_transparency(
             "parameters": {"type": "object", "properties": {}},
         },
     }
+
+    def messages():
+        message = {"role": "user", "content": ""}
+        for text in ("first", "second"):
+            message["content"] = text
+            yield message
 
     def respond(request):
         seen["body"] = json.loads(request.content)
@@ -2344,11 +2357,14 @@ def test_chat_completion_generator_no_content_transparency(
     )
     client.chat.completions.create(
         model="gpt-4o-mini",
-        messages=(msg for msg in test_messages),
+        messages=messages(),
         tools=(tool for tool in [test_tool]),
     )
 
-    assert seen["body"]["messages"] == test_messages
+    assert seen["body"]["messages"] == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
     assert seen["body"]["tools"] == [test_tool]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
