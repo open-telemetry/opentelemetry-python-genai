@@ -95,6 +95,7 @@ def result(
     subtype: str | None = None,
     errors: list[str] | None = None,
     stop_reason: str | None = "end_turn",
+    api_error_status: int | None = None,
 ) -> dict[str, Any]:
     tokens: dict[str, Any] | None = None
     if usage is not None:
@@ -123,6 +124,8 @@ def result(
         message["stop_reason"] = stop_reason
     if errors is not None:
         message["errors"] = errors
+    if api_error_status is not None:
+        message["api_error_status"] = api_error_status
     return message
 
 

@@ -137,6 +137,13 @@ def _result_reports_errors() -> bool:
     return "errors" in inspect.signature(sdk_types.ResultMessage).parameters
 
 
+def _result_reports_api_error_status() -> bool:
+    return (
+        "api_error_status"
+        in inspect.signature(sdk_types.ResultMessage).parameters
+    )
+
+
 def test_single_turn_emits_one_agent_span(
     span_exporter, instrument_claude_agent_sdk
 ) -> None:
@@ -354,6 +361,27 @@ def test_result_error_with_success_subtype(
     agent = agent_spans(span_exporter)[0]
     assert agent.status.status_code.name == "ERROR"
     assert agent.attributes["error.type"] == "_OTHER"
+
+
+@pytest.mark.skipif(
+    not _result_reports_api_error_status(),
+    reason="this claude-agent-sdk release does not report api_error_status",
+)
+def test_result_error_with_success_subtype_uses_api_status(
+    span_exporter, instrument_claude_agent_sdk
+) -> None:
+    # The HTTP status of the failing call separates a 429 from a 529, so it is
+    # a better error.type than the generic fallback when the SDK reports it.
+    messages = single_turn()
+    messages[-1] = result(
+        is_error=True, subtype="success", api_error_status=429
+    )
+    run_query(messages)
+
+    agent = agent_spans(span_exporter)[0]
+    assert agent.status.status_code.name == "ERROR"
+    assert agent.attributes["error.type"] == "429"
+    assert agent.status.description == "429"
 
 
 @pytest.mark.skipif(

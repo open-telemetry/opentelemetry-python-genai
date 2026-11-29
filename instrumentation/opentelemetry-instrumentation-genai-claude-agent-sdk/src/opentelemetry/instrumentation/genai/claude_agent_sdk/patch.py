@@ -167,9 +167,12 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         if chunk.is_error:
             # Failed API calls are reported with subtype "success". The
             # per-error text is user data, so only the type reaches the status.
-            error_type = (
-                chunk.subtype if chunk.subtype != "success" else "_OTHER"
-            )
+            # Newer SDKs also carry the HTTP status of the failing call, which
+            # tells a 429 from a 529; older SDKs and CLIs omit it.
+            error_type = chunk.subtype
+            if error_type == "success":
+                status = getattr(chunk, "api_error_status", None)
+                error_type = str(status) if status else "_OTHER"
             self._self_result_error = Error(
                 message=error_type, type=error_type
             )
