@@ -87,15 +87,6 @@ class InvokeModelFileBodyScenario(InvokeModelScenario):
                 )
                 response = client.invoke_model(
                     modelId="meta.llama3-8b-instruct-v1:0",
-                    body=io.BytesIO(
-                        json.dumps(
-                            {
-                                "prompt": "Say this is a test",
-                                "max_gen_len": 10,
-                                "temperature": 0.8,
-                                "top_p": 0.9,
-                            }
-                        ).encode()
-                    ),
+                    body=io.BytesIO(json.dumps(_REQUEST).encode()),
                 )
                 response["body"].read()
