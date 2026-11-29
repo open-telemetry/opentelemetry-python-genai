@@ -121,7 +121,10 @@ def _safe_float(val: Any) -> float | None:
         return None
     try:
         return float(val)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # An integer too large for a float (a 401-digit number in a JSON body)
+        # raises ``OverflowError``; extraction runs while the provider's own
+        # exception may be in flight, so it must not raise.
         return None
 
 
@@ -285,6 +288,11 @@ def _extract_system_parts(
         return []
     if isinstance(content, str):
         return [TextPart(content=content)] if content else []
+    if not _is_list(content):
+        # A provider that sends a number or an object here is not a shape the
+        # extraction models, and iterating it would raise out of a call that
+        # already has the provider's error in flight.
+        return []
     parts: list[SystemInstructionPart] = []
     for item in content:
         if isinstance(item, str):
