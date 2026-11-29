@@ -135,18 +135,15 @@ class RawResponseProxy(_ObjectProxy):
     def _fail(self, error: BaseException) -> None:
         """Finalize this response with a caller-side failure, once.
 
-        A stream wrapper owns its own reads and finalization scope; otherwise
-        the failure is recorded while this response's span is current, so
-        completion hooks run under it.
+        Finalizing needs no scope of its own: the invocation runs the
+        completion hook and emits the event under its own span.
         """
         if self._self_stream_wrapper is not None:
-            with self._self_stream_wrapper._execution_context():
-                self._self_stream_wrapper._finalize_failure(error)
+            self._self_stream_wrapper._finalize_failure(error)
             return
         if self._self_span_open:
-            with self._current():
-                self._self_span_open = False
-                self._self_invocation.fail(error)
+            self._self_span_open = False
+            self._self_invocation.fail(error)
 
     def _install_hooks(self, raw_response: Any) -> None:
         http_response = getattr(raw_response, "http_response", None)
@@ -368,9 +365,8 @@ class RawResponseProxy(_ObjectProxy):
     def _finalize_once(self) -> None:
         # ``stop()`` is not idempotent, so finalize at most once.
         if self._self_span_open:
-            with self._current():
-                self._self_span_open = False
-                self._self_invocation.stop()
+            self._self_span_open = False
+            self._self_invocation.stop()
 
     def parse(self, *args: Any, **kwargs: Any) -> object:
         # The SDK caches per cast target, so every call is delegated and the
