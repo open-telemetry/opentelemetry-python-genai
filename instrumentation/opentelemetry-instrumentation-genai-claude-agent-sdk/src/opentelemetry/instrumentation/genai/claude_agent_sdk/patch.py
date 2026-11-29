@@ -67,14 +67,9 @@ def _input_tokens(usage: dict[str, Any]) -> int | None:
 
 
 def _resumed_session_id(options: ClaudeAgentOptions | None) -> str | None:
-    """Session a non-forked run continues, for seeding the invocation.
+    """Id of the session this run resumes; a forked run starts a new one.
 
-    The SDK reports the session id only once the stream starts, and assigning
-    it later does not reach the invocation's context. A run that continues an
-    existing session already knows the id, so pass it to the factory: telemetry
-    started while the stream is being read then keeps the resumed conversation
-    instead of whatever id the caller's context carries. ``fork_session`` opens
-    a new conversation, so the resumed id no longer applies there.
+    Seeded up front: an id assigned after start doesn't reach the context.
     """
     if options is None or options.fork_session:
         return None
