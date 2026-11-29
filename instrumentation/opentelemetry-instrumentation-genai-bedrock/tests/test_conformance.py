@@ -27,6 +27,9 @@ from .conformance.invoke_inline_agent import InvokeInlineAgentScenario
 from .conformance.invoke_model import InvokeModelScenario
 from .conformance.invoke_model_file_body import InvokeModelFileBodyScenario
 from .conformance.invoke_model_streaming import InvokeModelStreamingScenario
+from .conformance.invoke_model_streaming_file_body import (
+    InvokeModelStreamingFileBodyScenario,
+)
 from .conformance.retrieve import RetrieveScenario
 from .conformance.retrieve_and_generate import RetrieveAndGenerateScenario
 from .conformance.retrieve_and_generate_streaming import (
@@ -44,6 +47,7 @@ from .conformance.tool_calling import ToolCallingScenario
         InvokeModelScenario(),
         InvokeModelFileBodyScenario(),
         InvokeModelStreamingScenario(),
+        InvokeModelStreamingFileBodyScenario(),
         EmbeddingScenario(),
         EmbeddingFileBodyScenario(),
         InvokeAgentScenario(),
