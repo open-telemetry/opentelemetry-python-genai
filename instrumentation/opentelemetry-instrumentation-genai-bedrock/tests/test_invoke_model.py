@@ -717,11 +717,35 @@ def test_retried_request_sends_the_body_again_and_is_still_recorded(
 #: turns ``1e1000`` into ``inf``, and ``int(inf)`` raises ``OverflowError``.
 OVERFLOWING_REQUEST = b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 1e1000, "temperature": 0.3}'
 
+#: A request body whose temperature is an integer too large for a float:
+#: ``float()`` on it raises ``OverflowError``.
+FLOAT_OVERFLOW_REQUEST = (
+    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
+    b'"temperature": ' + b"1" * 401 + b"}"
+)
+
+#: A request body whose ``system`` is not a shape the extraction models.
+UNSUPPORTED_SYSTEM_REQUEST = (
+    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
+    b'"temperature": 0.3, "system": 1, '
+    b'"messages": [{"role": "user", "content": "hello"}]}'
+)
+
 
 @pytest.mark.parametrize(
     "body",
-    [ANTHROPIC_REQUEST, OVERFLOWING_REQUEST],
-    ids=["readable-body", "unconvertible-value"],
+    [
+        ANTHROPIC_REQUEST,
+        OVERFLOWING_REQUEST,
+        FLOAT_OVERFLOW_REQUEST,
+        UNSUPPORTED_SYSTEM_REQUEST,
+    ],
+    ids=[
+        "readable-body",
+        "int-too-large-for-int",
+        "int-too-large-for-float",
+        "unsupported-system",
+    ],
 )
 def test_a_failed_call_keeps_the_provider_error_and_the_body(
     body: bytes,
@@ -733,8 +757,8 @@ def test_a_failed_call_keeps_the_provider_error_and_the_body(
     """A failed call raises what it always raised, and the span keeps the body.
 
     The request is read out of the capture after the SDK call, while the
-    provider's exception is in flight, so a value the extractor cannot convert
-    has to be dropped rather than replace that exception.
+    provider's exception is in flight, so a value or a shape the extractor
+    cannot handle has to be dropped rather than replace that exception.
     """
     with local_bedrock([(403, ERROR_RESPONSE)]) as endpoint:
         uninstrumented = call_bedrock(
@@ -759,11 +783,22 @@ def test_a_failed_call_keeps_the_provider_error_and_the_body(
     assert instrumented.received == uninstrumented.received
     span = span_exporter.get_finished_spans()[0]
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
     if body is OVERFLOWING_REQUEST:
         assert GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS not in span.attributes
     else:
         assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    if body is FLOAT_OVERFLOW_REQUEST:
+        assert (
+            GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+        )
+    if body is UNSUPPORTED_SYSTEM_REQUEST:
+        assert (
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        )
 
 
 @pytest.mark.vcr

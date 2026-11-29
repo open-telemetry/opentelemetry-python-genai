@@ -39,6 +39,7 @@ from .bedrock_endpoint import (
     ANTHROPIC_REQUEST,
     ANTHROPIC_RESPONSE,
     ANTHROPIC_STREAM_RESPONSE,
+    ERROR_RESPONSE,
     INVOKE_MODEL,
     INVOKE_MODEL_STREAM,
     OPERATIONS,
@@ -1703,3 +1704,67 @@ async def test_file_like_embedding_body_attributes_are_recorded_async(
         span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
         == 512
     )
+
+
+#: The two shapes the synchronous suite covers that the async path also has to
+#: survive: an integer too large for a float, and a ``system`` that is not a
+#: shape the extraction models.
+FLOAT_OVERFLOW_REQUEST = (
+    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
+    b'"temperature": ' + b"1" * 401 + b"}"
+)
+UNSUPPORTED_SYSTEM_REQUEST = (
+    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
+    b'"temperature": 0.3, "system": 1, '
+    b'"messages": [{"role": "user", "content": "hello"}]}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [FLOAT_OVERFLOW_REQUEST, UNSUPPORTED_SYSTEM_REQUEST],
+    ids=["int-too-large-for-float", "unsupported-system"],
+)
+async def test_a_failed_call_keeps_the_provider_error_and_the_body_async(
+    body: bytes,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    """The async path also drops what it cannot read instead of raising.
+
+    Extraction runs in a ``finally`` around the SDK call, so anything it
+    cannot convert or iterate would replace the provider's error.
+    """
+    with local_bedrock([(403, ERROR_RESPONSE)]) as endpoint:
+        uninstrumented = await call_bedrock_async(
+            endpoint, INVOKE_MODEL, RecordingBody(body)
+        )
+
+    with local_bedrock([(403, ERROR_RESPONSE)]) as endpoint:
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            instrumented = await call_bedrock_async(
+                endpoint, INVOKE_MODEL, RecordingBody(body)
+            )
+
+    assert uninstrumented.error is not None
+    assert instrumented.error == uninstrumented.error
+    span = span_exporter.get_finished_spans()[0]
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    if body is FLOAT_OVERFLOW_REQUEST:
+        assert (
+            GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+        )
