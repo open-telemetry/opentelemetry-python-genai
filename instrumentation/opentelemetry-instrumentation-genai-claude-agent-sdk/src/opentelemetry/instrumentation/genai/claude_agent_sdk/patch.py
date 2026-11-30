@@ -36,10 +36,26 @@ from opentelemetry.util.genai.types import (
     MessagePart,
     OutputMessage,
     ReasoningPart,
+    ServerToolCallPart,
+    ServerToolCallResponsePart,
     TextPart,
     ToolCallRequestPart,
     ToolCallResponsePart,
 )
+
+try:  # server-side tool blocks only exist in newer SDK releases
+    from claude_agent_sdk.types import (
+        ServerToolResultBlock,
+        ServerToolUseBlock,
+    )
+except ImportError:  # pragma: no cover - runs on the oldest supported SDK
+
+    class ServerToolUseBlock:  # type: ignore[no-redef]
+        """Stand-in: nothing to match when the SDK has no server tools."""
+
+    class ServerToolResultBlock:  # type: ignore[no-redef]
+        """Stand-in: nothing to match when the SDK has no server tools."""
+
 
 DEFAULT_AGENT_NAME = "claude-agent-sdk"
 
@@ -141,6 +157,29 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
                             arguments=block.input,
                             name=block.name,
                             id=block.id,
+                        )
+                    )
+            elif isinstance(block, ServerToolUseBlock):
+                # API-side tools (advisor, web search, ...) are requested by
+                # the model like any other tool; the API runs them, so the
+                # caller never supplies a result.
+                if self._self_invocation.should_capture_content:
+                    parts.append(
+                        ServerToolCallPart(
+                            name=block.name,
+                            server_tool_call={
+                                **block.input,
+                                "type": block.name,
+                            },
+                            id=block.id,
+                        )
+                    )
+            elif isinstance(block, ServerToolResultBlock):
+                if self._self_invocation.should_capture_content:
+                    parts.append(
+                        ServerToolCallResponsePart(
+                            server_tool_call_response=block.content,
+                            id=block.tool_use_id,
                         )
                     )
         if parts:

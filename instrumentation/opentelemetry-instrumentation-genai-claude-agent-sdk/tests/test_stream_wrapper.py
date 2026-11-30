@@ -145,6 +145,10 @@ def _result_reports_api_error_status() -> bool:
     )
 
 
+def _sdk_has_server_tool_blocks() -> bool:
+    return hasattr(sdk_types, "ServerToolUseBlock")
+
+
 def test_single_turn_emits_one_agent_span(
     span_exporter, instrument_claude_agent_sdk
 ) -> None:
@@ -463,6 +467,24 @@ def test_result_error_with_success_subtype(
 
 
 @pytest.mark.skipif(
+    _result_reports_api_error_status(),
+    reason="this claude-agent-sdk release reports api_error_status",
+)
+def test_result_error_falls_back_without_api_status_field(
+    span_exporter, instrument_claude_agent_sdk
+) -> None:
+    # Releases before the field existed have no attribute to read at all:
+    # getattr must leave error.type at _OTHER instead of raising.
+    messages = single_turn()
+    messages[-1] = result(is_error=True, subtype="success")
+    run_query(messages)
+
+    agent = agent_spans(span_exporter)[0]
+    assert agent.status.status_code.name == "ERROR"
+    assert agent.attributes["error.type"] == "_OTHER"
+
+
+@pytest.mark.skipif(
     not _result_reports_api_error_status(),
     reason="this claude-agent-sdk release does not report api_error_status",
 )
@@ -625,6 +647,82 @@ def test_output_messages_capture(span_exporter, capture) -> None:
         {"response": "hello", "id": "toolu_1", "type": "tool_call_response"}
     ]
     assert messages[2]["parts"] == [{"content": "Done: hello", "type": "text"}]
+
+
+@pytest.mark.skipif(
+    not _sdk_has_server_tool_blocks(),
+    reason="this claude-agent-sdk release has no server-side tool blocks",
+)
+def test_server_tool_use_captured_as_tool_call(span_exporter, capture) -> None:
+    # API-side tools (advisor, web search, ...) arrive as their own block
+    # type; the model requested them, so they belong in the output messages.
+    messages = single_turn()
+    messages[1] = assistant(
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "advisor",
+                "input": {"question": "what now"},
+            }
+        ]
+    )
+    run_query(messages)
+
+    span = agent_spans(span_exporter)[0]
+    if not capture:
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    outputs = get_content_attribute(span.attributes, "gen_ai.output.messages")
+    assert outputs[0]["parts"] == [
+        {
+            "name": "advisor",
+            "id": "srv_1",
+            "server_tool_call": {"question": "what now", "type": "advisor"},
+            "type": "server_tool_call",
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _sdk_has_server_tool_blocks(),
+    reason="this claude-agent-sdk release has no server-side tool blocks",
+)
+def test_server_tool_result_captured_as_tool_response(
+    span_exporter, capture
+) -> None:
+    # An API-side tool's result comes back inside an assistant message; it
+    # answers a call the model made, so it is a tool response part.
+    messages = single_turn()
+    messages.insert(
+        2,
+        assistant(
+            [
+                {
+                    "type": "advisor_tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": {"type": "advisor_result", "text": "advice"},
+                }
+            ]
+        ),
+    )
+    run_query(messages)
+
+    span = agent_spans(span_exporter)[0]
+    if not capture:
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    outputs = get_content_attribute(span.attributes, "gen_ai.output.messages")
+    assert outputs[1]["parts"] == [
+        {
+            "server_tool_call_response": {
+                "type": "advisor_result",
+                "text": "advice",
+            },
+            "id": "toolu_1",
+            "type": "server_tool_call_response",
+        }
+    ]
 
 
 def test_subagent_messages_not_in_output(span_exporter, capture) -> None:
