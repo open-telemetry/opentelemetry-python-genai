@@ -96,6 +96,7 @@ def result(
     errors: list[str] | None = None,
     stop_reason: str | None = "end_turn",
     api_error_status: int | None = None,
+    model_usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tokens: dict[str, Any] | None = None
     if usage is not None:
@@ -126,6 +127,8 @@ def result(
         message["errors"] = errors
     if api_error_status is not None:
         message["api_error_status"] = api_error_status
+    if model_usage is not None:
+        message["modelUsage"] = model_usage
     return message
 
 

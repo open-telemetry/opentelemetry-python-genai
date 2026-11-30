@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk.types import (
     AssistantMessage,
@@ -124,6 +124,124 @@ def _input_tokens(usage: dict[str, Any]) -> int | None:
     return sum(component or 0 for component in components)
 
 
+def _model_usage_input_tokens(usage: dict[str, Any]) -> int:
+    return sum(
+        usage.get(key) or 0
+        for key in (
+            "inputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+        )
+    )
+
+
+def _token_totals(
+    model_usage: dict[str, Any] | None,
+    turn_usages: list[dict[str, Any]],
+    carries_prior_totals: bool,
+) -> tuple[int | None, int | None]:
+    """Token totals for the whole run.
+
+    A streaming prompt runs several turns inside one span. ``usage`` on a
+    result covers only its own turn, while ``modelUsage`` is a running total
+    for the run and the field the SDK recommends for accounting, subagents
+    included.
+
+    ``modelUsage`` is not always this run's own total: a resumed or forked
+    session "continues from the totals its transcript saved, when they have
+    them (so the first result already carries the earlier turns)", per the SDK
+    types. An earlier run's baseline is never visible here, so the difference
+    cannot be taken; such a run sums per-turn usage instead, which is this
+    run's own spend but excludes subagent calls.
+    """
+    if model_usage and not carries_prior_totals:
+        return (
+            sum(
+                _model_usage_input_tokens(entry)
+                for entry in model_usage.values()
+            ),
+            sum(
+                entry.get("outputTokens") or 0
+                for entry in model_usage.values()
+            ),
+        )
+    input_total: int | None = None
+    output_total: int | None = None
+    for usage in turn_usages:
+        tokens = _input_tokens(usage)
+        if tokens is not None:
+            input_total = (input_total or 0) + tokens
+        output = usage.get("output_tokens")
+        if output is not None:
+            output_total = (output_total or 0) + output
+    return input_total, output_total
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    """Read a JSON object as a mapping; anything else reads as empty."""
+    return (
+        cast("Mapping[str, object]", value)
+        if isinstance(value, Mapping)
+        else {}
+    )
+
+
+def _prompt_message(item: object) -> InputMessage | None:
+    """Input message for one streamed prompt, if it carries user text."""
+    message = _as_mapping(item)
+    if message.get("type", "user") != "user":
+        return None
+    content = _as_mapping(message.get("message")).get("content")
+    parts: list[MessagePart] = []
+    if isinstance(content, str):
+        parts.append(TextPart(content=content))
+    elif isinstance(content, list):
+        for block in cast("list[object]", content):
+            block_map = _as_mapping(block)
+            text = block_map.get("text", "")
+            if block_map.get("type") == "text" and isinstance(text, str):
+                parts.append(TextPart(content=text))
+    else:
+        return None
+    if not parts:
+        return None
+    return InputMessage(role="user", parts=parts)
+
+
+async def _capture_streamed_prompts(
+    prompts: Any,
+    invocation: LocalAgentInvocation,
+) -> Any:
+    """Pass prompts through and record each as the SDK consumes it.
+
+    Nothing is read ahead of the SDK: the caller's iterable is only pulled when
+    the SDK asks for the next prompt.
+    """
+    async for item in prompts:
+        message = _prompt_message(item)
+        if message is not None:
+            invocation.input_messages = [
+                *(invocation.input_messages or []),
+                message,
+            ]
+        yield item
+
+
+def _seeded_with_prior_totals(options: ClaudeAgentOptions | None) -> bool:
+    """Whether ``modelUsage`` starts from totals an earlier run already spent.
+
+    Every entry point that continues an existing transcript does: an explicit
+    ``resume``, a fork of one, and ``continue_conversation``, which picks up the
+    most recent conversation in the directory. ``resume_session_at`` and
+    ``resume_drops_turn`` only narrow a ``resume``, so they add nothing here.
+    """
+    if options is None:
+        return False
+    return bool(
+        options.resume or options.fork_session or options.continue_conversation
+    )
+
+
 def _resumed_session_id(options: ClaudeAgentOptions | None) -> str | None:
     """Id of the session this run resumes; a forked run starts a new one.
 
@@ -148,11 +266,15 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self,
         stream: AsyncIterator[Message],
         invocation: LocalAgentInvocation,
+        *,
+        carries_prior_totals: bool = False,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_invocation = invocation
         self._self_outputs: list[OutputMessage] = []
-        self._self_result_usage: dict[str, Any] | None = None
+        self._self_turn_usages: list[dict[str, Any]] = []
+        self._self_model_usage: dict[str, Any] | None = None
+        self._self_carries_prior_totals = carries_prior_totals
         self._self_result_error: Error | None = None
         self._self_sdk_session_seen = False
 
@@ -252,7 +374,11 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         if chunk.session_id:
             self._set_conversation_id(chunk.session_id)
         if chunk.usage:
-            self._self_result_usage = dict(chunk.usage)
+            self._self_turn_usages.append(dict(chunk.usage))
+        # ``model_usage`` only exists in newer SDK releases.
+        model_usage = getattr(chunk, "model_usage", None)
+        if model_usage:
+            self._self_model_usage = dict(model_usage)
         # ``stop_reason`` only exists in newer SDK releases.
         stop_reason = getattr(chunk, "stop_reason", None)
         if stop_reason:
@@ -273,10 +399,15 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             )
 
     def _apply_usage(self) -> None:
-        usage = self._self_result_usage
-        if usage is not None:
-            self._self_invocation.input_tokens = _input_tokens(usage)
-            self._self_invocation.output_tokens = usage.get("output_tokens")
+        input_tokens, output_tokens = _token_totals(
+            self._self_model_usage,
+            self._self_turn_usages,
+            self._self_carries_prior_totals,
+        )
+        if input_tokens is not None:
+            self._self_invocation.input_tokens = input_tokens
+        if output_tokens is not None:
+            self._self_invocation.output_tokens = output_tokens
 
     def _apply_output(self) -> None:
         if self._self_outputs:
@@ -316,17 +447,27 @@ def _wrap_query(handler: TelemetryHandler) -> Any:
             conversation_id=_resumed_session_id(options),
         )
         prompt = kwargs.get("prompt")
-        if isinstance(prompt, str) and invocation.should_capture_content:
-            invocation.input_messages = [
-                InputMessage(role="user", parts=[TextPart(content=prompt)])
-            ]
+        if invocation.should_capture_content:
+            if isinstance(prompt, str):
+                invocation.input_messages = [
+                    InputMessage(role="user", parts=[TextPart(content=prompt)])
+                ]
+            elif hasattr(prompt, "__aiter__"):
+                # Recorded as the SDK pulls each prompt; nothing is read ahead.
+                kwargs["prompt"] = _capture_streamed_prompts(
+                    prompt, invocation
+                )
         try:
             stream = wrapped(*args, **kwargs)
         except BaseException as exc:
             # Argument binding happens here, so a bad call still owns the span.
             invocation.fail(exc)
             raise
-        return ClaudeAgentStreamWrapper(stream, invocation)
+        return ClaudeAgentStreamWrapper(
+            stream,
+            invocation,
+            carries_prior_totals=_seeded_with_prior_totals(options),
+        )
 
     return wrapper
 
