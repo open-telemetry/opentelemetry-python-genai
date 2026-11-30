@@ -965,6 +965,83 @@ async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_c
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
+@pytest.mark.parametrize("method", ["iter_raw", "iter_bytes"])
+def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
+    tracer_provider, span_exporter, instrument_no_content, caplog, method
+) -> None:
+    """A transport error mid-body re-raises unchanged; reads stay under ``chat``."""
+    seen: list[trace.SpanContext] = []
+    client = _observed_client(seen, _FAIL_AFTER)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with pytest.raises(ConnectionError, match="connection dropped"):
+            with client.messages.with_streaming_response.create(
+                model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+            ) as raw_response:
+                for _ in getattr(raw_response.http_response, method)():
+                    assert _is_current(caller)
+        assert _is_current(caller)
+    client.close()
+
+    _assert_reads_under_chat(span_exporter, caller, seen)
+    _assert_no_detach_errors(caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current(
+    tracer_provider, span_exporter, instrument_no_content, caplog, method
+) -> None:
+    seen: list[trace.SpanContext] = []
+    client = _async_observed_client(seen, _FAIL_AFTER)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with pytest.raises(ConnectionError, match="connection dropped"):
+            async with client.messages.with_streaming_response.create(
+                model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+            ) as raw_response:
+                async for _ in getattr(raw_response.http_response, method)():
+                    assert _is_current(caller)
+        assert _is_current(caller)
+    await client.close()
+
+    _assert_reads_under_chat(span_exporter, caller, seen)
+    _assert_no_detach_errors(caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_current(
+    tracer_provider, span_exporter, instrument_no_content, caplog, method
+) -> None:
+    seen: list[trace.SpanContext] = []
+    client = _async_observed_client(seen)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with pytest.raises(asyncio.CancelledError):
+            async with client.messages.with_streaming_response.create(
+                model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+            ) as raw_response:
+                started = asyncio.Event()
+
+                async def drain() -> None:
+                    async for _ in getattr(
+                        raw_response.http_response, method
+                    )():
+                        started.set()
+                        await asyncio.Event().wait()
+
+                task = asyncio.create_task(drain())
+                await started.wait()
+                task.cancel()
+                await task
+        assert _is_current(caller)
+    await client.close()
+
+    _assert_reads_under_chat(span_exporter, caller, seen)
+    _assert_no_detach_errors(caplog)
+
+
 def test_sync_messages_raw_body_iter_raw_rejects_bad_arguments_on_call(
     span_exporter, instrument_no_content
 ) -> None:
