@@ -18,13 +18,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from .invoke_model_file_body import (
-    _MAX_GEN_LEN,
-    _PROMPT,
-    _REQUEST,
-    _TEMPERATURE,
-    _TOP_P,
-)
+from .invoke_model_file_body import _REQUEST, assert_request_came_from_the_body
 from .invoke_model_streaming import InvokeModelStreamingScenario
 
 
@@ -38,28 +32,7 @@ class InvokeModelStreamingFileBodyScenario(InvokeModelStreamingScenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        attributes = {
-            attr["name"]: attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-        }
-        expected = {
-            "gen_ai.request.max_tokens": _MAX_GEN_LEN,
-            "gen_ai.request.temperature": _TEMPERATURE,
-            "gen_ai.request.top_p": _TOP_P,
-        }
-        seen = {name: attributes.get(name) for name in expected}
-        assert seen == expected, (
-            "the file-like streaming body should supply the request parameters; "
-            f"expected {expected}, saw {seen}"
-        )
-        messages = attributes.get("gen_ai.input.messages")
-        assert messages, (
-            "SPAN_ONLY should record the prompt read from the file-like body; "
-            f"saw attributes {sorted(attributes)}"
-        )
-        assert json.dumps(messages).count(_PROMPT) == 1, messages
+        assert_request_came_from_the_body(report)
 
     def run(
         self,

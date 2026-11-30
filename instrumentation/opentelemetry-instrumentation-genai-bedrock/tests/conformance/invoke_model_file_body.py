@@ -33,6 +33,36 @@ _REQUEST = {
 }
 
 
+def assert_request_came_from_the_body(report: LiveCheckReport) -> None:
+    """Assert the request parameters and prompt were read out of the file body.
+
+    Shared by the file-body scenarios so a change to what the body has to
+    supply cannot be applied to only one operation.
+    """
+    attributes = {
+        attr["name"]: attr["value"]
+        for entry in report["samples"]
+        if "span" in entry
+        for attr in entry["span"]["attributes"]
+    }
+    expected = {
+        "gen_ai.request.max_tokens": _MAX_GEN_LEN,
+        "gen_ai.request.temperature": _TEMPERATURE,
+        "gen_ai.request.top_p": _TOP_P,
+    }
+    seen = {name: attributes.get(name) for name in expected}
+    assert seen == expected, (
+        "the file-like body should supply the request parameters; "
+        f"expected {expected}, saw {seen}"
+    )
+    messages = attributes.get("gen_ai.input.messages")
+    assert messages, (
+        "SPAN_ONLY should record the prompt read from the file-like body; "
+        f"saw attributes {sorted(attributes)}"
+    )
+    assert json.dumps(messages).count(_PROMPT) == 1, messages
+
+
 class InvokeModelFileBodyScenario(InvokeModelScenario):
     """The chat scenario, with the request body as a seekable file object.
 
@@ -43,28 +73,7 @@ class InvokeModelFileBodyScenario(InvokeModelScenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        attributes = {
-            attr["name"]: attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-        }
-        expected = {
-            "gen_ai.request.max_tokens": _MAX_GEN_LEN,
-            "gen_ai.request.temperature": _TEMPERATURE,
-            "gen_ai.request.top_p": _TOP_P,
-        }
-        seen = {name: attributes.get(name) for name in expected}
-        assert seen == expected, (
-            "the file-like body should supply the request parameters; "
-            f"expected {expected}, saw {seen}"
-        )
-        messages = attributes.get("gen_ai.input.messages")
-        assert messages, (
-            "SPAN_ONLY should record the prompt read from the file-like body; "
-            f"saw attributes {sorted(attributes)}"
-        )
-        assert json.dumps(messages).count(_PROMPT) == 1, messages
+        assert_request_came_from_the_body(report)
 
     def run(
         self,
