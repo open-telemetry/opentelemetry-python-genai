@@ -511,7 +511,8 @@ def _content_item_to_part(
     if isinstance(item, dict):
         item_dict = cast(dict[str, object], item)
         item_type = item_dict.get("type")
-        if item_type == "text":
+        if item_type == "text" or (item_type is None and "text" in item_dict):
+            # The SDK types untyped content blocks as text before sending.
             text = item_dict.get("text")
             return TextPart(content=text if isinstance(text, str) else "")
         if isinstance(item_type, str) and (
