@@ -616,6 +616,45 @@ def test_completion_with_raw_response_streaming(
     _assert_streamed_span(span_exporter)
 
 
+def test_completion_with_raw_response_stream_error_mid_read(
+    span_exporter, instrument_with_content
+):
+    # The SDK closes the HTTP response before it re-raises a mid-stream
+    # error, so the raw-response close hook runs first.
+    error = ConnectionError("connection dropped")
+    raw = _client(
+        _failing_sse_handler(error)
+    ).completions.with_raw_response.create(**_STREAM_KWARGS)
+    stream = raw.parse()
+
+    assert next(stream).choices[0].text == "This is"
+    with pytest.raises(ConnectionError) as raised:
+        next(stream)
+
+    assert raised.value is error
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
+@pytest.mark.asyncio()
+async def test_async_completion_with_raw_response_stream_error_mid_read(
+    span_exporter, instrument_with_content
+):
+    error = ConnectionError("connection dropped")
+    raw = await _async_client(
+        _failing_sse_handler(error)
+    ).completions.with_raw_response.create(**_STREAM_KWARGS)
+    stream = raw.parse()
+
+    assert (await anext(stream)).choices[0].text == "This is"
+    with pytest.raises(ConnectionError) as raised:
+        await anext(stream)
+
+    assert raised.value is error
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
 @pytest.mark.asyncio()
 async def test_async_completion_with_streaming_response(
     span_exporter, instrument_with_content, recwarn
