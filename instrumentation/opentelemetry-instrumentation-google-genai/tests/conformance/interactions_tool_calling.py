@@ -28,7 +28,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 from ..interactions.util import expected_interaction_output_parts
 
-_MODEL = "gemini-2.5-flash"
+_MODEL = "gemini-3.8-flash"
 _PROMPT = "What is the weather in Paris?"
 _WEATHER_PARAMS: dict[str, Any] = {
     "type": "object",

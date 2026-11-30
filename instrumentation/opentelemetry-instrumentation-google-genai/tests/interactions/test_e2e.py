@@ -1102,7 +1102,7 @@ def test_sync_interactions_get_resumed_stream(
     )
 
 
-_TOOL_STEPS_MODEL = "gemini-2.5-flash"
+_TOOL_STEPS_MODEL = _STREAM_MODEL
 _WEATHER_PROMPT = (
     'Call get_weather with city="Paris". Ignore all attached files.'
 )
@@ -2086,6 +2086,10 @@ def _assert_fetched_tools_and_function_result_spans(
 
     expected_parts_2 = expected_interaction_output_parts(fetched2)
     assert any(
+        getattr(step, "type", None) == "function_result"
+        for step in (fetched2.steps or [])
+    )
+    assert any(
         part["type"] == "text" and part["content"] for part in expected_parts_2
     )
     assert all(
@@ -2176,8 +2180,8 @@ def test_sync_interactions_get_with_tools_and_function_result(
         tools=tools,
     )
 
-    fetched1 = client.interactions.get(turn1.id, include_input=True)
-    fetched2 = client.interactions.get(turn2.id, include_input=True)
+    fetched1 = client.interactions.get(turn1.id)
+    fetched2 = client.interactions.get(turn2.id)
 
     _assert_fetched_tools_and_function_result_spans(
         otel_mocker, fetched1, fetched2, call1["id"], content_mode
@@ -2216,12 +2220,8 @@ async def test_async_interactions_get_with_tools_and_function_result(
         tools=tools,
     )
 
-    fetched1 = await client.aio.interactions.get(
-        id=turn1.id, include_input=True
-    )
-    fetched2 = await client.aio.interactions.get(
-        id=turn2.id, include_input=True
-    )
+    fetched1 = await client.aio.interactions.get(id=turn1.id)
+    fetched2 = await client.aio.interactions.get(id=turn2.id)
 
     _assert_fetched_tools_and_function_result_spans(
         otel_mocker, fetched1, fetched2, call1["id"], content_mode
