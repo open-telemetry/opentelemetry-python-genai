@@ -965,6 +965,31 @@ async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_c
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
+def test_sync_messages_raw_body_iter_raw_rejects_bad_arguments_on_call(
+    span_exporter, instrument_no_content
+) -> None:
+    client = _observed_client([])
+    with client.messages.with_streaming_response.create(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+    ) as raw_response:
+        with pytest.raises(TypeError, match="bogus"):
+            raw_response.http_response.iter_raw(bogus=1)
+    client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_messages_raw_body_aiter_raw_rejects_bad_arguments_on_call(
+    span_exporter, instrument_no_content
+) -> None:
+    client = _async_observed_client([])
+    async with client.messages.with_streaming_response.create(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+    ) as raw_response:
+        with pytest.raises(TypeError, match="bogus"):
+            raw_response.http_response.aiter_raw(bogus=1)
+    await client.close()
+
+
 def test_sync_messages_stream_close_error_propagates(
     tracer_provider, span_exporter, instrument_no_content
 ) -> None:

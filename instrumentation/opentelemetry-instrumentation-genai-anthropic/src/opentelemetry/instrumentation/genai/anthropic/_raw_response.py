@@ -168,11 +168,9 @@ class RawResponseProxy(_ObjectProxy):
         # Iterating the body is a read like ``read()`` is: each chunk and the
         # iterator's own close run in this response's context, and the fallbacks
         # still decide how the span ends.
-        @functools.wraps(original)
-        def _iter(
-            *args: object, **kwargs: object
+        def _scoped(
+            iterator: Generator[bytes, None, None],
         ) -> Generator[bytes, None, None]:
-            iterator = original(*args, **kwargs)
             try:
                 while True:
                     with self._current():
@@ -185,16 +183,22 @@ class RawResponseProxy(_ObjectProxy):
                 with self._current():
                     iterator.close()
 
+        # Call ``original`` eagerly so it rejects bad arguments at call time,
+        # as the unwrapped method does.
+        @functools.wraps(original)
+        def _iter(
+            *args: object, **kwargs: object
+        ) -> Generator[bytes, None, None]:
+            return _scoped(original(*args, **kwargs))
+
         return _iter
 
     def _wrap_async_iter(
         self, original: Callable[..., AsyncGenerator[bytes, None]]
     ) -> Callable[..., AsyncGenerator[bytes, None]]:
-        @functools.wraps(original)
-        async def _aiter(
-            *args: object, **kwargs: object
+        async def _scoped(
+            iterator: AsyncGenerator[bytes, None],
         ) -> AsyncGenerator[bytes, None]:
-            iterator = original(*args, **kwargs)
             try:
                 while True:
                     with self._current():
@@ -206,6 +210,12 @@ class RawResponseProxy(_ObjectProxy):
             finally:
                 with self._current():
                     await iterator.aclose()
+
+        @functools.wraps(original)
+        def _aiter(
+            *args: object, **kwargs: object
+        ) -> AsyncGenerator[bytes, None]:
+            return _scoped(original(*args, **kwargs))
 
         return _aiter
 
