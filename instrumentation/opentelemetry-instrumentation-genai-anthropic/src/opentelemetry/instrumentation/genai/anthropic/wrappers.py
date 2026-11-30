@@ -15,6 +15,7 @@ from collections.abc import (
     Iterator,
 )
 from contextlib import AbstractContextManager, contextmanager
+from types import AsyncGeneratorType, GeneratorType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -161,6 +162,18 @@ async def _aclose_text_source(text_stream: AsyncIterator[str]) -> None:
         await text_stream.aclose()
 
 
+def _text_source_open(source: Iterator[str] | AsyncIterator[str]) -> bool:
+    """Whether the SDK generator can still be resumed after a ``TypeError``.
+
+    A non-None value sent before the first step raises it without reading.
+    """
+    if isinstance(source, GeneratorType):
+        return source.gi_frame is not None
+    if isinstance(source, AsyncGeneratorType):
+        return source.ag_frame is not None
+    return False
+
+
 class _TextStreamScope(Protocol):
     def _reading(self) -> AbstractContextManager[None]: ...
 
@@ -183,12 +196,21 @@ class _ScopedTextStream(_ObjectProxy):
     def __iter__(self) -> Iterator[str]:
         return self
 
-    def _read(self, read: Callable[[], str]) -> str:
+    def _read(
+        self, read: Callable[[], str], *, retryable: bool = False
+    ) -> str:
+        error: TypeError | None = None
         with self._self_scope._reading():
             try:
                 return read()
             except StopIteration:
                 pass
+            except TypeError as caught:
+                if not retryable or not _text_source_open(self.__wrapped__):
+                    raise
+                error = caught
+        if error is not None:
+            raise error
         raise StopIteration
 
     def __next__(self) -> str:
@@ -196,11 +218,11 @@ class _ScopedTextStream(_ObjectProxy):
 
     def send(self, value: Any) -> str:
         source = cast("Generator[str, Any, Any]", self.__wrapped__)
-        return self._read(lambda: source.send(value))
+        return self._read(lambda: source.send(value), retryable=True)
 
     def throw(self, *args: Any) -> str:
         source = cast("Generator[str, Any, Any]", self.__wrapped__)
-        return self._read(lambda: source.throw(*args))
+        return self._read(lambda: source.throw(*args), retryable=True)
 
     def close(self) -> None:
         with self._self_scope._reading():
@@ -221,12 +243,21 @@ class _AsyncScopedTextStream(_ObjectProxy):
     def __aiter__(self) -> AsyncIterator[str]:
         return self
 
-    async def _read(self, read: Callable[[], Awaitable[str]]) -> str:
+    async def _read(
+        self, read: Callable[[], Awaitable[str]], *, retryable: bool = False
+    ) -> str:
+        error: TypeError | None = None
         with self._self_scope._reading():
             try:
                 return await read()
             except StopAsyncIteration:
                 pass
+            except TypeError as caught:
+                if not retryable or not _text_source_open(self.__wrapped__):
+                    raise
+                error = caught
+        if error is not None:
+            raise error
         raise StopAsyncIteration
 
     async def __anext__(self) -> str:
@@ -234,9 +265,11 @@ class _AsyncScopedTextStream(_ObjectProxy):
 
     async def asend(self, value: Any) -> str:
         source = cast("AsyncGenerator[str, Any]", self.__wrapped__)
-        return await self._read(lambda: source.asend(value))
+        return await self._read(lambda: source.asend(value), retryable=True)
 
     async def athrow(self, *args: Any) -> str:
+        # Not retryable: before Python 3.15, an async generator stays running
+        # after ``athrow()`` rejects its arguments, so it can't be resumed.
         source = cast("AsyncGenerator[str, Any]", self.__wrapped__)
         return await self._read(lambda: source.athrow(*args))
 

@@ -850,6 +850,27 @@ class _AsyncFailingCloseSSE(_AsyncObservedSSE):
         raise RuntimeError("stream close failed")
 
 
+class _TypeFailingSSE(_ObservedSSE):
+    """Serves the SSE body, then fails the SDK stream with ``TypeError``."""
+
+    def __iter__(self) -> Iterator[bytes]:
+        for index, chunk in enumerate(_SSE_CHUNKS):
+            self._seen.append(trace.get_current_span().get_span_context())
+            if index == self._fail_at:
+                raise TypeError("bad chunk")
+            yield chunk
+
+
+class _AsyncTypeFailingSSE(_AsyncObservedSSE):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for index, chunk in enumerate(_SSE_CHUNKS):
+            await asyncio.sleep(0)
+            self._seen.append(trace.get_current_span().get_span_context())
+            if index == self._fail_at:
+                raise TypeError("bad chunk")
+            yield chunk
+
+
 @pytest.mark.parametrize("method", ["iter_raw", "iter_bytes"])
 def test_sync_messages_raw_body_iteration_reads_under_the_chat_span(
     tracer_provider, span_exporter, instrument_no_content, method
@@ -1230,6 +1251,155 @@ async def test_async_messages_stream_text_stream_asend_reads_under_the_chat_span
     await client.close()
 
     _assert_reads_under_chat(span_exporter, caller, seen)
+
+
+@pytest.mark.parametrize(
+    ("bad_call", "message"),
+    [
+        (lambda texts: texts.send(1), "just-started"),
+        (lambda texts: texts.throw(), "at least 1 argument"),
+    ],
+    ids=["send", "throw"],
+)
+def test_sync_messages_stream_text_stream_bad_call_before_read_keeps_the_span_ok(
+    tracer_provider, span_exporter, instrument_no_content, bad_call, message
+) -> None:
+    """A rejected ``send()``/``throw()`` before the first read is recoverable."""
+    seen: list[trace.SpanContext] = []
+    client = _observed_client(seen)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with client.messages.stream(
+            model=_MODEL, max_tokens=100, messages=_MESSAGES
+        ) as stream:
+            source = stream.__wrapped__.text_stream
+            texts = stream.text_stream
+            with pytest.raises(TypeError, match=message):
+                bad_call(texts)
+            assert _is_current(caller)
+            assert inspect.getgeneratorstate(source) == inspect.GEN_CREATED
+            assert span_exporter.get_finished_spans() == ()
+
+            assert texts.send(None) == _SSE_TEXT
+            _SYNC_CONSUMERS["text_stream"](stream)
+    client.close()
+
+    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
+
+
+@pytest.mark.asyncio
+async def test_async_messages_stream_text_stream_asend_before_read_keeps_the_span_ok(
+    tracer_provider, span_exporter, instrument_no_content
+) -> None:
+    """A non-None ``asend()`` before the first read is a recoverable bad call."""
+    seen: list[trace.SpanContext] = []
+    client = _async_observed_client(seen)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        async with client.messages.stream(
+            model=_MODEL, max_tokens=100, messages=_MESSAGES
+        ) as stream:
+            source = stream.__wrapped__.text_stream
+            texts = stream.text_stream
+            with pytest.raises(TypeError, match="just-started"):
+                await texts.asend(1)
+            assert _is_current(caller)
+            assert source.ag_frame is not None
+            assert span_exporter.get_finished_spans() == ()
+
+            assert await texts.asend(None) == _SSE_TEXT
+            await _ASYNC_CONSUMERS["text_stream"](stream)
+    await client.close()
+
+    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
+
+
+def test_sync_messages_stream_text_stream_send_before_read_recovers_the_response(
+    span_exporter, instrument_no_content
+) -> None:
+    """After the bad call, ``get_final_message()`` still records the response."""
+    client = _observed_client([])
+    with client.messages.stream(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES
+    ) as stream:
+        with pytest.raises(TypeError, match="just-started"):
+            stream.text_stream.send(1)
+
+        message = stream.get_final_message()
+        assert message.id == "msg_1"
+        assert message.content[0].text == _SSE_TEXT
+    client.close()
+
+    chat = _chat_span(span_exporter)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
+
+
+@pytest.mark.asyncio
+async def test_async_messages_stream_text_stream_asend_before_read_recovers_the_response(
+    span_exporter, instrument_no_content
+) -> None:
+    """Async counterpart of the ``asend()`` bad-call recovery."""
+    client = _async_observed_client([])
+    async with client.messages.stream(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES
+    ) as stream:
+        with pytest.raises(TypeError, match="just-started"):
+            await stream.text_stream.asend(1)
+
+        message = await stream.get_final_message()
+        assert message.id == "msg_1"
+        assert message.content[0].text == _SSE_TEXT
+    await client.close()
+
+    chat = _chat_span(span_exporter)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
+
+
+def test_sync_messages_stream_text_stream_send_keeps_a_stream_type_error_fatal(
+    span_exporter, instrument_no_content
+) -> None:
+    """Only a call that read nothing is recoverable: a stream error fails."""
+    client = _observed_client([], _FAIL_AFTER, _TypeFailingSSE)
+    with client.messages.stream(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES
+    ) as stream:
+        with pytest.raises(TypeError, match="bad chunk"):
+            stream.text_stream.send(None)
+    client.close()
+
+    chat = _chat_span(span_exporter)
+    assert chat.status.status_code is trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes["error.type"] == "TypeError"
+
+
+@pytest.mark.asyncio
+async def test_async_messages_stream_text_stream_asend_keeps_a_stream_type_error_fatal(
+    span_exporter, instrument_no_content
+) -> None:
+    """Async counterpart of the fatal stream ``TypeError``."""
+    client = _async_observed_client([], _FAIL_AFTER, _AsyncTypeFailingSSE)
+    async with client.messages.stream(
+        model=_MODEL, max_tokens=100, messages=_MESSAGES
+    ) as stream:
+        with pytest.raises(TypeError, match="bad chunk"):
+            await stream.text_stream.asend(None)
+    await client.close()
+
+    chat = _chat_span(span_exporter)
+    assert chat.status.status_code is trace.StatusCode.ERROR
+    assert chat.attributes is not None
+    assert chat.attributes["error.type"] == "TypeError"
 
 
 def test_sync_messages_stream_text_stream_throw_fails_the_span(
