@@ -56,6 +56,9 @@ except ImportError:  # pragma: no cover - runs on the oldest supported SDK
     class ServerToolResultBlock:  # type: ignore[no-redef]
         """Stand-in: nothing to match when the SDK has no server tools."""
 
+        tool_use_id: str
+        content: dict[str, Any]
+
 
 DEFAULT_AGENT_NAME = "claude-agent-sdk"
 
@@ -65,6 +68,42 @@ _FINISH_REASONS = {
     "max_tokens": "length",
     "tool_use": "tool_call",
 }
+
+# Server-side tools the model can invoke. The payload's `type` carries the
+# tool name, the same way the Anthropic instrumentation emits it. Spelled
+# out here because the SDK's ServerToolName literal lives in a module the
+# oldest supported release does not ship.
+_SERVER_TOOL_NAMES = frozenset(
+    {
+        "advisor",
+        "web_search",
+        "web_fetch",
+        "code_execution",
+        "bash_code_execution",
+        "text_editor_code_execution",
+        "tool_search_tool_regex",
+        "tool_search_tool_bm25",
+    }
+)
+
+
+def _server_tool_response(content: dict[str, Any]) -> dict[str, Any]:
+    """Replace a server tool result's type with the tool that produced it.
+
+    The Anthropic instrumentation emits the tool name as the payload's
+    `type` (`web_search_tool_result` becomes `web_search`). Here the SDK
+    hands over the provider's content, whose type is the result type
+    (`advisor_result` for `advisor`), so the rewrite starts from that.
+    Result types that do not name a known server tool pass through as they
+    are, which is what that instrumentation does for unrecognised results.
+    """
+    response = dict(content)
+    result_type = response.get("type")
+    if isinstance(result_type, str) and result_type.endswith("_result"):
+        name = result_type[: -len("_result")]
+        if name in _SERVER_TOOL_NAMES:
+            response["type"] = name
+    return response
 
 
 def _finish_reason(stop_reason: str) -> str:
@@ -175,10 +214,14 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
                         )
                     )
             elif isinstance(block, ServerToolResultBlock):
+                # The API ran the tool, so its output is the response to the
+                # call above rather than a client-side tool result.
                 if self._self_invocation.should_capture_content:
                     parts.append(
                         ServerToolCallResponsePart(
-                            server_tool_call_response=block.content,
+                            server_tool_call_response=_server_tool_response(
+                                block.content
+                            ),
                             id=block.tool_use_id,
                         )
                     )

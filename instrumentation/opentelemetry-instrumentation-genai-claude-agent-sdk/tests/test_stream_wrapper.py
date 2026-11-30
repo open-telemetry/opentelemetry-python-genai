@@ -716,8 +716,49 @@ def test_server_tool_result_captured_as_tool_response(
     assert outputs[1]["parts"] == [
         {
             "server_tool_call_response": {
-                "type": "advisor_result",
+                "type": "advisor",
                 "text": "advice",
+            },
+            "id": "toolu_1",
+            "type": "server_tool_call_response",
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _sdk_has_server_tool_blocks(),
+    reason="this claude-agent-sdk release has no server-side tool blocks",
+)
+def test_unrecognised_server_tool_result_keeps_its_type(
+    span_exporter, capture
+) -> None:
+    # Only results that name a server tool this instrumentation knows are
+    # rewritten; anything else is reported as the provider sent it.
+    messages = single_turn()
+    messages.insert(
+        2,
+        assistant(
+            [
+                {
+                    "type": "advisor_tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": {"type": "future_tool_result", "value": 1},
+                }
+            ]
+        ),
+    )
+    run_query(messages)
+
+    span = agent_spans(span_exporter)[0]
+    if not capture:
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    outputs = get_content_attribute(span.attributes, "gen_ai.output.messages")
+    assert outputs[1]["parts"] == [
+        {
+            "server_tool_call_response": {
+                "type": "future_tool_result",
+                "value": 1,
             },
             "id": "toolu_1",
             "type": "server_tool_call_response",
