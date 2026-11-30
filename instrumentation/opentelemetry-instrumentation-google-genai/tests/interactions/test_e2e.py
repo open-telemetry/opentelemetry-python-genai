@@ -1276,11 +1276,21 @@ def _create_tool_call_and_steps_args() -> tuple[list[Any], list[Any]]:
 
 
 def _assert_create_tool_call_and_steps_span(
-    otel_mocker: OTelMocker, response: Any, content_mode: str
+    otel_mocker: OTelMocker,
+    response: Any,
+    content_mode: str,
+    *,
+    is_stream: bool = False,
 ) -> None:
     assert response.status == "requires_action"
     span = otel_mocker.get_span_named("chat gemini-2.5-flash")
     assert span is not None
+    if is_stream:
+        assert span.attributes["gen_ai.request.stream"] is True
+    else:
+        assert "gen_ai.request.stream" not in span.attributes
+    assert span.attributes["gen_ai.response.id"] == response.id
+    assert span.attributes["gen_ai.response.model"] == "gemini-2.5-flash"
     assert span.attributes["gen_ai.response.finish_reasons"] == ("tool_calls",)
     assert span.attributes["gen_ai.usage.input_tokens"] == 42
     assert span.attributes["gen_ai.usage.output_tokens"] == 15
@@ -1876,6 +1886,79 @@ async def test_async_interactions_create_tool_call_and_steps(
 
     _assert_create_tool_call_and_steps_span(
         otel_mocker, response, content_mode
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_sync_interactions_create_stream_tool_call_and_steps"
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_stream_tool_call_and_steps(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    steps, tools = _create_tool_call_and_steps_args()
+    stream = client.interactions.create(
+        model="gemini-2.5-flash",
+        input=steps,
+        tools=tools,
+        stream=True,
+    )
+    assert not get_current_span().get_span_context().is_valid
+    assert otel_mocker.get_span_named("chat gemini-2.5-flash") is None
+
+    events = list(stream)
+    assert not get_current_span().get_span_context().is_valid
+    [interaction] = [
+        event.interaction
+        for event in events
+        if event.event_type == "interaction.completed"
+    ]
+    _assert_create_tool_call_and_steps_span(
+        otel_mocker, interaction, content_mode, is_stream=True
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_async_interactions_create_stream_tool_call_and_steps"
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_stream_tool_call_and_steps(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    steps, tools = _create_tool_call_and_steps_args()
+    stream = await client.aio.interactions.create(
+        model="gemini-2.5-flash",
+        input=steps,
+        tools=tools,
+        stream=True,
+    )
+    assert not get_current_span().get_span_context().is_valid
+    assert otel_mocker.get_span_named("chat gemini-2.5-flash") is None
+
+    events = [event async for event in stream]
+    assert not get_current_span().get_span_context().is_valid
+    [interaction] = [
+        event.interaction
+        for event in events
+        if event.event_type == "interaction.completed"
+    ]
+    _assert_create_tool_call_and_steps_span(
+        otel_mocker, interaction, content_mode, is_stream=True
     )
 
 
