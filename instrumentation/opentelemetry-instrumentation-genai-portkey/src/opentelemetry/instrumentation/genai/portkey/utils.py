@@ -103,10 +103,27 @@ _FINISH_REASONS = {
 }
 
 
-def map_finish_reason(finish_reason: object) -> str:
-    """Map a Portkey finish reason to the GenAI semantic convention value."""
+def map_finish_reason(
+    finish_reason: object, has_tool_calls: bool = False
+) -> str:
+    """Map a Portkey finish reason to the GenAI semantic convention value.
+
+    Gemini can answer ``STOP`` on a turn that requests tool calls, so a
+    ``stop`` that comes with tool calls is recorded as ``tool_call``.
+    """
     reason = str(finish_reason).lower()
-    return _FINISH_REASONS.get(reason, reason)
+    mapped = _FINISH_REASONS.get(reason, reason)
+    if mapped == "stop" and has_tool_calls:
+        return "tool_call"
+    return mapped
+
+
+def choice_has_tool_calls(choice: Any) -> bool:
+    """Whether a non-streamed choice's message carries tool calls."""
+    message = get_property_value(choice, "message")
+    return bool(
+        message is not None and get_property_value(message, "tool_calls")
+    )
 
 
 def is_streaming(kwargs: dict[str, Any]) -> bool:
@@ -321,7 +338,8 @@ def _prepare_output_messages(
     output_messages: list[OutputMessage] = []
     for choice in choices:
         finish_reason = map_finish_reason(
-            get_property_value(choice, "finish_reason") or "stop"
+            get_property_value(choice, "finish_reason") or "stop",
+            choice_has_tool_calls(choice),
         )
         parts: list[MessagePart] = []
         message = get_property_value(choice, "message")
@@ -485,7 +503,7 @@ def set_response_properties(
     choices = get_property_value(result, "choices")
     if choices is not None and isinstance(choices, Iterable):
         invocation.finish_reasons = [
-            map_finish_reason(fr)
+            map_finish_reason(fr, choice_has_tool_calls(choice))
             for choice in cast(Iterable[Any], choices)
             if (fr := get_property_value(choice, "finish_reason")) is not None
         ]

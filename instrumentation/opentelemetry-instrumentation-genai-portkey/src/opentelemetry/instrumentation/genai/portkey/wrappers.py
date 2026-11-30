@@ -173,7 +173,8 @@ class _PortkeyStreamMixin:
                 OutputMessage(
                     role=Role.ASSISTANT.value,
                     finish_reason=map_finish_reason(
-                        choice.finish_reason or "stop"
+                        choice.finish_reason or "stop",
+                        any(choice.tool_calls_buffers),
                     ),
                     parts=parts,
                 )
@@ -189,7 +190,9 @@ class _PortkeyStreamMixin:
     def _cleanup(self, error: BaseException | None = None) -> None:
         self._self_invocation.response_id = self._self_response_id
         self._self_invocation.finish_reasons = [
-            map_finish_reason(choice.finish_reason)
+            map_finish_reason(
+                choice.finish_reason, any(choice.tool_calls_buffers)
+            )
             for choice in self._self_choice_buffers
             if choice.finish_reason
         ]

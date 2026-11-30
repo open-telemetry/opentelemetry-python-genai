@@ -891,3 +891,94 @@ async def test_async_streaming_normalizes_finish_reason(
 
         (span,) = span_exporter.get_finished_spans()
         _assert_finish_reason(span, expected, content_capture)
+
+
+def _tool_call_chunks(raw: str) -> list[SimpleNamespace]:
+    def chunk(tool_calls, finish_reason):
+        return SimpleNamespace(
+            id="stream-gemini-tc",
+            model="gemini-2.5-flash",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(content=None, tool_calls=tool_calls),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage=None,
+        )
+
+    call = SimpleNamespace(
+        index=0,
+        id="call_abc",
+        function=SimpleNamespace(
+            name="get_weather", arguments='{"location": "Paris"}'
+        ),
+    )
+    return [chunk([call], None), chunk(None, raw)]
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+def test_sync_streaming_stop_with_tool_calls_is_tool_call(
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        p = Portkey(api_key="test_pk", provider="google")
+        _setup_mock_stream(p, _MockSyncStream(_tool_call_chunks("STOP")))
+
+        stream = p.chat.completions.create(
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            model="gemini-2.5-flash",
+            stream=True,
+        )
+        for _ in stream:
+            pass
+
+        (span,) = span_exporter.get_finished_spans()
+        _assert_finish_reason(span, "tool_call", content_capture)
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey, reason="AsyncPortkey not available"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+async def test_async_streaming_stop_with_tool_calls_is_tool_call(
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        ap = AsyncPortkey(api_key="test_pk", provider="google")
+        _setup_async_mock_stream(
+            ap, _MockAsyncStream(_tool_call_chunks("STOP"))
+        )
+
+        stream = await ap.chat.completions.create(
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            model="gemini-2.5-flash",
+            stream=True,
+        )
+        async for _ in stream:
+            pass
+
+        (span,) = span_exporter.get_finished_spans()
+        _assert_finish_reason(span, "tool_call", content_capture)

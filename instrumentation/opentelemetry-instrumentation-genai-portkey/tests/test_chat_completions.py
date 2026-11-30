@@ -1708,3 +1708,57 @@ async def test_async_chat_completions_normalizes_finish_reason(
 
         (span,) = span_exporter.get_finished_spans()
         _assert_finish_reason(span, expected, content_capture)
+
+
+_GET_WEATHER_CALL = {
+    "id": "call_abc123",
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "arguments": json.dumps({"location": "Paris"}),
+    },
+}
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+@pytest.mark.parametrize(
+    "raw, tool_calls, expected",
+    [
+        ("STOP", [_GET_WEATHER_CALL], "tool_call"),
+        ("stop", [_GET_WEATHER_CALL], "tool_call"),
+        ("STOP", None, "stop"),
+    ],
+)
+def test_sync_chat_completions_stop_with_tool_calls_is_tool_call(
+    raw,
+    tool_calls,
+    expected,
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    # Gemini can answer STOP on a tool-call turn; Portkey forwards it as is.
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        p = Portkey(api_key="test_pk", provider="google")
+        _setup_mock_chat(
+            p,
+            _create_mock_chat_completion(
+                content="", finish_reason=raw, tool_calls=tool_calls
+            ),
+        )
+
+        p.chat.completions.create(
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            model="gemini-2.5-flash",
+        )
+
+        (span,) = span_exporter.get_finished_spans()
+        _assert_finish_reason(span, expected, content_capture)
