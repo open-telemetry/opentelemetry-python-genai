@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
@@ -128,6 +129,8 @@ def record_token_usage(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     metrics: RunMetrics | WorkflowMetrics | None,
     provider: str | None = None,
+    *,
+    baseline: UsageBaseline | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
@@ -138,13 +141,24 @@ def record_token_usage(
     ``model_provider`` names only the primary one. Workflow results carry a
     ``WorkflowMetrics`` with no token fields, and workflow invocations carry no
     ``input_tokens``, so both are left alone.
+
+    ``baseline`` is the counters the run already reported when this span
+    started. agno accumulates a resumed run into the same metrics object, so
+    the result of a continuation carries the paused run's tokens too; passing
+    the baseline records only what the continuation added.
     """
     if not isinstance(invocation, LocalAgentInvocation) or not isinstance(
         metrics, _run_metrics_cls()
     ):
         return
-    input_tokens = _run_input_tokens(metrics, provider)
+    if baseline is not None and not baseline.applies_to(metrics):
+        # The result carries its own attempt's counts, not the running total,
+        # so there is nothing of the earlier span's usage in it.
+        baseline = None
+    input_tokens = _run_input_tokens(metrics, provider, baseline)
     output_tokens = safe_int(metrics.output_tokens)
+    if baseline is not None and output_tokens is not None:
+        output_tokens = max(output_tokens - baseline.output_tokens, 0)
     if not any((input_tokens, output_tokens)):
         # All-zero metrics mean agno reported nothing, not that the run used
         # no tokens.
@@ -155,26 +169,123 @@ def record_token_usage(
         invocation.output_tokens = output_tokens
 
 
-def _run_input_tokens(metrics: RunMetrics, provider: str | None) -> int | None:
+def _run_input_tokens(
+    metrics: RunMetrics,
+    provider: str | None,
+    baseline: UsageBaseline | None = None,
+) -> int | None:
     """The run's input tokens, with cached prompt tokens folded in per model."""
-    per_model = _per_model_input_tokens(getattr(metrics, "details", None))
+    per_model = _per_model_input_tokens(
+        getattr(metrics, "details", None), baseline
+    )
     if per_model is not None:
         return per_model
+    input_tokens = safe_int(metrics.input_tokens)
+    cache_read = safe_int(metrics.cache_read_tokens)
+    cache_write = safe_int(metrics.cache_write_tokens)
+    if baseline is not None:
+        input_tokens = _counted_since(input_tokens, baseline.input_tokens)
+        cache_read = _counted_since(cache_read, baseline.cache_read_tokens)
+        cache_write = _counted_since(cache_write, baseline.cache_write_tokens)
     return total_input_tokens(
-        safe_int(metrics.input_tokens),
-        safe_int(metrics.cache_read_tokens),
-        safe_int(metrics.cache_write_tokens),
+        input_tokens,
+        cache_read,
+        cache_write,
         provider,
     )
 
 
-def _per_model_input_tokens(details: Any) -> int | None:
-    """Sum each model's input tokens, normalizing with that model's provider."""
+def _counted_since(now: int | None, was: int) -> int | None:
+    """A counter's value now less what it held at the baseline."""
+    if now is None:
+        return None
+    return max(now - was, 0)
+
+
+@dataclass(frozen=True)
+class UsageBaseline:
+    """The token counters a run had reported when a span started.
+
+    A resumed run keeps accumulating into the same metrics object, so a
+    continuation's result repeats the paused run's counts; subtracting this
+    baseline is what keeps the second span from billing the same prompt twice.
+    """
+
+    input_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    output_tokens: int
+    models: tuple[tuple[str, str, int, int, int], ...] = ()
+    source: Any = field(default=None, compare=False)
+
+    def applies_to(self, metrics: Any) -> bool:
+        """Whether ``metrics`` is the object this baseline was read from.
+
+        agno accumulates a resumed run into the paused run's metrics, so a
+        continuation's numbers are cumulative exactly when the object is the
+        same one; a stream that reports a fresh per-attempt object is not.
+        """
+        return metrics is self.source
+
+    def model_counters(
+        self,
+    ) -> dict[tuple[str, str], tuple[int, int, int]]:
+        """Per-model counters, keyed the way ``details`` entries identify one."""
+        return {
+            (provider, model_id): (input_tokens, cache_read, cache_write)
+            for provider, model_id, input_tokens, cache_read, cache_write in (
+                self.models
+            )
+        }
+
+
+def usage_baseline(metrics: Any) -> UsageBaseline | None:
+    """Snapshot a run's counters, or ``None`` when there is nothing to offset."""
+    if not isinstance(metrics, _run_metrics_cls()):
+        return None
+    models: list[tuple[str, str, int, int, int]] = []
+    details = getattr(metrics, "details", None)
+    if isinstance(details, dict):
+        for entries in cast("dict[str, Any]", details).values():
+            if not isinstance(entries, (list, tuple)):
+                continue
+            for entry in cast("Sequence[Any]", entries):
+                models.append(
+                    (
+                        str(getattr(entry, "provider", "") or ""),
+                        str(getattr(entry, "id", "") or ""),
+                        safe_int(getattr(entry, "input_tokens", None)) or 0,
+                        safe_int(getattr(entry, "cache_read_tokens", None))
+                        or 0,
+                        safe_int(getattr(entry, "cache_write_tokens", None))
+                        or 0,
+                    )
+                )
+    return UsageBaseline(
+        source=metrics,
+        input_tokens=safe_int(metrics.input_tokens) or 0,
+        cache_read_tokens=safe_int(metrics.cache_read_tokens) or 0,
+        cache_write_tokens=safe_int(metrics.cache_write_tokens) or 0,
+        output_tokens=safe_int(metrics.output_tokens) or 0,
+        models=tuple(models),
+    )
+
+
+def _per_model_input_tokens(
+    details: Any, baseline: UsageBaseline | None = None
+) -> int | None:
+    """Sum each model's input tokens, normalizing with that model's provider.
+
+    With ``baseline``, only the tokens a model added since the baseline run are
+    counted: a continuation reports the paused run's counts plus its own, and
+    the paused part was already recorded on the first span.
+    """
     if not isinstance(details, dict):
         return None
     typed = cast("dict[str, Any]", details)
     if not typed:
         return None
+    known = baseline.model_counters() if baseline is not None else {}
     total = 0
     counted = False
     for entries in typed.values():
@@ -186,13 +297,21 @@ def _per_model_input_tokens(details: Any) -> int | None:
             cache_write = safe_int(getattr(entry, "cache_write_tokens", None))
             if input_tokens is None and cache_read is None:
                 continue
+            key = (
+                str(getattr(entry, "provider", "") or ""),
+                str(getattr(entry, "id", "") or ""),
+            )
+            was_input, was_read, was_write = known.get(key, (0, 0, 0))
+            input_tokens = max((input_tokens or 0) - was_input, 0)
+            cache_read = max((cache_read or 0) - was_read, 0)
+            cache_write = max((cache_write or 0) - was_write, 0)
             counted = True
-            total += input_tokens or 0
+            total += input_tokens
             if (
                 _normalize_provider(getattr(entry, "provider", None))
                 in _CACHE_TOKENS_OUTSIDE_INPUT
             ):
-                total += (cache_read or 0) + (cache_write or 0)
+                total += cache_read + cache_write
     return total if counted else None
 
 

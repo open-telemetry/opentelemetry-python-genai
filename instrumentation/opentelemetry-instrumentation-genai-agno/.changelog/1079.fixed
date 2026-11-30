@@ -1,1 +1,3 @@
 agno: record token usage for `agent.run()`, and fold cached prompt tokens into `gen_ai.usage.input_tokens` for the providers that report them outside it (Anthropic, Bedrock, Vertex AI and Azure AI Foundry). OpenAI, Azure and Gemini already include them, so they are not added twice. Each model in a run is normalized with its own provider, and a reported zero output count is kept as `0`.
+
+A resumed run records only the tokens the continuation added, instead of repeating the paused run's running total. A Team stream keeps a member's completion usage on that member's own span, and a resumed stream that reports no provider is normalized with the run's own, so its cached prompt tokens are still counted.

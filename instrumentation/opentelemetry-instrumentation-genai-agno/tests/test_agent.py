@@ -2847,3 +2847,124 @@ def test_agent_acontinue_run_usage_keeps_cache_tokens(
     )
     assert input_tokens == 1012
     assert isinstance(input_tokens, int)
+
+
+def _paused_order_agent(responses: list[Any]) -> tuple[Any, Any]:
+    """An agent whose first answer pauses on an external tool, plus that tool.
+
+    The test drives a real pause and resume, so the usage assertions see the
+    metrics object agno actually carries into ``continue_run``.
+    """
+    from agno.models.response import ToolExecution
+    from agno.tools import tool
+    from tests.mock_model import ScriptedModel
+
+    if not hasattr(ToolExecution, "external_execution_required"):
+        pytest.skip("agno without external tool execution cannot pause a run")
+
+    @tool(external_execution=True)
+    def lookup_order(order_id: str) -> str:
+        """Look up the delivery status of an order."""
+        raise AssertionError("the caller runs this tool outside agno")
+
+    agent = Agent(
+        name="order-support",
+        model=ScriptedModel(responses),
+        tools=[lookup_order],
+        session_id="order-session",
+    )
+    return agent, lookup_order
+
+
+def _paused_run_responses() -> list[Any]:
+    from agno.models.response import ModelResponse, ToolExecution
+    from tests.mock_model import message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    paused = ModelResponse(
+        tool_executions=[
+            ToolExecution(
+                tool_call_id="call_1",
+                tool_name="lookup_order",
+                tool_args={"order_id": "1"},
+                external_execution_required=True,
+            )
+        ],
+        response_usage=metrics_cls(
+            input_tokens=6,
+            output_tokens=2,
+            total_tokens=8,
+            cache_read_tokens=1000,
+        ),
+    )
+    resumed = ModelResponse(
+        content="delivered yesterday",
+        response_usage=metrics_cls(
+            input_tokens=9, output_tokens=1, total_tokens=10
+        ),
+    )
+    return [paused, resumed]
+
+
+def test_continue_run_records_only_the_usage_it_added(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed run reports the tokens it added, not the running total.
+
+    agno keeps accumulating into the paused run's metrics, so the
+    continuation's result carries the first run's counts as well; recording the
+    difference keeps the two spans from billing the same prompt twice.
+    """
+    agent, _ = _paused_order_agent(_paused_run_responses())
+
+    first = agent.run("where is order 1?")
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    agent.continue_run(run_response=first)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    first_input = spans[0].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    first_output = spans[0].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    # Anthropic reports cache reads outside input_tokens: 6 + 1,000, then 2.
+    assert (first_input, first_output) == (1006, 2)
+    # The continuation used 9 input and 1 output; its result says 15 and 3.
+    assert (resumed_input, resumed_output) == (9, 1)
+
+
+def test_acontinue_run_records_only_the_usage_it_added(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async continuation reports the same delta as the sync one."""
+    agent, _ = _paused_order_agent(_paused_run_responses())
+
+    first = asyncio.run(agent.arun("where is order 1?"))
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    asyncio.run(agent.acontinue_run(run_response=first))
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    assert (resumed_input, resumed_output) == (9, 1)

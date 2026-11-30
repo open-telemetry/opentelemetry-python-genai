@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from agno.agent import Agent
-from agno.models.response import ModelResponse
+from agno.models.response import ModelResponse, ToolExecution
 from agno.team import Team
 from agno.tools.function import Function, FunctionCall
 from tests.mock_model import MockModel
@@ -1562,57 +1563,257 @@ def test_agent_arun_stream_keeps_the_run_provider(
     assert isinstance(input_tokens, int)
 
 
-def test_team_run_stream_usage_is_normalized_with_the_leader_provider(
+def _team_with_a_delegating_leader(
+    fail_after_delegation: bool = False,
+) -> Team:
+    """A Team whose leader delegates once, then answers or dies.
+
+    The delegation makes agno forward the member's own events — including the
+    member's ``RunCompleted`` and its metrics — on the team's stream.
+    """
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    delegate = ModelResponse(
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "delegate_task_to_member",
+                    "arguments": json.dumps(
+                        {"member_id": "researcher", "task": "find the answer"}
+                    ),
+                },
+            }
+        ],
+        response_usage=metrics_cls(
+            input_tokens=5, output_tokens=1, total_tokens=6
+        ),
+    )
+    answer = ModelResponse(
+        content="the team answer",
+        response_usage=metrics_cls(
+            input_tokens=7, output_tokens=2, total_tokens=9
+        ),
+    )
+    member_answer = ModelResponse(
+        content="the member answer",
+        response_usage=metrics_cls(
+            input_tokens=11, output_tokens=3, total_tokens=14
+        ),
+    )
+
+    class LeaderModel(ScriptedModel):
+        def _next(self) -> Any:
+            if not self.responses:
+                raise RuntimeError("the leader failed after delegating")
+            return self.responses.pop(0)
+
+        def invoke(self, *args: Any, **kwargs: Any) -> Any:
+            return self._next()
+
+        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield self._next()
+
+    member = Agent(
+        name="researcher",
+        model=ScriptedModel(
+            [member_answer], provider="OpenAI", model_id="gpt-x"
+        ),
+    )
+    leader_responses = (
+        [delegate] if fail_after_delegation else [delegate, answer]
+    )
+    return Team(
+        name="crew",
+        members=[member],
+        model=LeaderModel(leader_responses, provider="Anthropic"),
+    )
+
+
+def _team_usage(spans: Any) -> dict[str, tuple[Any, Any]]:
+    return {
+        span.name: (
+            span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS),
+            span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS),
+        )
+        for span in spans
+    }
+
+
+def test_team_stream_keeps_member_usage_on_the_member_span(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """A real Team stream keeps the leader's provider when a member starts.
+    """A Team stream forwards member events; their usage is the member's own."""
+    team = _team_with_a_delegating_leader()
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
 
-    Team streams forward their members' events, so this drives the Team wrapper
-    itself rather than the shared mixin in isolation.
+    usage = _team_usage(span_exporter.get_finished_spans())
+    # The leader made two calls (5 + 1 and 7 + 2) and the member its own (11 + 3).
+    assert usage["invoke_agent crew"] == (12, 3)
+    assert usage["invoke_agent researcher"] == (11, 3)
+
+
+def test_team_stream_without_a_team_completion_records_no_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A member's completion must not stand in for the team's usage.
+
+    agno forwards member events, so a stream that ends before the team's own
+    completion would otherwise leave the member's counts on the team span.
     """
-    import agno.team
-    from agno.agent import RunCompletedEvent, RunStartedEvent
+    team = _team_with_a_delegating_leader(fail_after_delegation=True)
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
+    except RuntimeError:
+        pass
 
-    if not hasattr(agno.team, "_run"):
-        pytest.skip(
-            "agno 2.x keeps Team dispatch in agno.team.team; the seam this "
-            "test drives is 3.x-only"
-        )
+    usage = _team_usage(span_exporter.get_finished_spans())
+    assert usage["invoke_agent researcher"] == (11, 3)
+    assert usage["invoke_agent crew"] == (None, None)
+
+
+def test_continue_run_stream_records_the_added_usage_once(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed stream records what the continuation used, with its cache."""
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    paused = ModelResponse(
+        tool_executions=[
+            ToolExecution(
+                tool_call_id="call_1",
+                tool_name="lookup_order",
+                tool_args={"order_id": "1"},
+                external_execution_required=True,
+            )
+        ],
+        response_usage=metrics_cls(
+            input_tokens=6,
+            output_tokens=2,
+            total_tokens=8,
+            cache_read_tokens=1000,
+        ),
+    )
+    resumed = ModelResponse(
+        content="delivered yesterday",
+        response_usage=metrics_cls(
+            input_tokens=12,
+            output_tokens=1,
+            total_tokens=13,
+            cache_read_tokens=1000,
+        ),
+    )
+    agent = Agent(
+        name="stream-support",
+        model=ScriptedModel([paused, resumed]),
+        tools=[_external_lookup_tool()],
+        session_id="stream-session",
+    )
+
+    first = agent.run("where is order 1?")
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    list(
+        agent.continue_run(run_response=first, stream=True, stream_events=True)
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    # 12 uncached + 1,000 cached prompt tokens, 1 output: the continuation's own.
+    assert (resumed_input, resumed_output) == (1012, 1)
+
+
+def test_resumed_stream_without_a_provider_uses_the_runs_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed stream that names no provider still counts cached tokens.
+
+    agno 2.3.9 reports ``RunContinued`` on a resumed stream and neither that
+    event nor ``RunCompleted`` carries a provider, so the wrapper has to supply
+    the run's own.
+    """
+    from agno.agent import RunCompletedEvent, RunContinuedEvent
+    from tests.mock_model import ScriptedModel
 
     metrics_cls = _run_metrics_cls()
-    member = Agent(name="member-agent", model=MockModel(id="mock-model"))
-    team = Team(
-        name="test-usage-team",
-        members=[member],
-        model=MockModel(id="mock-model"),
+    agent = Agent(
+        name="resumed-stream",
+        model=ScriptedModel([], provider="Anthropic"),
+        session_id="resumed-session",
     )
 
     def dispatch(*args: Any, **kwargs: Any) -> Any:
-        yield RunStartedEvent(run_id="leader", model_provider="Anthropic")
-        yield RunStartedEvent(
-            run_id="member",
-            parent_run_id="leader",
-            model_provider="OpenAI",
-        )
+        yield RunContinuedEvent(run_id="run-continued")
         yield RunCompletedEvent(
-            run_id="leader",
+            run_id="run-continued",
             metrics=metrics_cls(
-                input_tokens=12, cache_read_tokens=1000, output_tokens=3
+                input_tokens=12, output_tokens=1, cache_read_tokens=1000
             ),
         )
 
-    with patch("agno.team._run.run_dispatch", side_effect=dispatch):
-        list(team.run("hello team", stream=True))
+    import agno.agent
+
+    dispatch_target = (
+        "agno.agent._run.continue_run_dispatch"
+        if hasattr(agno.agent, "_run")
+        else "agno.agent.agent.Agent._continue_run_stream"
+    )
+    # agno 2.x resolves a run_id through its storage and wants the paused run
+    # handed over instead; both reach the continuation wrapper under test.
+    resume: dict[str, Any] = {"run_id": "run-continued"}
+    if not hasattr(agno.agent, "_run"):
+        from agno.agent import RunOutput
+
+        resume = {
+            "run_response": RunOutput(
+                run_id="run-continued", session_id="resumed-session"
+            )
+        }
+    with patch(dispatch_target, side_effect=dispatch):
+        list(
+            agent.continue_run(
+                stream=True,
+                stream_events=True,
+                session_id="resumed-session",
+                **resume,
+            )
+        )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    span = spans[0]
-    assert span.name == "invoke_agent test-usage-team"
-    input_tokens = span.attributes.get(
+    input_tokens = spans[0].attributes.get(
         GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
     )
-    output_tokens = span.attributes.get(
-        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
-    )
-    assert (input_tokens, output_tokens) == (1012, 3)
+    assert input_tokens == 1012
+
+
+def _external_lookup_tool() -> Any:
+    """A tool agno cannot run itself, so the run pauses for the caller."""
+    from agno.tools import tool
+
+    @tool(external_execution=True)
+    def lookup_order(order_id: str) -> str:
+        """Look up the delivery status of an order."""
+        raise AssertionError("the caller runs this tool outside agno")
+
+    return lookup_order
