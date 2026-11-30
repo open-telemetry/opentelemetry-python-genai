@@ -14,6 +14,8 @@ from wrapt import wrap_function_wrapper
 from opentelemetry.instrumentation.genai.portkey.utils import (
     create_inference_invocation,
     is_streaming,
+    prepare_input_messages,
+    prepare_tool_definitions,
     set_response_properties,
 )
 from opentelemetry.instrumentation.genai.portkey.wrappers import (
@@ -22,6 +24,7 @@ from opentelemetry.instrumentation.genai.portkey.wrappers import (
 )
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +101,25 @@ def _sync_completions_create(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        invocation = create_inference_invocation(
-            handler, instance, kwargs, capture_content, is_prompt=is_prompt
+        messages_capture = IteratorCapture.from_property(
+            kwargs, "messages", enabled=capture_content
         )
-        try:
-            result = wrapped(*args, **kwargs)
+        tools_capture = IteratorCapture.from_property(
+            kwargs, "tools", enabled=capture_content
+        )
+        invocation = create_inference_invocation(
+            handler, instance, kwargs, is_prompt=is_prompt
+        )
+        with invocation.activate():
+            try:
+                result = wrapped(*args, **kwargs)
+            finally:
+                invocation.input_messages = (
+                    messages_capture.extract(prepare_input_messages) or []
+                )
+                invocation.tool_definitions = tools_capture.extract(
+                    prepare_tool_definitions
+                )
             if is_streaming(kwargs):
                 return PortkeyStreamWrapper(
                     result, invocation, capture_content
@@ -111,9 +128,6 @@ def _sync_completions_create(
             set_response_properties(invocation, result, capture_content)
             invocation.stop()
             return result
-        except BaseException as error:
-            invocation.fail(error)
-            raise
 
     return traced_method
 
@@ -131,11 +145,25 @@ def _async_completions_create(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        invocation = create_inference_invocation(
-            handler, instance, kwargs, capture_content, is_prompt=is_prompt
+        messages_capture = IteratorCapture.from_property(
+            kwargs, "messages", enabled=capture_content
         )
-        try:
-            result = await wrapped(*args, **kwargs)
+        tools_capture = IteratorCapture.from_property(
+            kwargs, "tools", enabled=capture_content
+        )
+        invocation = create_inference_invocation(
+            handler, instance, kwargs, is_prompt=is_prompt
+        )
+        with invocation.activate():
+            try:
+                result = await wrapped(*args, **kwargs)
+            finally:
+                invocation.input_messages = (
+                    messages_capture.extract(prepare_input_messages) or []
+                )
+                invocation.tool_definitions = tools_capture.extract(
+                    prepare_tool_definitions
+                )
             if is_streaming(kwargs):
                 return AsyncPortkeyStreamWrapper(
                     result, invocation, capture_content
@@ -144,8 +172,5 @@ def _async_completions_create(
             set_response_properties(invocation, result, capture_content)
             invocation.stop()
             return result
-        except BaseException as error:
-            invocation.fail(error)
-            raise
 
     return cast(Callable[..., Any], traced_method)
