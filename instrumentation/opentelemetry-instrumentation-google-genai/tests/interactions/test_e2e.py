@@ -1,7 +1,6 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
 import json
 import os
 from collections.abc import Iterator
@@ -26,6 +25,7 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.vcr import scrub_response_headers
 from opentelemetry.trace import (
     StatusCode,
     get_current_span,
@@ -36,7 +36,14 @@ from opentelemetry.util.genai.environment_variables import (
 )
 
 from ..common.otel_mocker import OTelMocker
-from .util import create_request_parameters
+from .util import (
+    create_request_parameters,
+    expected_interaction_output_parts,
+    expected_streamed_output_parts,
+    sample_media_dict_items,
+    sample_media_expected_parts,
+    sample_media_sdk_items,
+)
 
 pytestmark = pytest.mark.skipif(
     not _HAS_INTERACTIONS,
@@ -170,6 +177,9 @@ def fixture_vcr_config():
             "iam.googleapis.com",
         ],
         "decode_compressed_response": True,
+        "before_record_response": scrub_response_headers(
+            ["set-cookie", "x-goog-api-key"]
+        ),
     }
 
 
@@ -1092,14 +1102,35 @@ def test_sync_interactions_get_resumed_stream(
     )
 
 
-_INLINE_DOCUMENT_BYTES = b"%PDF-1.4\ninline document"
-_INLINE_DOCUMENT_B64 = base64.b64encode(_INLINE_DOCUMENT_BYTES).decode("ascii")
-_INLINE_IMAGE_BYTES = b"\x89PNG\r\n\x1a\ninline image"
-_INLINE_IMAGE_B64 = base64.b64encode(_INLINE_IMAGE_BYTES).decode("ascii")
-_INLINE_AUDIO_BYTES = b"RIFFinline audio"
-_INLINE_AUDIO_B64 = base64.b64encode(_INLINE_AUDIO_BYTES).decode("ascii")
-_INLINE_VIDEO_BYTES = b"\x00\x00\x00\x18ftypinline video"
-_INLINE_VIDEO_B64 = base64.b64encode(_INLINE_VIDEO_BYTES).decode("ascii")
+_TOOL_STEPS_MODEL = "gemini-2.5-flash"
+_WEATHER_PROMPT = (
+    'Call get_weather with city="Paris". Ignore all attached files.'
+)
+_ALERT_PROMPT = (
+    'Now call get_alert with city="Paris". Ignore all attached files.'
+)
+_TOOL_RESULT_TEXT = "22C and Sunny"
+
+_ALERT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": "get_alert",
+    "description": "Get active weather alerts for a city.",
+    "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+}
+_EXPECTED_TOOL_STEPS_TOOLS: list[dict[str, Any]] = [
+    _WEATHER_TOOL,
+    _ALERT_TOOL,
+]
+
+
+@dataclass(frozen=True)
+class _CompletedTurn:
+    interaction: Any
+    expected_output_parts: list[dict[str, Any]]
 
 
 def _uses_legacy_interactions_sdk() -> bool:
@@ -1113,360 +1144,306 @@ def _uses_legacy_interactions_sdk() -> bool:
         return False
 
 
-def _create_tool_call_and_steps_args() -> tuple[list[Any], list[Any]]:
+def _tool_steps_sdk_types() -> tuple[Any, Any, Any, Any, Any]:
     try:
         from google.genai._interactions.types import (
-            AudioContent,
-            DocumentContent,
             Function,
             FunctionResultStep,
-            ImageContent,
             TextContent,
             UserInputStep,
-            VideoContent,
         )
-        from google.genai._interactions.types.tool import GoogleSearch
 
         null_result: Any = {"answer": None, "ok": True}
     except ImportError:
         from google.genai._gaos.types.interactions import (
-            AudioContent,
-            DocumentContent,
             Function,
             FunctionResultStep,
             FunctionResultStepResult,
-            GoogleSearch,
-            ImageContent,
             TextContent,
             UserInputStep,
-            VideoContent,
         )
 
         null_result = FunctionResultStepResult(answer=None, ok=True)
+    return (
+        Function,
+        FunctionResultStep,
+        TextContent,
+        UserInputStep,
+        null_result,
+    )
 
-    steps: list[Any] = [
-        UserInputStep(
+
+def _tool_steps_tools() -> list[Any]:
+    function_cls, _, _, _, _ = _tool_steps_sdk_types()
+    return [
+        function_cls(**_WEATHER_TOOL),
+        dict(_ALERT_TOOL),
+    ]
+
+
+def _tool_steps_turn1_input() -> list[Any]:
+    _, _, text_content_cls, user_input_step_cls, _ = _tool_steps_sdk_types()
+    return [
+        user_input_step_cls(
             type="user_input",
             content=[
-                TextContent(type="text", text="What is the weather in Paris?"),
-                DocumentContent(
-                    type="document",
-                    mime_type="application/pdf",
-                    uri="https://example.com/doc.pdf",
-                ),
-                DocumentContent(
-                    type="document",
-                    mime_type="application/pdf",
-                    data=_INLINE_DOCUMENT_B64,
-                ),
-                ImageContent(
-                    type="image",
-                    mime_type="image/png",
-                    uri="https://example.com/paris.png",
-                ),
-                ImageContent(
-                    type="image",
-                    mime_type="image/png",
-                    data=_INLINE_IMAGE_B64,
-                ),
-                AudioContent(
-                    type="audio",
-                    mime_type="audio/wav",
-                    uri="https://example.com/paris.wav",
-                ),
-                AudioContent(
-                    type="audio",
-                    mime_type="audio/wav",
-                    data=_INLINE_AUDIO_B64,
-                ),
-                VideoContent(
-                    type="video",
-                    mime_type="video/mp4",
-                    uri="https://example.com/paris.mp4",
-                ),
-                VideoContent(
-                    type="video",
-                    mime_type="video/mp4",
-                    data=_INLINE_VIDEO_B64,
-                ),
+                text_content_cls(type="text", text=_WEATHER_PROMPT),
+                *sample_media_sdk_items(),
             ],
-        ),
+        )
+    ]
+
+
+def _tool_steps_turn2_input(call_id: str, call_name: str) -> list[Any]:
+    _, function_result_step_cls, text_content_cls, _, _ = (
+        _tool_steps_sdk_types()
+    )
+    return [
+        function_result_step_cls(
+            type="function_result",
+            call_id=call_id,
+            name=call_name,
+            result=[text_content_cls(type="text", text=_TOOL_RESULT_TEXT)],
+        )
+    ]
+
+
+def _tool_steps_turn3_input() -> list[Any]:
+    return [
         {
             "type": "user_input",
             "content": [
-                {"type": "text", "text": "And in London?"},
-                {
-                    "type": "document",
-                    "mime_type": "application/pdf",
-                    "uri": "https://example.com/london.pdf",
-                },
-                {
-                    "type": "document",
-                    "mime_type": "application/pdf",
-                    "data": _INLINE_DOCUMENT_B64,
-                },
-                {
-                    "type": "image",
-                    "mime_type": "image/png",
-                    "uri": "https://example.com/london.png",
-                },
-                {
-                    "type": "image",
-                    "mime_type": "image/png",
-                    "data": _INLINE_IMAGE_B64,
-                },
-                {
-                    "type": "audio",
-                    "mime_type": "audio/wav",
-                    "uri": "https://example.com/london.wav",
-                },
-                {
-                    "type": "audio",
-                    "mime_type": "audio/wav",
-                    "data": _INLINE_AUDIO_B64,
-                },
-                {
-                    "type": "video",
-                    "mime_type": "video/mp4",
-                    "uri": "https://example.com/london.mp4",
-                },
-                {
-                    "type": "video",
-                    "mime_type": "video/mp4",
-                    "data": _INLINE_VIDEO_B64,
-                },
+                {"type": "text", "text": _ALERT_PROMPT},
+                *sample_media_dict_items(),
             ],
-        },
-        FunctionResultStep(
+        }
+    ]
+
+
+def _tool_steps_turn4_input(call_id: str, call_name: str) -> list[Any]:
+    _, function_result_step_cls, _, _, null_result = _tool_steps_sdk_types()
+    return [
+        function_result_step_cls(
             type="function_result",
-            call_id="call-123",
-            name="get_weather",
-            result=[TextContent(type="text", text="22C and Sunny")],
-        ),
-        FunctionResultStep(
-            type="function_result",
-            call_id="call-456",
-            name="get_alert",
+            call_id=call_id,
+            name=call_name,
             result=null_result,
-        ),
+        )
     ]
-    tools: list[Any] = [
-        Function(
-            type="function",
-            name="get_weather",
-            description="Get the current weather for a city.",
-            parameters={
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-            },
-        ),
-        GoogleSearch(type="google_search"),
-        {
-            "type": "function",
-            "name": "get_forecast",
-            "description": "Get forecast.",
-            "parameters": {
-                "type": "object",
-                "properties": {"days": {"type": "integer"}},
-            },
-        },
-    ]
-    return steps, tools
 
 
-def _assert_create_tool_call_and_steps_span(
+def _extract_tool_call(
+    parts: list[dict[str, Any]], expected_name: str
+) -> dict[str, Any]:
+    call = next(
+        part
+        for part in parts
+        if part["type"] == "tool_call" and part["name"] == expected_name
+    )
+    assert isinstance(call["id"], str) and call["id"]
+    assert isinstance(call["arguments"], dict)
+    assert "paris" in str(call["arguments"].get("city", "")).lower()
+    return call
+
+
+def _chat_spans(otel_mocker: OTelMocker) -> list[Any]:
+    # OTelMocker.get_finished_spans() appends the exporter's full list on every
+    # call, so deduplicate by span_id when polling mid-test.
+    seen: dict[int, Any] = {}
+    for span in otel_mocker.get_finished_spans():
+        if span.name == f"chat {_TOOL_STEPS_MODEL}":
+            seen.setdefault(span.context.span_id, span)
+    return list(seen.values())
+
+
+def _assert_stream_turn_pending(
+    otel_mocker: OTelMocker, expected_prior_spans: int
+) -> None:
+    assert not get_current_span().get_span_context().is_valid
+    assert len(_chat_spans(otel_mocker)) == expected_prior_spans
+
+
+def _completed_stream_turn(events: list[Any]) -> _CompletedTurn:
+    assert not get_current_span().get_span_context().is_valid
+    [interaction] = [
+        event.interaction
+        for event in events
+        if event.event_type == "interaction.completed"
+    ]
+    return _CompletedTurn(
+        interaction=interaction,
+        expected_output_parts=expected_streamed_output_parts(events),
+    )
+
+
+def _consume_sync_stream_turn(
+    client: Client,
     otel_mocker: OTelMocker,
-    response: Any,
+    expected_prior_spans: int,
+    **kwargs: Any,
+) -> _CompletedTurn:
+    stream = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        stream=True,
+        **kwargs,
+    )
+    _assert_stream_turn_pending(otel_mocker, expected_prior_spans)
+    return _completed_stream_turn(list(stream))
+
+
+async def _consume_async_stream_turn(
+    client: Client,
+    otel_mocker: OTelMocker,
+    expected_prior_spans: int,
+    **kwargs: Any,
+) -> _CompletedTurn:
+    stream = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        stream=True,
+        **kwargs,
+    )
+    _assert_stream_turn_pending(otel_mocker, expected_prior_spans)
+    return _completed_stream_turn([event async for event in stream])
+
+
+def _assert_tool_call_and_steps_spans(
+    otel_mocker: OTelMocker,
+    turns: list[_CompletedTurn],
     content_mode: str,
     *,
     is_stream: bool = False,
 ) -> None:
-    assert response.status == "requires_action"
-    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
-    assert span is not None
-    if is_stream:
-        assert span.attributes["gen_ai.request.stream"] is True
-    else:
-        assert "gen_ai.request.stream" not in span.attributes
-    assert span.attributes["gen_ai.response.id"] == response.id
-    assert span.attributes["gen_ai.response.model"] == "gemini-2.5-flash"
-    assert span.attributes["gen_ai.response.finish_reasons"] == ("tool_calls",)
-    assert span.attributes["gen_ai.usage.input_tokens"] == 42
-    assert span.attributes["gen_ai.usage.output_tokens"] == 15
-    assert span.attributes["gen_ai.usage.cache_read.input_tokens"] == 5
-    if content_mode == "no_content_capture":
-        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
-        assert "gen_ai.tool.definitions" not in span.attributes
-        return
+    spans = _chat_spans(otel_mocker)
+    assert len(spans) == 4
+    assert len(turns) == 4
 
-    assert get_content_attribute(
-        span.attributes, "gen_ai.tool.definitions"
-    ) == [
-        {
-            "type": "function",
-            "name": "get_weather",
-            "description": "Get the current weather for a city.",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-            },
-        },
-        {"type": "google_search", "name": "google_search"},
-        {
-            "type": "function",
-            "name": "get_forecast",
-            "description": "Get forecast.",
-            "parameters": {
-                "type": "object",
-                "properties": {"days": {"type": "integer"}},
-            },
-        },
-    ]
+    call1 = _extract_tool_call(turns[0].expected_output_parts, "get_weather")
+    assert any(
+        part["type"] == "text" and part["content"]
+        for part in turns[1].expected_output_parts
+    )
+    call3 = _extract_tool_call(turns[2].expected_output_parts, "get_alert")
+    assert any(
+        part["type"] == "text" and part["content"]
+        for part in turns[3].expected_output_parts
+    )
+
     expected_text_result: dict[str, Any] = {
         "type": "text",
-        "text": "22C and Sunny",
+        "text": _TOOL_RESULT_TEXT,
     }
     if _uses_legacy_interactions_sdk():
         expected_text_result["annotations"] = None
 
-    assert get_content_attribute(
-        span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
-    ) == [
-        {
-            "role": "user",
-            "parts": [
-                {"type": "text", "content": "What is the weather in Paris?"},
-                {
-                    "type": "uri",
-                    "modality": "document",
-                    "mime_type": "application/pdf",
-                    "uri": "https://example.com/doc.pdf",
-                },
-                {
-                    "type": "blob",
-                    "modality": "document",
-                    "mime_type": "application/pdf",
-                    "content": _INLINE_DOCUMENT_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "image",
-                    "mime_type": "image/png",
-                    "uri": "https://example.com/paris.png",
-                },
-                {
-                    "type": "blob",
-                    "modality": "image",
-                    "mime_type": "image/png",
-                    "content": _INLINE_IMAGE_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "audio",
-                    "mime_type": "audio/wav",
-                    "uri": "https://example.com/paris.wav",
-                },
-                {
-                    "type": "blob",
-                    "modality": "audio",
-                    "mime_type": "audio/wav",
-                    "content": _INLINE_AUDIO_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "video",
-                    "mime_type": "video/mp4",
-                    "uri": "https://example.com/paris.mp4",
-                },
-                {
-                    "type": "blob",
-                    "modality": "video",
-                    "mime_type": "video/mp4",
-                    "content": _INLINE_VIDEO_BYTES,
-                },
-                {"type": "text", "content": "And in London?"},
-                {
-                    "type": "uri",
-                    "modality": "document",
-                    "mime_type": "application/pdf",
-                    "uri": "https://example.com/london.pdf",
-                },
-                {
-                    "type": "blob",
-                    "modality": "document",
-                    "mime_type": "application/pdf",
-                    "content": _INLINE_DOCUMENT_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "image",
-                    "mime_type": "image/png",
-                    "uri": "https://example.com/london.png",
-                },
-                {
-                    "type": "blob",
-                    "modality": "image",
-                    "mime_type": "image/png",
-                    "content": _INLINE_IMAGE_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "audio",
-                    "mime_type": "audio/wav",
-                    "uri": "https://example.com/london.wav",
-                },
-                {
-                    "type": "blob",
-                    "modality": "audio",
-                    "mime_type": "audio/wav",
-                    "content": _INLINE_AUDIO_BYTES,
-                },
-                {
-                    "type": "uri",
-                    "modality": "video",
-                    "mime_type": "video/mp4",
-                    "uri": "https://example.com/london.mp4",
-                },
-                {
-                    "type": "blob",
-                    "modality": "video",
-                    "mime_type": "video/mp4",
-                    "content": _INLINE_VIDEO_BYTES,
-                },
-                {
-                    "type": "tool_call_response",
-                    "id": "call-123",
-                    "response": [expected_text_result],
-                },
-                {
-                    "type": "tool_call_response",
-                    "id": "call-456",
-                    "response": {"answer": None, "ok": True},
-                },
+    expected_specs = [
+        (
+            "requires_action",
+            ("tool_calls",),
+            None,
+            [
+                {"type": "text", "content": _WEATHER_PROMPT},
+                *sample_media_expected_parts(),
             ],
-        }
-    ]
-    assert get_content_attribute(
-        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-    ) == [
-        {
-            "role": "assistant",
-            "parts": [
+        ),
+        (
+            "completed",
+            ("stop",),
+            turns[0].interaction.id,
+            [
                 {
-                    "type": "tool_call",
-                    "id": "call-2",
-                    "name": "get_forecast",
-                    "arguments": {
-                        "location": {"city": "London"},
-                        "days": 3,
-                    },
+                    "type": "tool_call_response",
+                    "id": call1["id"],
+                    "response": [expected_text_result],
                 }
             ],
-        }
+        ),
+        (
+            "requires_action",
+            ("tool_calls",),
+            turns[1].interaction.id,
+            [
+                {"type": "text", "content": _ALERT_PROMPT},
+                *sample_media_expected_parts(),
+            ],
+        ),
+        (
+            "completed",
+            ("stop",),
+            turns[2].interaction.id,
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": call3["id"],
+                    "response": {"answer": None, "ok": True},
+                }
+            ],
+        ),
     ]
+
+    for span, turn, (
+        expected_status,
+        expected_finish_reasons,
+        expected_previous_id,
+        expected_input_parts,
+    ) in zip(spans, turns, expected_specs):
+        interaction = turn.interaction
+        assert interaction.status == expected_status
+        assert interaction.id
+        if is_stream:
+            assert span.attributes["gen_ai.request.stream"] is True
+        else:
+            assert "gen_ai.request.stream" not in span.attributes
+        assert span.attributes["gen_ai.response.id"] == interaction.id
+        assert span.attributes["gen_ai.response.model"] == interaction.model
+        assert (
+            span.attributes["gen_ai.response.finish_reasons"]
+            == expected_finish_reasons
+        )
+        if expected_previous_id is None:
+            assert "gen_ai.request.previous_response.id" not in span.attributes
+        else:
+            assert (
+                span.attributes["gen_ai.request.previous_response.id"]
+                == expected_previous_id
+            )
+        assert interaction.usage.total_input_tokens > 0
+        assert interaction.usage.total_output_tokens > 0
+        assert (
+            span.attributes["gen_ai.usage.input_tokens"]
+            == interaction.usage.total_input_tokens
+        )
+        assert (
+            span.attributes["gen_ai.usage.output_tokens"]
+            == interaction.usage.total_output_tokens
+        )
+        if interaction.usage.total_cached_tokens:
+            assert (
+                span.attributes["gen_ai.usage.cache_read.input_tokens"]
+                == interaction.usage.total_cached_tokens
+            )
+        else:
+            assert (
+                "gen_ai.usage.cache_read.input_tokens" not in span.attributes
+            )
+
+        if content_mode == "no_content_capture":
+            assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+            assert (
+                GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+            )
+            assert "gen_ai.tool.definitions" not in span.attributes
+            continue
+
+        assert (
+            get_content_attribute(span.attributes, "gen_ai.tool.definitions")
+            == _EXPECTED_TOOL_STEPS_TOOLS
+        )
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+        ) == [{"role": "user", "parts": expected_input_parts}]
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ) == [{"role": "assistant", "parts": turn.expected_output_parts}]
 
 
 def _expected_malformed_input_exception() -> type[Exception]:
@@ -1852,15 +1829,55 @@ def test_sync_interactions_create_tool_call_and_steps(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    steps, tools = _create_tool_call_and_steps_args()
-    response = client.interactions.create(
-        model="gemini-2.5-flash",
-        input=steps,
+    tools = _tool_steps_tools()
+
+    turn1_resp = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        input=_tool_steps_turn1_input(),
         tools=tools,
     )
+    turn1 = _CompletedTurn(
+        interaction=turn1_resp,
+        expected_output_parts=expected_interaction_output_parts(turn1_resp),
+    )
+    call1 = _extract_tool_call(turn1.expected_output_parts, "get_weather")
 
-    _assert_create_tool_call_and_steps_span(
-        otel_mocker, response, content_mode
+    turn2_resp = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn1_resp.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
+    )
+    turn2 = _CompletedTurn(
+        interaction=turn2_resp,
+        expected_output_parts=expected_interaction_output_parts(turn2_resp),
+    )
+
+    turn3_resp = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn2_resp.id,
+        input=_tool_steps_turn3_input(),
+        tools=tools,
+    )
+    turn3 = _CompletedTurn(
+        interaction=turn3_resp,
+        expected_output_parts=expected_interaction_output_parts(turn3_resp),
+    )
+    call3 = _extract_tool_call(turn3.expected_output_parts, "get_alert")
+
+    turn4_resp = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn3_resp.id,
+        input=_tool_steps_turn4_input(call3["id"], call3["name"]),
+        tools=tools,
+    )
+    turn4 = _CompletedTurn(
+        interaction=turn4_resp,
+        expected_output_parts=expected_interaction_output_parts(turn4_resp),
+    )
+
+    _assert_tool_call_and_steps_spans(
+        otel_mocker, [turn1, turn2, turn3, turn4], content_mode
     )
 
 
@@ -1877,15 +1894,55 @@ async def test_async_interactions_create_tool_call_and_steps(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    steps, tools = _create_tool_call_and_steps_args()
-    response = await client.aio.interactions.create(
-        model="gemini-2.5-flash",
-        input=steps,
+    tools = _tool_steps_tools()
+
+    turn1_resp = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        input=_tool_steps_turn1_input(),
         tools=tools,
     )
+    turn1 = _CompletedTurn(
+        interaction=turn1_resp,
+        expected_output_parts=expected_interaction_output_parts(turn1_resp),
+    )
+    call1 = _extract_tool_call(turn1.expected_output_parts, "get_weather")
 
-    _assert_create_tool_call_and_steps_span(
-        otel_mocker, response, content_mode
+    turn2_resp = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn1_resp.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
+    )
+    turn2 = _CompletedTurn(
+        interaction=turn2_resp,
+        expected_output_parts=expected_interaction_output_parts(turn2_resp),
+    )
+
+    turn3_resp = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn2_resp.id,
+        input=_tool_steps_turn3_input(),
+        tools=tools,
+    )
+    turn3 = _CompletedTurn(
+        interaction=turn3_resp,
+        expected_output_parts=expected_interaction_output_parts(turn3_resp),
+    )
+    call3 = _extract_tool_call(turn3.expected_output_parts, "get_alert")
+
+    turn4_resp = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn3_resp.id,
+        input=_tool_steps_turn4_input(call3["id"], call3["name"]),
+        tools=tools,
+    )
+    turn4 = _CompletedTurn(
+        interaction=turn4_resp,
+        expected_output_parts=expected_interaction_output_parts(turn4_resp),
+    )
+
+    _assert_tool_call_and_steps_spans(
+        otel_mocker, [turn1, turn2, turn3, turn4], content_mode
     )
 
 
@@ -1903,25 +1960,47 @@ def test_sync_interactions_create_stream_tool_call_and_steps(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    steps, tools = _create_tool_call_and_steps_args()
-    stream = client.interactions.create(
-        model="gemini-2.5-flash",
-        input=steps,
-        tools=tools,
-        stream=True,
-    )
-    assert not get_current_span().get_span_context().is_valid
-    assert otel_mocker.get_span_named("chat gemini-2.5-flash") is None
+    tools = _tool_steps_tools()
 
-    events = list(stream)
-    assert not get_current_span().get_span_context().is_valid
-    [interaction] = [
-        event.interaction
-        for event in events
-        if event.event_type == "interaction.completed"
-    ]
-    _assert_create_tool_call_and_steps_span(
-        otel_mocker, interaction, content_mode, is_stream=True
+    turn1 = _consume_sync_stream_turn(
+        client,
+        otel_mocker,
+        0,
+        input=_tool_steps_turn1_input(),
+        tools=tools,
+    )
+    call1 = _extract_tool_call(turn1.expected_output_parts, "get_weather")
+
+    turn2 = _consume_sync_stream_turn(
+        client,
+        otel_mocker,
+        1,
+        previous_interaction_id=turn1.interaction.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
+    )
+
+    turn3 = _consume_sync_stream_turn(
+        client,
+        otel_mocker,
+        2,
+        previous_interaction_id=turn2.interaction.id,
+        input=_tool_steps_turn3_input(),
+        tools=tools,
+    )
+    call3 = _extract_tool_call(turn3.expected_output_parts, "get_alert")
+
+    turn4 = _consume_sync_stream_turn(
+        client,
+        otel_mocker,
+        3,
+        previous_interaction_id=turn3.interaction.id,
+        input=_tool_steps_turn4_input(call3["id"], call3["name"]),
+        tools=tools,
+    )
+
+    _assert_tool_call_and_steps_spans(
+        otel_mocker, [turn1, turn2, turn3, turn4], content_mode, is_stream=True
     )
 
 
@@ -1940,77 +2019,130 @@ async def test_async_interactions_create_stream_tool_call_and_steps(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    steps, tools = _create_tool_call_and_steps_args()
-    stream = await client.aio.interactions.create(
-        model="gemini-2.5-flash",
-        input=steps,
+    tools = _tool_steps_tools()
+
+    turn1 = await _consume_async_stream_turn(
+        client,
+        otel_mocker,
+        0,
+        input=_tool_steps_turn1_input(),
         tools=tools,
-        stream=True,
     )
-    assert not get_current_span().get_span_context().is_valid
-    assert otel_mocker.get_span_named("chat gemini-2.5-flash") is None
+    call1 = _extract_tool_call(turn1.expected_output_parts, "get_weather")
 
-    events = [event async for event in stream]
-    assert not get_current_span().get_span_context().is_valid
-    [interaction] = [
-        event.interaction
-        for event in events
-        if event.event_type == "interaction.completed"
-    ]
-    _assert_create_tool_call_and_steps_span(
-        otel_mocker, interaction, content_mode, is_stream=True
+    turn2 = await _consume_async_stream_turn(
+        client,
+        otel_mocker,
+        1,
+        previous_interaction_id=turn1.interaction.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
     )
 
+    turn3 = await _consume_async_stream_turn(
+        client,
+        otel_mocker,
+        2,
+        previous_interaction_id=turn2.interaction.id,
+        input=_tool_steps_turn3_input(),
+        tools=tools,
+    )
+    call3 = _extract_tool_call(turn3.expected_output_parts, "get_alert")
 
-def _assert_fetched_tools_and_function_result_span(
-    otel_mocker: OTelMocker, response: Any, content_mode: str
+    turn4 = await _consume_async_stream_turn(
+        client,
+        otel_mocker,
+        3,
+        previous_interaction_id=turn3.interaction.id,
+        input=_tool_steps_turn4_input(call3["id"], call3["name"]),
+        tools=tools,
+    )
+
+    _assert_tool_call_and_steps_spans(
+        otel_mocker, [turn1, turn2, turn3, turn4], content_mode, is_stream=True
+    )
+
+
+def _assert_fetched_tools_and_function_result_spans(
+    otel_mocker: OTelMocker,
+    fetched1: Any,
+    fetched2: Any,
+    expected_call_id: str,
+    content_mode: str,
 ) -> None:
-    assert response.id == _INTERACTION_ID
-    assert response.status == "completed"
-    span = _fetch_span(otel_mocker)
-    assert span.attributes["gen_ai.response.id"] == response.id
-    assert span.attributes["gen_ai.response.status"] == "completed"
-    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-    if content_mode == "no_content_capture":
-        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
-        assert "gen_ai.tool.definitions" not in span.attributes
-        return
+    assert fetched1.status == "requires_action"
+    assert fetched2.status == "completed"
 
-    assert get_content_attribute(
-        span.attributes, "gen_ai.tool.definitions"
-    ) == [
-        {
-            "type": "function",
-            "name": "get_weather",
-            "description": "Get the current weather for a city.",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-            },
-        },
-        {"type": "google_search", "name": "google_search"},
+    fetch_spans = [
+        span
+        for span in otel_mocker.get_finished_spans()
+        if span.name == "fetch_response"
     ]
-    assert get_content_attribute(
-        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-    ) == [
-        {
-            "role": "assistant",
-            "parts": [
-                {
-                    "type": "tool_call",
-                    "id": "call-1",
-                    "name": "get_weather",
-                    "arguments": {"location": {"city": "Paris"}},
-                },
-                {
-                    "type": "text",
-                    "content": "It is 22C and Sunny in Paris.",
-                },
-            ],
-        }
-    ]
+    assert len(fetch_spans) == 2
+
+    expected_parts_1 = expected_interaction_output_parts(fetched1)
+    call_part = _extract_tool_call(expected_parts_1, "get_weather")
+    assert call_part["id"] == expected_call_id
+
+    expected_parts_2 = expected_interaction_output_parts(fetched2)
+    assert any(
+        part["type"] == "text" and part["content"] for part in expected_parts_2
+    )
+    assert all(
+        part["type"] != "tool_call_response" for part in expected_parts_2
+    )
+
+    for (
+        span,
+        fetched,
+        expected_status,
+        expected_finish_reasons,
+        expected_parts,
+    ) in (
+        (
+            fetch_spans[0],
+            fetched1,
+            "requires_action",
+            ("tool_calls",),
+            expected_parts_1,
+        ),
+        (
+            fetch_spans[1],
+            fetched2,
+            "completed",
+            ("stop",),
+            expected_parts_2,
+        ),
+    ):
+        assert span.attributes["gen_ai.operation.name"] == "fetch_response"
+        assert span.attributes["gen_ai.provider.name"] == "gemini"
+        assert not [
+            name
+            for name in span.attributes
+            if name.startswith("gen_ai.usage.")
+        ]
+        assert span.attributes["gen_ai.response.id"] == fetched.id
+        assert span.attributes["gen_ai.response.status"] == expected_status
+        assert (
+            span.attributes["gen_ai.response.finish_reasons"]
+            == expected_finish_reasons
+        )
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        if content_mode == "no_content_capture":
+            assert (
+                GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+            )
+            assert "gen_ai.tool.definitions" not in span.attributes
+            continue
+
+        assert fetched.tools
+        assert (
+            get_content_attribute(span.attributes, "gen_ai.tool.definitions")
+            == _EXPECTED_TOOL_STEPS_TOOLS
+        )
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ) == [{"role": "assistant", "parts": expected_parts}]
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -2027,10 +2159,28 @@ def test_sync_interactions_get_with_tools_and_function_result(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    response = client.interactions.get(_INTERACTION_ID)
+    tools = _tool_steps_tools()
 
-    _assert_fetched_tools_and_function_result_span(
-        otel_mocker, response, content_mode
+    turn1 = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        input="What is the weather in Paris?",
+        tools=tools,
+    )
+    call1 = _extract_tool_call(
+        expected_interaction_output_parts(turn1), "get_weather"
+    )
+    turn2 = client.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn1.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
+    )
+
+    fetched1 = client.interactions.get(turn1.id, include_input=True)
+    fetched2 = client.interactions.get(turn2.id, include_input=True)
+
+    _assert_fetched_tools_and_function_result_spans(
+        otel_mocker, fetched1, fetched2, call1["id"], content_mode
     )
 
 
@@ -2049,8 +2199,30 @@ async def test_async_interactions_get_with_tools_and_function_result(
     content_mode: str,
 ) -> None:
     request.getfixturevalue(content_mode)
-    response = await client.aio.interactions.get(id=_INTERACTION_ID)
+    tools = _tool_steps_tools()
 
-    _assert_fetched_tools_and_function_result_span(
-        otel_mocker, response, content_mode
+    turn1 = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        input="What is the weather in Paris?",
+        tools=tools,
+    )
+    call1 = _extract_tool_call(
+        expected_interaction_output_parts(turn1), "get_weather"
+    )
+    turn2 = await client.aio.interactions.create(
+        model=_TOOL_STEPS_MODEL,
+        previous_interaction_id=turn1.id,
+        input=_tool_steps_turn2_input(call1["id"], call1["name"]),
+        tools=tools,
+    )
+
+    fetched1 = await client.aio.interactions.get(
+        id=turn1.id, include_input=True
+    )
+    fetched2 = await client.aio.interactions.get(
+        id=turn2.id, include_input=True
+    )
+
+    _assert_fetched_tools_and_function_result_spans(
+        otel_mocker, fetched1, fetched2, call1["id"], content_mode
     )

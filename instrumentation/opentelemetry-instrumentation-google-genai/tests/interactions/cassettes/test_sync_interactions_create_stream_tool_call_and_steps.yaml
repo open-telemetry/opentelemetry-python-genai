@@ -4,109 +4,148 @@ interactions:
     body: |-
       {
         "model": "gemini-2.5-flash",
-        "stream": true,
         "input": [
           {
             "type": "user_input",
             "content": [
               {
                 "type": "text",
-                "text": "What is the weather in Paris?"
+                "text": "Call get_weather with city=\"Paris\". Ignore all attached files."
               },
               {
                 "type": "document",
                 "mime_type": "application/pdf",
-                "uri": "https://example.com/doc.pdf"
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
               },
               {
                 "type": "document",
                 "mime_type": "application/pdf",
-                "data": "JVBERi0xLjQKaW5saW5lIGRvY3VtZW50"
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo="
               },
               {
                 "type": "image",
                 "mime_type": "image/png",
-                "uri": "https://example.com/paris.png"
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
               },
               {
                 "type": "image",
                 "mime_type": "image/png",
-                "data": "iVBORw0KGgppbmxpbmUgaW1hZ2U="
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
               },
               {
                 "type": "audio",
                 "mime_type": "audio/wav",
-                "uri": "https://example.com/paris.wav"
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
               },
               {
                 "type": "audio",
                 "mime_type": "audio/wav",
-                "data": "UklGRmlubGluZSBhdWRpbw=="
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
               },
               {
                 "type": "video",
                 "mime_type": "video/mp4",
-                "uri": "https://example.com/paris.mp4"
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
               },
               {
                 "type": "video",
                 "mime_type": "video/mp4",
-                "data": "AAAAGGZ0eXBpbmxpbmUgdmlkZW8="
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA=="
               }
             ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
           },
           {
-            "type": "user_input",
-            "content": [
-              {
-                "type": "text",
-                "text": "And in London?"
+            "type": "function",
+            "name": "get_alert",
+            "description": "Get active weather alerts for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
               },
-              {
-                "type": "document",
-                "mime_type": "application/pdf",
-                "uri": "https://example.com/london.pdf"
-              },
-              {
-                "type": "document",
-                "mime_type": "application/pdf",
-                "data": "JVBERi0xLjQKaW5saW5lIGRvY3VtZW50"
-              },
-              {
-                "type": "image",
-                "mime_type": "image/png",
-                "uri": "https://example.com/london.png"
-              },
-              {
-                "type": "image",
-                "mime_type": "image/png",
-                "data": "iVBORw0KGgppbmxpbmUgaW1hZ2U="
-              },
-              {
-                "type": "audio",
-                "mime_type": "audio/wav",
-                "uri": "https://example.com/london.wav"
-              },
-              {
-                "type": "audio",
-                "mime_type": "audio/wav",
-                "data": "UklGRmlubGluZSBhdWRpbw=="
-              },
-              {
-                "type": "video",
-                "mime_type": "video/mp4",
-                "uri": "https://example.com/london.mp4"
-              },
-              {
-                "type": "video",
-                "mime_type": "video/mp4",
-                "data": "AAAAGGZ0eXBpbmxpbmUgdmlkZW8="
-              }
-            ]
-          },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        ],
+        "stream": true
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - identity
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_sync_stream_turn1","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_sync_stream_turn1","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"id":"call_sync_stream_weather_1","type":"function_call","name":"get_weather","arguments":{}},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"arguments":"{\"city\":","type":"arguments_delta"},"event_type":"step.delta"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"arguments":"\"Paris\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_sync_stream_turn1","status":"requires_action","usage":{"total_tokens":1785,"total_input_tokens":1737,"input_tokens_by_modality":[{"modality":"text","tokens":1737}],"total_cached_tokens":5,"total_output_tokens":18,"total_tool_use_tokens":0,"total_thought_tokens":30},"created":"2026-11-30T14:00:00Z","updated":"2026-11-30T14:00:00Z","service_tier":"standard","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-type:
+      - text/event-stream
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-2.5-flash",
+        "previous_interaction_id": "v1_sync_stream_turn1",
+        "input": [
           {
             "type": "function_result",
-            "call_id": "call-123",
+            "call_id": "call_sync_stream_weather_1",
             "name": "get_weather",
             "result": [
               {
@@ -114,10 +153,234 @@ interactions:
                 "text": "22C and Sunny"
               }
             ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
           },
           {
+            "type": "function",
+            "name": "get_alert",
+            "description": "Get active weather alerts for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        ],
+        "stream": true
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - identity
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_sync_stream_turn2","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_sync_stream_turn2","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"text":"The weather in Paris is ","type":"text"},"event_type":"step.delta"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"text":"22C and Sunny.","type":"text"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_sync_stream_turn2","status":"completed","usage":{"total_tokens":1820,"total_input_tokens":1780,"input_tokens_by_modality":[{"modality":"text","tokens":1780}],"total_cached_tokens":0,"total_output_tokens":15,"total_tool_use_tokens":0,"total_thought_tokens":25},"created":"2026-11-30T14:00:01Z","updated":"2026-11-30T14:00:01Z","service_tier":"standard","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-type:
+      - text/event-stream
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-2.5-flash",
+        "previous_interaction_id": "v1_sync_stream_turn2",
+        "input": [
+          {
+            "type": "user_input",
+            "content": [
+              {
+                "type": "text",
+                "text": "Now call get_alert with city=\"Paris\". Ignore all attached files."
+              },
+              {
+                "type": "document",
+                "mime_type": "application/pdf",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+              },
+              {
+                "type": "document",
+                "mime_type": "application/pdf",
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo="
+              },
+              {
+                "type": "image",
+                "mime_type": "image/png",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+              },
+              {
+                "type": "image",
+                "mime_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+              },
+              {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+              },
+              {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+              },
+              {
+                "type": "video",
+                "mime_type": "video/mp4",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+              },
+              {
+                "type": "video",
+                "mime_type": "video/mp4",
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA=="
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          },
+          {
+            "type": "function",
+            "name": "get_alert",
+            "description": "Get active weather alerts for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        ],
+        "stream": true
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - identity
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_sync_stream_turn3","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_sync_stream_turn3","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"id":"call_sync_stream_alert_3","type":"function_call","name":"get_alert","arguments":{}},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"arguments":"{\"city\":\"Paris\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_sync_stream_turn3","status":"requires_action","usage":{"total_tokens":3550,"total_input_tokens":3500,"input_tokens_by_modality":[{"modality":"text","tokens":3500}],"total_cached_tokens":100,"total_output_tokens":20,"total_tool_use_tokens":0,"total_thought_tokens":30},"created":"2026-11-30T14:00:02Z","updated":"2026-11-30T14:00:02Z","service_tier":"standard","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-type:
+      - text/event-stream
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-2.5-flash",
+        "previous_interaction_id": "v1_sync_stream_turn3",
+        "input": [
+          {
             "type": "function_result",
-            "call_id": "call-456",
+            "call_id": "call_sync_stream_alert_3",
             "name": "get_alert",
             "result": {
               "answer": null,
@@ -143,22 +406,23 @@ interactions:
             }
           },
           {
-            "type": "google_search"
-          },
-          {
             "type": "function",
-            "name": "get_forecast",
-            "description": "Get forecast.",
+            "name": "get_alert",
+            "description": "Get active weather alerts for a city.",
             "parameters": {
               "type": "object",
               "properties": {
-                "days": {
-                  "type": "integer"
+                "city": {
+                  "type": "string"
                 }
-              }
+              },
+              "required": [
+                "city"
+              ]
             }
           }
-        ]
+        ],
+        "stream": true
       }
     headers:
       accept:
@@ -177,25 +441,22 @@ interactions:
     body:
       string: |+
         event: interaction.created
-        data: {"interaction":{"id":"v1_ChdUb29sQ2FsbFN0cmVhbVN5bmNJbnRlcmFjdGlvbhIXVG9vbENhbGxTdHJlYW1TeW5jSW50ZXJhY3Rpb24","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}
+        data: {"interaction":{"id":"v1_sync_stream_turn4","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}
 
         event: interaction.status_update
-        data: {"interaction_id":"v1_ChdUb29sQ2FsbFN0cmVhbVN5bmNJbnRlcmFjdGlvbhIXVG9vbENhbGxTdHJlYW1TeW5jSW50ZXJhY3Rpb24","status":"in_progress","event_type":"interaction.status_update"}
+        data: {"interaction_id":"v1_sync_stream_turn4","status":"in_progress","event_type":"interaction.status_update"}
 
         event: step.start
-        data: {"index":0,"step":{"id":"call-2","type":"function_call","name":"get_forecast","arguments":{}},"event_type":"step.start"}
+        data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}
 
         event: step.delta
-        data: {"index":0,"delta":{"arguments":"{\"location\":{\"city\":\"London\"},","type":"arguments_delta"},"event_type":"step.delta"}
-
-        event: step.delta
-        data: {"index":0,"delta":{"arguments":"\"days\":3}","type":"arguments_delta"},"event_type":"step.delta"}
+        data: {"index":0,"delta":{"text":"There are no active weather alerts for Paris.","type":"text"},"event_type":"step.delta"}
 
         event: step.stop
         data: {"index":0,"event_type":"step.stop"}
 
         event: interaction.completed
-        data: {"interaction":{"id":"v1_ChdUb29sQ2FsbFN0cmVhbVN5bmNJbnRlcmFjdGlvbhIXVG9vbENhbGxTdHJlYW1TeW5jSW50ZXJhY3Rpb24","status":"requires_action","usage":{"total_tokens":67,"total_input_tokens":42,"input_tokens_by_modality":[{"modality":"text","tokens":42}],"total_cached_tokens":5,"total_output_tokens":15,"total_tool_use_tokens":0,"total_thought_tokens":10},"created":"2026-09-20T02:30:40Z","updated":"2026-09-20T02:30:40Z","service_tier":"standard","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}
+        data: {"interaction":{"id":"v1_sync_stream_turn4","status":"completed","usage":{"total_tokens":3600,"total_input_tokens":3550,"input_tokens_by_modality":[{"modality":"text","tokens":3550}],"total_cached_tokens":0,"total_output_tokens":20,"total_tool_use_tokens":0,"total_thought_tokens":30},"created":"2026-11-30T14:00:03Z","updated":"2026-11-30T14:00:03Z","service_tier":"standard","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}
 
         event: done
         data: [DONE]
