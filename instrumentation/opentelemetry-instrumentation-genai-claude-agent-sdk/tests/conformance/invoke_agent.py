@@ -1,7 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: one agent turn that calls a built-in tool.
+"""Conformance scenario: one agent turn that calls client- and server-side tools.
 
 The SDK drives a CLI subprocess, so the stream is replayed through a fake
 ``Transport`` with no CLI and no network.
@@ -55,6 +55,35 @@ STREAM = [
         stop_reason="tool_use",
     ),
     tool_result("toolu_1", session_id="conformance"),
+    assistant(
+        [
+            {"type": "text", "text": "Checking that with the advisor."},
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "advisor",
+                "input": {"question": "Is it worth summarising?"},
+            },
+        ],
+        usage=(10, 12),
+        session_id="conformance",
+        stop_reason="tool_use",
+    ),
+    assistant(
+        [
+            {
+                "type": "advisor_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "advisor_result",
+                    "text": "Yes, summarise it.",
+                },
+            }
+        ],
+        usage=(6, 4),
+        session_id="conformance",
+        stop_reason="tool_use",
+    ),
     assistant(
         [{"type": "text", "text": "Done: hello"}],
         usage=(8, 8),
@@ -119,4 +148,6 @@ class InvokeAgentScenario(Scenario):
             "reasoning",
             "tool_call",
             "tool_call_response",
+            "server_tool_call",
+            "server_tool_call_response",
         } <= part_types
