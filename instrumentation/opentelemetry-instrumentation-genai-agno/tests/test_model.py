@@ -5545,7 +5545,7 @@ def test_model_endpoint_honors_client_params_base_url_during_lazy_init(
         == "default-port.example.com"
     )
     assert "server.port" not in default_port_span.attributes
-    assert cleared_span.attributes.get("server.address") == "api.openai.com"
+    assert "server.address" not in cleared_span.attributes
     assert "server.port" not in cleared_span.attributes
     assert (
         gem_span.attributes.get("server.address") == "gemini-proxy.example.com"
@@ -6741,149 +6741,6 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
     }.issubset(metric_providers)
 
 
-def test_fresh_openai_model_backfills_lazy_client_endpoint_on_first_call(
-    instrument_agno,
-    span_exporter,
-    metric_reader,
-) -> None:
-    """Fresh OpenAIChat models without pre-built clients still emit server.address on call 1 and call 2."""
-    import httpx
-    from agno.models.openai import OpenAIChat
-
-    from opentelemetry.instrumentation.genai.agno.patch import (
-        _resolve_model_endpoint,
-    )
-    from opentelemetry.semconv._incubating.attributes import server_attributes
-
-    non_stream_payload = {
-        "id": "chatcmpl-lazy",
-        "object": "chat.completion",
-        "created": 1700000000,
-        "model": "gpt-4o",
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": "hello"},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "total_tokens": 15,
-        },
-    }
-    sse_body = (
-        b'data: {"id":"chatcmpl-lazy-s","object":"chat.completion.chunk","created":1700000000,'
-        b'"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n'
-        b'data: {"id":"chatcmpl-lazy-s","object":"chat.completion.chunk","created":1700000000,'
-        b'"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
-        b'"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}\n\n'
-        b"data: [DONE]\n\n"
-    )
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode()) if request.content else {}
-        if body.get("stream"):
-            return httpx.Response(
-                200,
-                content=sse_body,
-                headers={"content-type": "text/event-stream"},
-            )
-        return httpx.Response(200, json=non_stream_payload)
-
-    # Sync non-streaming: fresh model with no client / base_url set upfront
-    sync_model = OpenAIChat(
-        id="gpt-4o",
-        api_key="test-key",
-        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
-    )
-    assert sync_model.client is None
-    assert _resolve_model_endpoint(sync_model, is_async=False) == (None, None)
-    sync_model.response(messages=[Message(role="user", content="call 1")])
-    sync_model.response(messages=[Message(role="user", content="call 2")])
-
-    # Sync streaming on a fresh model
-    sync_stream_model = OpenAIChat(
-        id="gpt-4o",
-        api_key="test-key",
-        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
-    )
-    assert sync_stream_model.client is None
-    for _ in range(2):
-        list(
-            sync_stream_model.response_stream(
-                messages=[Message(role="user", content="stream")]
-            )
-        )
-
-    # Async non-streaming and async streaming on fresh models
-    async def _run_async() -> None:
-        async_model = OpenAIChat(
-            id="gpt-4o",
-            api_key="test-key",
-            http_client=httpx.AsyncClient(
-                transport=httpx.MockTransport(_handler)
-            ),
-        )
-        assert async_model.async_client is None
-        assert _resolve_model_endpoint(async_model, is_async=True) == (
-            None,
-            None,
-        )
-        await async_model.aresponse(
-            messages=[Message(role="user", content="async 1")]
-        )
-        await async_model.aresponse(
-            messages=[Message(role="user", content="async 2")]
-        )
-
-        async_stream_model = OpenAIChat(
-            id="gpt-4o",
-            api_key="test-key",
-            http_client=httpx.AsyncClient(
-                transport=httpx.MockTransport(_handler)
-            ),
-        )
-        assert async_stream_model.async_client is None
-        for _ in range(2):
-            async for _ in async_stream_model.aresponse_stream(
-                messages=[Message(role="user", content="astream")]
-            ):
-                pass
-
-    asyncio.run(_run_async())
-
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 8
-    for span in spans:
-        assert (
-            span.attributes.get(server_attributes.SERVER_ADDRESS)
-            == "api.openai.com"
-        )
-
-    metrics_data = metric_reader.get_metrics_data()
-    seen_metrics: set[str] = set()
-    for rm in metrics_data.resource_metrics:
-        for sm in rm.scope_metrics:
-            for metric in sm.metrics:
-                if metric.name in (
-                    "gen_ai.client.operation.duration",
-                    "gen_ai.client.token.usage",
-                    "gen_ai.client.operation.time_to_first_chunk",
-                ):
-                    seen_metrics.add(metric.name)
-                    for dp in metric.data.data_points:
-                        assert (
-                            dp.attributes.get(server_attributes.SERVER_ADDRESS)
-                            == "api.openai.com"
-                        )
-    assert {
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
-    }.issubset(seen_metrics)
-
-
 def test_litellm_openai_routed_usage_does_not_double_count_cache_or_reasoning_tokens(
     instrument_agno,
     span_exporter,
@@ -7086,3 +6943,220 @@ def test_recorded_openai_chat_streaming_tool_calls_sync_and_async(
                 "arguments": {"location": "San Francisco, CA"},
             },
         ]
+
+
+def test_model_none_token_usage_fields_do_not_raise(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """None token-usage fields on MessageMetrics do not raise in sync, async, or streaming calls."""
+
+    class _NullUsageModel(MockModel):
+        def __init__(self, metrics: Any, **kwargs: Any) -> None:
+            self._metrics = metrics
+            super().__init__(**kwargs)
+
+        def _populate_assistant_message(
+            self,
+            assistant_message: Message,
+            provider_response: ModelResponse,
+        ) -> Message:
+            assistant_message.role = "assistant"
+            assistant_message.content = provider_response.content
+            assistant_message.metrics = self._metrics
+            return assistant_message
+
+        def _populate_stream_data(
+            self,
+            stream_data: Any,
+            model_response_delta: ModelResponse,
+        ) -> Any:
+            if model_response_delta.response_usage is not None:
+                stream_data.response_metrics = (
+                    model_response_delta.response_usage
+                )
+            if model_response_delta.content is not None:
+                stream_data.response_content += model_response_delta.content
+                yield model_response_delta
+
+        def invoke(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            return ModelResponse(content="ok", response_usage=self._metrics)
+
+        async def ainvoke(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            return ModelResponse(content="ok", response_usage=self._metrics)
+
+        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield ModelResponse(content="ok", response_usage=self._metrics)
+
+        async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield ModelResponse(content="ok", response_usage=self._metrics)
+
+    nonzero_null_details = MessageMetrics(
+        input_tokens=12,
+        output_tokens=7,
+        total_tokens=19,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        reasoning_tokens=None,
+        audio_input_tokens=None,
+        audio_output_tokens=None,
+    )
+    zero_null_details = MessageMetrics(
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        reasoning_tokens=None,
+        audio_input_tokens=None,
+        audio_output_tokens=None,
+    )
+    anthropic_null_base = MessageMetrics(
+        input_tokens=None,
+        output_tokens=7,
+        total_tokens=12,
+        cache_read_tokens=5,
+        cache_write_tokens=None,
+        reasoning_tokens=None,
+        audio_input_tokens=None,
+        audio_output_tokens=None,
+    )
+    gemini_null_output = MessageMetrics(
+        input_tokens=10,
+        output_tokens=None,
+        total_tokens=14,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        reasoning_tokens=4,
+        audio_input_tokens=None,
+        audio_output_tokens=None,
+    )
+
+    nonzero_model = _NullUsageModel(
+        nonzero_null_details, id="gpt-4o", provider="OpenAI"
+    )
+    zero_model = _NullUsageModel(
+        zero_null_details, id="gpt-4o", provider="OpenAI"
+    )
+    anthropic_model = _NullUsageModel(
+        anthropic_null_base, id="claude-sonnet-4", provider="Anthropic"
+    )
+    gemini_model = _NullUsageModel(
+        gemini_null_output, id="gemini-2.5-flash", provider="Google"
+    )
+
+    nonzero_model.response(messages=[Message(role="user", content="sync")])
+    zero_model.response(messages=[Message(role="user", content="zero")])
+    list(
+        nonzero_model.response_stream(
+            messages=[Message(role="user", content="stream")]
+        )
+    )
+    list(
+        zero_model.response_stream(
+            messages=[Message(role="user", content="zero stream")]
+        )
+    )
+    anthropic_model.response(messages=[Message(role="user", content="claude")])
+    gemini_model.response(messages=[Message(role="user", content="gemini")])
+
+    async def _run_async() -> None:
+        await nonzero_model.aresponse(
+            messages=[Message(role="user", content="async")]
+        )
+        await zero_model.aresponse(
+            messages=[Message(role="user", content="zero async")]
+        )
+        async for _ in nonzero_model.aresponse_stream(
+            messages=[Message(role="user", content="astream")]
+        ):
+            pass
+        async for _ in zero_model.aresponse_stream(
+            messages=[Message(role="user", content="zero astream")]
+        ):
+            pass
+
+    asyncio.run(_run_async())
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 10
+    openai_spans = [
+        s
+        for s in spans
+        if s.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
+    ]
+    nonzero_spans = [
+        s
+        for s in openai_spans
+        if s.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 12
+    ]
+    zero_spans = [
+        s
+        for s in openai_spans
+        if GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in s.attributes
+    ]
+    assert len(nonzero_spans) == 4
+    assert len(zero_spans) == 4
+    for span in nonzero_spans:
+        assert (
+            span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS)
+            == 7
+        )
+        assert (
+            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS
+            not in span.attributes
+        )
+        assert (
+            GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS
+            not in span.attributes
+        )
+    for span in zero_spans:
+        assert (
+            GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+        )
+
+    anthropic_span = next(
+        s
+        for s in spans
+        if s.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
+        == "anthropic"
+    )
+    assert (
+        anthropic_span.attributes.get(
+            GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+        )
+        == 5
+    )
+    assert (
+        anthropic_span.attributes.get(
+            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS
+        )
+        == 5
+    )
+    assert (
+        anthropic_span.attributes.get(
+            GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+        )
+        == 7
+    )
+
+    gemini_span = next(
+        s
+        for s in spans
+        if s.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
+        == "gcp.gemini"
+    )
+    assert (
+        gemini_span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS)
+        == 10
+    )
+    assert (
+        gemini_span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS)
+        == 4
+    )
+    assert (
+        gemini_span.attributes.get(
+            GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS
+        )
+        == 4
+    )

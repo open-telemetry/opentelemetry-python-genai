@@ -348,7 +348,6 @@ class AsyncAgnoWorkflowStreamWrapper(
 class _ModelStreamMixin:
     _self_invocation: InferenceInvocation | None
     _self_start_invocation: Callable[[], InferenceInvocation] | None
-    _self_refresh_endpoint: Callable[[InferenceInvocation], None] | None
     _self_assistant_message: Message | None
     _self_stream_data: MessageData | None
     _self_model: Model | None
@@ -363,10 +362,8 @@ class _ModelStreamMixin:
         stream_data: MessageData | None,
         model: Model | None,
         start_invocation: Callable[[], InferenceInvocation] | None,
-        refresh_endpoint: Callable[[InferenceInvocation], None] | None,
     ) -> None:
         self._self_start_invocation = start_invocation
-        self._self_refresh_endpoint = refresh_endpoint
         self._self_assistant_message = assistant_message
         self._self_stream_data = stream_data
         self._self_model = model
@@ -382,19 +379,12 @@ class _ModelStreamMixin:
             self._self_invocation = invocation
         return self._self_invocation
 
-    def _refresh_invocation_endpoint(
-        self, invocation: InferenceInvocation
-    ) -> None:
-        if self._self_refresh_endpoint is not None:
-            self._self_refresh_endpoint(invocation)
-
     def _record_chunk_usage(self, usage: MessageMetrics) -> None:
         if has_model_token_usage(usage):
             self._self_last_chunk_usage = usage
 
     def _process_chunk(self, chunk: ModelResponse) -> None:
         invocation = self._ensure_invocation()
-        self._refresh_invocation_endpoint(invocation)
         populate_provider_data(invocation, chunk.provider_data)
         if chunk.response_usage is not None:
             self._record_chunk_usage(chunk.response_usage)
@@ -406,7 +396,6 @@ class _ModelStreamMixin:
 
     def _finalize_telemetry(self, error: BaseException | None = None) -> None:
         invocation = self._ensure_invocation()
-        self._refresh_invocation_endpoint(invocation)
         if self._self_assistant_message is not None:
             populate_provider_data(
                 invocation,
@@ -487,7 +476,6 @@ class AgnoModelStreamWrapper(_ModelStreamMixin, SyncStreamWrapper[Any]):
         model: Model | None = None,
         *,
         start_invocation: Callable[[], InferenceInvocation] | None = None,
-        refresh_endpoint: Callable[[InferenceInvocation], None] | None = None,
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._init_model_stream_state(
@@ -495,7 +483,6 @@ class AgnoModelStreamWrapper(_ModelStreamMixin, SyncStreamWrapper[Any]):
             stream_data=stream_data,
             model=model,
             start_invocation=start_invocation,
-            refresh_endpoint=refresh_endpoint,
         )
         outer = _CURRENT_OUTER_STREAM.get()
         if outer is not None:
@@ -554,7 +541,6 @@ class AsyncAgnoModelStreamWrapper(_ModelStreamMixin, AsyncStreamWrapper[Any]):
         model: Model | None = None,
         *,
         start_invocation: Callable[[], InferenceInvocation] | None = None,
-        refresh_endpoint: Callable[[InferenceInvocation], None] | None = None,
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._init_model_stream_state(
@@ -562,7 +548,6 @@ class AsyncAgnoModelStreamWrapper(_ModelStreamMixin, AsyncStreamWrapper[Any]):
             stream_data=stream_data,
             model=model,
             start_invocation=start_invocation,
-            refresh_endpoint=refresh_endpoint,
         )
         self._self_delegate_streams: list[Any] = []
         outer = _CURRENT_OUTER_ASTREAM.get()

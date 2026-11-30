@@ -157,7 +157,7 @@ def has_model_token_usage(metrics: MessageMetrics | None) -> bool:
     if metrics is None:
         return False
     return any(
-        val > 0
+        (count := safe_int(val)) is not None and count > 0
         for val in (
             metrics.input_tokens,
             metrics.output_tokens,
@@ -213,31 +213,51 @@ def record_model_token_usage(
     """Populate token usage fields on an InferenceInvocation from Agno metrics."""
     if metrics is None:
         return
-    input_tokens = metrics.input_tokens
-    cache_read_tokens = metrics.cache_read_tokens
-    cache_write_tokens = metrics.cache_write_tokens
-    if cache_read_tokens > 0:
+    input_tokens = safe_int(metrics.input_tokens)
+    cache_read_tokens = safe_int(metrics.cache_read_tokens)
+    cache_write_tokens = safe_int(metrics.cache_write_tokens)
+    if cache_read_tokens is not None and cache_read_tokens > 0:
         invocation.cache_read_input_tokens = cache_read_tokens
-    if cache_write_tokens > 0:
+    if cache_write_tokens is not None and cache_write_tokens > 0:
         invocation.cache_write_input_tokens = cache_write_tokens
 
     if _uses_uncached_input_tokens(invocation, model):
-        cache_read_count = max(0, cache_read_tokens)
-        cache_write_count = max(0, cache_write_tokens)
-        input_tokens += cache_read_count + cache_write_count
-    invocation.input_tokens = input_tokens
+        cache_read_count = (
+            cache_read_tokens
+            if cache_read_tokens is not None and cache_read_tokens > 0
+            else 0
+        )
+        cache_write_count = (
+            cache_write_tokens
+            if cache_write_tokens is not None and cache_write_tokens > 0
+            else 0
+        )
+        if (
+            input_tokens is not None
+            or cache_read_count > 0
+            or cache_write_count > 0
+        ):
+            input_tokens = (
+                (input_tokens or 0) + cache_read_count + cache_write_count
+            )
+    if input_tokens is not None:
+        invocation.input_tokens = input_tokens
 
-    output_tokens = metrics.output_tokens
-    reasoning_tokens = metrics.reasoning_tokens
-    if reasoning_tokens > 0:
+    output_tokens = safe_int(metrics.output_tokens)
+    reasoning_tokens = safe_int(metrics.reasoning_tokens)
+    if reasoning_tokens is not None and reasoning_tokens > 0:
         invocation.thinking_tokens = reasoning_tokens
         if _excludes_reasoning_from_output_tokens(invocation, model):
-            output_tokens += reasoning_tokens
-    invocation.output_tokens = output_tokens
-    if metrics.audio_input_tokens > 0:
-        invocation.audio_input_tokens = metrics.audio_input_tokens
-    if metrics.audio_output_tokens > 0:
-        invocation.audio_output_tokens = metrics.audio_output_tokens
+            output_tokens = (output_tokens or 0) + reasoning_tokens
+    if output_tokens is not None:
+        invocation.output_tokens = output_tokens
+
+    audio_input_tokens = safe_int(metrics.audio_input_tokens)
+    if audio_input_tokens is not None and audio_input_tokens > 0:
+        invocation.audio_input_tokens = audio_input_tokens
+    audio_output_tokens = safe_int(metrics.audio_output_tokens)
+    if audio_output_tokens is not None and audio_output_tokens > 0:
+        invocation.audio_output_tokens = audio_output_tokens
 
 
 def format_retrieval_document(doc: Document) -> RetrievalDocument:
