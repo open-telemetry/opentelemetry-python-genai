@@ -77,3 +77,42 @@ class TestEventOnlyAttributes(unittest.TestCase):
         event_attrs = logs[0].log_record.attributes
         self.assertEqual(event_attrs["user.id"], "alice")
         self.assertEqual(event_attrs["shared.key"], "from-event-attributes")
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
+            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "true",
+        },
+    )
+    def test_nested_event_attributes_merge_by_key(self):
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+        with handler.inference("test-provider", request_model="root") as outer:
+            outer.event_attributes = {"outer": "retained", "shared": "root"}
+            with handler.inference("test-provider") as inner:
+                inner.event_attributes.update(
+                    {"first": "retained", "shared": "inner", "latest": "first"}
+                )
+            with handler.inference("test-provider") as inner:
+                inner.event_attributes = {
+                    "second": "retained",
+                    "latest": "second",
+                }
+
+        span = _get_single_span(self.span_exporter)
+        logs = self.log_exporter.get_finished_logs()
+        self.assertEqual(len(logs), 1)
+        attrs = logs[0].log_record.attributes
+        expected = {
+            "outer": "retained",
+            "shared": "root",
+            "first": "retained",
+            "second": "retained",
+            "latest": "second",
+        }
+        for key, value in expected.items():
+            self.assertEqual(attrs[key], value)
+            self.assertNotIn(key, span.attributes or {})

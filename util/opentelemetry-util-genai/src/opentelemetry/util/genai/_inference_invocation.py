@@ -144,7 +144,8 @@ class InferenceData(ContextData):
     # on the span or metrics). Kept on the inference data container so it
     # does not reorder positional fields of other invocation data classes.
     event_attributes: dict[str, AttributeValue] = field(
-        default_factory=dict[str, AttributeValue]
+        default_factory=dict[str, AttributeValue],
+        metadata={"merge_by_key": True},
     )
 
 
@@ -232,13 +233,20 @@ class InferenceInvocation(GenAIInvocation):
         self._server_port: int | None = server_port
         self.data.attributes = self.attributes
         self.data.metric_attributes = self.metric_attributes
-        self.event_attributes = self.data.event_attributes
-        self.data.event_attributes = self.event_attributes
         self._emit_event: bool = self._logger.enabled(
             context=self._span_context,
             severity_number=SeverityNumber.DEBUG,
             event_name="gen_ai.client.inference.operation.details",
         )
+
+    @property
+    def event_attributes(self) -> dict[str, AttributeValue]:
+        """Additional attributes for the operation.details event only."""
+        return self.data.event_attributes
+
+    @event_attributes.setter
+    def event_attributes(self, attributes: dict[str, AttributeValue]) -> None:
+        self.data.event_attributes = attributes
 
     @property
     def provider(self) -> str | None:

@@ -105,6 +105,14 @@ class ContextData:
             ):
                 continue
             val = getattr(other, f.name)
+            if f.metadata.get("merge_by_key"):
+                target = getattr(self, f.name)
+                if overwrite:
+                    target.update(val)
+                else:
+                    for key, value in val.items():
+                        target.setdefault(key, value)
+                continue
             if val is not None and (
                 overwrite or getattr(self, f.name) is None
             ):

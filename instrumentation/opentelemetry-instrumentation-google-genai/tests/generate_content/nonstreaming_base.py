@@ -820,7 +820,14 @@ class NonStreamingTestCase(TestCase):
         tok = context_api.attach(
             context_api.set_value(
                 GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY,
-                {"event_only_key": "event_only_value"},
+                {
+                    "event_only_key": "event_only_value",
+                    "shared_key": "event_value",
+                },
+                context=context_api.set_value(
+                    GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+                    {"shared_key": "span_value"},
+                ),
             )
         )
         try:
@@ -832,6 +839,7 @@ class NonStreamingTestCase(TestCase):
                 "generate_content gemini-2.0-flash"
             )
             self.assertNotIn("event_only_key", span.attributes)
+            self.assertEqual(span.attributes["shared_key"], "span_value")
             self.otel.assert_has_event_named(
                 "gen_ai.client.inference.operation.details"
             )
@@ -841,6 +849,14 @@ class NonStreamingTestCase(TestCase):
             self.assertEqual(
                 event.attributes["event_only_key"], "event_only_value"
             )
+            self.assertEqual(event.attributes["shared_key"], "event_value")
+            (duration_metric,) = self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.duration"
+            )
+            self.assertTrue(duration_metric.data.data_points)
+            for point in duration_metric.data.data_points:
+                self.assertNotIn("event_only_key", point.attributes)
+                self.assertNotIn("shared_key", point.attributes)
         finally:
             context_api.detach(tok)
 
