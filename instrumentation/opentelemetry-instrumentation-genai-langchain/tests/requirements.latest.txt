@@ -24,6 +24,6 @@ boto3==1.43.126
 -e util/opentelemetry-util-genai[wrapt]
 -e instrumentation/opentelemetry-instrumentation-genai-langchain[instruments]
 
-langchain-classic==1.0.8
+langchain-classic==1.1.0
 opentelemetry-instrumentation-httpx >= 0.64b0, <1
 -e instrumentation/opentelemetry-instrumentation-genai-openai[instruments]
