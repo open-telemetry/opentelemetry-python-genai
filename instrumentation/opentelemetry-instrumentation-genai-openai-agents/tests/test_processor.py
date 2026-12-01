@@ -717,6 +717,62 @@ def test_tool_definitions_recorded_when_every_turn_matches(
             ),
             id="changes-back",
         ),
+        pytest.param(
+            (_response(_weather_tool()), None),
+            id="later-turn-no-response",
+        ),
+        pytest.param(
+            (None, _response(_weather_tool())),
+            id="first-turn-no-response",
+        ),
+        pytest.param(
+            (_response(_weather_tool()), None, _response(_weather_tool())),
+            id="no-response-between-matching-turns",
+        ),
+        pytest.param((None, None), id="every-turn-no-response"),
+        pytest.param(
+            (
+                _response(
+                    {
+                        "type": "namespace",
+                        "name": "billing",
+                        "description": "Billing tools.",
+                        "tools": [
+                            {"type": "function", "name": "refund"},
+                            {"type": "function", "name": "invoice"},
+                        ],
+                    }
+                ),
+                _response(
+                    {
+                        "type": "namespace",
+                        "name": "billing",
+                        "description": "Billing tools.",
+                        "tools": [{"type": "function", "name": "invoice"}],
+                    }
+                ),
+            ),
+            id="namespace-member-disabled",
+        ),
+        pytest.param(
+            (
+                _response(
+                    {
+                        "type": "mcp",
+                        "server_label": "docs",
+                        "allowed_tools": ["read"],
+                    }
+                ),
+                _response(
+                    {
+                        "type": "mcp",
+                        "server_label": "docs",
+                        "allowed_tools": ["read", "write"],
+                    }
+                ),
+            ),
+            id="mcp-allowed-tools-changed",
+        ),
     ],
 )
 def test_tool_definitions_omitted(

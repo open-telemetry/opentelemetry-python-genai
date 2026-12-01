@@ -52,7 +52,7 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     WorkflowInvocation,
 )
-from opentelemetry.util.genai.types import Error, ToolDefinition
+from opentelemetry.util.genai.types import Error
 from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
@@ -82,7 +82,7 @@ class GenAITracingProcessor(TracingProcessor):
             weakref.WeakValueDictionary()
         )
         self._first_turn_tools: weakref.WeakKeyDictionary[
-            LocalAgentInvocation, list[ToolDefinition]
+            LocalAgentInvocation, list[dict[str, Any]] | None
         ] = weakref.WeakKeyDictionary()
 
     def on_trace_start(self, trace: Trace) -> None:
@@ -163,20 +163,21 @@ class GenAITracingProcessor(TracingProcessor):
         self, span_id: str, span_data: ResponseSpanData
     ) -> None:
         invocation = self._get_agent(span_id)
-        response = span_data.response
-        if (
-            invocation is None
-            or not invocation.should_capture_content
-            or response is None
-        ):
+        if invocation is None or not invocation.should_capture_content:
             return
-        definitions = get_tool_definitions(response.tools)
-        first = self._first_turn_tools.get(invocation)
-        if first is None:
-            self._first_turn_tools[invocation] = definitions
-            if definitions:
-                invocation.tool_definitions = definitions
-        elif definitions != first:
+        response = span_data.response
+        tools = (
+            None
+            if response is None
+            else [tool.model_dump() for tool in response.tools]
+        )
+        if invocation not in self._first_turn_tools:
+            self._first_turn_tools[invocation] = tools
+            if response is not None:
+                definitions = get_tool_definitions(response.tools)
+                if definitions:
+                    invocation.tool_definitions = definitions
+        elif tools != self._first_turn_tools[invocation]:
             invocation.tool_definitions = None
 
     def _get_agent(self, span_id: str) -> LocalAgentInvocation | None:
