@@ -220,10 +220,9 @@ async def _capture_streamed_prompts(
     async for item in prompts:
         message = _prompt_message(item)
         if message is not None:
-            invocation.input_messages = [
-                *(invocation.input_messages or []),
-                message,
-            ]
+            # Append in place: rebuilding the list per prompt would copy the
+            # whole run for every message, which is quadratic on long streams.
+            invocation.input_messages.append(message)
         yield item
 
 
