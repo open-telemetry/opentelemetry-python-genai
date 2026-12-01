@@ -45,6 +45,7 @@ from .util import (
     create_mock_completed_event,
     create_mock_content_event,
     create_mock_interaction,
+    create_mock_step_event,
 )
 
 
@@ -159,7 +160,7 @@ class TestCase(CommonTestCaseBase):
     def test_generates_span(self) -> None:
         self.configure_valid_interaction()
         self.run_interaction(model="gemini-2.5-flash", input="Does this work?")
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
 
     @patch.dict(
         "os.environ",
@@ -173,26 +174,29 @@ class TestCase(CommonTestCaseBase):
             model="gemini-2.5-flash",
             input=["Hi", {"type": ["function_call"]}],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hi","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": ({"content": "Hi", "type": "text"},),
+                },
+            ),
         )
         self.assertFalse(trace.get_current_span().get_span_context().is_valid)
 
     def test_model_reflected_into_span_name(self) -> None:
         self.configure_valid_interaction()
         self.run_interaction(model="gemini-1.5-flash", input="Does this work?")
-        self.otel.assert_has_span_named("interactions.create gemini-1.5-flash")
+        self.otel.assert_has_span_named("chat gemini-1.5-flash")
 
     def test_generated_span_has_minimal_genai_attributes(self) -> None:
         self.configure_valid_interaction()
         self.run_interaction(model="gemini-2.5-flash", input="Does this work?")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(span.attributes["gen_ai.provider.name"], "gemini")
-        self.assertEqual(
-            span.attributes["gen_ai.operation.name"], "interactions.create"
-        )
+        self.assertEqual(span.attributes["gen_ai.operation.name"], "chat")
         self.assertEqual(
             span.attributes["server.address"],
             "generativelanguage.googleapis.com",
@@ -204,7 +208,7 @@ class TestCase(CommonTestCaseBase):
             model="gemini-2.5-flash",
             input="Follow-up question",
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes["gen_ai.response.id"], "interaction-123"
         )
@@ -226,8 +230,8 @@ class TestCase(CommonTestCaseBase):
             self.run_interaction(
                 model="gemini-2.5-flash", input="Does this work?"
             )
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.otel.assert_has_event_named(
             "gen_ai.client.inference.operation.details"
         )
@@ -245,8 +249,8 @@ class TestCase(CommonTestCaseBase):
                 input="Does this work?",
                 stream=True,
             )
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.otel.assert_has_event_named(
             "gen_ai.client.inference.operation.details"
         )
@@ -262,8 +266,8 @@ class TestCase(CommonTestCaseBase):
             self.run_interaction(
                 model="gemini-2.5-flash", input="Does this work?"
             )
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.otel.assert_has_event_named(
             "gen_ai.client.inference.operation.details"
         )
@@ -287,8 +291,8 @@ class TestCase(CommonTestCaseBase):
                 input="Does this work?",
                 stream=True,
             )
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.otel.assert_has_event_named(
             "gen_ai.client.inference.operation.details"
         )
@@ -308,11 +312,9 @@ class TestCase(CommonTestCaseBase):
         self.set_use_vertex(True)
         self.configure_valid_interaction()
         self.run_interaction(model="gemini-2.5-flash", input="Does this work?")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(span.attributes["gen_ai.provider.name"], "vertex_ai")
-        self.assertEqual(
-            span.attributes["gen_ai.operation.name"], "interactions.create"
-        )
+        self.assertEqual(span.attributes["gen_ai.operation.name"], "chat")
 
     def test_generated_span_counts_tokens(self) -> None:
         self.configure_valid_interaction(
@@ -320,7 +322,7 @@ class TestCase(CommonTestCaseBase):
             output_tokens=25,
         )
         self.run_interaction(model="gemini-2.5-flash", input="Some input")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 15)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 25)
 
@@ -341,7 +343,7 @@ class TestCase(CommonTestCaseBase):
             ],
         )
         self.run_interaction(model="gemini-2.5-flash", input="Some input")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 15)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 25)
         self.assertEqual(span.attributes["gen_ai.usage.text.input_tokens"], 10)
@@ -369,14 +371,31 @@ class TestCase(CommonTestCaseBase):
             model="gemini-2.5-flash",
             input="Hello interactions!",
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hello interactions!","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"content": "Hello interactions!", "type": "text"},
+                    ),
+                },
+            ),
         )
         self.assertEqual(
             span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
-            '[{"role":"assistant","parts":[{"content":"Response from interactions!","type":"text"}],"finish_reason":"stop","name":null}]',
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {
+                            "content": "Response from interactions!",
+                            "type": "text",
+                        },
+                    ),
+                },
+            ),
         )
 
     @patch.dict(
@@ -392,12 +411,66 @@ class TestCase(CommonTestCaseBase):
             model="gemini-2.5-flash",
             input="Hello interactions!",
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         for attribute in (
             GenAIAttributes.GEN_AI_INPUT_MESSAGES,
             GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
         ):
             self.assertNotIn(attribute, span.attributes)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "NO_CONTENT",
+            # A configured completion hook turns content capture back on.
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
+    )
+    def test_records_finish_reason_from_status(self) -> None:
+        self.configure_valid_interaction(status="requires_action")
+        self.run_interaction(model="gemini-2.5-flash", input="Use a tool")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("tool_calls",)
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_output_message_omits_finish_reason(self) -> None:
+        self.configure_valid_interaction(
+            output_text="Calling a tool.", status="requires_action"
+        )
+        self.run_interaction(model="gemini-2.5-flash", input="Use a tool")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertEqual(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "Calling a tool.", "type": "text"},),
+                },
+            ),
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("tool_calls",)
+        )
+
+    def test_omits_finish_reason_while_in_progress(self) -> None:
+        # A background interaction returns before the generation finishes.
+        self.configure_valid_interaction(status="in_progress")
+        self.run_interaction(model="gemini-2.5-flash", input="Run later")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertNotIn("gen_ai.response.finish_reasons", span.attributes)
+
+    def test_agent_records_finish_reason_from_status(self) -> None:
+        self.configure_valid_interaction()
+        self.run_interaction(agent="my_agent", input="Does this work?")
+        span = self.otel.get_span_named("invoke_agent my_agent")
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("stop",)
+        )
 
     def test_streaming_generates_span(self) -> None:
         self.configure_valid_interaction(
@@ -415,8 +488,8 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(len(events), 2)
         self.assertEqual(events[1].interaction.id, "stream-id-1")
 
-        self.otel.assert_has_span_named("interactions.create gemini-2.5-flash")
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        self.otel.assert_has_span_named("chat gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 5)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
         self.otel.assert_has_metrics_data_named(
@@ -461,6 +534,180 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 5)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
 
+    @patch.dict(
+        "os.environ",
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "NO_CONTENT",
+            # A configured completion hook turns content capture back on.
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
+    )
+    def test_streaming_records_finish_reason_from_status(self) -> None:
+        self.configure_valid_interaction()
+        self._interactions[-1].status = "requires_action"
+        self.run_streaming_interaction(
+            model="gemini-2.5-flash", input="Streaming test", stream=True
+        )
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("tool_calls",)
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_streaming_output_message_omits_finish_reason(self) -> None:
+        self.configure_valid_interaction(output_text="Calling a tool.")
+        self._interactions[-1].status = "requires_action"
+        self.run_streaming_interaction(
+            model="gemini-2.5-flash", input="Streaming test", stream=True
+        )
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertEqual(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "Calling a tool.", "type": "text"},),
+                },
+            ),
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("tool_calls",)
+        )
+
+    def test_streaming_agent_records_finish_reason_from_status(self) -> None:
+        self.configure_valid_interaction()
+        self._interactions[-1].status = "completed"
+        self.run_streaming_interaction(
+            agent="my_agent", input="Streaming test", stream=True
+        )
+        span = self.otel.get_span_named("invoke_agent my_agent")
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("stop",)
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_streaming_without_completion_records_received_output(
+        self,
+    ) -> None:
+        self.mock_create.side_effect = lambda *args, **kwargs: [
+            create_mock_step_event("step.start", 0, step_type="model_output"),
+            create_mock_step_event("step.delta", 0, text="Partial "),
+            create_mock_step_event("step.delta", 0, text="answer."),
+        ]
+        self.run_streaming_interaction(
+            model="gemini-2.5-flash",
+            input="Streaming test",
+            stream=True,
+        )
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        # No completion event arrived, so there is no finish reason to report.
+        self.assertEqual(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "Partial answer.", "type": "text"},),
+                },
+            ),
+        )
+
+    @patch.dict(
+        "os.environ",
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
+            # A configured completion hook turns content capture back on.
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
+    )
+    def test_streaming_survives_content_accumulation_error(self) -> None:
+        # e.g. pydantic refusing to serialize deeply nested tool arguments.
+        failing_step = unittest.mock.MagicMock()
+        failing_step.model_dump.side_effect = ValueError("depth exceeded")
+        # Like a real completion event: metadata only, no steps or text.
+        interaction = create_mock_interaction(
+            output_text="", input_tokens=5, output_tokens=8
+        )
+        interaction.steps = None
+        events = [
+            create_mock_step_event("step.start", 0, step_type="model_output"),
+            create_mock_step_event("step.delta", 0, text="before failure"),
+            create_mock_step_event("step.start", 1, step=failing_step),
+            create_mock_step_event("step.delta", 0, text="after failure"),
+            create_mock_completed_event(interaction),
+        ]
+        self.mock_create.side_effect = lambda *args, **kwargs: events
+        received = self.run_streaming_interaction(
+            model="gemini-2.5-flash", input="Streaming test", stream=True
+        )
+        self.assertEqual(received, events)
+        [span] = self.otel.get_finished_spans()
+        self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
+        self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("stop",)
+        )
+        # Neither the text before the failure nor after it is reported as a
+        # complete response, and no empty message stands in for it.
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
+        )
+
+    @patch.dict(
+        "os.environ",
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
+    )
+    def test_streaming_survives_content_rebuild_error(self) -> None:
+        interaction = create_mock_interaction(
+            output_text="", input_tokens=5, output_tokens=8
+        )
+        interaction.steps = None
+        interaction.status = "requires_action"
+        events = [
+            create_mock_step_event(
+                "step.start",
+                0,
+                step={"type": "function_call", "id": "call-1", "name": "f"},
+            ),
+            create_mock_step_event(
+                "step.delta",
+                0,
+                delta={"type": "arguments_delta", "arguments": '{"a": 1}'},
+            ),
+            create_mock_completed_event(interaction),
+        ]
+        self.mock_create.side_effect = lambda *args, **kwargs: events
+        # e.g. json.loads hitting the recursion limit on deeply nested
+        # arguments.
+        with patch(
+            "opentelemetry.instrumentation.google_genai.interactions._maybe_json",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            received = self.run_streaming_interaction(
+                model="gemini-2.5-flash", input="Streaming test", stream=True
+            )
+        self.assertEqual(received, events)
+        [span] = self.otel.get_finished_spans()
+        self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
+        self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("tool_calls",)
+        )
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
+        )
+
     def test_interaction_with_non_dict_tools_ignored(self) -> None:
         # SDK will reject this currently, so we just ignore it..
         def my_tool(x: int) -> int:
@@ -473,7 +720,7 @@ class TestCase(CommonTestCaseBase):
             input="Test tool",
             tools=[my_tool],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertNotIn("gen_ai.tool.definitions", span.attributes)
 
     def test_interaction_with_mcp_server_tool_records_definitions(
@@ -491,10 +738,10 @@ class TestCase(CommonTestCaseBase):
                 }
             ],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes["gen_ai.tool.definitions"],
-            '[{"name":"weather_server","type":"mcp_server"}]',
+            ({"name": "weather_server", "type": "mcp_server"},),
         )
 
     def test_interaction_with_dict_tools_records_tool_definitions(
@@ -512,10 +759,16 @@ class TestCase(CommonTestCaseBase):
                 }
             ],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes["gen_ai.tool.definitions"],
-            '[{"name":"dict_tool","description":"Dict tool desc","parameters":null,"type":"function"}]',
+            (
+                {
+                    "name": "dict_tool",
+                    "description": "Dict tool desc",
+                    "type": "function",
+                },
+            ),
         )
 
     @patch.dict(
@@ -537,7 +790,7 @@ class TestCase(CommonTestCaseBase):
                 }
             ],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertNotIn("gen_ai.tool.definitions", span.attributes)
 
     def test_interaction_with_builtin_tools_records_definitions(
@@ -549,8 +802,11 @@ class TestCase(CommonTestCaseBase):
             input="Test builtin tools",
             tools=[{"type": "google_search"}, {"type": "code_execution"}],
         )
-        span = self.otel.get_span_named("interactions.create gemini-2.5-flash")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
         self.assertEqual(
             span.attributes["gen_ai.tool.definitions"],
-            '[{"name":"google_search","type":"google_search"},{"name":"code_execution","type":"code_execution"}]',
+            (
+                {"name": "google_search", "type": "google_search"},
+                {"name": "code_execution", "type": "code_execution"},
+            ),
         )

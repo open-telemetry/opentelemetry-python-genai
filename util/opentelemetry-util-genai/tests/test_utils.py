@@ -7,7 +7,7 @@ import os
 import unittest
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from pathlib import PurePosixPath
@@ -36,25 +36,32 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace.status import StatusCode
-from opentelemetry.util.genai._inference_invocation import _should_emit_event
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import (
     Blob,
     BlobPart,
+    CompactionPart,
     ContentCapturingMode,
     File,
     FilePart,
+    FunctionToolDefinition,
     GenericPart,
+    GenericToolDefinition,
     InputMessage,
     MessagePart,
     Modality,
     OutputMessage,
     Reasoning,
     ReasoningPart,
+    RetrievalDocument,
     Role,
+    ServerToolCallPart,
+    ServerToolCallResponsePart,
     SystemInstructionPart,
     Text,
     TextPart,
+    ToolCallRequestPart,
+    ToolCallResponsePart,
     Uri,
     UriPart,
 )
@@ -126,8 +133,8 @@ def _get_messages_from_attr(
 ) -> list[dict[str, Any]]:
     payload = span_attrs.get(attribute_name)
     assert payload is not None
-    assert isinstance(payload, str)
-    return json.loads(payload)
+    assert isinstance(payload, tuple)
+    return list(payload)
 
 
 def _get_single_message(
@@ -146,7 +153,7 @@ def _assert_text_message(
 ) -> None:
     assert message.get("role") == role
     parts = message.get("parts")
-    assert isinstance(parts, list) and parts
+    assert isinstance(parts, (list, tuple)) and parts
     assert parts[0].get("content") == content
     if finish_reason is not None:
         assert message.get("finish_reason") == finish_reason
@@ -173,104 +180,6 @@ class TestDeprecatedMessagePartNames(unittest.TestCase):
     def test_parts_compare_equal_across_names(self):
         self.assertEqual(Text(content="hello"), TextPart(content="hello"))
         self.assertIsInstance(TextPart(content="hello"), Text)
-
-
-class TestShouldEmitEvent(unittest.TestCase):
-    def test_should_emit_event_against_various_env_var_combinations(
-        self,
-    ):  # pylint: disable=no-self-use
-        expected_results = {
-            ("EVENT_ONLY", "true"): True,
-            ("EVENT_ONLY", "True"): True,
-            ("EVENT_ONLY", "false"): False,
-            ("EVENT_ONLY", "False"): False,
-            ("EVENT_ONLY", ""): True,
-            ("SPAN_AND_EVENT", ""): True,
-            ("NO_CONTENT", ""): False,
-            ("SPAN_ONLY", ""): False,
-            ("", ""): False,
-        }
-
-        for (
-            content_capturing,
-            emit_event,
-        ), expected in expected_results.items():
-            with patch.dict(
-                os.environ,
-                {
-                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": content_capturing,
-                    "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": emit_event,
-                },
-            ):
-                assert (
-                    _should_emit_event(get_content_capturing_mode())
-                    is expected
-                )
-
-    @patch.dict(
-        os.environ,
-        {
-            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "INVALID_VALUE",
-        },
-    )
-    def test_should_emit_event_with_invalid_value_falls_back_to_default(
-        self,
-    ):  # pylint: disable=no-self-use
-        # When invalid value is set, should fall back to default based on content_capturing_mode
-        # EVENT_ONLY should default to True
-        with self.assertLogs(level="WARNING") as cm:
-            result = _should_emit_event(ContentCapturingMode.EVENT_ONLY)
-            assert result is True, (
-                f"Expected True but got {result} (EVENT_ONLY should default to True)"
-            )
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn("invalid_value is not a valid option for", cm.output[0])
-        self.assertIn(
-            "Must be one of true or false (case-insensitive)", cm.output[0]
-        )
-
-    @patch.dict(
-        os.environ,
-        {
-            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "INVALID_VALUE",
-        },
-    )
-    def test_should_emit_event_with_invalid_value_falls_back_to_false_for_span_only(
-        self,
-    ):  # pylint: disable=no-self-use
-        # When invalid value is set with SPAN_ONLY, should default to False
-        with self.assertLogs(level="WARNING") as cm:
-            result = _should_emit_event(ContentCapturingMode.SPAN_ONLY)
-            assert result is False, (
-                f"Expected False but got {result} (SPAN_ONLY should default to False)"
-            )
-        self.assertEqual(len(cm.output), 1)
-        self.assertIn("invalid_value is not a valid option for", cm.output[0])
-
-    def test_should_emit_event_with_explicit_mode(self):  # pylint: disable=no-self-use
-        assert _should_emit_event(ContentCapturingMode.NO_CONTENT) is False
-        assert _should_emit_event(ContentCapturingMode.SPAN_ONLY) is False
-        assert _should_emit_event(ContentCapturingMode.EVENT_ONLY) is True
-        assert _should_emit_event(ContentCapturingMode.SPAN_AND_EVENT) is True
-
-        with patch.dict(
-            os.environ,
-            {"OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "true"},
-        ):
-            assert _should_emit_event(ContentCapturingMode.NO_CONTENT) is True
-            assert _should_emit_event(ContentCapturingMode.SPAN_ONLY) is True
-
-        with patch.dict(
-            os.environ,
-            {"OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false"},
-        ):
-            assert _should_emit_event(ContentCapturingMode.EVENT_ONLY) is False
-            assert (
-                _should_emit_event(ContentCapturingMode.SPAN_AND_EVENT)
-                is False
-            )
 
 
 class TestShouldCaptureContent(unittest.TestCase):
@@ -335,7 +244,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_llm_start_and_stop_creates_span(self):  # pylint: disable=no-self-use
@@ -410,10 +318,10 @@ class TestTelemetryHandler(unittest.TestCase):
         self.assertEqual(invocation.attributes.get("custom_attr"), "value")
         self.assertEqual(invocation.attributes.get("extra"), "info")
 
-        # Verify system instruction is present in span as JSON string
+        # Verify system instruction is present in span
         self.assertIn(GenAI.GEN_AI_SYSTEM_INSTRUCTIONS, span_attrs)
-        span_system = json.loads(span_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS])
-        self.assertIsInstance(span_system, list)
+        span_system = span_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS]
+        self.assertIsInstance(span_system, (list, tuple))
         self.assertEqual(
             span_system[0]["content"], "You are a helpful assistant."
         )
@@ -423,7 +331,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_system_instruction_generic_part_on_span(self):
@@ -437,9 +344,9 @@ class TestTelemetryHandler(unittest.TestCase):
         span = _get_single_span(self.span_exporter)
         span_attrs = _get_span_attributes(span)
         self.assertIn(GenAI.GEN_AI_SYSTEM_INSTRUCTIONS, span_attrs)
-        instructions = json.loads(span_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS])
+        instructions = span_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS]
         self.assertEqual(
-            instructions,
+            list(instructions),
             [
                 {"type": "text", "content": "You are helpful"},
                 {"type": "custom"},
@@ -450,7 +357,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_llm_manual_start_and_stop_creates_span(self):
@@ -492,7 +398,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_inference_messages_omitted_from_span_in_event_only_mode(self):
@@ -507,6 +412,308 @@ class TestTelemetryHandler(unittest.TestCase):
         attrs = _get_span_attributes(span)
         assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+    def test_shared_content_models_on_spans(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            content_capturing_mode=ContentCapturingMode.SPAN_ONLY,
+        )
+        factories = (
+            ("inference", lambda: handler.inference("test-provider")),
+            ("local_agent", handler.invoke_local_agent),
+            (
+                "remote_agent",
+                lambda: handler.invoke_remote_agent("test-provider"),
+            ),
+            (
+                "fetch_response",
+                lambda: handler.fetch_response(
+                    "test-provider", response_id="response-id"
+                ),
+            ),
+        )
+        for name, factory in factories:
+            for failed in (False, True):
+                with self.subTest(invocation=name, failed=failed):
+                    self.span_exporter.clear()
+                    invocation = factory()
+                    if name != "fetch_response":
+                        invocation.input_messages = [
+                            _create_input_message("hello")
+                        ]
+                    invocation.output_messages = [_create_output_message("hi")]
+                    invocation.system_instruction = (
+                        _create_system_instruction()
+                    )
+                    invocation.tool_definitions = [
+                        FunctionToolDefinition(
+                            name="tool",
+                            description=None,
+                            parameters={"type": "object"},
+                        ),
+                        GenericToolDefinition(
+                            name="builtin", type="web_search"
+                        ),
+                    ]
+                    if failed:
+                        invocation.fail(ValueError("failed"))
+                    else:
+                        invocation.stop()
+                    attrs = _get_span_attributes(
+                        _get_single_span(self.span_exporter)
+                    )
+                    _assert_text_message(
+                        attrs[GenAI.GEN_AI_OUTPUT_MESSAGES][0],
+                        "AI",
+                        "hi",
+                        "stop",
+                    )
+                    self.assertEqual(
+                        attrs[GenAI.GEN_AI_TOOL_DEFINITIONS],
+                        (
+                            {
+                                "name": "tool",
+                                "parameters": {"type": "object"},
+                                "type": "function",
+                            },
+                            {"name": "builtin", "type": "web_search"},
+                        ),
+                    )
+                    self.assertEqual(
+                        attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS],
+                        (
+                            {
+                                "content": "You are a helpful assistant.",
+                                "type": "text",
+                            },
+                        ),
+                    )
+                    if name != "fetch_response":
+                        _assert_text_message(
+                            attrs[GenAI.GEN_AI_INPUT_MESSAGES][0],
+                            "Human",
+                            "hello",
+                        )
+                    else:
+                        self.assertNotIn(GenAI.GEN_AI_INPUT_MESSAGES, attrs)
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
+        },
+    )
+    def test_typed_parts_on_spans_and_events(self):
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+        parts = [
+            TextPart(content=""),
+            ReasoningPart(content="thinking"),
+            CompactionPart(),
+            CompactionPart(id="", content=""),
+            BlobPart(
+                mime_type=None, modality=Modality.IMAGE, content=b"\x00\xff"
+            ),
+            FilePart(
+                mime_type="application/pdf", modality="document", file_id=""
+            ),
+            UriPart(
+                mime_type=None,
+                modality="image",
+                uri="https://example.test/image.png",
+            ),
+        ]
+        with handler.inference("test-provider") as invocation:
+            invocation.input_messages = [
+                InputMessage(role=Role.USER, parts=parts, name="")
+            ]
+            invocation.output_messages = [
+                OutputMessage(role=Role.ASSISTANT, parts=parts)
+            ]
+        expected = (
+            {"content": "", "type": "text"},
+            {"content": "thinking", "type": "reasoning"},
+            {"type": "compaction"},
+            {"id": "", "content": "", "type": "compaction"},
+            {"modality": "image", "content": b"\x00\xff", "type": "blob"},
+            {
+                "mime_type": "application/pdf",
+                "modality": "document",
+                "file_id": "",
+                "type": "file",
+            },
+            {
+                "modality": "image",
+                "uri": "https://example.test/image.png",
+                "type": "uri",
+            },
+        )
+        span_attrs = _get_span_attributes(_get_single_span(self.span_exporter))
+        event_attrs = self.log_exporter.get_finished_logs()[
+            0
+        ].log_record.attributes
+        for attrs in (span_attrs, event_attrs):
+            self.assertEqual(
+                attrs[GenAI.GEN_AI_INPUT_MESSAGES],
+                ({"role": "user", "parts": expected, "name": ""},),
+            )
+            self.assertEqual(
+                attrs[GenAI.GEN_AI_OUTPUT_MESSAGES],
+                ({"role": "assistant", "parts": expected},),
+            )
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
+        },
+    )
+    def test_tool_payloads_on_spans_and_events(self):
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+
+        @dataclass
+        class Payload:
+            count: int
+            label: str | None = None
+
+        cases = [
+            (Payload(count=0), {"count": 0, "label": None}),
+            ({"count": 0, "invalid": object()}, {"count": 0}),
+            (object(), None),
+            (None, None),
+        ]
+        for payload, converted in cases:
+            with self.subTest(payload=payload):
+                self.span_exporter.clear()
+                self.log_exporter.clear()
+                parts = [
+                    (
+                        ToolCallRequestPart(
+                            arguments=payload, name="tool", id=None
+                        ),
+                        "arguments",
+                        {"name": "tool", "type": "tool_call"},
+                    ),
+                    (
+                        ToolCallResponsePart(response=payload, id=None),
+                        "response",
+                        {"type": "tool_call_response", "response": None},
+                    ),
+                    (
+                        ServerToolCallPart(
+                            name="web_search", server_tool_call=payload
+                        ),
+                        "server_tool_call",
+                        {"name": "web_search", "type": "server_tool_call"},
+                    ),
+                    (
+                        ServerToolCallResponsePart(
+                            server_tool_call_response=payload, id="call-1"
+                        ),
+                        "server_tool_call_response",
+                        {"id": "call-1", "type": "server_tool_call_response"},
+                    ),
+                ]
+                expected_parts = []
+                for _, key, expected in parts:
+                    if payload is not None:
+                        expected[key] = converted
+                    expected_parts.append(expected)
+                definition = {
+                    "name": "tool",
+                    "description": "",
+                    "type": "function",
+                }
+                if payload is not None:
+                    definition["parameters"] = converted
+                with handler.inference("test-provider") as invocation:
+                    invocation.input_messages = [
+                        InputMessage(
+                            role="user", parts=[part for part, _, _ in parts]
+                        )
+                    ]
+                    invocation.tool_definitions = [
+                        FunctionToolDefinition(
+                            name="tool", description="", parameters=payload
+                        ),
+                        GenericToolDefinition(name="", type=""),
+                    ]
+                span_attrs = _get_span_attributes(
+                    _get_single_span(self.span_exporter)
+                )
+                event_attrs = self.log_exporter.get_finished_logs()[
+                    0
+                ].log_record.attributes
+                for attrs in (span_attrs, event_attrs):
+                    self.assertEqual(
+                        attrs[GenAI.GEN_AI_INPUT_MESSAGES],
+                        ({"role": "user", "parts": tuple(expected_parts)},),
+                    )
+                    self.assertEqual(
+                        attrs[GenAI.GEN_AI_TOOL_DEFINITIONS],
+                        (definition, {"name": "", "type": ""}),
+                    )
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
+        },
+    )
+    def test_generic_parts_on_spans_and_events(self):
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+
+        @dataclass
+        class CustomPart(GenericPart):
+            items: dict[str, str]
+            keys: list[str]
+            invalid: object
+
+        parts = [
+            CustomPart(
+                type="custom",
+                items={"query": "weather"},
+                keys=["result"],
+                invalid=object(),
+            ),
+            TextPart(content="hello"),
+        ]
+        with handler.inference("test-provider") as invocation:
+            invocation.input_messages = [
+                InputMessage(role="user", parts=parts)
+            ]
+            invocation.output_messages = [
+                OutputMessage(role="assistant", parts=parts)
+            ]
+        expected = (
+            {
+                "type": "custom",
+                "items": {"query": "weather"},
+                "keys": ("result",),
+            },
+            {"type": "text", "content": "hello"},
+        )
+        span_attrs = _get_span_attributes(_get_single_span(self.span_exporter))
+        event_attrs = self.log_exporter.get_finished_logs()[
+            0
+        ].log_record.attributes
+        for attrs in (span_attrs, event_attrs):
+            self.assertEqual(
+                attrs[GenAI.GEN_AI_INPUT_MESSAGES],
+                ({"role": "user", "parts": expected},),
+            )
+            self.assertEqual(
+                attrs[GenAI.GEN_AI_OUTPUT_MESSAGES],
+                ({"role": "assistant", "parts": expected},),
+            )
 
     def test_inference_passes_sampling_attributes_at_span_creation(self):
         """Verify that sampling-relevant attributes are available at start_span() time."""
@@ -791,11 +998,14 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "true",
         },
     )
     def test_llm_log_uses_expected_schema_url(self):
-        invocation = self.telemetry_handler.inference(
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+        invocation = handler.inference(
             "schema-provider", request_model="schema-model"
         )
         invocation.output_messages = [_create_output_message()]
@@ -811,7 +1021,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_parent_child_span_relationship(self):
@@ -847,7 +1056,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_embedding_parent_child_span_relationship(self):
@@ -877,7 +1085,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_llm_parent_embedding_child_span_relationship(self):
@@ -1101,7 +1308,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "false",
         },
     )
     def test_embedding_manual_start_and_stop_creates_span(self):
@@ -1327,7 +1533,6 @@ class TestTelemetryHandler(unittest.TestCase):
         os.environ,
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
-            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "true",
         },
     )
     def test_modality_content_on_spans_and_events(self) -> None:
@@ -1383,7 +1588,7 @@ class TestTelemetryHandler(unittest.TestCase):
             GenAI.GEN_AI_OUTPUT_MESSAGES,
         ):
             with self.subTest(key=key):
-                span_parts = json.loads(span_attrs[key])[0]["parts"]
+                span_parts = span_attrs[key][0]["parts"]
                 event_parts = event_attrs[key][0]["parts"]
                 for recorded_parts in (span_parts, event_parts):
                     values = [part["modality"] for part in recorded_parts]
@@ -1530,48 +1735,88 @@ class TestTelemetryHandler(unittest.TestCase):
         assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "chat_prompt"
         assert attrs["gen_ai.prompt.version"] == "1.0.0"
         # Prompt variables are gated by content capturing
-        assert "gen_ai.prompt.variable.user" not in attrs
-        assert "gen_ai.prompt.variable.style" not in attrs
+        assert "gen_ai.prompt.variables" not in attrs
+        assert not any(k.startswith("gen_ai.prompt.variable.") for k in attrs)
+        event_attrs = self.log_exporter.get_finished_logs()[
+            -1
+        ].log_record.attributes
+        assert "gen_ai.prompt.variables" not in event_attrs
 
-        with patch.dict(
-            os.environ,
-            {
-                "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
-            },
+        expected_variables = {
+            "user": "Alice",
+            "style": "formal",
+            "tags": ("a", "b"),
+            "max_items": 5,
+            "enabled": True,
+        }
+        for mode, expect_span, expect_event in (
+            ("SPAN_ONLY", True, False),
+            ("EVENT_ONLY", False, True),
+            ("SPAN_AND_EVENT", True, True),
         ):
-            handler = TelemetryHandler(
-                tracer_provider=self.tracer_provider,
-                logger_provider=self.logger_provider,
-            )
-            invocation = handler.inference(
-                "test-provider", request_model="test-model"
-            )
-            invocation.prompt_name = "chat_prompt"
-            invocation.prompt_version = "1.0.0"
-            invocation.prompt_variables = {
-                "user": "Alice",
-                "style": "formal",
-                "tags": ["a", "b"],
-            }
-            invocation.stop()
+            with self.subTest(mode=mode):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": mode,
+                    },
+                ):
+                    handler = TelemetryHandler(
+                        tracer_provider=self.tracer_provider,
+                        logger_provider=self.logger_provider,
+                    )
+                    invocation = handler.inference(
+                        "test-provider", request_model="test-model"
+                    )
+                    invocation.prompt_name = "chat_prompt"
+                    invocation.prompt_version = "1.0.0"
+                    invocation.prompt_variables = {
+                        "user": "Alice",
+                        "style": "formal",
+                        "tags": ["a", "b"],
+                        "max_items": 5,
+                        "enabled": True,
+                    }
+                    invocation.stop()
 
-            attrs = self.span_exporter.get_finished_spans()[-1].attributes
-            assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "chat_prompt"
-            assert attrs["gen_ai.prompt.version"] == "1.0.0"
-            assert attrs["gen_ai.prompt.variable.user"] == "Alice"
-            assert attrs["gen_ai.prompt.variable.style"] == "formal"
-            assert attrs["gen_ai.prompt.variable.tags"] == '["a","b"]'
+                    attrs = self.span_exporter.get_finished_spans()[
+                        -1
+                    ].attributes
+                    assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "chat_prompt"
+                    assert attrs["gen_ai.prompt.version"] == "1.0.0"
+                    assert not any(
+                        k.startswith("gen_ai.prompt.variable.") for k in attrs
+                    )
+                    if expect_span:
+                        span_vars = attrs["gen_ai.prompt.variables"]
+                        assert isinstance(span_vars, Mapping)
+                        assert span_vars == expected_variables
+                        assert type(span_vars["max_items"]) is int
+                        assert span_vars["enabled"] is True
+                    else:
+                        assert "gen_ai.prompt.variables" not in attrs
 
-            event_attrs = self.log_exporter.get_finished_logs()[
-                -1
-            ].log_record.attributes
-            assert event_attrs[GenAI.GEN_AI_PROMPT_NAME] == "chat_prompt"
-            assert event_attrs["gen_ai.prompt.version"] == "1.0.0"
-            assert event_attrs["gen_ai.prompt.variable.user"] == "Alice"
-            assert event_attrs["gen_ai.prompt.variable.style"] == "formal"
-            assert event_attrs["gen_ai.prompt.variable.tags"] == '["a","b"]'
+                    event_attrs = self.log_exporter.get_finished_logs()[
+                        -1
+                    ].log_record.attributes
+                    assert (
+                        event_attrs[GenAI.GEN_AI_PROMPT_NAME] == "chat_prompt"
+                    )
+                    assert event_attrs["gen_ai.prompt.version"] == "1.0.0"
+                    assert not any(
+                        k.startswith("gen_ai.prompt.variable.")
+                        for k in event_attrs
+                    )
+                    if expect_event:
+                        event_vars = event_attrs["gen_ai.prompt.variables"]
+                        assert isinstance(event_vars, Mapping)
+                        assert event_vars == expected_variables
+                        assert type(event_vars["max_items"]) is int
+                        assert event_vars["enabled"] is True
+                    else:
+                        assert "gen_ai.prompt.variables" not in event_attrs
 
-    def test_inference_prompt_variables_safe_serialization(self):
+    def test_inference_prompt_variables_sanitization(self):
         with patch.dict(
             os.environ,
             {
@@ -1589,21 +1834,54 @@ class TestTelemetryHandler(unittest.TestCase):
             invocation.prompt_variables = {
                 "plain_str": "hello",
                 "int_val": 42,
+                "bool_val": False,
                 "none_val": None,
                 "valid_dict": {"clean": "data", "bad_leaf": object()},
                 "bad_obj": object(),
+                "nan_val": float("nan"),
             }
             invocation.stop()
 
             attrs = self.span_exporter.get_finished_spans()[-1].attributes
-            assert attrs["gen_ai.prompt.variable.plain_str"] == "hello"
-            assert attrs["gen_ai.prompt.variable.int_val"] == "42"
-            assert "gen_ai.prompt.variable.none_val" not in attrs
-            assert (
-                attrs["gen_ai.prompt.variable.valid_dict"]
-                == '{"clean":"data"}'
+            prompt_vars = attrs["gen_ai.prompt.variables"]
+            assert isinstance(prompt_vars, Mapping)
+            assert prompt_vars == {
+                "plain_str": "hello",
+                "int_val": 42,
+                "bool_val": False,
+                "none_val": None,
+                "valid_dict": {"clean": "data"},
+            }
+            assert type(prompt_vars["int_val"]) is int
+            assert prompt_vars["bool_val"] is False
+            assert prompt_vars["none_val"] is None
+            assert not any(
+                k.startswith("gen_ai.prompt.variable.") for k in attrs
             )
-            assert "gen_ai.prompt.variable.bad_obj" not in attrs
+
+    @patch.dict(
+        os.environ,
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_inference_prompt_variables_omitted_when_empty_or_invalid(self):
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+        )
+        for case, raw_variables in (
+            ("empty_dict", {}),
+            ("all_unconvertible", {"bad_obj": object()}),
+            ("non_string_key", {1: "a"}),
+        ):
+            with self.subTest(case=case):
+                invocation = handler.inference(
+                    "test-provider", request_model="test-model"
+                )
+                invocation.prompt_variables = cast(Any, raw_variables)
+                invocation.stop()
+
+                attrs = self.span_exporter.get_finished_spans()[-1].attributes
+                assert "gen_ai.prompt.variables" not in attrs
 
     @patch.dict(
         os.environ,
@@ -1629,7 +1907,38 @@ class TestTelemetryHandler(unittest.TestCase):
         invocation.stop()
 
         attrs = self.span_exporter.get_finished_spans()[-1].attributes
-        assert attrs["gen_ai.prompt.variable.node"] == '{"name":"root"}'
+        assert attrs["gen_ai.prompt.variables"] == {"node": {"name": "root"}}
+
+    def test_inference_prompt_variables_on_failure(self):
+        for mode, expect_vars in (("NO_CONTENT", False), ("SPAN_ONLY", True)):
+            with self.subTest(mode=mode):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": mode,
+                    },
+                ):
+                    handler = TelemetryHandler(
+                        tracer_provider=self.tracer_provider,
+                        logger_provider=self.logger_provider,
+                    )
+                    invocation = handler.inference(
+                        "test-provider", request_model="test-model"
+                    )
+                    invocation.prompt_variables = {"user": "Alice", "step": 2}
+                    invocation.fail(ValueError("boom"))
+
+                    attrs = self.span_exporter.get_finished_spans()[
+                        -1
+                    ].attributes
+                    assert attrs[error_attributes.ERROR_TYPE] == "ValueError"
+                    if expect_vars:
+                        assert attrs["gen_ai.prompt.variables"] == {
+                            "user": "Alice",
+                            "step": 2,
+                        }
+                    else:
+                        assert "gen_ai.prompt.variables" not in attrs
 
 
 class AnyNonNone:
@@ -1686,6 +1995,81 @@ class TestModality(unittest.TestCase):
 
 
 class TestMessageModels(unittest.TestCase):
+    def test_content_models_are_mappings(self):
+        models = [
+            InputMessage(role="user", parts=[]),
+            OutputMessage(role="assistant", parts=[]),
+            RetrievalDocument(),
+            TextPart(content="hello"),
+            ReasoningPart(content="thinking"),
+            CompactionPart(),
+            BlobPart(mime_type=None, modality="image", content=b"data"),
+            FilePart(mime_type=None, modality="document", file_id="file"),
+            UriPart(
+                mime_type=None, modality="image", uri="https://example.test"
+            ),
+            ToolCallRequestPart(arguments=None, name="tool", id=None),
+            ToolCallResponsePart(response=None, id=None),
+            ServerToolCallPart(name="tool", server_tool_call=None),
+            ServerToolCallResponsePart(server_tool_call_response=None),
+            FunctionToolDefinition(
+                name="tool", description=None, parameters=None
+            ),
+            GenericToolDefinition(name="builtin", type="web_search"),
+        ]
+        for model in models:
+            with self.subTest(model=model):
+                self.assertIsInstance(model, Mapping)
+
+    def test_tool_call_request_mapping(self):
+        part = ToolCallRequestPart(
+            arguments={"count": 0}, name="tool", id=None
+        )
+        self.assertIsInstance(part, Mapping)
+        self.assertEqual(
+            dict(part),
+            {
+                "arguments": {"count": 0},
+                "name": "tool",
+                "type": "tool_call",
+            },
+        )
+        self.assertEqual(list(part), ["arguments", "name", "type"])
+        self.assertEqual(len(part), 3)
+        with self.assertRaises(KeyError):
+            part["missing"]
+
+    def test_tool_call_request_mapping_omits_none_fields(self):
+        part = ToolCallRequestPart(arguments=None, name="tool", id=None)
+        self.assertEqual(dict(part), {"name": "tool", "type": "tool_call"})
+        self.assertEqual(len(part), 2)
+        self.assertTrue(part)
+        with self.assertRaises(KeyError):
+            part["id"]
+        part.id = ""
+        self.assertEqual(part["id"], "")
+        self.assertEqual(len(part), 3)
+
+    def test_content_model_class_vars_are_not_mapping_keys(self):
+        parts = (
+            ToolCallRequestPart(arguments={}, name="tool", id=None),
+            ToolCallResponsePart(response=None, id=None),
+        )
+        for part in parts:
+            for key in ("_SANITIZE", "_KEEP_NONE"):
+                with self.subTest(part=type(part).__name__, key=key):
+                    self.assertNotIn(key, list(part))
+                    self.assertNotIn(key, part)
+                    with self.assertRaises(KeyError):
+                        part[key]
+                    self.assertIsNone(part.get(key))
+
+    def test_empty_content_mapping_is_truthy(self):
+        model = RetrievalDocument()
+        self.assertEqual(dict(model), {})
+        self.assertEqual(len(model), 0)
+        self.assertTrue(model)
+
     def test_output_message_optional_finish_reason(self):
         message = OutputMessage(
             role=Role.ASSISTANT,
@@ -2104,7 +2488,7 @@ class TestObjectToAnyValue(unittest.TestCase):
         class Status(Enum):
             ACTIVE = "active"
 
-        dt = datetime(2026, 9, 30, 15, 0, 0, tzinfo=timezone.utc)
+        dt = datetime(2026, 9, 30, 15, 0, 0, tzinfo=UTC)
         self.assertEqual(object_to_any_value(dt), "2026-09-30T15:00:00+00:00")
         u = UUID("12345678-1234-5678-1234-567812345678")
         self.assertEqual(
@@ -2248,6 +2632,65 @@ class TestObjectToAnyValue(unittest.TestCase):
         value = WithGenerator(name="a", items=(i for i in range(2)))
         self.assertEqual(object_to_any_value(value), {"name": "a"})
         self.assertEqual(list(cast(Any, value.items)), [0, 1])
+
+    def test_genai_types_omit_unset_optional_fields(self):
+        message = InputMessage(
+            role="user",
+            parts=[
+                TextPart(content="hi"),
+                ToolCallRequestPart(arguments=None, name="get_time", id=None),
+                BlobPart(content=b"x", mime_type=None, modality="image"),
+            ],
+        )
+        self.assertEqual(
+            object_to_any_value(message),
+            {
+                "role": "user",
+                "parts": [
+                    {"content": "hi", "type": "text"},
+                    {"name": "get_time", "type": "tool_call"},
+                    {"content": b"x", "modality": "image", "type": "blob"},
+                ],
+            },
+        )
+        self.assertEqual(
+            object_to_any_value(
+                OutputMessage(role="assistant", parts=[], finish_reason="stop")
+            ),
+            {"role": "assistant", "parts": [], "finish_reason": "stop"},
+        )
+
+    def test_genai_types_keep_set_falsy_fields(self):
+        self.assertEqual(
+            object_to_any_value(RetrievalDocument(id="", score=0.0)),
+            {"id": "", "score": 0.0},
+        )
+        self.assertEqual(object_to_any_value(RetrievalDocument()), {})
+
+    def test_genai_types_omit_unset_tool_definition_parameters(self):
+        self.assertEqual(
+            object_to_any_value(
+                FunctionToolDefinition(
+                    name="get_time", description=None, parameters=None
+                )
+            ),
+            {"name": "get_time", "type": "function"},
+        )
+
+    def test_user_dataclass_keeps_none(self):
+        @dataclass
+        class Result:
+            detail: str | None
+
+        result = Result(detail=None)
+        expected = {"detail": None}
+        self.assertEqual(object_to_any_value(result), expected)
+        self.assertEqual(
+            object_to_any_value(
+                ToolCallResponsePart(response=result, id=None)
+            ),
+            {"response": expected, "type": "tool_call_response"},
+        )
 
     def test_model_non_any_value_fields_converted(self):
         class Model:

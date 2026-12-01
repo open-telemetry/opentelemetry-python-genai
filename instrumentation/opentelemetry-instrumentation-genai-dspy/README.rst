@@ -9,9 +9,9 @@ OpenTelemetry DSPy Instrumentation
 This package provides OpenTelemetry instrumentation for the
 `DSPy framework <https://pypi.org/project/dspy/>`_, emitting Generative AI
 semantic conventions for DSPy language models (``dspy.LM``), Tool executions,
-ReAct agent loops (supporting both ``dspy.ReAct`` and ``dspy.ReActV2``), and
+ReAct agent loops (supporting both ``dspy.ReAct`` and ``dspy.ReActV2``),
 retrieval operations (``dspy.Retrieve``, ``dspy.ColBERTv2``, and
-``dspy.Embeddings``).
+``dspy.Embeddings``), and ``dspy.Embedder`` embedding operations.
 
 Installation
 ------------
@@ -35,6 +35,19 @@ Message content capture is disabled by default. Set
 ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT`` to record
 prompts, completions, and module inputs/outputs.
+
+Alternatively, content capture can be configured programmatically by passing a
+``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
+The supplied mode takes precedence over the environment variable. Omit it or
+pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
+
+.. code-block:: python
+
+    from opentelemetry.util.genai.types import ContentCapturingMode
+
+    DSPyInstrumentor().instrument(
+        content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
+    )
 
 Uploading prompts and completions
 ---------------------------------

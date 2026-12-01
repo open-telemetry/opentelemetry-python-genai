@@ -1,1 +1,1 @@
-Respect content capture mode for Bedrock Converse prompt variables when a completion hook is configured.
+Add regression coverage for Bedrock Converse prompt-variable content capture with completion hooks, including streaming with content capture disabled.

@@ -87,7 +87,7 @@ def test_agent_run_captures_keyword_input(
     span = spans[0]
     input_messages = span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES)
     assert input_messages is not None
-    assert "hello keyword" in input_messages
+    assert input_messages[0]["parts"][0]["content"] == "hello keyword"
 
 
 def test_agent_arun_spans(
@@ -688,7 +688,6 @@ def test_workflow_session_id_sets_conversation_id(
 
 
 def test_format_content_structured_types() -> None:
-    import json
     from dataclasses import dataclass
 
     from pydantic import BaseModel
@@ -738,7 +737,6 @@ def test_format_content_structured_types() -> None:
 def test_set_invocation_output_pydantic_structured_content(
     tracer_provider,
 ) -> None:
-    import json
 
     from pydantic import BaseModel
 
@@ -1120,7 +1118,7 @@ def test_team_continue_run_dict_requirement(
             "Team.continue_run is not supported in this version of agno"
         )
     try:
-        from agno.run.requirement import RunRequirement  # noqa: F401
+        from agno.run.requirement import RunRequirement
     except ImportError:
         pytest.skip("RunRequirement is not supported in this version of agno")
 
@@ -1133,6 +1131,18 @@ def test_team_continue_run_dict_requirement(
         },
         "external_execution_result": "Delivered",
     }
+    if (
+        getattr(
+            getattr(RunRequirement.from_dict(req), "tool_execution", None),
+            "result",
+            None,
+        )
+        != "Delivered"
+    ):
+        pytest.skip(
+            "RunRequirement.from_dict does not support external_execution_result in this version"
+        )
+
     team = Team(name="t", members=[], model=MockModel(id="mock-model"))
     with patch(
         "agno.team._run.continue_run_dispatch",
@@ -1141,12 +1151,14 @@ def test_team_continue_run_dict_requirement(
         team.continue_run(run_id="r", session_id="s", requirements=[req])
 
     span = span_exporter.get_finished_spans()[-1]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert messages[0]["parts"] == (
+        {
+            "type": "tool_call_response",
+            "id": "call_1",
+            "response": "Delivered",
+        },
     )
-    assert messages[0]["parts"] == [
-        {"type": "tool_call_response", "id": "call_1", "response": "Delivered"}
-    ]
 
 
 def test_team_acontinue_run_spans(
@@ -1315,6 +1327,40 @@ def test_workflow_acontinue_run_spans(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "wf-async-session-cont"
     )
+
+
+def test_workflow_acontinue_run_without_run_id_or_response_preserves_error(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that Workflow.acontinue_run preserves Agno's validation without run_id or response."""
+    from agno.workflow.workflow import Workflow
+
+    if not hasattr(Workflow, "acontinue_run"):
+        pytest.skip(
+            "Workflow.acontinue_run is not supported in this version of agno"
+        )
+
+    workflow = Workflow(
+        name="test-async-continue-no-id",
+        steps=[],
+    )
+
+    async def _run() -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Either run_response or \(run_id and session_id\) must be provided",
+        ):
+            await workflow.acontinue_run(session_id="wf-session-no-id")
+
+    asyncio.run(_run())
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.name == "invoke_workflow test-async-continue-no-id"
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ValueError"
 
 
 def test_agent_continue_run_error(
@@ -1597,9 +1643,9 @@ def test_agent_continue_run_with_additional_instructions(
     spans = span_exporter.get_finished_spans()
     cont_span = spans[-1]
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS in cont_span.attributes
-    system_instructions = json.loads(
-        cont_span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS]
-    )
+    system_instructions = cont_span.attributes[
+        GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS
+    ]
     assert len(system_instructions) == 1
     assert system_instructions[0]["type"] == "text"
     assert system_instructions[0]["content"] == "be more concise"
@@ -1657,17 +1703,17 @@ def test_agent_continue_run_with_input_and_additional_instructions(
     spans = span_exporter.get_finished_spans()
     cont_span = spans[-1]
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES in cont_span.attributes
-    input_messages = json.loads(
-        cont_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    input_messages = cont_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
     assert len(input_messages) == 1
     assert input_messages[0]["role"] == "user"
     assert input_messages[0]["parts"][0]["content"] == "user follow-up"
 
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS in cont_span.attributes
-    system_instructions = json.loads(
-        cont_span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS]
-    )
+    system_instructions = cont_span.attributes[
+        GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS
+    ]
     assert len(system_instructions) == 1
     assert system_instructions[0]["type"] == "text"
     assert system_instructions[0]["content"] == "be very concise"
@@ -1777,22 +1823,19 @@ def test_continue_run_captures_external_tool_result(
         span.attributes[GenAIAttributes.GEN_AI_CONVERSATION_ID]
         == "order-session"
     )
-    messages = json.loads(
-        span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES, "[]")
-    )
-    assert messages == [
+    messages = span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES, ())
+    assert messages == (
         {
             "role": "tool",
-            "name": None,
-            "parts": [
+            "parts": (
                 {
                     "type": "tool_call_response",
                     "id": "call_123",
                     "response": "Delivered yesterday",
-                }
-            ],
-        }
-    ]
+                },
+            ),
+        },
+    )
 
 
 def test_acontinue_run_captures_external_tool_result(
@@ -1866,22 +1909,19 @@ def test_acontinue_run_captures_external_tool_result(
         span.attributes[GenAIAttributes.GEN_AI_CONVERSATION_ID]
         == "order-session"
     )
-    messages = json.loads(
-        span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES, "[]")
-    )
-    assert messages == [
+    messages = span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES, ())
+    assert messages == (
         {
             "role": "tool",
-            "name": None,
-            "parts": [
+            "parts": (
                 {
                     "type": "tool_call_response",
                     "id": "call_123",
                     "response": "Delivered yesterday",
-                }
-            ],
-        }
-    ]
+                },
+            ),
+        },
+    )
 
 
 def test_second_continue_run_captures_only_new_tool_result(
@@ -1946,9 +1986,7 @@ def test_second_continue_run_captures_only_new_tool_result(
         agent.continue_run(run_response=response)
 
     span = span_exporter.get_finished_spans()[-1]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert [m["parts"][0]["id"] for m in messages] == ["call_2"]
 
 
@@ -2283,6 +2321,13 @@ def test_agent_continue_run_with_user_input_schema(
         tool_name="collect_info",
         user_input_schema=[field],
     )
+    target_mod = getattr(
+        agno.agent, "_run", getattr(agno.agent, "agent", None)
+    )
+    if not hasattr(target_mod, "continue_run_dispatch"):
+        pytest.skip(
+            "continue_run_dispatch is not supported in this version of agno"
+        )
     target = (
         "agno.agent._run.continue_run_dispatch"
         if hasattr(agno.agent, "_run")
@@ -2297,9 +2342,7 @@ def test_agent_continue_run_with_user_input_schema(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] == {"email": "test@example.com"}
 
@@ -2328,6 +2371,13 @@ def test_agent_continue_run_with_user_feedback_schema(
         tool_name="request_feedback",
         user_feedback_schema=[question],
     )
+    target_mod = getattr(
+        agno.agent, "_run", getattr(agno.agent, "agent", None)
+    )
+    if not hasattr(target_mod, "continue_run_dispatch"):
+        pytest.skip(
+            "continue_run_dispatch is not supported in this version of agno"
+        )
     target = (
         "agno.agent._run.continue_run_dispatch"
         if hasattr(agno.agent, "_run")
@@ -2345,11 +2395,9 @@ def test_agent_continue_run_with_user_feedback_schema(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
-    assert messages[0]["parts"][0]["response"] == {"Satisfied?": ["Yes"]}
+    assert messages[0]["parts"][0]["response"] == {"Satisfied?": ("Yes",)}
 
 
 def test_agent_continue_run_with_confirmation_note(
@@ -2390,9 +2438,7 @@ def test_agent_continue_run_with_confirmation_note(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] == {
         "confirmed": False,
@@ -2434,8 +2480,6 @@ def test_agent_continue_run_unresolved_tool_has_none_response(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    messages = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] is None

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import (
     AsyncIterable,
@@ -32,6 +33,7 @@ try:
     from google.genai._interactions.types.step import Step
 
     _HAS_INTERACTIONS = True
+    _STREAMS_ON_TRUTHY = True
 except ImportError:
     try:
         # Google GenAI >= 2.9.0
@@ -56,8 +58,10 @@ except ImportError:
         )
 
         _HAS_INTERACTIONS = True
+        _STREAMS_ON_TRUTHY = False
     except ImportError:
         _HAS_INTERACTIONS = False
+        _STREAMS_ON_TRUTHY = False
 
         # Placeholders for older versions where interactions are not supported
         class InteractionsResource:
@@ -91,6 +95,15 @@ except ImportError:
 
         class AsyncStream:
             pass
+
+
+try:
+    # Google GenAI >= 2.34.0
+    from google.genai.errors import ContinuationInterruptedError
+except ImportError:
+
+    class ContinuationInterruptedError(Exception):
+        partial_interaction: Interaction | None = None
 
 
 from wrapt import wrap_function_wrapper
@@ -133,6 +146,8 @@ from opentelemetry.util.genai.types import (
     UriPart,
 )
 
+_logger = logging.getLogger(__name__)
+
 # Interaction.status values that differ from the gen_ai.response.status value
 # set. `in_progress`, `completed`, `failed`, `cancelled` and `incomplete` are
 # already spelled identically; `budget_exceeded` maps onto `incomplete`, which
@@ -159,13 +174,17 @@ _INTERACTION_STATUS_FINISH_REASONS: dict[str, str] = {
 
 
 class _InteractionsMethodsSnapshot:
-    def __init__(self) -> None:
-        self._original_create = InteractionsResource.create
-        self._original_create_code = InteractionsResource.create.__code__
-        self._original_async_create = AsyncInteractionsResource.create
-        self._original_async_create_code = (
-            AsyncInteractionsResource.create.__code__
-        )
+    def __init__(
+        self,
+        create_class: type[InteractionsResource],
+        async_create_class: type[AsyncInteractionsResource],
+    ) -> None:
+        self._create_class = create_class
+        self._async_create_class = async_create_class
+        self._original_create = create_class.create
+        self._original_create_code = create_class.create.__code__
+        self._original_async_create = async_create_class.create
+        self._original_async_create_code = async_create_class.create.__code__
         self._original_get = InteractionsResource.get
         self._original_get_code = InteractionsResource.get.__code__
         self._original_async_get = AsyncInteractionsResource.get
@@ -175,8 +194,8 @@ class _InteractionsMethodsSnapshot:
         self._original_create.__code__ = self._original_create_code
         self._original_async_create.__code__ = self._original_async_create_code
 
-        InteractionsResource.create = self._original_create
-        AsyncInteractionsResource.create = self._original_async_create
+        self._create_class.create = self._original_create
+        self._async_create_class.create = self._original_async_create
 
         self._original_get.__code__ = self._original_get_code
         self._original_async_get.__code__ = self._original_async_get_code
@@ -197,45 +216,101 @@ def _apply_interaction_response_attributes(
     response: Interaction,
     invocation: InferenceInvocation | RemoteAgentInvocation,
     telemetry_handler: TelemetryHandler,
+    streamed_parts: list[MessagePart] | None = None,
+    hop_usages: Sequence[Usage] | None = None,
 ) -> None:
-    if isinstance(invocation, InferenceInvocation):
-        invocation.response_model_name = response.model
-        if getattr(response, "id", None):
-            invocation.response_id = response.id
+    _apply_response_identity(invocation, response)
 
-    usage = response.usage or Usage()
+    if hop_usages is None:
+        hop_usages = [response.usage] if response.usage is not None else []
+    _apply_usage(invocation, hop_usages)
 
-    invocation.input_tokens = usage.total_input_tokens
-    invocation.output_tokens = usage.total_output_tokens
-    invocation.cache_read_input_tokens = usage.total_cached_tokens
-
-    if isinstance(invocation, InferenceInvocation):
-        invocation.thinking_tokens = usage.total_thought_tokens
-
-        invocation.set_input_tokens(
-            _modality_tokens(usage, "input_tokens_by_modality")
-        )
-        invocation.set_output_tokens(
-            _modality_tokens(usage, "output_tokens_by_modality")
-        )
-        invocation.set_cache_read_input_tokens(
-            _modality_tokens(usage, "cached_tokens_by_modality")
-        )
+    finish_reason = _interaction_finish_reason(_get_field(response, "status"))
+    if finish_reason:
+        invocation.finish_reasons = [finish_reason]
 
     if telemetry_handler.should_capture_content():
-        invocation.output_messages = _interactions_response_to_messages(
-            response
+        if streamed_parts:
+            invocation.output_messages = _streamed_output_messages(
+                streamed_parts
+            )
+        else:
+            invocation.output_messages = _interactions_response_to_messages(
+                response, finish_reason=None
+            )
+
+
+def _apply_response_identity(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    interaction: Interaction,
+) -> None:
+    if isinstance(invocation, InferenceInvocation):
+        invocation.response_model_name = interaction.model
+        if interaction.id:
+            invocation.response_id = interaction.id
+
+
+def _apply_usage(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    hop_usages: Sequence[Usage],
+) -> None:
+    """Record token usage summed across automatic continuation hops.
+
+    Every hop re-prefills and bills the prompt, so the summed input tokens
+    exceed the prompt size.
+    """
+    if not hop_usages:
+        return
+    invocation.input_tokens = _sum_tokens(
+        usage.total_input_tokens for usage in hop_usages
+    )
+    invocation.output_tokens = _sum_tokens(
+        usage.total_output_tokens for usage in hop_usages
+    )
+    invocation.cache_read_input_tokens = _sum_tokens(
+        usage.total_cached_tokens for usage in hop_usages
+    )
+
+    if isinstance(invocation, InferenceInvocation):
+        invocation.thinking_tokens = _sum_tokens(
+            usage.total_thought_tokens for usage in hop_usages
+        )
+        invocation.set_input_tokens(
+            _modality_tokens(hop_usages, "input_tokens_by_modality")
+        )
+        invocation.set_output_tokens(
+            _modality_tokens(hop_usages, "output_tokens_by_modality")
+        )
+        invocation.set_cache_read_input_tokens(
+            _modality_tokens(hop_usages, "cached_tokens_by_modality")
         )
 
 
-def _modality_tokens(usage: Any, name: str) -> ModalityTokens | None:
-    entries = _get_field(usage, name)
-    if entries is None:
+def _sum_tokens(counts: Iterable[int | None]) -> int | None:
+    present = [count for count in counts if count is not None]
+    return sum(present) if present else None
+
+
+def _modality_tokens(
+    hop_usages: Sequence[Usage], name: str
+) -> ModalityTokens | None:
+    totals: dict[str, int | None] = {}
+    reported = False
+    for usage in hop_usages:
+        entries = _get_field(usage, name)
+        if entries is None:
+            continue
+        reported = True
+        for entry in entries:
+            modality = _get_field(entry, "modality") or ""
+            tokens = _get_field(entry, "tokens")
+            if modality not in totals:
+                totals[modality] = tokens
+            else:
+                totals[modality] = _sum_tokens((totals[modality], tokens))
+    if not reported:
         return None
-    return [
-        (_get_field(entry, "modality") or "", _get_field(entry, "tokens"))
-        for entry in entries
-    ]
+    return list(totals.items())
 
 
 def _get_field(obj: Any, name: str) -> Any:
@@ -371,6 +446,9 @@ def _interactions_input_to_messages(
             continue
 
         item_type = _get_field(item, "type")
+        if item_type is None and isinstance(item, dict) and "text" in item:
+            # The SDK types untyped content blocks as text before sending.
+            item_type = "text"
         message_part = None
         if isinstance(item, dict):
             message_part = _interaction_item_to_part(item)
@@ -541,7 +619,171 @@ def _apply_fetched_interaction_attributes(
             ]
 
 
-class InteractionsStreamWrapper(SyncStreamWrapper[InteractionSSEEvent]):
+class _InteractionStreamMixin:
+    """Event handling shared by the interaction stream wrappers.
+
+    A completion event usually carries the interaction's metadata but no
+    steps, so the output is rebuilt from the ``step.start`` / ``step.delta``
+    events.
+    """
+
+    _self_invocation: Any
+    _self_telemetry_handler: TelemetryHandler
+    _self_last_interaction: Interaction | None
+    _self_capture_content: bool
+    _self_content: _StreamedContent
+
+    def _init_stream_state(self, telemetry_handler: TelemetryHandler) -> None:
+        self._self_telemetry_handler = telemetry_handler
+        self._self_last_interaction = None
+        # Snapshotted so no response text is buffered when content capture is
+        # off; the handler settles the mode at construction anyway.
+        self._self_capture_content = telemetry_handler.should_capture_content()
+        self._self_content = _StreamedContent()
+
+    def _process_chunk(self, chunk: InteractionSSEEvent) -> None:
+        event_type = _get_field(chunk, "event_type")
+        if event_type in ("step.start", "step.delta"):
+            if self._self_capture_content:
+                try:
+                    self._self_content.add(chunk)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # A payload the accumulator can't handle must not break the
+                    # caller's stream; drop the captured output instead.
+                    self._self_capture_content = False
+                    self._self_content = _StreamedContent()
+                    _logger.debug(
+                        "Failed to accumulate interaction stream content",
+                        exc_info=True,
+                    )
+            return
+        if interaction := _interaction_from_event(chunk):
+            self._process_completed_interaction(interaction)
+        else:
+            self._process_other_event(chunk)
+
+    def _process_completed_interaction(self, interaction: Interaction) -> None:
+        self._self_last_interaction = interaction
+
+    def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
+        """Handle an event that is neither a step nor the completion."""
+
+    def _record_interaction(
+        self, interaction: Interaction, streamed_parts: list[MessagePart]
+    ) -> None:
+        raise NotImplementedError
+
+    def _streamed_parts(self) -> list[MessagePart]:
+        return self._self_content.parts()
+
+    def _record_response(self) -> None:
+        try:
+            streamed_parts = self._streamed_parts()
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Same as a failed accumulation: drop the captured output.
+            streamed_parts = []
+            self._self_capture_content = False
+            _logger.debug(
+                "Failed to rebuild interaction stream content", exc_info=True
+            )
+        if self._self_last_interaction:
+            self._record_interaction(
+                self._self_last_interaction, streamed_parts
+            )
+            if not self._self_capture_content:
+                self._self_invocation.output_messages = []
+        elif streamed_parts and self._self_capture_content:
+            # No completion event arrived, but report what was received.
+            self._self_invocation.output_messages = _streamed_output_messages(
+                streamed_parts
+            )
+
+    def _on_stream_error(self, error: BaseException) -> None:
+        self._self_invocation.fail(error)
+
+
+class _CreateStreamMixin(_InteractionStreamMixin):
+    """Records a streamed ``interactions.create``.
+
+    With automatic continuation, each hop ends in its own completion event
+    carrying that hop's usage, so usage is summed over all of them and the rest
+    is taken from the last one. Each hop also numbers its steps from 0 again,
+    so a hop's output is rebuilt when it completes and kept apart from the next.
+    """
+
+    _self_invocation: InferenceInvocation | RemoteAgentInvocation
+    _self_hop_usages: list[Usage]
+    _self_closed_hop_parts: list[MessagePart]
+
+    def _process_completed_interaction(self, interaction: Interaction) -> None:
+        super()._process_completed_interaction(interaction)
+        if interaction.usage is not None:
+            self._self_hop_usages.append(interaction.usage)
+        self._close_hop(interaction)
+
+    def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
+        # A hop resumed from a mid-hop checkpoint starts without the dropped
+        # hop ever completing.
+        if _get_field(chunk, "event_type") == "interaction.created":
+            self._close_hop(None)
+
+    def _close_hop(self, completed: Interaction | None) -> None:
+        """Keep the hop's output apart from the next hop's reused indices."""
+        if not self._self_capture_content:
+            return
+        try:
+            parts = self._self_content.parts()
+            if not parts and completed is not None:
+                # A hop's completion may also carry its steps; they repeat
+                # the streamed output, so they stand in only when nothing
+                # streamed.
+                parts = _interaction_content_parts(completed)
+            self._self_closed_hop_parts.extend(parts)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Same as a failed accumulation: drop the captured output.
+            self._self_capture_content = False
+            self._self_closed_hop_parts = []
+            _logger.debug(
+                "Failed to rebuild interaction stream content", exc_info=True
+            )
+        self._self_content = _StreamedContent()
+
+    def _streamed_parts(self) -> list[MessagePart]:
+        return [*self._self_closed_hop_parts, *super()._streamed_parts()]
+
+    def _record_interaction(
+        self, interaction: Interaction, streamed_parts: list[MessagePart]
+    ) -> None:
+        _apply_interaction_response_attributes(
+            interaction,
+            self._self_invocation,
+            self._self_telemetry_handler,
+            streamed_parts=streamed_parts,
+            hop_usages=self._self_hop_usages,
+        )
+
+    def _on_stream_end(self) -> None:
+        self._record_response()
+        self._self_invocation.stop()
+
+    def _on_stream_error(self, error: BaseException) -> None:
+        if self._self_last_interaction is not None:
+            _apply_response_identity(
+                self._self_invocation, self._self_last_interaction
+            )
+        _apply_usage(self._self_invocation, self._self_hop_usages)
+        # Only closed hops: output after the last hop boundary is regenerated
+        # when the caller resumes from its continuation token.
+        if self._self_capture_content and self._self_closed_hop_parts:
+            self._self_invocation.output_messages = _streamed_output_messages(
+                self._self_closed_hop_parts
+            )
+        super()._on_stream_error(error)
+
+
+class InteractionsStreamWrapper(
+    _CreateStreamMixin, SyncStreamWrapper[InteractionSSEEvent]
+):
     def __init__(
         self,
         stream: Iterable[InteractionSSEEvent],
@@ -550,30 +792,14 @@ class InteractionsStreamWrapper(SyncStreamWrapper[InteractionSSEEvent]):
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_telemetry_handler = telemetry_handler
-        self._self_last_interaction: Interaction | None = None
-
-    def _process_chunk(self, chunk: InteractionSSEEvent) -> None:
-        event_type = _get_field(chunk, "event_type")
-        if event_type == "interaction.completed":
-            interaction = _get_field(chunk, "interaction")
-            if interaction:
-                self._self_last_interaction = interaction
-
-    def _on_stream_end(self) -> None:
-        if self._self_last_interaction:
-            _apply_interaction_response_attributes(
-                self._self_last_interaction,
-                self._self_invocation,
-                self._self_telemetry_handler,
-            )
-        self._self_invocation.stop()
-
-    def _on_stream_error(self, error: BaseException) -> None:
-        self._self_invocation.fail(error)
+        self._self_hop_usages = []
+        self._self_closed_hop_parts = []
+        self._init_stream_state(telemetry_handler)
 
 
-class AsyncInteractionsStreamWrapper(AsyncStreamWrapper[InteractionSSEEvent]):
+class AsyncInteractionsStreamWrapper(
+    _CreateStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
+):
     def __init__(
         self,
         stream: AsyncIterable[InteractionSSEEvent],
@@ -582,27 +808,9 @@ class AsyncInteractionsStreamWrapper(AsyncStreamWrapper[InteractionSSEEvent]):
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_telemetry_handler = telemetry_handler
-        self._self_last_interaction: Interaction | None = None
-
-    def _process_chunk(self, chunk: InteractionSSEEvent) -> None:
-        event_type = _get_field(chunk, "event_type")
-        if event_type == "interaction.completed":
-            interaction = _get_field(chunk, "interaction")
-            if interaction:
-                self._self_last_interaction = interaction
-
-    def _on_stream_end(self) -> None:
-        if self._self_last_interaction:
-            _apply_interaction_response_attributes(
-                self._self_last_interaction,
-                self._self_invocation,
-                self._self_telemetry_handler,
-            )
-        self._self_invocation.stop()
-
-    def _on_stream_error(self, error: BaseException) -> None:
-        self._self_invocation.fail(error)
+        self._self_hop_usages = []
+        self._self_closed_hop_parts = []
+        self._init_stream_state(telemetry_handler)
 
 
 def _maybe_json(value: str) -> Any:
@@ -765,9 +973,22 @@ class _StreamedContent:
         return parts
 
 
-def _streamed_output_messages(
-    parts: list[MessagePart],
-) -> list[OutputMessage]:
+def _interaction_content_parts(interaction: Interaction) -> list[MessagePart]:
+    """The parts of an interaction's own steps, without empty placeholders."""
+    if not interaction.steps:
+        return []
+    messages = _interactions_response_to_messages(
+        interaction, finish_reason=None
+    )
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if not isinstance(part, TextPart) or part.content
+    ]
+
+
+def _streamed_output_messages(parts: list[MessagePart]) -> list[OutputMessage]:
     """Wrap parts accumulated from stream events as an output message."""
     return [OutputMessage(role=Role.ASSISTANT.value, parts=parts)]
 
@@ -821,7 +1042,39 @@ def _interaction_from_event(chunk: InteractionSSEEvent) -> Interaction | None:
     return _get_field(chunk, "interaction")
 
 
-class FetchInteractionStreamWrapper(SyncStreamWrapper[InteractionSSEEvent]):
+class _FetchStreamMixin(_InteractionStreamMixin):
+    """Records a streamed ``interactions.get``."""
+
+    _self_invocation: FetchResponseInvocation
+    _self_stream_error: Error | None
+
+    def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
+        if error := _interaction_stream_error(chunk):
+            self._self_stream_error = error
+
+    def _record_interaction(
+        self, interaction: Interaction, streamed_parts: list[MessagePart]
+    ) -> None:
+        _apply_fetched_interaction_attributes(
+            interaction,
+            self._self_invocation,
+            self._self_telemetry_handler,
+            streamed_parts=streamed_parts,
+        )
+
+    def _on_stream_end(self) -> None:
+        self._record_response()
+        if self._self_stream_error is not None:
+            # The provider reported the failure in-band; the caller never
+            # receives the response, so the retrieval itself failed.
+            self._self_invocation.fail(self._self_stream_error)
+            return
+        self._self_invocation.stop()
+
+
+class FetchInteractionStreamWrapper(
+    _FetchStreamMixin, SyncStreamWrapper[InteractionSSEEvent]
+):
     """Instruments a streamed ``interactions.get``.
 
     Keeps the fetch invocation open until the caller drains, closes, or fails
@@ -836,52 +1089,12 @@ class FetchInteractionStreamWrapper(SyncStreamWrapper[InteractionSSEEvent]):
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_telemetry_handler = telemetry_handler
-        self._self_last_interaction: Interaction | None = None
-        self._self_stream_error: Error | None = None
-        # Snapshotted so no response text is buffered when content capture is
-        # off; the handler settles the mode at construction anyway.
-        self._self_capture_content = telemetry_handler.should_capture_content()
-        self._self_content = _StreamedContent()
-
-    def _process_chunk(self, chunk: InteractionSSEEvent) -> None:
-        event_type = _get_field(chunk, "event_type")
-        if event_type in ("step.start", "step.delta"):
-            if self._self_capture_content:
-                self._self_content.add(chunk)
-            return
-        if interaction := _interaction_from_event(chunk):
-            self._self_last_interaction = interaction
-        elif error := _interaction_stream_error(chunk):
-            self._self_stream_error = error
-
-    def _on_stream_end(self) -> None:
-        streamed_parts = self._self_content.parts()
-        if self._self_last_interaction:
-            _apply_fetched_interaction_attributes(
-                self._self_last_interaction,
-                self._self_invocation,
-                self._self_telemetry_handler,
-                streamed_parts=streamed_parts,
-            )
-        elif streamed_parts and self._self_capture_content:
-            # No completion event arrived, but report what was received.
-            self._self_invocation.output_messages = _streamed_output_messages(
-                streamed_parts
-            )
-        if self._self_stream_error is not None:
-            # The provider reported the failure in-band; the caller never
-            # receives the response, so the retrieval itself failed.
-            self._self_invocation.fail(self._self_stream_error)
-            return
-        self._self_invocation.stop()
-
-    def _on_stream_error(self, error: BaseException) -> None:
-        self._self_invocation.fail(error)
+        self._self_stream_error = None
+        self._init_stream_state(telemetry_handler)
 
 
 class AsyncFetchInteractionStreamWrapper(
-    AsyncStreamWrapper[InteractionSSEEvent]
+    _FetchStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
 ):
     """Async counterpart of FetchInteractionStreamWrapper."""
 
@@ -893,48 +1106,8 @@ class AsyncFetchInteractionStreamWrapper(
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_telemetry_handler = telemetry_handler
-        self._self_last_interaction: Interaction | None = None
-        self._self_stream_error: Error | None = None
-        # Snapshotted so no response text is buffered when content capture is
-        # off; the handler settles the mode at construction anyway.
-        self._self_capture_content = telemetry_handler.should_capture_content()
-        self._self_content = _StreamedContent()
-
-    def _process_chunk(self, chunk: InteractionSSEEvent) -> None:
-        event_type = _get_field(chunk, "event_type")
-        if event_type in ("step.start", "step.delta"):
-            if self._self_capture_content:
-                self._self_content.add(chunk)
-            return
-        if interaction := _interaction_from_event(chunk):
-            self._self_last_interaction = interaction
-        elif error := _interaction_stream_error(chunk):
-            self._self_stream_error = error
-
-    def _on_stream_end(self) -> None:
-        streamed_parts = self._self_content.parts()
-        if self._self_last_interaction:
-            _apply_fetched_interaction_attributes(
-                self._self_last_interaction,
-                self._self_invocation,
-                self._self_telemetry_handler,
-                streamed_parts=streamed_parts,
-            )
-        elif streamed_parts and self._self_capture_content:
-            # No completion event arrived, but report what was received.
-            self._self_invocation.output_messages = _streamed_output_messages(
-                streamed_parts
-            )
-        if self._self_stream_error is not None:
-            # The provider reported the failure in-band; the caller never
-            # receives the response, so the retrieval itself failed.
-            self._self_invocation.fail(self._self_stream_error)
-            return
-        self._self_invocation.stop()
-
-    def _on_stream_error(self, error: BaseException) -> None:
-        self._self_invocation.fail(error)
+        self._self_stream_error = None
+        self._init_stream_state(telemetry_handler)
 
 
 # See https://ai.google.dev/gemini-api/docs/function-calling
@@ -1121,6 +1294,27 @@ def _apply_interaction_request_attributes(
         )
 
 
+# The strings a pydantic bool field accepts as true, compared case-insensitively.
+_TRUE_STREAM_STRINGS = frozenset({"1", "true", "yes", "on", "t", "y"})
+
+
+def _requests_stream(value: object) -> bool:
+    """Whether the SDK sends a create request with this ``stream`` as streaming.
+
+    Google GenAI >= 2.9.0 validates ``stream`` as a pydantic bool and rejects
+    other values before sending; older SDKs stream on any truthy value.
+    """
+    if _STREAMS_ON_TRUTHY:
+        return bool(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.lower() in _TRUE_STREAM_STRINGS
+    return False
+
+
 def _start_interactions_invocation(
     telemetry_handler: TelemetryHandler,
     instance: InteractionsResource | AsyncInteractionsResource,
@@ -1141,19 +1335,26 @@ def _start_interactions_invocation(
                 request_model=_get_field(request, "model"),
                 server_address=server_address,
                 agent_name=agent,
+                _attach_to_context=False,
             )
         )
     else:
         invocation = telemetry_handler.inference(
             provider=provider,
             request_model=_get_field(request, "model"),
-            operation_name="interactions.create",
             server_address=server_address,
             error_type_resolver=resolve_error_type,
+            _attach_to_context=False,
         )
     invocation.tool_definitions = _maybe_get_tool_definitions(
         _get_field(request, "tools")
     )
+    # Raw-response streams are returned unparsed, never reaching the stream
+    # wrapper that would otherwise flag the request.
+    if isinstance(invocation, InferenceInvocation) and _requests_stream(
+        _get_field(request, "stream")
+    ):
+        invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
     if telemetry_handler.should_capture_content():
@@ -1166,6 +1367,24 @@ def _start_interactions_invocation(
             ]
 
     return invocation
+
+
+def _record_interrupted_hops(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    telemetry_handler: TelemetryHandler,
+    error: ContinuationInterruptedError,
+) -> None:
+    """Record the hops that completed before automatic continuation failed."""
+    partial = error.partial_interaction
+    if partial is None:
+        return
+    _apply_response_identity(invocation, partial)
+    if partial.usage is not None:
+        _apply_usage(invocation, [partial.usage])
+    if telemetry_handler.should_capture_content() and (
+        parts := _interaction_content_parts(partial)
+    ):
+        invocation.output_messages = _streamed_output_messages(parts)
 
 
 def _create_instrumented_interactions_create(
@@ -1190,10 +1409,16 @@ def _create_instrumented_interactions_create(
             telemetry_handler, instance, request
         )
 
-        try:
-            response = wrapped(*args, **kwargs)
+        with invocation.activate():
+            try:
+                response = wrapped(*args, **kwargs)
+            except ContinuationInterruptedError as exc:
+                _record_interrupted_hops(invocation, telemetry_handler, exc)
+                raise
+            if _is_unparsed_response(response):
+                invocation.stop()
+                return response
             if _is_interaction_stream(response, request):
-                invocation.suspend()
                 return InteractionsStreamWrapper(
                     response,
                     invocation,
@@ -1202,11 +1427,8 @@ def _create_instrumented_interactions_create(
             _apply_interaction_response_attributes(
                 response, invocation, telemetry_handler
             )
-            invocation.stop()
-            return response
-        except BaseException as exc:
-            invocation.fail(exc)
-            raise
+        invocation.stop()
+        return response
 
     return instrumented_interactions_create
 
@@ -1233,10 +1455,16 @@ def _create_instrumented_async_interactions_create(
             telemetry_handler, instance, request
         )
 
-        try:
-            response = await wrapped(*args, **kwargs)
+        with invocation.activate():
+            try:
+                response = await wrapped(*args, **kwargs)
+            except ContinuationInterruptedError as exc:
+                _record_interrupted_hops(invocation, telemetry_handler, exc)
+                raise
+            if _is_unparsed_response(response):
+                invocation.stop()
+                return response
             if _is_interaction_stream(response, request):
-                invocation.suspend()
                 return AsyncInteractionsStreamWrapper(
                     response,
                     invocation,
@@ -1249,11 +1477,8 @@ def _create_instrumented_async_interactions_create(
             _apply_interaction_response_attributes(
                 response, invocation, telemetry_handler
             )
-            invocation.stop()
-            return response
-        except BaseException as exc:
-            invocation.fail(exc)
-            raise
+        invocation.stop()
+        return response
 
     return instrumented_interactions_create
 
@@ -1267,12 +1492,12 @@ def _is_fetched_interaction(result: object) -> bool:
 
 
 def _is_unparsed_response(result: object) -> bool:
-    """Whether a ``get`` result is a response whose body is still unread.
+    """Whether a ``create`` or ``get`` result's body is still unread.
 
-    ``with_raw_response`` and ``with_streaming_response`` route through this
-    same method but hand back an unparsed response (which exposes ``parse``) or
-    a context manager. Reading either here would consume a body the caller has
-    not asked for yet, so they are recorded as request-only spans.
+    ``with_raw_response`` and ``with_streaming_response`` route through the
+    same methods but hand back an unparsed response (which exposes ``parse``)
+    or a context manager. Reading either here would consume a body the caller
+    has not asked for yet, so they are recorded as request-only spans.
     """
     return hasattr(result, "parse")
 
@@ -1329,6 +1554,7 @@ def _start_fetch_invocation(
         response_id=interaction_id,
         server_address=server_address,
         error_type_resolver=resolve_error_type,
+        _attach_to_context=False,
     )
     last_event_id = kwargs.get("last_event_id")
     if streaming and isinstance(last_event_id, str) and last_event_id:
@@ -1373,7 +1599,7 @@ def _create_instrumented_interactions_get(
             telemetry_handler, instance, interaction_id, kwargs
         )
 
-        try:
+        with invocation.activate():
             result = wrapped(*args, **kwargs)
             if _is_fetched_interaction(result):
                 _apply_fetched_interaction_attributes(
@@ -1382,17 +1608,13 @@ def _create_instrumented_interactions_get(
             elif not _is_unparsed_response(result) and hasattr(
                 result, "__iter__"
             ):
-                invocation.suspend()
                 return FetchInteractionStreamWrapper(
                     cast("Stream[InteractionSSEEvent]", result),
                     invocation,
                     telemetry_handler,
                 )
-            invocation.stop()
-            return result
-        except BaseException as exc:
-            invocation.fail(exc)
-            raise
+        invocation.stop()
+        return result
 
     return instrumented_interactions_get
 
@@ -1431,7 +1653,7 @@ def _create_instrumented_async_interactions_get(
             telemetry_handler, instance, interaction_id, kwargs
         )
 
-        try:
+        with invocation.activate():
             result = await wrapped(*args, **kwargs)
             if _is_fetched_interaction(result):
                 _apply_fetched_interaction_attributes(
@@ -1440,15 +1662,11 @@ def _create_instrumented_async_interactions_get(
             elif not _is_unparsed_response(result) and hasattr(
                 result, "__aiter__"
             ):
-                invocation.suspend()
                 return AsyncFetchInteractionStreamWrapper(
                     result, invocation, telemetry_handler
                 )
-            invocation.stop()
-            return result
-        except BaseException as exc:
-            invocation.fail(exc)
-            raise
+        invocation.stop()
+        return result
 
     return instrumented_interactions_get
 
@@ -1460,13 +1678,29 @@ def uninstrument_interactions(snapshot: object) -> None:
     snapshot.restore()
 
 
+def _create_resource_classes() -> tuple[
+    type[InteractionsResource], type[AsyncInteractionsResource]
+]:
+    try:
+        # Google GenAI >= 2.9.0. `client.interactions` is this subclass, whose
+        # `create` calls the base one once per automatic continuation hop.
+        from google.genai._gaos.google_genai import (
+            AsyncGeminiNextGenInteractions,
+            GeminiNextGenInteractions,
+        )
+    except ImportError:
+        return InteractionsResource, AsyncInteractionsResource
+    return GeminiNextGenInteractions, AsyncGeminiNextGenInteractions
+
+
 def instrument_interactions(
     telemetry_handler: TelemetryHandler,
 ) -> object | None:
     if not _HAS_INTERACTIONS:
         return None
 
-    snapshot = _InteractionsMethodsSnapshot()
+    create_class, async_create_class = _create_resource_classes()
+    snapshot = _InteractionsMethodsSnapshot(create_class, async_create_class)
 
     try:
         import google.genai._interactions.resources.interactions  # noqa: F401
@@ -1481,14 +1715,14 @@ def instrument_interactions(
         async_class = "AsyncInteractions"
 
     wrapped = wrap_function_wrapper(
-        module_path,
-        f"{sync_class}.create",
+        create_class,
+        "create",
         _create_instrumented_interactions_create(telemetry_handler),
     )
     _set_co_filename(wrapped)
     wrapped2 = wrap_function_wrapper(
-        module_path,
-        f"{async_class}.create",
+        async_create_class,
+        "create",
         _create_instrumented_async_interactions_create(telemetry_handler),
     )
     _set_co_filename(wrapped2)

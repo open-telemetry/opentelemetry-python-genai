@@ -1,8 +1,13 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
 
+import array
+import base64
 import logging
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from openai.types import CreateEmbeddingResponse
 from openai.types.chat import ChatCompletion
@@ -20,15 +25,31 @@ from opentelemetry.util.genai.invocation import (
 )
 
 from ._raw_response import ParsableResponse, wrap_stream_result
-from .chat_wrappers import AsyncChatStreamWrapper, ChatStreamWrapper
+from .chat_wrappers import (
+    AsyncChatStreamManagerWrapper,
+    AsyncChatStreamWrapper,
+    ChatStreamManagerWrapper,
+    ChatStreamWrapper,
+)
 from .utils import (
     _prepare_output_messages,
     create_chat_invocation,
     get_server_address_and_port,
     get_value,
     is_streaming,
+    map_finish_reason,
     set_chat_usage,
 )
+
+if TYPE_CHECKING:
+    from openai.lib.streaming.chat import (  # pylint: disable=no-name-in-module
+        AsyncChatCompletionStreamManager,
+        ChatCompletionStreamManager,
+    )
+    from openai.resources.chat.completions import (
+        AsyncCompletions,
+        Completions,
+    )
 
 _logger = logging.getLogger(__name__)
 
@@ -44,6 +65,7 @@ def _create_embedding_invocation(
         request_model=get_value(kwargs.get("model")),
         server_address=address if address else None,
         server_port=port if port else None,
+        _attach_to_context=False,
     )
 
     if (dimensions := get_value(kwargs.get("dimensions"))) is not None:
@@ -68,7 +90,7 @@ def chat_completions_create_v_new(
             handler, kwargs, instance, capture_content=capture_content
         )
 
-        try:
+        with chat_invocation.activate():
             result = wrapped(*args, **kwargs)
             if is_streaming(kwargs):
                 return wrap_stream_result(
@@ -81,9 +103,6 @@ def chat_completions_create_v_new(
             _set_response_properties(chat_invocation, result, capture_content)
             chat_invocation.stop()
             return result
-        except BaseException as error:
-            chat_invocation.fail(error)
-            raise
 
     return traced_method
 
@@ -99,7 +118,7 @@ def async_chat_completions_create_v_new(
             handler, kwargs, instance, capture_content=capture_content
         )
 
-        try:
+        with chat_invocation.activate():
             result = await wrapped(*args, **kwargs)
             if is_streaming(kwargs):
                 return wrap_stream_result(
@@ -113,27 +132,38 @@ def async_chat_completions_create_v_new(
             chat_invocation.stop()
             return result
 
-        except BaseException as error:
-            chat_invocation.fail(error)
-            raise
-
     return traced_method
+
+
+def chat_completions_stream(
+    wrapped: Callable[..., ChatCompletionStreamManager[Any]],
+    instance: Completions,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ChatStreamManagerWrapper[Any]:
+    """Wrap the manager returned by `Completions.stream`."""
+    return ChatStreamManagerWrapper(wrapped(*args, **kwargs))
+
+
+def async_chat_completions_stream(
+    wrapped: Callable[..., AsyncChatCompletionStreamManager[Any]],
+    instance: AsyncCompletions,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> AsyncChatStreamManagerWrapper[Any]:
+    """Wrap the manager returned by `AsyncCompletions.stream`."""
+    return AsyncChatStreamManagerWrapper(wrapped(*args, **kwargs))
 
 
 def embeddings_create(handler: TelemetryHandler):
     """Wrap the `create` method of the `Embeddings` class to trace it."""
 
     def traced_method(wrapped, instance, args, kwargs):
-        invocation = _create_embedding_invocation(handler, kwargs, instance)
-
-        try:
+        with _create_embedding_invocation(
+            handler, kwargs, instance
+        ) as invocation:
             result = wrapped(*args, **kwargs)
-        except BaseException as error:
-            invocation.fail(error)
-            raise
-
-        _safe_set_embeddings_response_properties(invocation, result)
-        invocation.stop()
+            _safe_set_embeddings_response_properties(invocation, result)
         return result
 
     return traced_method
@@ -143,16 +173,11 @@ def async_embeddings_create(handler: TelemetryHandler):
     """Wrap the `create` method of the `AsyncEmbeddings` class to trace it."""
 
     async def traced_method(wrapped, instance, args, kwargs):
-        invocation = _create_embedding_invocation(handler, kwargs, instance)
-
-        try:
+        with _create_embedding_invocation(
+            handler, kwargs, instance
+        ) as invocation:
             result = await wrapped(*args, **kwargs)
-        except BaseException as error:
-            invocation.fail(error)
-            raise
-
-        _safe_set_embeddings_response_properties(invocation, result)
-        invocation.stop()
+            _safe_set_embeddings_response_properties(invocation, result)
         return result
 
     return traced_method
@@ -174,7 +199,7 @@ def _set_response_properties(
     if getattr(result, "choices", None):
         finish_reasons = []
         for choice in result.choices:
-            finish_reasons.append(choice.finish_reason or "error")
+            finish_reasons.append(map_finish_reason(choice.finish_reason))
 
         chat_invocation.finish_reasons = finish_reasons
 
@@ -227,7 +252,19 @@ def _set_embeddings_response_properties(
     if getattr(result, "data", None) and len(result.data) > 0:
         first_embedding = result.data[0]
         if getattr(first_embedding, "embedding", None):
-            invocation.dimension_count = len(first_embedding.embedding)
+            embedding = first_embedding.embedding
+            if isinstance(embedding, str):
+                try:
+                    embedding = array.array("f", base64.b64decode(embedding))
+                except ValueError:
+                    _logger.debug(
+                        "Failed to decode base64 embedding dimensions",
+                        exc_info=True,
+                    )
+                else:
+                    invocation.dimension_count = len(embedding)
+            else:
+                invocation.dimension_count = len(embedding)
 
     # Embeddings only have input tokens; output tokens are not applicable.
     if getattr(result, "usage", None):

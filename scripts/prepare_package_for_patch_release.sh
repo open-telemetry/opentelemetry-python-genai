@@ -14,11 +14,11 @@ if [[ ! -f "$changelog" ]]; then
   echo "missing ${changelog}"
   exit 1
 fi
-uv run ./scripts/version_utils.py bump --package "$package" --patch
+uv run --locked --only-group packaging ./scripts/version_utils.py bump --package "$package" --patch
 
 next_version="$(./scripts/eachdist.py version --package "$package")"
 
-uv run tox -e generate
-uv run towncrier build --yes --version "$next_version" --dir "$(dirname "$changelog")"
+python3 ./scripts/generate_instrumentation_readme.py
+uv run --locked --only-group towncrier towncrier build --yes --version "$next_version" --dir "$(dirname "$changelog")"
 
 echo "Prepared ${package} for patch release v${next_version}"

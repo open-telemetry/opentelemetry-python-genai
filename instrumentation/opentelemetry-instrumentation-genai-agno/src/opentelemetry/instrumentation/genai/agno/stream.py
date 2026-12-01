@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from opentelemetry.instrumentation.genai.agno.utils import (
@@ -154,7 +155,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         invocation: LocalAgentInvocation,
         capture_content: bool,
     ) -> None:
-        super().__init__(stream)
+        super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
         self._self_capture_content = capture_content
         self._self_content_parts = []
@@ -171,7 +172,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         invocation: LocalAgentInvocation,
         capture_content: bool,
     ) -> None:
-        super().__init__(stream)
+        super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
         self._self_capture_content = capture_content
         self._self_content_parts = []
@@ -185,6 +186,7 @@ class _WorkflowStreamMixin:
     _self_content_parts: list[str]
     _self_completed_content: str | None
     _self_finish_reason: str
+    _self_on_close: Callable[[], None] | None
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
@@ -235,30 +237,42 @@ class _WorkflowStreamMixin:
                     self._self_content_parts.append(content)
 
     def _finalize(self, error: BaseException | None = None) -> None:
-        if self._self_capture_content:
-            if self._self_completed_content is not None:
-                final_content = self._self_completed_content
-            elif self._self_content_parts:
-                final_content = self._self_content_parts[-1]
-            else:
-                final_content = ""
+        try:
+            if self._self_capture_content:
+                if self._self_completed_content is not None:
+                    final_content = self._self_completed_content
+                elif self._self_content_parts:
+                    final_content = self._self_content_parts[-1]
+                else:
+                    final_content = ""
 
-            if final_content:
-                finish_reason = (
-                    "error" if error is not None else self._self_finish_reason
-                )
-                self._self_workflow_invocation.output_messages = [
-                    OutputMessage(
-                        role="assistant",
-                        parts=[TextPart(content=final_content)],
-                        finish_reason=finish_reason,
+                if final_content:
+                    finish_reason = (
+                        "error"
+                        if error is not None
+                        else self._self_finish_reason
                     )
-                ]
+                    self._self_workflow_invocation.output_messages = [
+                        OutputMessage(
+                            role="assistant",
+                            parts=[TextPart(content=final_content)],
+                            finish_reason=finish_reason,
+                        )
+                    ]
 
-        if error is not None:
-            self._self_workflow_invocation.fail(error)
-        else:
-            self._self_workflow_invocation.stop()
+            if error is not None:
+                self._self_workflow_invocation.fail(error)
+            else:
+                self._self_workflow_invocation.stop()
+        finally:
+            if (
+                hasattr(self, "_self_on_close")
+                and self._self_on_close is not None
+            ):
+                try:
+                    self._self_on_close()
+                finally:
+                    self._self_on_close = None
 
     def _on_stream_end(self) -> None:
         self._finalize()
@@ -275,13 +289,15 @@ class AgnoWorkflowStreamWrapper(_WorkflowStreamMixin, SyncStreamWrapper[Any]):
         stream: Any,
         invocation: WorkflowInvocation,
         capture_content: bool,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(stream)
+        super().__init__(stream, invocation)
         self._self_workflow_invocation = invocation
         self._self_capture_content = capture_content
         self._self_content_parts = []
         self._self_completed_content = None
         self._self_finish_reason = "stop"
+        self._self_on_close = on_close
 
 
 class AsyncAgnoWorkflowStreamWrapper(
@@ -294,10 +310,12 @@ class AsyncAgnoWorkflowStreamWrapper(
         stream: Any,
         invocation: WorkflowInvocation,
         capture_content: bool,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(stream)
+        super().__init__(stream, invocation)
         self._self_workflow_invocation = invocation
         self._self_capture_content = capture_content
         self._self_content_parts = []
         self._self_completed_content = None
         self._self_finish_reason = "stop"
+        self._self_on_close = on_close

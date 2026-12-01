@@ -24,9 +24,9 @@ fi
 
 version="${version_dev%.dev}"
 
-uv run ./scripts/version_utils.py bump --package "$package" --release
+uv run --locked --only-group packaging ./scripts/version_utils.py bump --package "$package" --release
 
-uv run tox -e generate
-uv run towncrier build --yes --version "$version" --dir "$(dirname "$changelog")"
+python3 ./scripts/generate_instrumentation_readme.py
+uv run --locked --only-group towncrier towncrier build --yes --version "$version" --dir "$(dirname "$changelog")"
 
 echo "Prepared ${package} for release v${version}"

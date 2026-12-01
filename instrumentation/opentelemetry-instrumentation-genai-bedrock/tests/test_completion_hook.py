@@ -57,13 +57,16 @@ def test_custom_hook_is_called(
     assert kwargs["outputs"]
     assert kwargs["span"] is not None
 
-    # Content goes to the hook only — not to span attributes or log records
+    # Content goes to the hook only - not to span or log record attributes
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span_attrs = spans[0].attributes or {}
     assert "gen_ai.input.messages" not in span_attrs
     assert "gen_ai.output.messages" not in span_attrs
-    assert log_exporter.get_finished_logs() == ()
+    (log,) = log_exporter.get_finished_logs()
+    log_attrs = log.log_record.attributes or {}
+    assert "gen_ai.input.messages" not in log_attrs
+    assert "gen_ai.output.messages" not in log_attrs
 
 
 @pytest.mark.parametrize(
@@ -108,7 +111,6 @@ def test_prompt_variables_follow_content_capture_with_hook(
             logger_provider=logger_provider,
             meter_provider=meter_provider,
             content_capture=content_capture,
-            emit_event=True,
             completion_hook=hook,
         ):
             bedrock_client.converse(**params)
@@ -118,21 +120,27 @@ def test_prompt_variables_follow_content_capture_with_hook(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     attrs = spans[0].attributes or {}
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in attrs)
     if capture_on_span:
-        assert attrs["gen_ai.prompt.variable.user_name"] == "Alice"
+        assert attrs["gen_ai.prompt.variables"] == {"user_name": "Alice"}
+        assert isinstance(attrs["gen_ai.prompt.variables"], dict)
         assert "gen_ai.input.messages" in attrs
     else:
-        assert "gen_ai.prompt.variable.user_name" not in attrs
+        assert "gen_ai.prompt.variables" not in attrs
         assert "gen_ai.input.messages" not in attrs
 
     logs = log_exporter.get_finished_logs()
     assert len(logs) == 1
     event_attrs = logs[0].log_record.attributes or {}
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in event_attrs
+    )
     if capture_on_event:
-        assert event_attrs["gen_ai.prompt.variable.user_name"] == "Alice"
+        assert event_attrs["gen_ai.prompt.variables"] == {"user_name": "Alice"}
+        assert isinstance(event_attrs["gen_ai.prompt.variables"], dict)
         assert "gen_ai.input.messages" in event_attrs
     else:
-        assert "gen_ai.prompt.variable.user_name" not in event_attrs
+        assert "gen_ai.prompt.variables" not in event_attrs
         assert "gen_ai.input.messages" not in event_attrs
 
 
@@ -172,7 +180,6 @@ def test_stream_prompt_variables_not_recorded_with_hook_and_no_content(
             logger_provider=logger_provider,
             meter_provider=meter_provider,
             content_capture="NO_CONTENT",
-            emit_event=True,
             completion_hook=hook,
         ):
             response = bedrock_client.converse_stream(**params)
@@ -184,14 +191,18 @@ def test_stream_prompt_variables_not_recorded_with_hook_and_no_content(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span_attrs = spans[0].attributes or {}
-    assert "gen_ai.prompt.variable.user_name" not in span_attrs
+    assert "gen_ai.prompt.variables" not in span_attrs
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in span_attrs)
     assert "gen_ai.input.messages" not in span_attrs
     assert "gen_ai.output.messages" not in span_attrs
 
     logs = log_exporter.get_finished_logs()
     assert len(logs) == 1
     event_attrs = logs[0].log_record.attributes or {}
-    assert "gen_ai.prompt.variable.user_name" not in event_attrs
+    assert "gen_ai.prompt.variables" not in event_attrs
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in event_attrs
+    )
     assert "gen_ai.input.messages" not in event_attrs
     assert "gen_ai.output.messages" not in event_attrs
 
@@ -246,3 +257,51 @@ def test_default_hook_loaded_from_env(
     span_attrs = spans[0].attributes or {}
     assert "gen_ai.input.messages" in span_attrs
     assert "gen_ai.output.messages" in span_attrs
+
+
+def test_prompt_variables_omitted_in_no_content_with_completion_hook(
+    span_exporter,
+    log_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    bedrock_client,
+):
+    """Prompt variables stay off spans/events in NO_CONTENT even with a hook."""
+    hook = MagicMock()
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "promptVariables": {"user_name": {"text": "Alice"}},
+    }
+    response = {
+        "output": {
+            "message": {"role": "assistant", "content": [{"text": "Hi"}]}
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response("converse", response, params)
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="NO_CONTENT",
+            completion_hook=hook,
+        ):
+            bedrock_client.converse(**params)
+
+    hook.on_completion.assert_called_once()
+    (span,) = span_exporter.get_finished_spans()
+    span_attrs = span.attributes or {}
+    assert "gen_ai.prompt.variables" not in span_attrs
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in span_attrs)
+    (log,) = log_exporter.get_finished_logs()
+    event_attrs = log.log_record.attributes or {}
+    assert "gen_ai.prompt.variables" not in event_attrs
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in event_attrs
+    )
