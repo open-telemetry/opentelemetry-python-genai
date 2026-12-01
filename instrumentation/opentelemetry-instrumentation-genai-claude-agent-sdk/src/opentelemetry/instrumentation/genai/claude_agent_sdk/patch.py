@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 import os
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk.types import (
     AssistantMessage,
@@ -43,21 +43,24 @@ from opentelemetry.util.genai.types import (
     ToolCallResponsePart,
 )
 
-try:  # server-side tool blocks only exist in newer SDK releases
+if TYPE_CHECKING:
     from claude_agent_sdk.types import (
         ServerToolResultBlock,
         ServerToolUseBlock,
     )
-except ImportError:  # pragma: no cover - runs on the oldest supported SDK
+else:
+    try:  # server-side tool blocks only exist in newer SDK releases
+        from claude_agent_sdk.types import (
+            ServerToolResultBlock,
+            ServerToolUseBlock,
+        )
+    except ImportError:  # pragma: no cover - runs on the oldest supported SDK
 
-    class ServerToolUseBlock:  # type: ignore[no-redef]
-        """Stand-in: nothing to match when the SDK has no server tools."""
+        class ServerToolUseBlock:
+            pass
 
-    class ServerToolResultBlock:  # type: ignore[no-redef]
-        """Stand-in: nothing to match when the SDK has no server tools."""
-
-        tool_use_id: str
-        content: dict[str, Any]
+        class ServerToolResultBlock:
+            pass
 
 
 DEFAULT_AGENT_NAME = "claude-agent-sdk"
