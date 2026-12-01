@@ -1,7 +1,8 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TypeAlias
@@ -16,7 +17,15 @@ from opentelemetry.util.genai.invocation import (
     WorkflowInvocation,
 )
 
-__all__ = ["_InvocationManager", "_PromptContext"]
+__all__ = [
+    "_InvocationManager",
+    "_PromptContext",
+    "_defer_chat_model_start",
+]
+
+_defer_chat_model_start: ContextVar[bool] = ContextVar(
+    "otel_langchain_defer_chat_model_start", default=False
+)
 
 _AnyInvocation: TypeAlias = (
     InferenceInvocation
@@ -44,6 +53,7 @@ class _InvocationState:
     pending_prompt_contexts: list[_PromptContext] = field(
         default_factory=lambda: list[_PromptContext]()
     )
+    starter: Callable[[], InferenceInvocation] | None = None
 
 
 class _InvocationManager:
@@ -71,6 +81,42 @@ class _InvocationManager:
             parent_invocation_state.children.append(run_id)
 
         self._invocations[run_id] = invocation_state
+
+    def add_pending_invocation(
+        self,
+        run_id: UUID,
+        parent_run_id: UUID | None,
+        starter: Callable[[], InferenceInvocation],
+    ) -> None:
+        self.add_invocation_state(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            invocation=None,
+        )
+        self._invocations[run_id].starter = starter
+
+    def has_pending_invocation(self, run_id: UUID) -> bool:
+        state = self._invocations.get(run_id)
+        return state is not None and state.starter is not None
+
+    def start_pending_invocation(
+        self, run_id: UUID
+    ) -> InferenceInvocation | None:
+        state = self._invocations.get(run_id)
+        if state is None or state.starter is None:
+            return None
+        starter = state.starter
+        state.starter = None
+        invocation = starter()
+        state.invocation = invocation
+        return invocation
+
+    def discard_pending_invocation(self, run_id: UUID) -> None:
+        state = self._invocations.get(run_id)
+        if state is None or state.invocation is not None:
+            return
+        state.starter = None
+        self.delete_invocation_state(run_id)
 
     def get_invocation(self, run_id: UUID) -> _AnyInvocation | None:
         invocation_state = self._invocations.get(run_id)

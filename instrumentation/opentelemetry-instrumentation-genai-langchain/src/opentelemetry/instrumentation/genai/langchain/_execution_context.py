@@ -5,16 +5,22 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import Context as PythonContext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial, wraps
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, distribution
 from inspect import iscoroutinefunction, signature
+from threading import Lock
 from typing import Any, cast
 from uuid import UUID
 
+from langchain_core.caches import BaseCache
 from langchain_core.callbacks import BaseCallbackManager
+from langchain_core.globals import get_llm_cache
+from langchain_core.language_models.chat_models import BaseChatModel
 from wrapt import wrap_function_wrapper
 
 from opentelemetry.context import attach, detach, get_current
@@ -27,6 +33,7 @@ from opentelemetry.instrumentation.genai.langchain._run_context import (
     _wrap_stream,
 )
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
+    _defer_chat_model_start,
     _InvocationManager,
 )
 from opentelemetry.instrumentation.utils import unwrap
@@ -35,18 +42,107 @@ __all__ = ["_ExecutionContext"]
 
 _logger = logging.getLogger(__name__)
 
+_CHAT_MODEL_MODULE = "langchain_core.language_models.chat_models"
+_CHAT_MODEL_CLASS = "BaseChatModel"
+
 _METHODS = (
     (
-        "langchain_core.language_models.chat_models",
-        "BaseChatModel",
+        _CHAT_MODEL_MODULE,
+        _CHAT_MODEL_CLASS,
         "_generate_with_cache",
     ),
     (
-        "langchain_core.language_models.chat_models",
-        "BaseChatModel",
+        _CHAT_MODEL_MODULE,
+        _CHAT_MODEL_CLASS,
         "_agenerate_with_cache",
     ),
 )
+
+
+@dataclass(slots=True)
+class _PendingCacheLookup:
+    run_id: UUID
+    invocations: _InvocationManager
+    stack: ExitStack
+
+
+_pending_cache_lookup: ContextVar[_PendingCacheLookup | None] = ContextVar(
+    "otel_langchain_pending_cache_lookup", default=None
+)
+
+
+def _resolve_llm_cache(instance: BaseChatModel) -> BaseCache | None:
+    cache = instance.cache
+    if cache is False:
+        return None
+    if isinstance(cache, BaseCache):
+        return cache
+    return get_llm_cache()
+
+
+def _defining_class(cls: type[Any], method_name: str) -> type[Any]:
+    for base in cls.__mro__:
+        if method_name in base.__dict__:
+            return base
+    return cls
+
+
+def _complete_cache_lookup(
+    pending: _PendingCacheLookup,
+    cache_val: Any,
+) -> None:
+    if isinstance(cache_val, list):
+        pending.invocations.discard_pending_invocation(pending.run_id)
+        return
+    invocation = pending.invocations.start_pending_invocation(pending.run_id)
+    if invocation is None:
+        return
+    context = invocation.context
+    if get_current() is not context:
+        token = attach(context)
+        pending.stack.callback(detach, token)
+
+
+def _wrap_cache_lookup(original: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(original)
+    def sync(
+        wrapped: Callable[..., Any],
+        instance: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        pending = _pending_cache_lookup.get()
+        if pending is None:
+            return wrapped(*args, **kwargs)
+        token = _pending_cache_lookup.set(None)
+        try:
+            result = wrapped(*args, **kwargs)
+        finally:
+            _pending_cache_lookup.reset(token)
+        _complete_cache_lookup(pending, result)
+        return result
+
+    @wraps(original)
+    async def asynchronous(
+        wrapped: Callable[..., Any],
+        instance: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        pending = _pending_cache_lookup.get()
+        if pending is None:
+            return await wrapped(*args, **kwargs)
+        # Clear before awaiting so BaseCache.alookup's run_in_executor fallback
+        # to self.lookup does not handle the lookup on a worker thread.
+        token = _pending_cache_lookup.set(None)
+        try:
+            result = await wrapped(*args, **kwargs)
+        finally:
+            _pending_cache_lookup.reset(token)
+        _complete_cache_lookup(pending, result)
+        return result
+
+    return asynchronous if iscoroutinefunction(original) else sync
 
 
 class _ExecutionContext:
@@ -62,6 +158,94 @@ class _ExecutionContext:
         self._on_retriever_error = on_retriever_error
         self._refresh_handlers = refresh_handlers
         self._patched: list[tuple[Any, str]] = []
+        self._cache_patch_lock = Lock()
+        self._wrapped_cache_methods: set[tuple[type[Any], str]] = set()
+
+    def _ensure_cache_wrapped(
+        self, cache_cls: type[BaseCache], *, asynchronous: bool
+    ) -> None:
+        method_name = "alookup" if asynchronous else "lookup"
+        owner = _defining_class(cache_cls, method_name)
+        key = (owner, method_name)
+        if key in self._wrapped_cache_methods:
+            return
+        with self._cache_patch_lock:
+            if key in self._wrapped_cache_methods:
+                return
+            original = getattr(owner, method_name)
+            wrap_function_wrapper(
+                owner, method_name, _wrap_cache_lookup(original)
+            )
+            self._patched.append((owner, method_name))
+            self._wrapped_cache_methods.add(key)
+
+    def _wrap_generate(
+        self, original: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        @wraps(original)
+        def sync(
+            wrapped: Callable[..., Any],
+            instance: BaseChatModel,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            token = _defer_chat_model_start.set(
+                _resolve_llm_cache(instance) is not None
+            )
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                _defer_chat_model_start.reset(token)
+
+        @wraps(original)
+        async def asynchronous(
+            wrapped: Callable[..., Any],
+            instance: BaseChatModel,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            token = _defer_chat_model_start.set(
+                _resolve_llm_cache(instance) is not None
+            )
+            try:
+                return await wrapped(*args, **kwargs)
+            finally:
+                _defer_chat_model_start.reset(token)
+
+        return asynchronous if iscoroutinefunction(original) else sync
+
+    @contextmanager
+    def _cache_lookup_scope(
+        self,
+        instance: BaseChatModel,
+        run_id: UUID,
+        *,
+        asynchronous: bool,
+    ) -> Iterator[None]:
+        llm_cache = _resolve_llm_cache(instance)
+        defer_token = _defer_chat_model_start.set(False)
+        try:
+            if llm_cache is None:
+                self._invocations.start_pending_invocation(run_id)
+                with self._activate(run_id):
+                    yield
+                return
+
+            self._ensure_cache_wrapped(
+                type(llm_cache), asynchronous=asynchronous
+            )
+            with ExitStack() as stack:
+                lookup_token = _pending_cache_lookup.set(
+                    _PendingCacheLookup(run_id, self._invocations, stack)
+                )
+                try:
+                    yield
+                finally:
+                    _pending_cache_lookup.reset(lookup_token)
+                    if self._invocations.has_pending_invocation(run_id):
+                        self._invocations.discard_pending_invocation(run_id)
+        finally:
+            _defer_chat_model_start.reset(defer_token)
 
     @contextmanager
     def _activate(self, run_id: UUID | None) -> Iterator[None]:
@@ -128,22 +312,35 @@ class _ExecutionContext:
         @wraps(original)
         def sync(
             wrapped: Callable[..., Any],
-            instance: Any,
+            instance: BaseChatModel,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            with self._activate(run_id_for(instance, args, kwargs)):
+            run_id = run_id_for(instance, args, kwargs)
+            cm = (
+                self._cache_lookup_scope(instance, run_id, asynchronous=False)
+                if run_id is not None
+                and self._invocations.has_pending_invocation(run_id)
+                else self._activate(run_id)
+            )
+            with cm:
                 return wrapped(*args, **kwargs)
 
         @wraps(original)
         async def asynchronous(
             wrapped: Callable[..., Any],
-            instance: Any,
+            instance: BaseChatModel,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
             run_id = run_id_for(instance, args, kwargs)
-            with self._activate(run_id):
+            cm = (
+                self._cache_lookup_scope(instance, run_id, asynchronous=True)
+                if run_id is not None
+                and self._invocations.has_pending_invocation(run_id)
+                else self._activate(run_id)
+            )
+            with cm:
                 try:
                     return await wrapped(*args, **kwargs)
                 except BaseException as error:
@@ -196,7 +393,7 @@ class _ExecutionContext:
         wrapper_for: Callable[[Callable[..., Any]], Callable[..., Any]],
         *,
         fallback_modules: tuple[str, ...] = (),
-    ) -> None:
+    ) -> bool:
         for name in (module_name, *fallback_modules):
             try:
                 owner: Any = import_module(name)
@@ -207,7 +404,7 @@ class _ExecutionContext:
                 continue
             wrap_function_wrapper(owner, method, wrapper_for(original))
             self._patched.append((owner, method))
-            return
+            return True
         target = ".".join(filter(None, (module_name, class_name, method)))
         library = module_name.partition(".")[0]
         try:
@@ -228,10 +425,28 @@ class _ExecutionContext:
                 target,
                 library,
             )
+        return False
 
     def instrument(self) -> None:
+        patched_generate_with_cache: dict[str, bool] = {}
         for module_name, class_name, method in _METHODS:
-            self._patch(module_name, class_name, method, self._wrap)
+            patched_generate_with_cache[method] = self._patch(
+                module_name, class_name, method, self._wrap
+            )
+        if patched_generate_with_cache.get("_generate_with_cache"):
+            self._patch(
+                _CHAT_MODEL_MODULE,
+                _CHAT_MODEL_CLASS,
+                "generate",
+                self._wrap_generate,
+            )
+        if patched_generate_with_cache.get("_agenerate_with_cache"):
+            self._patch(
+                _CHAT_MODEL_MODULE,
+                _CHAT_MODEL_CLASS,
+                "agenerate",
+                self._wrap_generate,
+            )
 
         for module_name, class_name, methods, on_error in (
             (
@@ -396,6 +611,8 @@ class _ExecutionContext:
             )
 
     def uninstrument(self) -> None:
-        for owner, name in reversed(self._patched):
-            unwrap(owner, name)
-        self._patched.clear()
+        with self._cache_patch_lock:
+            for owner, name in reversed(self._patched):
+                unwrap(owner, name)
+            self._patched.clear()
+            self._wrapped_cache_methods.clear()

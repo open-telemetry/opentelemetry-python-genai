@@ -21,6 +21,7 @@ from opentelemetry.instrumentation.genai.langchain.agent_context import (
     claim_agent,
 )
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
+    _defer_chat_model_start,
     _InvocationManager,
     _PromptContext,
 )
@@ -572,37 +573,53 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         prompt_context = self._invocation_manager.consume_prompt_context(
             parent_run_id
         )
-        llm_invocation = self._telemetry_handler.inference(
-            provider,
-            request_model=request_model,
-            context=parent_context,
-            conversation_id=_conversation_id(metadata),
-            _attach_to_context=False,
-        )
-        if prompt_context is not None:
-            llm_invocation.prompt_name = prompt_context.name
-            llm_invocation.prompt_variables = prompt_context.variables
-        llm_invocation.input_messages = input_messages
-        llm_invocation.top_p = top_p
-        llm_invocation.top_k = top_k
-        llm_invocation.request_choice_count = request_choice_count
-        llm_invocation.frequency_penalty = frequency_penalty
-        llm_invocation.presence_penalty = presence_penalty
-        llm_invocation.stop_sequences = stop_sequences
-        llm_invocation.seed = seed
-        llm_invocation.temperature = temperature
-        llm_invocation.max_tokens = max_tokens
+        conversation_id = _conversation_id(metadata)
+        tool_definitions = None
         if params is not None:
             tools = params.get("tools") or params.get("functions")
             if tools:
                 tool_definitions = prepare_tool_definitions(tools)
+
+        def _start_invocation() -> InferenceInvocation:
+            llm_invocation = self._telemetry_handler.inference(
+                provider,
+                request_model=request_model,
+                context=parent_context,
+                conversation_id=conversation_id,
+                _attach_to_context=False,
+            )
+            if prompt_context is not None:
+                llm_invocation.prompt_name = prompt_context.name
+                llm_invocation.prompt_variables = prompt_context.variables
+            llm_invocation.input_messages = input_messages
+            llm_invocation.top_p = top_p
+            llm_invocation.top_k = top_k
+            llm_invocation.request_choice_count = request_choice_count
+            llm_invocation.frequency_penalty = frequency_penalty
+            llm_invocation.presence_penalty = presence_penalty
+            llm_invocation.stop_sequences = stop_sequences
+            llm_invocation.seed = seed
+            llm_invocation.temperature = temperature
+            llm_invocation.max_tokens = max_tokens
+            if tool_definitions is not None:
                 llm_invocation.tool_definitions = tool_definitions
+            self._invocation_manager.record_agent_call(parent_run_id)
+            return llm_invocation
+
+        if _defer_chat_model_start.get():
+            self._invocation_manager.add_pending_invocation(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                starter=_start_invocation,
+            )
+            return
+
+        llm_invocation = _start_invocation()
         self._invocation_manager.add_invocation_state(
             run_id=run_id,
             parent_run_id=parent_run_id,
             invocation=llm_invocation,
         )
-        self._invocation_manager.record_agent_call(parent_run_id)
 
     def on_llm_new_token(
         self,
