@@ -1010,10 +1010,6 @@ def test_resolve_model_provider() -> None:
         resolve_model_provider(_SyncModel(id="m", provider="groq")) == "groq"
     )
     assert (
-        resolve_model_provider(_SyncModel(id="m", provider="MoonShot"))
-        == "moonshot_ai"
-    )
-    assert (
         resolve_model_provider(
             _SyncModel(id="m", provider="unknown_custom_xyz")
         )
@@ -6553,6 +6549,54 @@ def test_concurrent_first_use_ainvoke_stream_wrapping_and_uninstrument(
         assert not hasattr(
             _RaceUninstrumentModel.__dict__["ainvoke_stream"], "__wrapped__"
         )
+
+
+def test_openai_like_moonshot_provider_records_moonshot_ai(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """An OpenAI-compatible client with provider="MoonShot" exports moonshot_ai."""
+    import httpx
+    import openai
+    from agno.models.openai.like import OpenAILike
+
+    payload = {
+        "id": "chatcmpl-moonshot",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "kimi-k2.5",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 2,
+            "total_tokens": 7,
+        },
+    }
+    client = openai.OpenAI(
+        api_key="test-key",
+        base_url="http://moonshot.internal/v1",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+    model = OpenAILike(
+        id="kimi-k2.5", provider="MoonShot", api_key="test-key", client=client
+    )
+
+    model.response(messages=[Message(role="user", content="ping")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == (
+        "moonshot_ai"
+    )
 
 
 def test_litellm_resolves_routed_provider_instead_of_framework_name(
