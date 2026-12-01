@@ -3,16 +3,22 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
+import os
 from collections.abc import (
     AsyncIterable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from sys import float_info
 from types import UnionType
 from typing import (
@@ -60,6 +66,12 @@ try:
     _HAS_INTERACTIONS = True
     _STREAMS_ON_TRUTHY = True
     _MODEL_DUMP_EXCLUDE_UNSET = True
+    _USES_LEGACY_INTERACTIONS = True
+
+    def _request_capture_target(
+        instance: InteractionsResource | AsyncInteractionsResource,
+    ) -> object:
+        return instance._client
 except ImportError:
     try:
         # Google GenAI >= 2.9.0
@@ -97,12 +109,19 @@ except ImportError:
         _HAS_INTERACTIONS = True
         _STREAMS_ON_TRUTHY = False
         _MODEL_DUMP_EXCLUDE_UNSET = False
+        _USES_LEGACY_INTERACTIONS = False
+
+        def _request_capture_target(
+            instance: InteractionsResource | AsyncInteractionsResource,
+        ) -> object:
+            return instance
     except ImportError:
         if TYPE_CHECKING:
             raise
         _HAS_INTERACTIONS = False
         _STREAMS_ON_TRUTHY = False
         _MODEL_DUMP_EXCLUDE_UNSET = False
+        _USES_LEGACY_INTERACTIONS = False
         # Only names referenced at module/test import time when interactions
         # are unavailable.
         InteractionsResource = None
@@ -216,6 +235,7 @@ class _InteractionsMethodsSnapshot:
         self,
         create_class: type[InteractionsResource],
         async_create_class: type[AsyncInteractionsResource],
+        extra_methods: Sequence[tuple[type[object], str]] = (),
     ) -> None:
         self._create_class = create_class
         self._async_create_class = async_create_class
@@ -227,6 +247,10 @@ class _InteractionsMethodsSnapshot:
         self._original_get_code = InteractionsResource.get.__code__
         self._original_async_get = AsyncInteractionsResource.get
         self._original_async_get_code = AsyncInteractionsResource.get.__code__
+        self._extra_methods = [
+            (owner, name, getattr(owner, name))
+            for owner, name in extra_methods
+        ]
 
     def restore(self) -> None:
         self._original_create.__code__ = self._original_create_code
@@ -240,6 +264,9 @@ class _InteractionsMethodsSnapshot:
 
         InteractionsResource.get = self._original_get
         AsyncInteractionsResource.get = self._original_async_get
+
+        for owner, name, original in self._extra_methods:
+            setattr(owner, name, original)
 
 
 # Magic incantation used by native Google ADK instrumentation to identify
@@ -1482,11 +1509,96 @@ def _requests_stream(value: object) -> bool:
     return False
 
 
+@dataclass
+class _PendingInputCapture:
+    target: object
+    raw_input: Input | None
+    transformed_input: Input | None = None
+    captured: bool = False
+
+    def record(self, transformed_input: Input | None) -> None:
+        self.transformed_input = transformed_input
+        self.captured = True
+
+    def apply(
+        self, invocation: InferenceInvocation | RemoteAgentInvocation
+    ) -> None:
+        invocation.input_messages = _interactions_input_to_messages(
+            self.transformed_input if self.captured else self.raw_input
+        )
+
+
+_ACTIVE_INPUT_CAPTURE: ContextVar[_PendingInputCapture | None] = ContextVar(
+    "google_genai_interactions_input_capture", default=None
+)
+
+
+def _is_file_backed_media_dict(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    item_dict = cast(dict[str, object], item)
+    item_type = item_dict.get("type")
+    if (
+        not isinstance(item_type, str)
+        or item_type not in _MEDIA_CONTENT_MODALITIES
+    ):
+        return False
+    return isinstance(item_dict.get("data"), (io.IOBase, os.PathLike))
+
+
+def _has_file_backed_media(input_data: object) -> bool:
+    if input_data is None or isinstance(input_data, (str, bytes, bytearray)):
+        return False
+    items: Sequence[object] = (
+        cast(Sequence[object], input_data)
+        if isinstance(input_data, Sequence)
+        else (input_data,)
+    )
+    for item in items:
+        if _is_file_backed_media_dict(item):
+            return True
+        if not isinstance(item, dict):
+            continue
+        item_dict = cast(dict[str, object], item)
+        item_type = item_dict.get("type")
+        if item_type == "user_input":
+            nested = item_dict.get("content")
+        elif item_type == "function_result":
+            nested = item_dict.get("result")
+        else:
+            continue
+        if isinstance(nested, Sequence) and not isinstance(
+            nested, (str, bytes, bytearray)
+        ):
+            nested_items = cast(Sequence[object], nested)
+            if any(_is_file_backed_media_dict(sub) for sub in nested_items):
+                return True
+    return False
+
+
+@contextmanager
+def _activate_input_capture(
+    capture: _PendingInputCapture | None,
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+) -> Iterator[None]:
+    if capture is None:
+        yield
+        return
+    token = _ACTIVE_INPUT_CAPTURE.set(capture)
+    try:
+        yield
+    finally:
+        _ACTIVE_INPUT_CAPTURE.reset(token)
+        capture.apply(invocation)
+
+
 def _start_interactions_invocation(
     telemetry_handler: TelemetryHandler,
     instance: InteractionsResource | AsyncInteractionsResource,
     request: Mapping[str, object],
-) -> InferenceInvocation | RemoteAgentInvocation:
+) -> tuple[
+    InferenceInvocation | RemoteAgentInvocation, _PendingInputCapture | None
+]:
     # Vertex AI does not support the interactions API yet, but eventually will.
     # SDK will raise an exception if model or agent is not passed or if input data is not passed.
     is_vertex, server_address = _get_client_info(instance)
@@ -1521,19 +1633,29 @@ def _start_interactions_invocation(
         invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
+    input_capture: _PendingInputCapture | None = None
     if telemetry_handler.should_capture_content():
         invocation.tool_definitions = _maybe_get_tool_definitions(
             _get_field(request, "tools")
         )
-        invocation.input_messages = _interactions_input_to_messages(
-            _get_field(request, "input")
-        )
+        raw_input = _get_field(request, "input")
+        if _has_file_backed_media(raw_input):
+            # Defer extraction until the SDK encodes file-backed media inputs so
+            # files are never eagerly read before SDK validation.
+            input_capture = _PendingInputCapture(
+                target=_request_capture_target(instance),
+                raw_input=raw_input,
+            )
+        else:
+            invocation.input_messages = _interactions_input_to_messages(
+                raw_input
+            )
         if system_instruction := _get_field(request, "system_instruction"):
             invocation.system_instruction = [
                 TextPart(content=system_instruction)
             ]
 
-    return invocation
+    return invocation, input_capture
 
 
 def _record_interrupted_hops(
@@ -1572,16 +1694,19 @@ def _create_instrumented_interactions_create(
         kwargs: dict[str, Any],
     ) -> Interaction | InteractionsStreamWrapper:
         request = _interaction_request(kwargs)
-        invocation = _start_interactions_invocation(
+        invocation, input_capture = _start_interactions_invocation(
             telemetry_handler, instance, request
         )
 
         with invocation.activate():
-            try:
-                response = wrapped(*args, **kwargs)
-            except ContinuationInterruptedError as exc:
-                _record_interrupted_hops(invocation, telemetry_handler, exc)
-                raise
+            with _activate_input_capture(input_capture, invocation):
+                try:
+                    response = wrapped(*args, **kwargs)
+                except ContinuationInterruptedError as exc:
+                    _record_interrupted_hops(
+                        invocation, telemetry_handler, exc
+                    )
+                    raise
             if _is_unparsed_response(response):
                 invocation.stop()
                 return response
@@ -1618,16 +1743,19 @@ def _create_instrumented_async_interactions_create(
         kwargs: dict[str, Any],
     ) -> Interaction | AsyncInteractionsStreamWrapper:
         request = _interaction_request(kwargs)
-        invocation = _start_interactions_invocation(
+        invocation, input_capture = _start_interactions_invocation(
             telemetry_handler, instance, request
         )
 
         with invocation.activate():
-            try:
-                response = await wrapped(*args, **kwargs)
-            except ContinuationInterruptedError as exc:
-                _record_interrupted_hops(invocation, telemetry_handler, exc)
-                raise
+            with _activate_input_capture(input_capture, invocation):
+                try:
+                    response = await wrapped(*args, **kwargs)
+                except ContinuationInterruptedError as exc:
+                    _record_interrupted_hops(
+                        invocation, telemetry_handler, exc
+                    )
+                    raise
             if _is_unparsed_response(response):
                 invocation.stop()
                 return response
@@ -1860,6 +1988,89 @@ def _create_resource_classes() -> tuple[
     return GeminiNextGenInteractions, AsyncGeminiNextGenInteractions
 
 
+def _create_request_capture_hooks() -> tuple[
+    tuple[type[object], str, Callable[..., Any]], ...
+]:
+    if _USES_LEGACY_INTERACTIONS:
+        from google.genai._interactions._base_client import (
+            AsyncAPIClient,
+            SyncAPIClient,
+        )
+        from google.genai._interactions._models import FinalRequestOptions
+
+        def _record_legacy_request(
+            instance: SyncAPIClient | AsyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> None:
+            capture = _ACTIVE_INPUT_CAPTURE.get()
+            if (
+                capture is not None
+                and not capture.captured
+                and capture.target is instance
+            ):
+                options = args[1] if len(args) > 1 else kwargs.get("options")
+                if isinstance(options, FinalRequestOptions) and isinstance(
+                    options.json_data, dict
+                ):
+                    json_data = cast(dict[str, object], options.json_data)
+                    capture.record(
+                        cast("Input | None", json_data.get("input"))
+                    )
+
+        def _observe_legacy_sync_request(
+            wrapped: Callable[..., Any],
+            instance: SyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            _record_legacy_request(instance, args, kwargs)
+            return wrapped(*args, **kwargs)
+
+        async def _observe_legacy_async_request(
+            wrapped: Callable[..., Any],
+            instance: AsyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            _record_legacy_request(instance, args, kwargs)
+            return await wrapped(*args, **kwargs)
+
+        return (
+            (SyncAPIClient, "request", _observe_legacy_sync_request),
+            (AsyncAPIClient, "request", _observe_legacy_async_request),
+        )
+
+    from google.genai._gaos.basesdk import AsyncBaseSDK, BaseSDK
+    from google.genai._gaos.models import CreateInteractionRequest
+
+    def _observe_gaos_build_request(
+        wrapped: Callable[..., Any],
+        instance: BaseSDK | AsyncBaseSDK,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        capture = _ACTIVE_INPUT_CAPTURE.get()
+        if (
+            capture is not None
+            and not capture.captured
+            and capture.target is instance
+        ):
+            req = (
+                kwargs.get("request")
+                if "request" in kwargs
+                else (args[4] if len(args) > 4 else None)
+            )
+            if isinstance(req, CreateInteractionRequest):
+                capture.record(req.body.input)
+        return wrapped(*args, **kwargs)
+
+    return (
+        (BaseSDK, "_build_request", _observe_gaos_build_request),
+        (AsyncBaseSDK, "_build_request_async", _observe_gaos_build_request),
+    )
+
+
 def instrument_interactions(
     telemetry_handler: TelemetryHandler,
 ) -> object | None:
@@ -1867,7 +2078,12 @@ def instrument_interactions(
         return None
 
     create_class, async_create_class = _create_resource_classes()
-    snapshot = _InteractionsMethodsSnapshot(create_class, async_create_class)
+    request_hooks = _create_request_capture_hooks()
+    snapshot = _InteractionsMethodsSnapshot(
+        create_class,
+        async_create_class,
+        extra_methods=[(owner, name) for owner, name, _ in request_hooks],
+    )
 
     try:
         import google.genai._interactions.resources.interactions  # noqa: F401
@@ -1906,4 +2122,6 @@ def instrument_interactions(
         _create_instrumented_async_interactions_get(telemetry_handler),
     )
     _set_co_filename(wrapped4)
+    for owner, name, wrapper in request_hooks:
+        wrap_function_wrapper(owner, name, wrapper)
     return snapshot

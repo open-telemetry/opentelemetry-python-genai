@@ -1,10 +1,13 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import json
 import os
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,6 +40,15 @@ from opentelemetry.util.genai.environment_variables import (
 
 from ..common.otel_mocker import OTelMocker
 from .util import (
+    SAMPLE_AUDIO_URI,
+    SAMPLE_DOCUMENT_URI,
+    SAMPLE_IMAGE_URI,
+    SAMPLE_INLINE_AUDIO,
+    SAMPLE_INLINE_DOCUMENT,
+    SAMPLE_INLINE_IMAGE,
+    SAMPLE_INLINE_IMAGE_B64,
+    SAMPLE_INLINE_VIDEO,
+    SAMPLE_VIDEO_URI,
     create_request_parameters,
     expected_interaction_output_parts,
     expected_streamed_output_parts,
@@ -2226,3 +2238,575 @@ async def test_async_interactions_get_with_tools_and_function_result(
     _assert_fetched_tools_and_function_result_spans(
         otel_mocker, fetched1, fetched2, call1["id"], content_mode
     )
+
+
+class _TrackingBytesIO(io.BytesIO):
+    """BytesIO that records read counts and active span state during reads."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.read_calls = 0
+        self.read_span_active: list[bool] = []
+
+    def read(self, size: int | None = -1) -> bytes:
+        self.read_calls += 1
+        self.read_span_active.append(
+            get_current_span().get_span_context().is_valid
+        )
+        return super().read(size)
+
+
+@contextmanager
+def _file_backed_media_dict_items(
+    tmp_path: Path,
+) -> Iterator[tuple[list[dict[str, Any]], list[_TrackingBytesIO]]]:
+    doc_path = tmp_path / "sample.pdf"
+    doc_path.write_bytes(SAMPLE_INLINE_DOCUMENT)
+    audio_path = tmp_path / "sample.wav"
+    audio_path.write_bytes(SAMPLE_INLINE_AUDIO)
+    image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
+    video_stream = _TrackingBytesIO(SAMPLE_INLINE_VIDEO)
+    with ExitStack() as stack:
+        audio_file = stack.enter_context(audio_path.open("rb"))
+        items: list[dict[str, Any]] = [
+            {
+                "type": "document",
+                "mime_type": "application/pdf",
+                "uri": SAMPLE_DOCUMENT_URI,
+            },
+            {
+                "type": "document",
+                "mime_type": "application/pdf",
+                "data": doc_path,
+            },
+            {
+                "type": "image",
+                "mime_type": "image/png",
+                "uri": SAMPLE_IMAGE_URI,
+            },
+            {
+                "type": "image",
+                "mime_type": "image/png",
+                "data": image_stream,
+            },
+            {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "uri": SAMPLE_AUDIO_URI,
+            },
+            {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "data": audio_file,
+            },
+            {
+                "type": "video",
+                "mime_type": "video/mp4",
+                "uri": SAMPLE_VIDEO_URI,
+            },
+            {
+                "type": "video",
+                "mime_type": "video/mp4",
+                "data": video_stream,
+            },
+        ]
+        yield items, [image_stream, video_stream]
+
+
+def _assert_file_backed_media_span(
+    otel_mocker: OTelMocker,
+    turn: _CompletedTurn,
+    tracking_streams: list[_TrackingBytesIO],
+    vcr_cassette: Any,
+    content_mode: str,
+    *,
+    is_stream: bool = False,
+) -> None:
+    assert not get_current_span().get_span_context().is_valid
+    for stream in tracking_streams:
+        assert stream.read_calls > 0
+        assert all(stream.read_span_active)
+        if _uses_legacy_interactions_sdk():
+            assert stream.read_calls == 1
+    assert vcr_cassette.play_count == 1
+
+    [span] = _chat_spans(otel_mocker)
+    if is_stream:
+        assert span.attributes["gen_ai.request.stream"] is True
+    else:
+        assert "gen_ai.request.stream" not in span.attributes
+    assert span.attributes["gen_ai.response.id"] == turn.interaction.id
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("tool_calls",)
+    if content_mode == "no_content_capture":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+        assert "gen_ai.tool.definitions" not in span.attributes
+        return
+
+    assert (
+        get_content_attribute(span.attributes, "gen_ai.tool.definitions")
+        == _EXPECTED_TOOL_STEPS_TOOLS
+    )
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ) == [
+        {
+            "role": "user",
+            "parts": [
+                {"type": "text", "content": _WEATHER_PROMPT},
+                *sample_media_expected_parts(),
+            ],
+        }
+    ]
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [{"role": "assistant", "parts": turn.expected_output_parts}]
+
+
+def _file_backed_user_input(
+    media_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "user_input",
+            "content": [
+                {"type": "text", "text": _WEATHER_PROMPT},
+                *media_items,
+            ],
+        }
+    ]
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_tool_call_and_steps")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_file_backed_media(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    vcr_cassette: Any,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with _file_backed_media_dict_items(tmp_path) as (
+        media_items,
+        tracking_streams,
+    ):
+        response = client.interactions.create(
+            model=_TOOL_STEPS_MODEL,
+            input=_file_backed_user_input(media_items),
+            tools=_tool_steps_tools(),
+        )
+    turn = _CompletedTurn(
+        interaction=response,
+        expected_output_parts=expected_interaction_output_parts(response),
+    )
+    _assert_file_backed_media_span(
+        otel_mocker, turn, tracking_streams, vcr_cassette, content_mode
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_tool_call_and_steps")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_file_backed_media(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    vcr_cassette: Any,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with _file_backed_media_dict_items(tmp_path) as (
+        media_items,
+        tracking_streams,
+    ):
+        response = await client.aio.interactions.create(
+            model=_TOOL_STEPS_MODEL,
+            input=_file_backed_user_input(media_items),
+            tools=_tool_steps_tools(),
+        )
+    turn = _CompletedTurn(
+        interaction=response,
+        expected_output_parts=expected_interaction_output_parts(response),
+    )
+    _assert_file_backed_media_span(
+        otel_mocker, turn, tracking_streams, vcr_cassette, content_mode
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_sync_interactions_create_stream_tool_call_and_steps"
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_stream_file_backed_media(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    vcr_cassette: Any,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with _file_backed_media_dict_items(tmp_path) as (
+        media_items,
+        tracking_streams,
+    ):
+        turn = _consume_sync_stream_turn(
+            client,
+            otel_mocker,
+            0,
+            input=_file_backed_user_input(media_items),
+            tools=_tool_steps_tools(),
+        )
+    _assert_file_backed_media_span(
+        otel_mocker,
+        turn,
+        tracking_streams,
+        vcr_cassette,
+        content_mode,
+        is_stream=True,
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_async_interactions_create_stream_tool_call_and_steps"
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_stream_file_backed_media(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    vcr_cassette: Any,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with _file_backed_media_dict_items(tmp_path) as (
+        media_items,
+        tracking_streams,
+    ):
+        turn = await _consume_async_stream_turn(
+            client,
+            otel_mocker,
+            0,
+            input=_file_backed_user_input(media_items),
+            tools=_tool_steps_tools(),
+        )
+    _assert_file_backed_media_span(
+        otel_mocker,
+        turn,
+        tracking_streams,
+        vcr_cassette,
+        content_mode,
+        is_stream=True,
+    )
+
+
+def _expected_provider_400_exception() -> type[Exception]:
+    if _uses_legacy_interactions_sdk():
+        from google.genai._interactions import BadRequestError
+
+        return BadRequestError
+    from google.genai._gaos.lib.compat_errors import BadRequestError
+
+    return BadRequestError
+
+
+def _file_backed_error_input(
+    input_shape: str, image_stream: _TrackingBytesIO
+) -> tuple[Any, list[dict[str, Any]]]:
+    if input_shape == "single_dict":
+        return (
+            {"type": "image", "data": image_stream},
+            [
+                {
+                    "type": "blob",
+                    "modality": "image",
+                    "content": SAMPLE_INLINE_IMAGE,
+                }
+            ],
+        )
+    if input_shape == "function_result":
+        return (
+            [
+                {
+                    "type": "function_result",
+                    "call_id": "call-img-1",
+                    "name": "get_chart",
+                    "result": [
+                        {
+                            "type": "image",
+                            "mime_type": "image/png",
+                            "data": image_stream,
+                        }
+                    ],
+                }
+            ],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-img-1",
+                    "response": [
+                        {
+                            "type": "image",
+                            "mime_type": "image/png",
+                            "data": SAMPLE_INLINE_IMAGE_B64,
+                        }
+                    ],
+                }
+            ],
+        )
+    return (
+        [{"type": "image", "data": image_stream}],
+        [
+            {
+                "type": "blob",
+                "modality": "image",
+                "content": SAMPLE_INLINE_IMAGE,
+            }
+        ],
+    )
+
+
+def _assert_file_backed_provider_error_span(
+    otel_mocker: OTelMocker,
+    image_stream: _TrackingBytesIO,
+    vcr_cassette: Any,
+    expected_parts: list[dict[str, Any]],
+    content_mode: str,
+) -> None:
+    assert not get_current_span().get_span_context().is_valid
+    assert image_stream.read_calls > 0
+    assert all(image_stream.read_span_active)
+    assert vcr_cassette.play_count == 1
+
+    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
+    assert span is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "400"
+    if content_mode == "no_content_capture":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        return
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ) == [{"role": "user", "parts": expected_parts}]
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_malformed_input")
+@pytest.mark.parametrize(
+    "input_shape", ["flat_list", "single_dict", "function_result"]
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_file_backed_media_provider_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    vcr_cassette: Any,
+    input_shape: str,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
+    input_payload, expected_parts = _file_backed_error_input(
+        input_shape, image_stream
+    )
+    with pytest.raises(_expected_provider_400_exception()):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input=input_payload,
+        )
+    _assert_file_backed_provider_error_span(
+        otel_mocker, image_stream, vcr_cassette, expected_parts, content_mode
+    )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_malformed_input")
+@pytest.mark.parametrize(
+    "input_shape", ["flat_list", "single_dict", "function_result"]
+)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_file_backed_media_provider_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    vcr_cassette: Any,
+    input_shape: str,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
+    input_payload, expected_parts = _file_backed_error_input(
+        input_shape, image_stream
+    )
+    with pytest.raises(_expected_provider_400_exception()):
+        await client.aio.interactions.create(
+            model="gemini-2.5-flash",
+            input=input_payload,
+        )
+    _assert_file_backed_provider_error_span(
+        otel_mocker, image_stream, vcr_cassette, expected_parts, content_mode
+    )
+
+
+def _assert_no_eager_file_read_span(
+    otel_mocker: OTelMocker,
+    image_stream: _TrackingBytesIO,
+    content_mode: str,
+) -> None:
+    assert not get_current_span().get_span_context().is_valid
+    assert image_stream.read_calls == 0
+    assert image_stream.tell() == 0
+
+    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
+    assert span is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "ValueError"
+    if content_mode == "no_content_capture":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        return
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ) == [{"role": "user", "parts": [{"type": "text", "content": "hello"}]}]
+
+
+def _no_eager_read_input(
+    image_stream: _TrackingBytesIO, tmp_path: Path
+) -> list[dict[str, Any]]:
+    return [
+        {"type": "text", "text": "hello"},
+        {
+            "type": "image",
+            "mime_type": "image/png",
+            "data": image_stream,
+        },
+        {
+            "type": "document",
+            "mime_type": "application/pdf",
+            "data": tmp_path / "missing.pdf",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_file_backed_media_no_eager_read(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
+    with pytest.raises(ValueError):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            agent_config={},
+            input=_no_eager_read_input(image_stream, tmp_path),
+        )
+    _assert_no_eager_file_read_span(otel_mocker, image_stream, content_mode)
+
+
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_file_backed_media_no_eager_read(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
+    with pytest.raises(ValueError):
+        await client.aio.interactions.create(
+            model="gemini-2.5-flash",
+            agent_config={},
+            input=_no_eager_read_input(image_stream, tmp_path),
+        )
+    _assert_no_eager_file_read_span(otel_mocker, image_stream, content_mode)
+
+
+def _assert_missing_file_span(otel_mocker: OTelMocker) -> None:
+    assert not get_current_span().get_span_context().is_valid
+    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
+    assert span is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "FileNotFoundError"
+    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_file_backed_media_missing_path(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with pytest.raises(FileNotFoundError):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input=[
+                {
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": tmp_path / "missing.png",
+                }
+            ],
+        )
+    _assert_missing_file_span(otel_mocker)
+
+
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_file_backed_media_missing_path(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    with pytest.raises(FileNotFoundError):
+        await client.aio.interactions.create(
+            model="gemini-2.5-flash",
+            input=[
+                {
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": tmp_path / "missing.png",
+                }
+            ],
+        )
+    _assert_missing_file_span(otel_mocker)
