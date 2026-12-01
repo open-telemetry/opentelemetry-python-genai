@@ -6663,6 +6663,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         ),
         ({"id": "vertex_ai/gemini-2.5-flash"}, "gcp.vertex_ai"),
         ({"id": "litellm_proxy/groq/llama-3.3-70b-versatile"}, "groq"),
+        ({"id": "moonshot/kimi-k2.5"}, "moonshot_ai"),
         ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral_ai"),
         # Unresolvable alias or non-provider org/model slug falls back to "unknown"
         ({"id": "my-custom-alias"}, "unknown"),
