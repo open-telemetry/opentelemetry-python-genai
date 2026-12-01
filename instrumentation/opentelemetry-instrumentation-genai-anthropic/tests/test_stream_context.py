@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -341,6 +342,24 @@ class _AsyncClosingSSE(AsyncObservedSSE):
         self._seen.append(trace.get_current_span().get_span_context())
 
 
+class _AsyncBlockingSSE(AsyncObservedSSE):
+    """Serves the first chunk, then blocks inside the next read."""
+
+    def __init__(
+        self, seen: list[trace.SpanContext], reading: asyncio.Event
+    ) -> None:
+        super().__init__(seen)
+        self._reading = reading
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self._seen.append(trace.get_current_span().get_span_context())
+        yield CHUNKS[0]
+        self._seen.append(trace.get_current_span().get_span_context())
+        self._reading.set()
+        await asyncio.Event().wait()
+        yield CHUNKS[1]
+
+
 @pytest.mark.parametrize("method", ["read", "close"])
 def test_sync_messages_raw_body_read_and_close_run_under_the_chat_span(
     tracer_provider, span_exporter, instrument_no_content, caplog, method
@@ -539,27 +558,34 @@ async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_cur
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = async_observed_client(seen)
+    reading = asyncio.Event()
+    client = async_observed_client(
+        seen, body=lambda seen, _: _AsyncBlockingSSE(seen, reading)
+    )
+    restored: list[bool] = []
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(asyncio.CancelledError):
             async with client.messages.with_streaming_response.create(
                 model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
             ) as raw_response:
-                started = asyncio.Event()
 
                 async def drain() -> None:
-                    async for _ in getattr(
-                        raw_response.http_response, method
-                    )():
-                        started.set()
-                        await asyncio.Event().wait()
+                    try:
+                        async for _ in getattr(
+                            raw_response.http_response, method
+                        )():
+                            pass
+                    except asyncio.CancelledError:
+                        restored.append(_is_current(caller))
+                        raise
 
                 task = asyncio.create_task(drain())
-                await started.wait()
+                await reading.wait()
                 task.cancel()
                 await task
         assert _is_current(caller)
+    assert restored == [True]
     await client.close()
 
     _assert_reads_under_chat(span_exporter, caller, seen)
