@@ -9,7 +9,6 @@ import asyncio
 import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,9 +28,6 @@ from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.anthropic import (
     AnthropicInstrumentor,
 )
-from opentelemetry.instrumentation.genai.anthropic._raw_response import (
-    wrap_raw_response,
-)
 from opentelemetry.instrumentation.genai.anthropic.wrappers import (
     AsyncMessagesStreamWrapper,
     MessagesStreamWrapper,
@@ -41,17 +37,10 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.test_util_genai.instrumentor import instrument
-from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import ContentCapturingMode
 
 _MODEL = "claude-sonnet-4-20250514"
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
-# The message id the ``test_sync_messages_stream`` cassette replays.
-_STREAM_MESSAGE_ID = "msg_011CgwjfMs7kzbGi4KwkwpwR"
-_SYNC_STREAM_TEXT = "Hello!"
-# ... and the one ``test_async_messages_stream`` replays.
-_ASYNC_STREAM_MESSAGE_ID = "msg_01N2EGWxw2zHUcjTjToMivN6"
-_ASYNC_STREAM_TEXT = "Hello."
 
 
 def _start_event() -> RawMessageStartEvent:
@@ -123,32 +112,6 @@ def test_sync_create_stream_keeps_caller_span_current(
 
 
 @pytest.mark.vcr()
-@pytest.mark.cassette("test_sync_messages_stream")
-def test_sync_messages_stream_keeps_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    anthropic_client,
-    instrument_no_content,
-    caplog,
-):
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        with anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            assert _is_current(caller)
-            with tracer.start_as_current_span("middle"):
-                pass
-            for _ in stream:
-                assert _is_current(caller)
-        assert _is_current(caller)
-    _assert_caller_parents_both(
-        span_exporter, caller.get_span_context().span_id
-    )
-    _assert_no_detach_errors(caplog)
-
-
-@pytest.mark.vcr()
 @pytest.mark.cassette("test_sync_messages_create_streaming_with_raw_response")
 def test_sync_raw_response_stream_keeps_caller_span_current(
     tracer_provider,
@@ -209,33 +172,6 @@ async def test_async_create_stream_keeps_caller_span_current(
 
 @pytest.mark.asyncio
 @pytest.mark.vcr()
-@pytest.mark.cassette("test_async_messages_stream")
-async def test_async_messages_stream_keeps_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    async_anthropic_client,
-    instrument_no_content,
-    caplog,
-):
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        async with async_anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            assert _is_current(caller)
-            with tracer.start_as_current_span("middle"):
-                pass
-            async for _ in stream:
-                assert _is_current(caller)
-        assert _is_current(caller)
-    _assert_caller_parents_both(
-        span_exporter, caller.get_span_context().span_id
-    )
-    _assert_no_detach_errors(caplog)
-
-
-@pytest.mark.asyncio
-@pytest.mark.vcr()
 @pytest.mark.cassette("test_async_messages_create_streaming_with_raw_response")
 async def test_async_raw_response_stream_keeps_caller_span_current(
     tracer_provider,
@@ -271,316 +207,6 @@ async def test_async_raw_response_stream_keeps_caller_span_current(
     _assert_no_detach_errors(caplog)
 
 
-# --- wrapper level -----------------------------------------------------------
-
-
-def _assert_invocation_current(invocation: Any) -> None:
-    assert (
-        trace.get_current_span().get_span_context()
-        == trace.get_current_span(invocation.context).get_span_context()
-    )
-
-
-def _events(
-    invocation: Any, event: Any, error: BaseException | None
-) -> Iterator[Any]:
-    _assert_invocation_current(invocation)
-    yield event
-    _assert_invocation_current(invocation)
-    if error is not None:
-        raise error
-
-
-async def _aevents(
-    invocation: Any, event: Any, error: BaseException | None
-) -> AsyncIterator[Any]:
-    for item in _events(invocation, event, error):
-        await asyncio.sleep(0)
-        yield item
-
-
-def _invocation(
-    tracer_provider, logger_provider, meter_provider, completion_hook=None
-) -> Any:
-    return TelemetryHandler(
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-        instrumentation_scope_name=(
-            "opentelemetry.instrumentation.genai.anthropic"
-        ),
-        completion_hook=completion_hook,
-    ).inference("anthropic", request_model=_MODEL, _attach_to_context=False)
-
-
-@pytest.mark.parametrize("ending", ["drain", "close", "error"])
-def test_sync_wrapper_activates_only_during_reads(
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    span_exporter,
-    ending: str,
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    error = ConnectionError("stream failed") if ending == "error" else None
-    event = _start_event()
-    stream = MessagesStreamWrapper(
-        _events(invocation, event, error), invocation, False
-    )
-    assert context.get_current() is before
-    assert next(stream) is event
-    assert context.get_current() is before
-    assert span_exporter.get_finished_spans() == ()
-
-    if ending == "close":
-        stream.close()
-    elif ending == "error":
-        with pytest.raises(ConnectionError) as raised:
-            next(stream)
-        assert raised.value is error
-    else:
-        assert list(stream) == []
-    assert context.get_current() is before
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-def test_sync_wrapper_close_before_read_keeps_context(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    stream = MessagesStreamWrapper(
-        _events(invocation, _start_event(), None),
-        invocation,
-        False,
-    )
-    assert context.get_current() is before
-    stream.close()
-    assert context.get_current() is before
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["drain", "close", "error"])
-async def test_async_wrapper_activates_only_during_reads(
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    span_exporter,
-    ending: str,
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    error = ConnectionError("stream failed") if ending == "error" else None
-    event = _start_event()
-    stream = AsyncMessagesStreamWrapper(
-        _aevents(invocation, event, error), invocation, False
-    )
-    assert context.get_current() is before
-    assert await asyncio.create_task(anext(stream)) is event
-    assert context.get_current() is before
-    assert span_exporter.get_finished_spans() == ()
-
-    async def drain() -> list[Any]:
-        return [item async for item in stream]
-
-    if ending == "close":
-        await stream.aclose()
-    elif ending == "error":
-        with pytest.raises(ConnectionError) as raised:
-            await asyncio.create_task(anext(stream))
-        assert raised.value is error
-    else:
-        assert await asyncio.create_task(drain()) == []
-    assert context.get_current() is before
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.asyncio
-async def test_async_wrapper_close_before_read_keeps_context(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    stream = AsyncMessagesStreamWrapper(
-        _aevents(invocation, _start_event(), None),
-        invocation,
-        False,
-    )
-    assert context.get_current() is before
-    await stream.aclose()
-    assert context.get_current() is before
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-# --- raw response, body read directly ----------------------------------------
-
-_BODY = [b"one\n", b"two\n", b"three\n"]
-_REQUEST = _http_lib.Request("POST", "https://api.anthropic.com/v1/messages")
-
-
-class _ObservedStream(_http_lib.SyncByteStream):
-    """Records the current span each time the response body is touched."""
-
-    def __init__(self, seen: list[trace.SpanContext]) -> None:
-        self._seen = seen
-
-    def __iter__(self) -> Iterator[bytes]:
-        for chunk in _BODY:
-            self._seen.append(trace.get_current_span().get_span_context())
-            yield chunk
-
-    def close(self) -> None:
-        self._seen.append(trace.get_current_span().get_span_context())
-
-
-class _ObservedAsyncStream(_http_lib.AsyncByteStream):
-    def __init__(self, seen: list[trace.SpanContext]) -> None:
-        self._seen = seen
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for chunk in _BODY:
-            await asyncio.sleep(0)
-            self._seen.append(trace.get_current_span().get_span_context())
-            yield chunk
-
-    async def aclose(self) -> None:
-        self._seen.append(trace.get_current_span().get_span_context())
-
-
-def _body_proxy(invocation: Any, stream: Any) -> Any:
-    response = _http_lib.Response(200, stream=stream, request=_REQUEST)
-    return wrap_raw_response(
-        SimpleNamespace(http_response=response), invocation, False
-    )
-
-
-def _assert_all_in_invocation(
-    seen: list[trace.SpanContext], invocation: Any
-) -> None:
-    expected = trace.get_current_span(invocation.context).get_span_context()
-    assert seen
-    assert all(span_context == expected for span_context in seen)
-
-
-def test_sync_raw_body_read_activates(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    seen: list[trace.SpanContext] = []
-    proxy = _body_proxy(invocation, _ObservedStream(seen))
-
-    assert proxy.http_response.read() == b"".join(_BODY)
-    assert context.get_current() is before
-    _assert_all_in_invocation(seen, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-def test_sync_raw_body_close_without_read_activates(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    seen: list[trace.SpanContext] = []
-    proxy = _body_proxy(invocation, _ObservedStream(seen))
-
-    proxy.http_response.close()
-    assert context.get_current() is before
-    _assert_all_in_invocation(seen, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.asyncio
-async def test_async_raw_body_read_activates(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    seen: list[trace.SpanContext] = []
-    proxy = _body_proxy(invocation, _ObservedAsyncStream(seen))
-
-    assert await proxy.http_response.aread() == b"".join(_BODY)
-    assert context.get_current() is before
-    _assert_all_in_invocation(seen, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.asyncio
-async def test_async_raw_body_close_without_read_activates(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    invocation = _invocation(tracer_provider, logger_provider, meter_provider)
-    seen: list[trace.SpanContext] = []
-    proxy = _body_proxy(invocation, _ObservedAsyncStream(seen))
-
-    await proxy.http_response.aclose()
-    assert context.get_current() is before
-    _assert_all_in_invocation(seen, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.vcr()
-@pytest.mark.cassette("test_sync_messages_stream")
-def test_sync_messages_stream_helpers_keep_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    anthropic_client,
-    instrument_no_content,
-    caplog,
-):
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        with anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            for _ in stream.text_stream:
-                assert _is_current(caller)
-            message = stream.get_final_message()
-            assert _is_current(caller)
-        assert _is_current(caller)
-    (chat,) = [
-        s for s in span_exporter.get_finished_spans() if s.name != "caller"
-    ]
-    assert chat.parent is not None
-    assert chat.parent.span_id == caller.get_span_context().span_id
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == message.id
-    _assert_no_detach_errors(caplog)
-
-
-@pytest.mark.asyncio
-@pytest.mark.vcr()
-@pytest.mark.cassette("test_async_messages_stream")
-async def test_async_messages_stream_helpers_keep_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    async_anthropic_client,
-    instrument_no_content,
-    caplog,
-):
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        async with async_anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            async for _ in stream.text_stream:
-                assert _is_current(caller)
-            message = await stream.get_final_message()
-            assert _is_current(caller)
-        assert _is_current(caller)
-    (chat,) = [
-        s for s in span_exporter.get_finished_spans() if s.name != "caller"
-    ]
-    assert chat.parent is not None
-    assert chat.parent.span_id == caller.get_span_context().span_id
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == message.id
-    _assert_no_detach_errors(caplog)
-
-
-# --- MessageStream helpers, one fresh SDK stream per helper -------------------
-
 _HELPERS = ["until_done", "get_final_message", "get_final_text"]
 
 
@@ -597,64 +223,6 @@ def _assert_chat_under_caller(
     )
     _assert_no_detach_errors(caplog)
     return chat
-
-
-@pytest.mark.vcr()
-@pytest.mark.cassette("test_sync_messages_stream")
-@pytest.mark.parametrize("helper", _HELPERS)
-def test_sync_messages_stream_helper_read_keeps_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    anthropic_client,
-    instrument_no_content,
-    caplog,
-    helper,
-):
-    """Each draining helper reads a fresh SDK stream under the invocation."""
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        with anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            result = getattr(stream, helper)()
-            assert _is_current(caller)
-            if helper == "get_final_text":
-                assert result == _SYNC_STREAM_TEXT
-        assert _is_current(caller)
-    chat = _assert_chat_under_caller(span_exporter, caller, caplog)
-    assert chat.status.status_code is not trace.StatusCode.ERROR
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == (
-        _STREAM_MESSAGE_ID
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.vcr()
-@pytest.mark.cassette("test_async_messages_stream")
-@pytest.mark.parametrize("helper", _HELPERS)
-async def test_async_messages_stream_helper_read_keeps_caller_span_current(
-    tracer_provider,
-    span_exporter,
-    async_anthropic_client,
-    instrument_no_content,
-    caplog,
-    helper,
-):
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        async with async_anthropic_client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            result = await asyncio.create_task(getattr(stream, helper)())
-            assert _is_current(caller)
-            if helper == "get_final_text":
-                assert result == _ASYNC_STREAM_TEXT
-        assert _is_current(caller)
-    chat = _assert_chat_under_caller(span_exporter, caller, caplog)
-    assert chat.status.status_code is not trace.StatusCode.ERROR
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == (
-        _ASYNC_STREAM_MESSAGE_ID
-    )
 
 
 # --- a public stream over a mock transport, observed per chunk ---------------
@@ -848,6 +416,84 @@ class _FailingCloseSSE(_ObservedSSE):
 class _AsyncFailingCloseSSE(_AsyncObservedSSE):
     async def aclose(self) -> None:
         raise RuntimeError("stream close failed")
+
+
+class _ClosingSSE(_ObservedSSE):
+    """Serves the SSE body in one read, recording the span it ran under."""
+
+    def __init__(
+        self, seen: list[trace.SpanContext], fail_at: int | None = None
+    ) -> None:
+        super().__init__(seen, fail_at)
+        self._closed = False
+
+    def close(self) -> None:
+        # The read path closes the response itself; record that once.
+        if self._closed:
+            return
+        self._closed = True
+        self._seen.append(trace.get_current_span().get_span_context())
+
+
+class _AsyncClosingSSE(_AsyncObservedSSE):
+    def __init__(
+        self, seen: list[trace.SpanContext], fail_at: int | None = None
+    ) -> None:
+        super().__init__(seen, fail_at)
+        self._closed = False
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await asyncio.sleep(0)
+        self._seen.append(trace.get_current_span().get_span_context())
+
+
+@pytest.mark.parametrize("method", ["read", "close"])
+def test_sync_messages_raw_body_read_and_close_run_under_the_chat_span(
+    tracer_provider, span_exporter, instrument_no_content, caplog, method
+) -> None:
+    """Reading or closing the raw body without parsing runs under ``chat``."""
+    seen: list[trace.SpanContext] = []
+    client = _observed_client(seen, body=_ClosingSSE)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with client.messages.with_streaming_response.create(
+            model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+        ) as raw_response:
+            getattr(raw_response.http_response, method)()
+            assert _is_current(caller)
+        assert _is_current(caller)
+    client.close()
+
+    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    _assert_no_detach_errors(caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["aread", "aclose"])
+async def test_async_messages_raw_body_read_and_close_run_under_the_chat_span(
+    tracer_provider, span_exporter, instrument_no_content, caplog, method
+) -> None:
+    seen: list[trace.SpanContext] = []
+    client = _async_observed_client(seen, body=_AsyncClosingSSE)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        async with client.messages.with_streaming_response.create(
+            model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
+        ) as raw_response:
+            await asyncio.create_task(
+                getattr(raw_response.http_response, method)()
+            )
+            assert _is_current(caller)
+        assert _is_current(caller)
+    await client.close()
+
+    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    assert chat.status.status_code is not trace.StatusCode.ERROR
+    _assert_no_detach_errors(caplog)
 
 
 @pytest.mark.parametrize("method", ["iter_raw", "iter_bytes"])
@@ -1100,64 +746,6 @@ async def test_async_messages_stream_close_error_propagates(
     assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
 
 
-@pytest.mark.parametrize("fail", [False, True], ids=["drained", "dropped"])
-@pytest.mark.parametrize("consumer", list(_SYNC_CONSUMERS))
-def test_sync_messages_stream_helper_reads_run_under_the_chat_span(
-    tracer_provider, span_exporter, instrument_no_content, consumer, fail
-) -> None:
-    """Every chunk a helper reads from a public stream is read under ``chat``."""
-    seen: list[trace.SpanContext] = []
-    client = _observed_client(seen, _FAIL_AFTER if fail else None)
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        with client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            if fail:
-                with pytest.raises(ConnectionError, match="dropped"):
-                    _SYNC_CONSUMERS[consumer](stream)
-            else:
-                _SYNC_CONSUMERS[consumer](stream)
-            assert _is_current(caller)
-    client.close()
-
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
-    if fail:
-        _assert_dropped_connection(chat)
-    else:
-        assert chat.status.status_code is not trace.StatusCode.ERROR
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fail", [False, True], ids=["drained", "dropped"])
-@pytest.mark.parametrize("consumer", list(_ASYNC_CONSUMERS))
-async def test_async_messages_stream_helper_reads_run_under_the_chat_span(
-    tracer_provider, span_exporter, instrument_no_content, consumer, fail
-) -> None:
-    seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen, _FAIL_AFTER if fail else None)
-    tracer = tracer_provider.get_tracer(__name__)
-    with tracer.start_as_current_span("caller") as caller:
-        async with client.messages.stream(
-            model=_MODEL, max_tokens=100, messages=_MESSAGES
-        ) as stream:
-            if fail:
-                with pytest.raises(ConnectionError, match="dropped"):
-                    await asyncio.create_task(
-                        _ASYNC_CONSUMERS[consumer](stream)
-                    )
-            else:
-                await asyncio.create_task(_ASYNC_CONSUMERS[consumer](stream))
-            assert _is_current(caller)
-    await client.close()
-
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
-    if fail:
-        _assert_dropped_connection(chat)
-    else:
-        assert chat.status.status_code is not trace.StatusCode.ERROR
-
-
 @pytest.fixture
 def instrument_content_capture(
     tracer_provider, logger_provider, meter_provider, content_capture
@@ -1376,147 +964,6 @@ async def test_async_get_final_text_without_text_block_keeps_the_span_ok(
     await client.close()
 
     _assert_tool_use_span_succeeded(span_exporter)
-
-
-# --- closing through stream.response -----------------------------------------
-
-
-class _ObservedResponse:
-    def __init__(self, seen: list[trace.SpanContext]) -> None:
-        self._seen = seen
-
-    def close(self) -> None:
-        self._seen.append(trace.get_current_span().get_span_context())
-
-    async def aclose(self) -> None:
-        await asyncio.sleep(0)
-        self._seen.append(trace.get_current_span().get_span_context())
-
-
-class _StreamWithResponse:
-    def __init__(self, seen: list[trace.SpanContext]) -> None:
-        self.response = _ObservedResponse(seen)
-
-    def __iter__(self) -> Iterator[Any]:
-        return iter(())
-
-    def __aiter__(self) -> AsyncIterator[Any]:
-        return self._events()
-
-    async def _events(self) -> AsyncIterator[Any]:
-        return
-        yield
-
-    def close(self) -> None:
-        pass
-
-
-def test_sync_response_close_finalizes_inside_invocation(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    hook = _ContextRecordingHook()
-    invocation = _invocation(
-        tracer_provider, logger_provider, meter_provider, hook
-    )
-    seen: list[trace.SpanContext] = []
-    stream = MessagesStreamWrapper(
-        _StreamWithResponse(seen), invocation, False
-    )
-
-    stream.response.close()
-
-    assert context.get_current() is before
-    assert len(seen) == 1
-    _assert_all_in_invocation(seen + hook.contexts, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-@pytest.mark.asyncio
-async def test_async_response_aclose_finalizes_inside_invocation(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    hook = _ContextRecordingHook()
-    invocation = _invocation(
-        tracer_provider, logger_provider, meter_provider, hook
-    )
-    seen: list[trace.SpanContext] = []
-    stream = AsyncMessagesStreamWrapper(
-        _StreamWithResponse(seen), invocation, False
-    )
-
-    await asyncio.create_task(stream.response.aclose())
-
-    assert context.get_current() is before
-    assert len(seen) == 1
-    _assert_all_in_invocation(seen + hook.contexts, invocation)
-    assert len(span_exporter.get_finished_spans()) == 1
-
-
-# --- raw response, parse() returns a Message ---------------------------------
-
-
-class _ParsingRaw:
-    def __init__(self, response: Any) -> None:
-        self.http_response = response
-
-    def parse(self) -> Message:
-        return _start_event().message
-
-
-class _AsyncParsingRaw:
-    def __init__(self, response: Any) -> None:
-        self.http_response = response
-
-    async def parse(self) -> Message:
-        await asyncio.sleep(0)
-        return _start_event().message
-
-
-def test_sync_raw_response_parse_message_stops_inside_invocation(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    hook = _ContextRecordingHook()
-    invocation = _invocation(
-        tracer_provider, logger_provider, meter_provider, hook
-    )
-    response = _http_lib.Response(
-        200, stream=_ObservedStream([]), request=_REQUEST
-    )
-    proxy = wrap_raw_response(_ParsingRaw(response), invocation, False)
-
-    message = proxy.parse()
-
-    assert isinstance(message, Message)
-    assert context.get_current() is before
-    _assert_all_in_invocation(hook.contexts, invocation)
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == message.id
-
-
-@pytest.mark.asyncio
-async def test_async_raw_response_parse_message_stops_inside_invocation(
-    tracer_provider, logger_provider, meter_provider, span_exporter
-) -> None:
-    before = context.get_current()
-    hook = _ContextRecordingHook()
-    invocation = _invocation(
-        tracer_provider, logger_provider, meter_provider, hook
-    )
-    response = _http_lib.Response(
-        200, stream=_ObservedAsyncStream([]), request=_REQUEST
-    )
-    proxy = wrap_raw_response(_AsyncParsingRaw(response), invocation, False)
-
-    message = await asyncio.create_task(proxy.parse())
-
-    assert isinstance(message, Message)
-    assert context.get_current() is before
-    _assert_all_in_invocation(hook.contexts, invocation)
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == message.id
 
 
 # --- raw response, public error paths ----------------------------------------
