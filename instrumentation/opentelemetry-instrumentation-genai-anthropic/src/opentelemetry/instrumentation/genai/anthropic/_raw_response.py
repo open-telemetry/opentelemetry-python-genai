@@ -76,11 +76,12 @@ class RawResponseProxy(_ObjectProxy):
 
     The span is finalized independently of ``parse()``. A caller that never
     parses either reads the body directly (``read()``, ``iter_raw()`` and the
-    iterators layered on it, ``.text``, ``.json()``) or abandons it, so hooks on
-    the httpx response's ``read`` / ``aread``, ``iter_raw`` / ``aiter_raw`` and
-    ``close`` / ``aclose`` finalize the span when no dispatch did: the read hook
-    with response attributes, the close hook with request attributes only. The
-    iterators scope each chunk they read, like the read hook does.
+    iterators layered on it, ``.text``, ``.json()``) or abandons it, so the
+    httpx response's ``read`` / ``aread`` and ``close`` / ``aclose`` hooks
+    finalize the span when no dispatch did: the read hook with response
+    attributes, the close hook with request attributes only. The ``iter_raw`` /
+    ``aiter_raw`` / ``aiter_bytes`` hooks scope each chunk they read, like the
+    read hook does.
 
     Only the instrumented stream wrapper is ever substituted for what the SDK
     returns. Every other ``parse()`` call is delegated, so the caller gets the
@@ -147,9 +148,8 @@ class RawResponseProxy(_ObjectProxy):
             return
         # Stacking is safe: each hook calls the one it replaced, so two proxies
         # over one response finalize their own invocation in turn.
-        # ``iter_raw`` is the only iterator that reads the stream and closes the
-        # response; ``iter_bytes``, ``iter_text`` and ``iter_lines`` are layered
-        # on top of it, so hooking it scopes every body iteration.
+        # Body iterators are layered on ``iter_raw`` / ``aiter_raw``, except
+        # httpx2 2.17's ``aiter_bytes``, which reads the stream itself.
         for name, wrap in (
             ("read", self._wrap_sync_read),
             ("aread", self._wrap_async_read),
@@ -157,6 +157,7 @@ class RawResponseProxy(_ObjectProxy):
             ("aclose", self._wrap_async_close),
             ("iter_raw", self._wrap_sync_iter),
             ("aiter_raw", self._wrap_async_iter),
+            ("aiter_bytes", self._wrap_async_iter),
         ):
             original = getattr(http_response, name, None)
             if original is not None:

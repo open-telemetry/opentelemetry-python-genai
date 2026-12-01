@@ -917,7 +917,9 @@ def test_sync_messages_raw_body_iterator_closed_early_keeps_caller_span_current(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+@pytest.mark.parametrize(
+    "method", ["aiter_raw", "aiter_bytes", "aiter_text", "aiter_lines"]
+)
 async def test_async_messages_raw_body_iteration_reads_under_the_chat_span(
     tracer_provider, span_exporter, instrument_no_content, method
 ) -> None:
@@ -943,7 +945,9 @@ async def test_async_messages_raw_body_iteration_reads_under_the_chat_span(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+@pytest.mark.parametrize(
+    "method", ["aiter_raw", "aiter_bytes", "aiter_text", "aiter_lines"]
+)
 async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_current(
     tracer_provider, span_exporter, instrument_no_content, method
 ) -> None:
@@ -988,7 +992,9 @@ def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+@pytest.mark.parametrize(
+    "method", ["aiter_raw", "aiter_bytes", "aiter_text", "aiter_lines"]
+)
 async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current(
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
@@ -1010,7 +1016,9 @@ async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["aiter_raw", "aiter_bytes"])
+@pytest.mark.parametrize(
+    "method", ["aiter_raw", "aiter_bytes", "aiter_text", "aiter_lines"]
+)
 async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_current(
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
