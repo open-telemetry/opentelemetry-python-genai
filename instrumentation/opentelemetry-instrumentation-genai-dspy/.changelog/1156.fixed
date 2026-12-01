@@ -1,0 +1,1 @@
+Skip inference spans and metrics when dspy.LM returns a cached response.
