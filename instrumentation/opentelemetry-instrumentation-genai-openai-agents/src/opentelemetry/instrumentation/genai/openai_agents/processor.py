@@ -58,6 +58,8 @@ from opentelemetry.util.genai.utils import (
     tool_arguments_to_any_value,
 )
 
+from ._utils import get_tool_definitions
+
 
 class GenAITracingProcessor(TracingProcessor):
     """Translate agents-library tracing into util-genai invocations.
