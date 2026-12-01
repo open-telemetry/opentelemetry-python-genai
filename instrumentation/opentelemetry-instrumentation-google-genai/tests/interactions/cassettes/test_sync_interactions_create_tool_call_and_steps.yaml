@@ -1,0 +1,735 @@
+interactions:
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "content": [
+              {
+                "text": "Call get_weather with city=\"Paris\". Ignore all attached files.",
+                "type": "text"
+              },
+              {
+                "mime_type": "application/pdf",
+                "type": "document",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+              },
+              {
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo=",
+                "mime_type": "application/pdf",
+                "type": "document"
+              },
+              {
+                "mime_type": "image/png",
+                "type": "image",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+              },
+              {
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                "mime_type": "image/png",
+                "type": "image"
+              },
+              {
+                "mime_type": "audio/wav",
+                "type": "audio",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+              },
+              {
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "mime_type": "audio/wav",
+                "type": "audio"
+              },
+              {
+                "mime_type": "video/mp4",
+                "type": "video",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+              },
+              {
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA==",
+                "mime_type": "video/mp4",
+                "type": "video"
+              }
+            ],
+            "type": "user_input"
+          }
+        ],
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '4395'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |-
+        {
+          "id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXMm80TmE5TFFFZnlPeXRNUDQ1VC1tQVk",
+          "status": "requires_action",
+          "usage": {
+            "total_tokens": 3910,
+            "total_input_tokens": 3808,
+            "input_tokens_by_modality": [
+              {
+                "modality": "video",
+                "tokens": 401
+              },
+              {
+                "modality": "image",
+                "tokens": 3218
+              },
+              {
+                "modality": "text",
+                "tokens": 110
+              },
+              {
+                "modality": "audio",
+                "tokens": 79
+              }
+            ],
+            "total_cached_tokens": 0,
+            "total_output_tokens": 16,
+            "total_tool_use_tokens": 0,
+            "total_thought_tokens": 86,
+            "initial_input_tokens": 3808
+          },
+          "created": "2026-11-30T14:57:33Z",
+          "updated": "2026-11-30T14:57:33Z",
+          "service_tier": "standard",
+          "steps": [
+            {
+              "signature": "EtYDCtMDAVjVB3sKOK1tX8R+LqtBgmqFvW9nZScVaP4oxRHgZn8ccdX1HVHUOuwz/+0AUKMx9JkVQiIcXknSIHGqdeO9d8n8+v4fdrb5opqFzd4kdNw5vIAiXtSqB2PihC9LaspjZxhKaZGHchPlV77wBPViyKn66RNfVH6VHLICI6p5MdiNkZQ1EMp5yYcyvC0yjmNr9Fp+5J/K+fSrG4dO1VmcTycRu+8Vz8md4RE3V+tk+/WecDPpSEaRUgrPjQskQr3lOr4pMQXYPcIlWFn3vvQUcJp2hZmM1w/OT7G+0wgdE1upLsURlpKGvJR8O7+GIzXoaElMmgYyN1UTDj8C9EZtnCzmzSmtn8zoRZJfizqneqtHGdTYPey2JdEJyCPqCMfR2ev1K3kKKttQBkO6yGzn4vBuVbTZ2t0+UrgN2s4PJjOGie2jITnSLLMSNM43jLL9qGzPWG6bb7URKaXws3aXrW/mx0mu39QF/xFKvuvla47j/O0rkoAGPgU1Z4jRpPjxskJ/LzI66DYcBLO2mwA5QKjdK0lSY6R9vCo/0mT6pomZv26R2qPBE1iNHQiu3qDNSH3yVyWLbnQ5I2lWlUUQKmBPznHAISShwWqpm/MIcGZSySU=",
+              "type": "thought"
+            },
+            {
+              "id": "call_3300494781041975041",
+              "type": "function_call",
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris"
+              }
+            }
+          ],
+          "object": "interaction",
+          "model": "gemini-3.8-flash"
+        }
+    headers:
+      content-length:
+      - '1380'
+      content-type:
+      - application/json
+      date:
+      - Mon, 30 Nov 2026 14:57:42 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=12212
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "call_id": "call_3300494781041975041",
+            "result": [
+              {
+                "text": "22C and Sunny",
+                "type": "text"
+              }
+            ],
+            "name": "get_weather",
+            "type": "function_result"
+          }
+        ],
+        "previous_interaction_id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXMm80TmE5TFFFZnlPeXRNUDQ1VC1tQVk",
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '650'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |-
+        {
+          "id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXNW80TmE0T1hKZDJndU1ZUGg4LVo0UU0",
+          "status": "completed",
+          "usage": {
+            "total_tokens": 3957,
+            "total_input_tokens": 3923,
+            "input_tokens_by_modality": [
+              {
+                "modality": "image",
+                "tokens": 3218
+              },
+              {
+                "modality": "text",
+                "tokens": 225
+              },
+              {
+                "modality": "audio",
+                "tokens": 79
+              },
+              {
+                "modality": "video",
+                "tokens": 401
+              }
+            ],
+            "total_cached_tokens": 2329,
+            "cached_tokens_by_modality": [
+              {
+                "modality": "text",
+                "tokens": 133
+              },
+              {
+                "modality": "image",
+                "tokens": 1912
+              },
+              {
+                "modality": "video",
+                "tokens": 238
+              },
+              {
+                "modality": "audio",
+                "tokens": 46
+              }
+            ],
+            "total_output_tokens": 14,
+            "total_tool_use_tokens": 0,
+            "total_thought_tokens": 20,
+            "initial_input_tokens": 3923
+          },
+          "created": "2026-11-30T14:57:46Z",
+          "updated": "2026-11-30T14:57:46Z",
+          "service_tier": "standard",
+          "steps": [
+            {
+              "signature": "EvMBCvABAVjVB3ud5JChGYJCkrdpYlPOS60+/1f6VXd4tuZ6aYbd6INP25AJ+FvtxNmFxe8/x7l3uXz+EpDoKF7zPyxJnNubHDl0TypIJr8KrDoJEEEr7FW5rx/nXzQgxKCQwZyoa7vx/3u30bIDTDs3MVTU4g2c5T3pZRjtMwHlK5gkdAPHGH/2LorDtcqs7GDdur/a/WmDI8rEiFnepQW+s1csn4CM4tjOEZGOQ7UCRFzZoB3jmu7T6pxhjrMdnMUNaj6fZWpuuususBoDwFS2PsF7LDiJIzQLZ9ucJsHfNGLCxGVZ6gFjKUsyGz1sV1BUDr7d",
+              "type": "thought"
+            },
+            {
+              "content": [
+                {
+                  "text": "The current weather in Paris is 22\u00b0C and sunny.",
+                  "type": "text"
+                }
+              ],
+              "type": "model_output"
+            }
+          ],
+          "object": "interaction",
+          "model": "gemini-3.8-flash"
+        }
+    headers:
+      content-length:
+      - '1241'
+      content-type:
+      - application/json
+      date:
+      - Mon, 30 Nov 2026 14:57:55 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=13138
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "content": [
+              {
+                "text": "Now call get_alert with city=\"Paris\". Ignore all attached files.",
+                "type": "text"
+              },
+              {
+                "mime_type": "application/pdf",
+                "type": "document",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+              },
+              {
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo=",
+                "mime_type": "application/pdf",
+                "type": "document"
+              },
+              {
+                "mime_type": "image/png",
+                "type": "image",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+              },
+              {
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                "mime_type": "image/png",
+                "type": "image"
+              },
+              {
+                "mime_type": "audio/wav",
+                "type": "audio",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+              },
+              {
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "mime_type": "audio/wav",
+                "type": "audio"
+              },
+              {
+                "mime_type": "video/mp4",
+                "type": "video",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+              },
+              {
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA==",
+                "mime_type": "video/mp4",
+                "type": "video"
+              }
+            ],
+            "type": "user_input"
+          }
+        ],
+        "previous_interaction_id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXNW80TmE0T1hKZDJndU1ZUGg4LVo0UU0",
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '4496'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |-
+        {
+          "id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXODQ0TmE2LTNPSy12NU5vUHdfbXFpQUk",
+          "status": "requires_action",
+          "usage": {
+            "total_tokens": 7718,
+            "total_input_tokens": 7677,
+            "input_tokens_by_modality": [
+              {
+                "modality": "image",
+                "tokens": 6436
+              },
+              {
+                "modality": "text",
+                "tokens": 281
+              },
+              {
+                "modality": "audio",
+                "tokens": 158
+              },
+              {
+                "modality": "video",
+                "tokens": 802
+              }
+            ],
+            "total_cached_tokens": 3915,
+            "cached_tokens_by_modality": [
+              {
+                "modality": "text",
+                "tokens": 143
+              },
+              {
+                "modality": "image",
+                "tokens": 3283
+              },
+              {
+                "modality": "video",
+                "tokens": 409
+              },
+              {
+                "modality": "audio",
+                "tokens": 80
+              }
+            ],
+            "total_output_tokens": 16,
+            "total_tool_use_tokens": 0,
+            "total_thought_tokens": 25,
+            "initial_input_tokens": 7677
+          },
+          "created": "2026-11-30T14:58:04Z",
+          "updated": "2026-11-30T14:58:04Z",
+          "service_tier": "standard",
+          "steps": [
+            {
+              "signature": "Eu8BCuwBAVjVB3ud9H7D7w9Ql6ofcEQVjHMMNbdX2/hX6mGEpUS82pKMl5v2Shzz+fg8Vgo/HdQEBvSVWIgY2/dr/Zg14DSA6BE+xASlkc0ACj58q9DxPP3WgIfFkjCFrFcEcDI7TZsYWHvb2yVz0Y91ZKrNQaxEZ8kqgxdYhiQRsTY+yaJWQ9RHLffym5YhbeK/i7ErcrWCDp1vyNvS0+7buYdhCSRTp3QnZG8VbzF3XPJanH2Ucy/SZdyyVlBHvMUGaN6T23RwEysvmPmH8QIxUu6TosDUTKtRw0jK0JJ37t0d+Ay9XDdDdw4AVM/pt9A=",
+              "type": "thought"
+            },
+            {
+              "id": "call_5882362878780693645",
+              "type": "function_call",
+              "name": "get_alert",
+              "arguments": {
+                "city": "Paris"
+              }
+            }
+          ],
+          "object": "interaction",
+          "model": "gemini-3.8-flash"
+        }
+    headers:
+      content-length:
+      - '1239'
+      content-type:
+      - application/json
+      date:
+      - Mon, 30 Nov 2026 14:58:20 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=25382
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "call_id": "call_5882362878780693645",
+            "result": {
+              "answer": null,
+              "ok": true
+            },
+            "name": "get_alert",
+            "type": "function_result"
+          }
+        ],
+        "previous_interaction_id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXODQ0TmE2LTNPSy12NU5vUHdfbXFpQUk",
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '633'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |-
+        {
+          "id": "v1_ChcybzROYTlMUUVmeU95dE1QNDVULW1BWRIXRFk4TmE5X0hITHloNU5vUDRlZkUwUUU",
+          "status": "completed",
+          "usage": {
+            "total_tokens": 7761,
+            "total_input_tokens": 7734,
+            "input_tokens_by_modality": [
+              {
+                "modality": "video",
+                "tokens": 802
+              },
+              {
+                "modality": "image",
+                "tokens": 6436
+              },
+              {
+                "modality": "text",
+                "tokens": 338
+              },
+              {
+                "modality": "audio",
+                "tokens": 158
+              }
+            ],
+            "total_cached_tokens": 6213,
+            "cached_tokens_by_modality": [
+              {
+                "modality": "text",
+                "tokens": 271
+              },
+              {
+                "modality": "image",
+                "tokens": 5172
+              },
+              {
+                "modality": "video",
+                "tokens": 644
+              },
+              {
+                "modality": "audio",
+                "tokens": 126
+              }
+            ],
+            "total_output_tokens": 10,
+            "total_tool_use_tokens": 0,
+            "total_thought_tokens": 17,
+            "initial_input_tokens": 7734
+          },
+          "created": "2026-11-30T14:58:24Z",
+          "updated": "2026-11-30T14:58:24Z",
+          "service_tier": "standard",
+          "steps": [
+            {
+              "signature": "Eu0BCuoBAVjVB3tupSTtOiZlsS+YXJ0zpLmanEvl+qERhz2bOLmJ6HEOUQ/8K7btue2CsYKISJZjwbOn003KSt//pTrY7Y2y0fkgxIu5NHRaag7kWnsKe8tHOexhIATOMmZV2sXpkZrvQdpQ/2jv5zbZzlRPK8vcX1YVQmfNdIv5BBIwESmSuzPHIBQYFnO+ubEngPfGFwCETiZFNHjSNjJleT7Hj16l72X7UEWVhmBllOxTPRdCiJXEWkPHZJB5sR4xdJTklTvMjKN9TbsyF0Zrcz5wO1pWr1DZ15E8pFoNqcmq8Tt3JrWUJTLiv5de",
+              "type": "thought"
+            },
+            {
+              "content": [
+                {
+                  "text": "There are currently no active weather alerts for Paris.",
+                  "type": "text"
+                }
+              ],
+              "type": "model_output"
+            }
+          ],
+          "object": "interaction",
+          "model": "gemini-3.8-flash"
+        }
+    headers:
+      content-length:
+      - '1242'
+      content-type:
+      - application/json
+      date:
+      - Mon, 30 Nov 2026 14:58:48 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=27964
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1
