@@ -36,6 +36,10 @@ class RuntimeMessagesScenario(Scenario):
             attribute["name"]: attribute["value"]
             for attribute in span["attributes"]
         }
+        assert isinstance(attributes[GenAI.GEN_AI_AGENT_NAME], str)
+        assert attributes[GenAI.GEN_AI_AGENT_NAME] == "Friday"
+        assert isinstance(attributes[GenAI.GEN_AI_CONVERSATION_ID], str)
+        assert attributes[GenAI.GEN_AI_CONVERSATION_ID] == "sess-2"
         history, input_message = attributes[GenAI.GEN_AI_INPUT_MESSAGES]
         assert history["role"] == "assistant"
         assert history["parts"] == [

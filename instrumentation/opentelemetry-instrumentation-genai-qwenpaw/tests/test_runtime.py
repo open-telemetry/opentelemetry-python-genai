@@ -524,6 +524,107 @@ async def test_runtime_stream_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,status,error_type",
+    [
+        (
+            ConnectionError("transport failed"),
+            "failed",
+            "upstream_unavailable",
+        ),
+        (asyncio.CancelledError(), "cancelled", "cancelled"),
+    ],
+)
+async def test_close_after_error_envelope(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+    error: BaseException,
+    status: str,
+    error_type: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from agentscope.event import EventType
+    from qwenpaw.runtime.hooks import HookBase, HookResult
+    from qwenpaw.runtime.phases import Phase
+    from qwenpaw.schemas import AgentResponse
+
+    if status == "cancelled" and version("qwenpaw") == "2.0.0":
+        pytest.skip("QwenPaw 2.0.0 emits completed envelopes on cancellation")
+
+    class FailAfterResponse(HookBase):
+        phase = Phase.POST_RESPONSE
+        name = "fail-after-response"
+
+        async def run(self, ctx: Any) -> None:
+            raise error
+
+    class SetErrorCode(HookBase):
+        phase = Phase.ON_ERROR
+        name = "set-error-code"
+
+        async def run(self, ctx: Any) -> HookResult:
+            ctx.extras["_error_code"] = "upstream_unavailable"
+            return HookResult()
+
+    async def reply_stream(*, inputs: Any) -> Any:
+        assert inputs
+        for kind, delta in [
+            (EventType.TEXT_BLOCK_START, ""),
+            (EventType.TEXT_BLOCK_DELTA, "partial"),
+            (EventType.TEXT_BLOCK_END, ""),
+        ]:
+            yield SimpleNamespace(
+                type=kind, block_id="reply", delta=delta, metadata={}
+            )
+
+    with (
+        instrument(
+            QwenPawInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture.name,
+        ),
+        patched_runtime_agent(reply_stream) as runtime,
+    ):
+        runtime.workspace.plugins.hook_registry.register(FailAfterResponse())
+        runtime.workspace.plugins.hook_registry.register(SetErrorCode())
+        stream = runtime.run(runtime_request("Describe the weather."))
+        async for envelope in stream:
+            if envelope.object == "response" and envelope.status == status:
+                break
+        else:
+            pytest.fail("Runtime did not emit the expected error envelope")
+        assert isinstance(envelope, AgentResponse)
+        snapshot = envelope.model_dump()
+        assert snapshot.get("error") == (
+            {"code": "upstream_unavailable", "message": "transport failed"}
+            if status == "failed"
+            else None
+        )
+        assert span_exporter.get_finished_spans() == ()
+        await stream.aclose()
+        assert envelope.model_dump() == snapshot
+        assert stream.ag_frame is None
+        await stream.aclose()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert isinstance(span.attributes[ERROR_TYPE], str)
+    assert span.attributes[ERROR_TYPE] == error_type
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    if content_capture.name == "SPAN_ONLY":
+        assert output_text(span) == ["partial"]
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
 async def test_caller_error(
     instrument_with_content: Any, span_exporter: Any
 ) -> None:
