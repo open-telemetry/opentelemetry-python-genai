@@ -1010,6 +1010,10 @@ def test_resolve_model_provider() -> None:
         resolve_model_provider(_SyncModel(id="m", provider="groq")) == "groq"
     )
     assert (
+        resolve_model_provider(_SyncModel(id="m", provider="MoonShot"))
+        == "moonshot_ai"
+    )
+    assert (
         resolve_model_provider(
             _SyncModel(id="m", provider="unknown_custom_xyz")
         )
