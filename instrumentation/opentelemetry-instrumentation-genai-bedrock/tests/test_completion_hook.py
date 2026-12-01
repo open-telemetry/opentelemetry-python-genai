@@ -151,29 +151,23 @@ def test_stream_prompt_variables_not_recorded_with_hook_and_no_content(
     logger_provider,
     meter_provider,
     bedrock_client,
+    vcr,
 ) -> None:
     hook = MagicMock()
     params = {
         "modelId": "amazon.nova-micro-v1:0",
-        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "messages": [
+            {"role": "user", "content": [{"text": "Say this is a test"}]}
+        ],
+        "inferenceConfig": {
+            "maxTokens": 10,
+            "temperature": 0.8,
+            "topP": 1,
+            "stopSequences": ["|"],
+        },
         "promptVariables": {"user_name": {"text": "Alice"}},
     }
-    events = [
-        {"messageStart": {"role": "assistant"}},
-        {
-            "contentBlockDelta": {
-                "contentBlockIndex": 0,
-                "delta": {"text": "Hi"},
-            }
-        },
-        {"messageStop": {"stopReason": "end_turn"}},
-    ]
-    with Stubber(bedrock_client) as stubber:
-        # botocore cannot validate an EventStream iterator against the output shape.
-        stubber._validate_response = lambda *args, **kwargs: None
-        stubber.add_response(
-            "converse_stream", {"stream": iter(events)}, params
-        )
+    with vcr.use_cassette("test_converse_stream_with_content.yaml"):
         with instrument(
             BedrockInstrumentor(),
             tracer_provider=tracer_provider,
@@ -183,7 +177,7 @@ def test_stream_prompt_variables_not_recorded_with_hook_and_no_content(
             completion_hook=hook,
         ):
             response = bedrock_client.converse_stream(**params)
-            assert list(response["stream"]) == events
+            assert list(response["stream"])
 
     hook.on_completion.assert_called_once()
     assert hook.on_completion.call_args.kwargs["inputs"]

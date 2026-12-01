@@ -1,1 +1,0 @@
-Add regression coverage for Bedrock Converse prompt-variable content capture with completion hooks, including streaming with content capture disabled.
