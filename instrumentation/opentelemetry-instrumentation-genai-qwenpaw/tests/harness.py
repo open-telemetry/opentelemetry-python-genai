@@ -29,14 +29,16 @@ def assistant_reply(text: str) -> Any:
     )
 
 
-def user_command_msgs(text: str = "/stop") -> list[Any]:
+def user_command_msgs(
+    text: str = "/stop", *, blocks: bool = False
+) -> list[Any]:
     from agentscope.message import Msg, TextBlock
 
     return [
         Msg(
             name="user",
             role="user",
-            content=[TextBlock(type="text", text=text)],
+            content=[TextBlock(type="text", text=text)] if blocks else text,
         )
     ]
 

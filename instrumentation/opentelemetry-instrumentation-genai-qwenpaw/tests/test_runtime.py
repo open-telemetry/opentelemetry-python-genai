@@ -102,6 +102,171 @@ async def test_runtime_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_malformed_audio_uri(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+    as_dict: bool,
+) -> None:
+    from qwenpaw.schemas import AudioContent
+
+    request = runtime_request()
+    request.input[0].content.append(
+        AudioContent(data="http://[", format="wav")
+    )
+    sdk_error = None
+    try:
+        await drain(make_runtime().run(request))
+    except ValueError as error:
+        sdk_error = error
+
+    with instrument(
+        QwenPawInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        stream = make_runtime().run(
+            request.model_dump(mode="json") if as_dict else request
+        )
+        assert isinstance(stream, AsyncGeneratorType)
+        assert span_exporter.get_finished_spans() == ()
+        if sdk_error is None:
+            events = await drain(stream)
+            assert events[-1].status == "completed"
+        else:
+            with pytest.raises(ValueError) as caught:
+                await drain(stream)
+            assert str(caught.value) == str(sdk_error)
+    (span,) = span_exporter.get_finished_spans()
+    if sdk_error is None:
+        assert span.status.status_code is StatusCode.UNSET
+    else:
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes[ERROR_TYPE] == "ValueError"
+    if content_capture.name == "SPAN_ONLY":
+        assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES][0]["parts"] == (
+            {"type": "text", "content": "/test"},
+            {"type": "uri", "uri": "http://[", "modality": "audio"},
+        )
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyword", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("ending", ["complete", "error", "close", "abandon"])
+async def test_runtime_input_iterators(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+    keyword: bool,
+    nested: bool,
+    ending: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from agentscope.event import EventType
+    from pydantic import ValidationError
+
+    async def reply_stream(*, inputs: Any) -> Any:
+        del inputs
+        for kind, delta in [
+            (EventType.TEXT_BLOCK_START, ""),
+            (EventType.TEXT_BLOCK_DELTA, "Runtime reply."),
+            (EventType.TEXT_BLOCK_END, ""),
+        ]:
+            yield SimpleNamespace(
+                type=kind, block_id="reply", delta=delta, metadata={}
+            )
+
+    consumed = []
+
+    def content() -> Any:
+        consumed.append("content")
+        yield {"type": "text", "text": "/test"}
+        if ending == "error":
+            raise ValueError("content iterator failed")
+
+    def messages() -> Any:
+        consumed.append("input")
+        yield {
+            "role": "user",
+            "content": content()
+            if nested
+            else [{"type": "text", "text": "/test"}],
+        }
+        if ending == "error" and not nested:
+            raise ValueError("input iterator failed")
+
+    source = messages()
+    request = {"input": source, "session_id": "iter-session"}
+    with (
+        instrument(
+            QwenPawInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture.name,
+        ),
+        patched_runtime_agent(reply_stream) as runtime,
+    ):
+        stream = (
+            runtime.run(request=request) if keyword else runtime.run(request)
+        )
+        assert consumed == []
+        assert request["input"] is source
+        assert span_exporter.get_finished_spans() == ()
+        if ending == "close":
+            await stream.aclose()
+        elif ending == "abandon":
+            del stream
+            gc.collect()
+        elif ending == "error":
+            with pytest.raises(ValidationError) as caught:
+                await drain(stream)
+            assert caught.value.errors()[0]["type"] == "iteration_error"
+        else:
+            events = await drain(stream)
+            assert events[-1].status == "completed"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "iter-session"
+    if ending in ("close", "abandon"):
+        assert consumed == []
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    else:
+        assert consumed == (["input", "content"] if nested else ["input"])
+        if content_capture.name == "SPAN_ONLY":
+            assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+                {
+                    "role": "user",
+                    "parts": ({"type": "text", "content": "/test"},),
+                },
+            )
+    if content_capture.name == "NO_CONTENT":
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    if ending == "error":
+        assert (
+            span.attributes[ERROR_TYPE]
+            == "pydantic_core._pydantic_core.ValidationError"
+        )
+    elif ending == "abandon":
+        assert span.attributes[ERROR_TYPE] == "_OTHER"
+    else:
+        assert span.status.status_code is StatusCode.UNSET
+
+
+@pytest.mark.asyncio
 async def test_disabled_capture(
     instrument_no_content: Any, span_exporter: Any
 ) -> None:
@@ -466,58 +631,33 @@ async def test_completion_hook(
 
 @pytest.mark.asyncio
 async def test_partial_deltas_and_message_snapshots(
-    tracer_provider: Any, span_exporter: Any, monkeypatch: Any
+    instrument_with_content: Any, span_exporter: Any
 ) -> None:
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        make_runtime_wrapper,
-    )
+    from types import SimpleNamespace
 
-    monkeypatch.setenv(
-        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY"
-    )
-    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    from agentscope.event import EventType
 
-    async def events(request: object) -> Any:
-        yield {
-            "object": "message",
-            "id": "reply",
-            "type": "message",
-            "role": "assistant",
-            "content": [],
-        }
-        yield {
-            "object": "content",
-            "msg_id": "reply",
-            "index": 0,
-            "type": "text",
-            "text": "hello ",
-            "delta": True,
-        }
-        yield {
-            "object": "content",
-            "msg_id": "reply",
-            "index": 0,
-            "type": "text",
-            "text": "world",
-            "delta": True,
-        }
-        yield {
-            "object": "content",
-            "msg_id": "reply",
-            "index": 0,
-            "type": "text",
-            "text": "hello world",
-            "delta": False,
-        }
+    async def reply_stream(*, inputs: Any) -> Any:
+        assert inputs
+        for kind, delta in [
+            (EventType.TEXT_BLOCK_START, ""),
+            (EventType.TEXT_BLOCK_DELTA, "hello "),
+            (EventType.TEXT_BLOCK_DELTA, "world"),
+            (EventType.TEXT_BLOCK_END, ""),
+        ]:
+            yield SimpleNamespace(
+                type=kind, block_id="reply", delta=delta, metadata={}
+            )
 
-    stream = make_runtime_wrapper(handler)(
-        events, make_runtime(), (runtime_request(),), {}
-    )
-    await anext(stream)
-    await anext(stream)
-    await anext(stream)
-    await anext(stream)
-    await stream.aclose()
+    with patched_runtime_agent(reply_stream) as runtime:
+        stream = runtime.run(runtime_request("Say hello."))
+        async for chunk in stream:
+            if getattr(chunk, "text", None) == "hello world":
+                assert chunk.delta is False
+                break
+        else:
+            pytest.fail("Runtime did not emit the complete text snapshot")
+        await _close_runtime_stream(stream)
     (span,) = span_exporter.get_finished_spans()
     assert output_text(span) == ["hello world"]
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
@@ -569,68 +709,64 @@ def test_request_message_parts() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "message_type,data,part_type",
-    [
-        ("reasoning", "thinking", "reasoning"),
-        (
-            "function_call",
-            {
-                "name": "weather",
-                "call_id": "call-1",
-                "arguments": '{"city":"Paris"}',
-            },
-            "tool_call",
-        ),
-        (
-            "function_call_output",
-            {"call_id": "call-1", "output": "sunny"},
-            "tool_call_response",
-        ),
-    ],
+    "part_kind", ["reasoning", "tool_call", "tool_result"]
 )
 async def test_output_message_parts(
-    tracer_provider: Any,
+    instrument_with_content: Any,
     span_exporter: Any,
-    monkeypatch: Any,
-    message_type: str,
-    data: Any,
-    part_type: str,
+    part_kind: str,
 ) -> None:
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        make_runtime_wrapper,
-    )
+    from types import SimpleNamespace
 
-    monkeypatch.setenv(
-        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY"
-    )
-    handler = TelemetryHandler(tracer_provider=tracer_provider)
-    block = (
-        {"type": "text", "text": data}
-        if message_type == "reasoning"
-        else {"type": "data", "data": data}
-    )
+    from agentscope.event import EventType
 
-    async def events(request: object) -> Any:
-        yield {
-            "object": "message",
-            "id": "reply",
-            "type": message_type,
-            "role": "assistant",
-            "content": [],
+    if part_kind == "reasoning":
+        fields = [
+            (EventType.THINKING_BLOCK_START, {}),
+            (EventType.THINKING_BLOCK_DELTA, {"delta": "thinking"}),
+            (EventType.THINKING_BLOCK_END, {}),
+        ]
+        expected = {"type": "reasoning", "content": "thinking"}
+    elif part_kind == "tool_call":
+        fields = [
+            (EventType.TOOL_CALL_START, {"tool_call_name": "weather"}),
+            (EventType.TOOL_CALL_DELTA, {"delta": '{"city":"Paris"}'}),
+            (EventType.TOOL_CALL_END, {}),
+        ]
+        expected = {
+            "type": "tool_call",
+            "name": "weather",
+            "id": "call-1",
+            "arguments": {"city": "Paris"},
         }
-        yield {"object": "content", "msg_id": "reply", "index": 0, **block}
+    else:
+        fields = [
+            (EventType.TOOL_RESULT_START, {"tool_call_name": "weather"}),
+            (EventType.TOOL_RESULT_TEXT_DELTA, {"delta": "sunny"}),
+            (EventType.TOOL_RESULT_END, {}),
+        ]
+        expected = {
+            "type": "tool_call_response",
+            "id": "call-1",
+            "response": "sunny",
+        }
 
-    stream = make_runtime_wrapper(handler)(
-        events, make_runtime(), (runtime_request(),), {}
-    )
-    await drain(stream)
+    async def reply_stream(*, inputs: Any) -> Any:
+        assert inputs
+        for kind, extra in fields:
+            yield SimpleNamespace(
+                type=kind,
+                block_id="reply",
+                tool_call_id="call-1",
+                metadata={},
+                **extra,
+            )
+
+    with patched_runtime_agent(reply_stream) as runtime:
+        await drain(runtime.run(runtime_request("Describe the weather.")))
     (span,) = span_exporter.get_finished_spans()
     (message,) = span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
-    assert message["parts"][0]["type"] == part_type
-    if message_type == "function_call":
-        assert message["parts"][0]["arguments"] == {"city": "Paris"}
-    if message_type == "function_call_output":
-        assert message["parts"][0]["response"] == "sunny"
+    assert message["parts"] == (expected,)
 
 
 @pytest.mark.asyncio
@@ -777,25 +913,33 @@ async def test_unread_abandoned_stream_finalizes_invocation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error", [ConnectionError("failed"), asyncio.CancelledError()]
+    "error,error_type",
+    [
+        (ConnectionError("failed"), "ConnectionError"),
+        (asyncio.CancelledError(), "asyncio.exceptions.CancelledError"),
+    ],
 )
 async def test_error_preserves_unfinished_second_block(
     instrument_with_content: Any,
-    tracer_provider: Any,
     span_exporter: Any,
     error: BaseException,
+    error_type: str,
 ) -> None:
     from types import SimpleNamespace
 
     from agentscope.event import EventType
-    from qwenpaw.runtime.envelope import Envelope
+    from qwenpaw.runtime.hooks import HookBase
+    from qwenpaw.runtime.phases import Phase
 
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        make_runtime_wrapper,
-    )
+    class FailAfterResponse(HookBase):
+        phase = Phase.POST_RESPONSE
+        name = "fail-after-response"
 
-    async def events(request: object) -> Any:
-        envelope = Envelope("sess-2")
+        async def run(self, ctx: Any) -> None:
+            raise error
+
+    async def reply_stream(*, inputs: Any) -> Any:
+        assert inputs
         for kind, block_id, delta in [
             (EventType.TEXT_BLOCK_START, "first", ""),
             (EventType.TEXT_BLOCK_DELTA, "first", "ready"),
@@ -803,35 +947,22 @@ async def test_error_preserves_unfinished_second_block(
             (EventType.TEXT_BLOCK_START, "second", ""),
             (EventType.TEXT_BLOCK_DELTA, "second", "unfinished"),
         ]:
-            async for chunk in envelope.translate_event(
-                SimpleNamespace(
-                    type=kind,
-                    block_id=block_id,
-                    delta=delta,
-                    metadata={},
-                )
-            ):
-                yield chunk
-        async for chunk in envelope.error_envelope(
-            "failed", "ConnectionError"
-        ):
-            yield chunk
-        raise error
+            yield SimpleNamespace(
+                type=kind,
+                block_id=block_id,
+                delta=delta,
+                metadata={},
+            )
 
-    stream = make_runtime_wrapper(
-        TelemetryHandler(tracer_provider=tracer_provider)
-    )(
-        events,
-        make_runtime(),
-        (runtime_request(),),
-        {},
-    )
-    with pytest.raises(type(error)) as caught:
-        await drain(stream)
+    with patched_runtime_agent(reply_stream) as runtime:
+        runtime.workspace.plugins.hook_registry.register(FailAfterResponse())
+        with pytest.raises(type(error)) as caught:
+            await drain(runtime.run(runtime_request("Describe the weather.")))
     assert caught.value is error
     (span,) = span_exporter.get_finished_spans()
     assert output_text(span) == ["ready", "unfinished"]
     assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ERROR_TYPE] == error_type
 
 
 @pytest.mark.parametrize("kind", ["image", "video", "file", "audio"])
@@ -888,47 +1019,44 @@ def test_audio_only_request(audio_format: str | None) -> None:
 @pytest.mark.parametrize("mime_type", ["image/png", "video/mp4", "audio/wav"])
 async def test_real_envelope_inline_media(
     tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
     span_exporter: Any,
     mime_type: str,
 ) -> None:
     from types import SimpleNamespace
 
     from agentscope.event import EventType
-    from qwenpaw.runtime.envelope import Envelope
 
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        make_runtime_wrapper,
-    )
     from opentelemetry.util.genai.types import BlobPart
 
-    async def events(request: object) -> Any:
-        envelope = Envelope("sess-2")
+    async def reply_stream(*, inputs: Any) -> Any:
+        assert inputs
         for kind in (
             EventType.DATA_BLOCK_START,
             EventType.DATA_BLOCK_DELTA,
             EventType.DATA_BLOCK_END,
         ):
-            async for chunk in envelope.translate_event(
-                SimpleNamespace(
-                    type=kind,
-                    block_id="media",
-                    media_type=mime_type,
-                    data="YWJj",
-                    metadata={},
-                )
-            ):
-                yield chunk
-        async for chunk in envelope.finalize():
-            yield chunk
+            yield SimpleNamespace(
+                type=kind,
+                block_id="media",
+                media_type=mime_type,
+                data="YWJj",
+                metadata={},
+            )
 
     hook = MagicMock()
-    handler = TelemetryHandler(
-        tracer_provider=tracer_provider, completion_hook=hook
-    )
-    stream = make_runtime_wrapper(handler)(
-        events, make_runtime(), (runtime_request(),), {}
-    )
-    await drain(stream)
+    with (
+        instrument(
+            QwenPawInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            completion_hook=hook,
+        ),
+        patched_runtime_agent(reply_stream) as runtime,
+    ):
+        await drain(runtime.run(runtime_request("Describe the media.")))
     hook.on_completion.assert_called_once()
     (message,) = hook.on_completion.call_args.kwargs["outputs"]
     assert message.parts == [

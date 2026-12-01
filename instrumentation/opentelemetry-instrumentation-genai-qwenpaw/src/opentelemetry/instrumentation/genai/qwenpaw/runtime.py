@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import LocalAgentInvocation
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.stream import AsyncStreamWrapper
 from opentelemetry.util.genai.types import (
     Error,
@@ -101,9 +102,12 @@ def _part(
                 kind == "audio"
                 and isinstance(audio_format, str)
                 and audio_format
-                and not urlsplit(uri).scheme
             ):
-                uri = f"data:audio/{audio_format};base64,{uri}"
+                try:
+                    if not urlsplit(uri).scheme:
+                        uri = f"data:audio/{audio_format};base64,{uri}"
+                except ValueError:
+                    pass
             return image_from_url(
                 uri,
                 modality="document" if kind == "file" else str(kind),
@@ -155,9 +159,11 @@ class RuntimeStreamWrapper(AsyncStreamWrapper[object]):
         self,
         stream: AsyncGenerator[object, None],
         invocation: LocalAgentInvocation,
+        input_capture: IteratorCapture,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_invocation = invocation
+        self._self_input_capture = input_capture
         self._self_blocks: dict[
             str, dict[tuple[object, object], _ContentBlock]
         ] = {}
@@ -255,15 +261,26 @@ class RuntimeStreamWrapper(AsyncStreamWrapper[object]):
 
     def _on_stream_end(self) -> None:
         invocation = self._self_invocation
-        invocation.output_messages = self._output_messages()
+        self._apply_messages()
         if self._self_error is not None:
             invocation.fail(self._self_error)
         else:
             invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
-        self._self_invocation.output_messages = self._output_messages()
+        self._apply_messages()
         self._self_invocation.fail(error)
+
+    def _apply_messages(self) -> None:
+        self._self_invocation.input_messages = (
+            self._self_input_capture.extract(
+                lambda messages: input_messages_from_request(
+                    {"input": messages}
+                )
+            )
+            or []
+        )
+        self._self_invocation.output_messages = self._output_messages()
 
 
 def make_runtime_wrapper(
@@ -286,10 +303,25 @@ def make_runtime_wrapper(
             conversation_id=non_empty_str(_field(request, "session_id")),
             _attach_to_context=False,
         )
-        if invocation.should_capture_content:
-            invocation.input_messages = input_messages_from_request(request)
+        request_input = _field(request, "input")
+        properties = (
+            dict(cast("dict[str, object]", request))
+            if isinstance(request, dict)
+            else {"input": request_input}
+        )
+        input_capture = IteratorCapture.from_property(
+            properties, "input", enabled=invocation.should_capture_content
+        )
+        if (
+            isinstance(request, dict)
+            and input_capture.wrapped is not request_input
+        ):
+            if args:
+                args = (properties, *args[1:])
+            else:
+                kwargs["request"] = properties
         with invocation.activate():
             stream = wrapped(*args, **kwargs)
-        return RuntimeStreamWrapper(stream, invocation)
+        return RuntimeStreamWrapper(stream, invocation, input_capture)
 
     return runtime_wrapper
