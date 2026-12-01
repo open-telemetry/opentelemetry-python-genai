@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
-from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -38,6 +36,18 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import ContentCapturingMode
+
+from ._sse_transport import (
+    CHUNKS,
+    FAIL_AFTER_START,
+    FAIL_AFTER_TEXT,
+    TEXT,
+    AsyncObservedSSE,
+    ObservedSSE,
+    async_observed_client,
+    observed_client,
+    sse,
+)
 
 _MODEL = "claude-sonnet-4-20250514"
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
@@ -228,125 +238,6 @@ def _assert_chat_under_caller(
 # --- a public stream over a mock transport, observed per chunk ---------------
 
 
-def _sse(event: str, data: dict[str, Any]) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-
-
-_SSE_TEXT = "Hi"
-_SSE_CHUNKS = [
-    _sse(
-        "message_start",
-        {
-            "type": "message_start",
-            "message": _start_event().message.model_dump(),
-        },
-    ),
-    _sse(
-        "content_block_start",
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "text", "text": ""},
-        },
-    ),
-    _sse(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": _SSE_TEXT},
-        },
-    ),
-    _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
-    _sse(
-        "message_delta",
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-            "usage": {"output_tokens": 1},
-        },
-    ),
-    _sse("message_stop", {"type": "message_stop"}),
-]
-# Fail after ``message_start``, so the SDK snapshot already holds the message.
-_FAIL_AFTER = 1
-# Fail after the text delta, so the snapshot also holds the partial text.
-_FAIL_AFTER_TEXT = 3
-
-
-class _ObservedSSE(_http_lib.SyncByteStream):
-    """Serves the SSE body, recording the current span at every chunk read."""
-
-    def __init__(
-        self, seen: list[trace.SpanContext], fail_at: int | None
-    ) -> None:
-        self._seen = seen
-        self._fail_at = fail_at
-
-    def __iter__(self) -> Iterator[bytes]:
-        for index, chunk in enumerate(_SSE_CHUNKS):
-            self._seen.append(trace.get_current_span().get_span_context())
-            if index == self._fail_at:
-                raise ConnectionError("connection dropped")
-            yield chunk
-
-
-class _AsyncObservedSSE(_http_lib.AsyncByteStream):
-    def __init__(
-        self, seen: list[trace.SpanContext], fail_at: int | None
-    ) -> None:
-        self._seen = seen
-        self._fail_at = fail_at
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for index, chunk in enumerate(_SSE_CHUNKS):
-            await asyncio.sleep(0)
-            self._seen.append(trace.get_current_span().get_span_context())
-            if index == self._fail_at:
-                raise ConnectionError("connection dropped")
-            yield chunk
-
-
-def _sse_response(stream: Any) -> Any:
-    return _http_lib.Response(
-        200, headers={"content-type": "text/event-stream"}, stream=stream
-    )
-
-
-def _observed_client(
-    seen: list[trace.SpanContext],
-    fail_at: int | None = None,
-    body: Any = _ObservedSSE,
-) -> Anthropic:
-    return Anthropic(
-        api_key="test_anthropic_api_key",
-        base_url="http://anthropic.test",
-        max_retries=0,
-        http_client=_http_lib.Client(
-            transport=_http_lib.MockTransport(
-                lambda request: _sse_response(body(seen, fail_at))
-            )
-        ),
-    )
-
-
-def _async_observed_client(
-    seen: list[trace.SpanContext],
-    fail_at: int | None = None,
-    body: Any = _AsyncObservedSSE,
-) -> AsyncAnthropic:
-    return AsyncAnthropic(
-        api_key="test_anthropic_api_key",
-        base_url="http://anthropic.test",
-        max_retries=0,
-        http_client=_http_lib.AsyncClient(
-            transport=_http_lib.MockTransport(
-                lambda request: _sse_response(body(seen, fail_at))
-            )
-        ),
-    )
-
-
 def _drain_text(stream: Any) -> None:
     for _ in stream.text_stream:
         pass
@@ -406,19 +297,19 @@ def _chat_span(span_exporter) -> Any:
 # --- the raw body read through a public client -------------------------------
 
 
-class _FailingCloseSSE(_ObservedSSE):
+class _FailingCloseSSE(ObservedSSE):
     """Serves the SSE body, then fails when the transport closes it."""
 
     def close(self) -> None:
         raise RuntimeError("stream close failed")
 
 
-class _AsyncFailingCloseSSE(_AsyncObservedSSE):
+class _AsyncFailingCloseSSE(AsyncObservedSSE):
     async def aclose(self) -> None:
         raise RuntimeError("stream close failed")
 
 
-class _ClosingSSE(_ObservedSSE):
+class _ClosingSSE(ObservedSSE):
     """Serves the SSE body in one read, recording the span it ran under."""
 
     def __init__(
@@ -435,7 +326,7 @@ class _ClosingSSE(_ObservedSSE):
         self._seen.append(trace.get_current_span().get_span_context())
 
 
-class _AsyncClosingSSE(_AsyncObservedSSE):
+class _AsyncClosingSSE(AsyncObservedSSE):
     def __init__(
         self, seen: list[trace.SpanContext], fail_at: int | None = None
     ) -> None:
@@ -456,7 +347,7 @@ def test_sync_messages_raw_body_read_and_close_run_under_the_chat_span(
 ) -> None:
     """Reading or closing the raw body without parsing runs under ``chat``."""
     seen: list[trace.SpanContext] = []
-    client = _observed_client(seen, body=_ClosingSSE)
+    client = observed_client(seen, body=_ClosingSSE)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with client.messages.with_streaming_response.create(
@@ -478,7 +369,7 @@ async def test_async_messages_raw_body_read_and_close_run_under_the_chat_span(
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen, body=_AsyncClosingSSE)
+    client = async_observed_client(seen, body=_AsyncClosingSSE)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         async with client.messages.with_streaming_response.create(
@@ -502,7 +393,7 @@ def test_sync_messages_raw_body_iteration_reads_under_the_chat_span(
 ) -> None:
     """Every chunk of the raw body is read under ``chat``."""
     seen: list[trace.SpanContext] = []
-    client = _observed_client(seen)
+    client = observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with client.messages.with_streaming_response.create(
@@ -524,7 +415,7 @@ def test_sync_messages_raw_body_iterator_closed_early_keeps_caller_span_current(
     tracer_provider, span_exporter, instrument_no_content, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _observed_client(seen)
+    client = observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with client.messages.with_streaming_response.create(
@@ -549,7 +440,7 @@ async def test_async_messages_raw_body_iteration_reads_under_the_chat_span(
     tracer_provider, span_exporter, instrument_no_content, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen)
+    client = async_observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         async with client.messages.with_streaming_response.create(
@@ -577,7 +468,7 @@ async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_c
     tracer_provider, span_exporter, instrument_no_content, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen)
+    client = async_observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         async with client.messages.with_streaming_response.create(
@@ -600,7 +491,7 @@ def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
 ) -> None:
     """A transport error mid-body re-raises unchanged; reads stay under ``chat``."""
     seen: list[trace.SpanContext] = []
-    client = _observed_client(seen, _FAIL_AFTER)
+    client = observed_client(seen, FAIL_AFTER_START)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(ConnectionError, match="connection dropped"):
@@ -624,7 +515,7 @@ async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen, _FAIL_AFTER)
+    client = async_observed_client(seen, FAIL_AFTER_START)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(ConnectionError, match="connection dropped"):
@@ -648,7 +539,7 @@ async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_cur
     tracer_provider, span_exporter, instrument_no_content, caplog, method
 ) -> None:
     seen: list[trace.SpanContext] = []
-    client = _async_observed_client(seen)
+    client = async_observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(asyncio.CancelledError):
@@ -678,7 +569,7 @@ async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_cur
 def test_sync_messages_raw_body_iter_raw_rejects_bad_arguments_on_call(
     span_exporter, instrument_no_content
 ) -> None:
-    client = _observed_client([])
+    client = observed_client([])
     with client.messages.with_streaming_response.create(
         model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
     ) as raw_response:
@@ -691,7 +582,7 @@ def test_sync_messages_raw_body_iter_raw_rejects_bad_arguments_on_call(
 async def test_async_messages_raw_body_aiter_raw_rejects_bad_arguments_on_call(
     span_exporter, instrument_no_content
 ) -> None:
-    client = _async_observed_client([])
+    client = async_observed_client([])
     async with client.messages.with_streaming_response.create(
         model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
     ) as raw_response:
@@ -704,14 +595,14 @@ def test_sync_messages_stream_close_error_propagates(
     tracer_provider, span_exporter, instrument_no_content
 ) -> None:
     """A stream whose transport fails to close fails the span and re-raises."""
-    client = _observed_client([], body=_FailingCloseSSE)
+    client = observed_client([], body=_FailingCloseSSE)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(RuntimeError, match="stream close failed"):
             with client.messages.stream(
                 model=_MODEL, max_tokens=100, messages=_MESSAGES
             ) as stream:
-                assert next(stream.text_stream) == _SSE_TEXT
+                assert next(stream.text_stream) == TEXT
                 assert _is_current(caller)
         assert _is_current(caller)
     client.close()
@@ -727,14 +618,14 @@ def test_sync_messages_stream_close_error_propagates(
 async def test_async_messages_stream_close_error_propagates(
     tracer_provider, span_exporter, instrument_no_content
 ) -> None:
-    client = _async_observed_client([], body=_AsyncFailingCloseSSE)
+    client = async_observed_client([], body=_AsyncFailingCloseSSE)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(RuntimeError, match="stream close failed"):
             async with client.messages.stream(
                 model=_MODEL, max_tokens=100, messages=_MESSAGES
             ) as stream:
-                assert await anext(stream.text_stream) == _SSE_TEXT
+                assert await anext(stream.text_stream) == TEXT
                 assert _is_current(caller)
         assert _is_current(caller)
     await client.close()
@@ -767,7 +658,7 @@ def _assert_partial_output(chat: Any, mode: ContentCapturingMode) -> None:
             chat.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         )
         assert message["role"] == "assistant"
-        assert message["parts"] == [{"type": "text", "content": _SSE_TEXT}]
+        assert message["parts"] == [{"type": "text", "content": TEXT}]
     else:
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in chat.attributes
 
@@ -776,7 +667,7 @@ def _assert_partial_output(chat: Any, mode: ContentCapturingMode) -> None:
 def test_sync_messages_stream_helper_failure_after_text_keeps_partial_output(
     span_exporter, instrument_content_capture, consumer
 ) -> None:
-    client = _observed_client([], _FAIL_AFTER_TEXT)
+    client = observed_client([], FAIL_AFTER_TEXT)
     with client.messages.stream(
         model=_MODEL, max_tokens=100, messages=_MESSAGES
     ) as stream:
@@ -794,7 +685,7 @@ def test_sync_messages_stream_helper_failure_after_text_keeps_partial_output(
 async def test_async_messages_stream_helper_failure_after_text_keeps_partial_output(
     span_exporter, instrument_content_capture, consumer
 ) -> None:
-    client = _async_observed_client([], _FAIL_AFTER_TEXT)
+    client = async_observed_client([], FAIL_AFTER_TEXT)
     async with client.messages.stream(
         model=_MODEL, max_tokens=100, messages=_MESSAGES
     ) as stream:
@@ -868,8 +759,8 @@ async def test_async_messages_stream_open_error_keeps_caller_span_current(
 
 _TOOL_USE_SSE = b"".join(
     [
-        _SSE_CHUNKS[0],
-        _sse(
+        CHUNKS[0],
+        sse(
             "content_block_start",
             {
                 "type": "content_block_start",
@@ -882,7 +773,7 @@ _TOOL_USE_SSE = b"".join(
                 },
             },
         ),
-        _sse(
+        sse(
             "content_block_delta",
             {
                 "type": "content_block_delta",
@@ -890,8 +781,8 @@ _TOOL_USE_SSE = b"".join(
                 "delta": {"type": "input_json_delta", "partial_json": "{}"},
             },
         ),
-        _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        _sse(
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse(
             "message_delta",
             {
                 "type": "message_delta",
@@ -899,7 +790,7 @@ _TOOL_USE_SSE = b"".join(
                 "usage": {"output_tokens": 1},
             },
         ),
-        _sse("message_stop", {"type": "message_stop"}),
+        sse("message_stop", {"type": "message_stop"}),
     ]
 )
 

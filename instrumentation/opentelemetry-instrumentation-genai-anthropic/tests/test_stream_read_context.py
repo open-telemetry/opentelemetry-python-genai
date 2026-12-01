@@ -5,137 +5,24 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-
-try:
-    import httpx2 as _http_lib
-except ImportError:
-    import httpx as _http_lib
-from anthropic import Anthropic, AsyncAnthropic
 
 from opentelemetry import trace
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 
+from ._sse_transport import (
+    FAIL_AFTER_TEXT,
+    async_observed_client,
+    observed_client,
+)
+
 _MODEL = "claude-sonnet-4-20250514"
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
-
-
-def _sse(event: str, data: dict[str, Any]) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-
-
-_CHUNKS = [
-    _sse(
-        "message_start",
-        {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "type": "message",
-                "role": "assistant",
-                "model": _MODEL,
-                "content": [],
-                "stop_reason": None,
-                "stop_sequence": None,
-                "usage": {"input_tokens": 1, "output_tokens": 0},
-            },
-        },
-    ),
-    _sse(
-        "content_block_start",
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "text", "text": ""},
-        },
-    ),
-    _sse(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "Hi"},
-        },
-    ),
-    _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
-    _sse(
-        "message_delta",
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-            "usage": {"output_tokens": 1},
-        },
-    ),
-    _sse("message_stop", {"type": "message_stop"}),
-]
-# After the text delta, so the SDK snapshot holds a partial response.
-_FAIL_AT = 3
-
-
-class _Body(_http_lib.SyncByteStream):
-    def __init__(self, seen: list[trace.Span], fail: bool) -> None:
-        self._seen = seen
-        self._fail = fail
-
-    def __iter__(self) -> Iterator[bytes]:
-        for index, chunk in enumerate(_CHUNKS):
-            self._seen.append(trace.get_current_span())
-            if self._fail and index == _FAIL_AT:
-                raise ConnectionError("connection dropped")
-            yield chunk
-
-
-class _AsyncBody(_http_lib.AsyncByteStream):
-    def __init__(self, seen: list[trace.Span], fail: bool) -> None:
-        self._seen = seen
-        self._fail = fail
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for index, chunk in enumerate(_CHUNKS):
-            await asyncio.sleep(0)
-            self._seen.append(trace.get_current_span())
-            if self._fail and index == _FAIL_AT:
-                raise ConnectionError("connection dropped")
-            yield chunk
-
-
-def _response(body: Any) -> Any:
-    return _http_lib.Response(
-        200, headers={"content-type": "text/event-stream"}, stream=body
-    )
-
-
-def _client(seen: list[trace.Span], fail: bool) -> Anthropic:
-    return Anthropic(
-        api_key="test",
-        base_url="http://anthropic.test",
-        max_retries=0,
-        http_client=_http_lib.Client(
-            transport=_http_lib.MockTransport(
-                lambda request: _response(_Body(seen, fail))
-            )
-        ),
-    )
-
-
-def _async_client(seen: list[trace.Span], fail: bool) -> AsyncAnthropic:
-    return AsyncAnthropic(
-        api_key="test",
-        base_url="http://anthropic.test",
-        max_retries=0,
-        http_client=_http_lib.AsyncClient(
-            transport=_http_lib.MockTransport(
-                lambda request: _response(_AsyncBody(seen, fail))
-            )
-        ),
-    )
 
 
 def _iterate(stream: Any, caller: trace.Span) -> None:
@@ -188,7 +75,7 @@ _ASYNC_CONSUMERS = {
 
 
 def _assert_reads_under_chat(
-    span_exporter, caller: trace.Span, seen: list[trace.Span], caplog
+    span_exporter, caller: trace.Span, seen: list[trace.SpanContext], caplog
 ) -> Any:
     (chat,) = [
         s for s in span_exporter.get_finished_spans() if s.name != "caller"
@@ -197,7 +84,7 @@ def _assert_reads_under_chat(
     assert chat.parent.span_id == caller.get_span_context().span_id
     assert seen
     assert all(
-        span.get_span_context() == chat.get_span_context() for span in seen
+        span_context == chat.get_span_context() for span_context in seen
     )
     assert not [
         r
@@ -212,8 +99,8 @@ def _assert_reads_under_chat(
 def test_sync_stream_reads_under_chat_span(
     consumer, tracer_provider, span_exporter, instrument_no_content, caplog
 ):
-    seen: list[trace.Span] = []
-    client = _client(seen, fail=False)
+    seen: list[trace.SpanContext] = []
+    client = observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with client.messages.stream(
@@ -231,8 +118,8 @@ def test_sync_stream_reads_under_chat_span(
 def test_sync_stream_read_error_keeps_partial_response(
     consumer, tracer_provider, span_exporter, instrument_no_content, caplog
 ):
-    seen: list[trace.Span] = []
-    client = _client(seen, fail=True)
+    seen: list[trace.SpanContext] = []
+    client = observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(ConnectionError):
@@ -252,8 +139,8 @@ def test_sync_stream_read_error_keeps_partial_response(
 async def test_async_stream_reads_under_chat_span(
     consumer, tracer_provider, span_exporter, instrument_no_content, caplog
 ):
-    seen: list[trace.Span] = []
-    client = _async_client(seen, fail=False)
+    seen: list[trace.SpanContext] = []
+    client = async_observed_client(seen)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         async with client.messages.stream(
@@ -272,8 +159,8 @@ async def test_async_stream_reads_under_chat_span(
 async def test_async_stream_read_error_keeps_partial_response(
     consumer, tracer_provider, span_exporter, instrument_no_content, caplog
 ):
-    seen: list[trace.Span] = []
-    client = _async_client(seen, fail=True)
+    seen: list[trace.SpanContext] = []
+    client = async_observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
         with pytest.raises(ConnectionError):
