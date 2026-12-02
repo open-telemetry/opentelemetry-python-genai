@@ -82,6 +82,7 @@ class ConfigSpanAttributesTestCase(TestCase):
             config=GenerateContentConfig(top_k=20)
         )
         self.assertEqual(span.attributes["gen_ai.request.top_k"], 20)
+        self.assertIsInstance(span.attributes["gen_ai.request.top_k"], int)
 
     def test_option_reflected_to_span_attribute_top_p(self):
         span = self.generate_and_get_span(config={"top_p": 10})
