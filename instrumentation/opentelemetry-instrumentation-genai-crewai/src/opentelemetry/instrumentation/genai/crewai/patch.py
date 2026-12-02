@@ -1,0 +1,409 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""wrapt wrapper factories for CrewAI instrumentation.
+
+- ``Agent.execute_task`` / ``aexecute_task`` / ``kickoff`` / ``kickoff_async``
+  -> ``invoke_agent`` span.
+- ``BaseTool.run`` / ``arun``, ``Tool.run`` / ``arun`` (native function calling
+  and direct calls) and ``CrewStructuredTool.invoke`` / ``ainvoke`` (ReAct)
+  -> ``execute_tool`` span.
+- The executors' native tool-call methods only expose the provider's tool call
+  id to the tool wrapper.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
+
+from crewai.llms.base_llm import BaseLLM
+from crewai.task import Task
+from crewai.utilities.agent_utils import (
+    extract_tool_call_info,
+    is_inside_event_loop,
+)
+
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.invocation import (
+    LocalAgentInvocation,
+    ToolInvocation,
+)
+from opentelemetry.util.genai.utils import (
+    bind_arguments,
+    object_to_any_value,
+    tool_arguments_to_any_value,
+)
+
+from ._messages import (
+    CrewAITool,
+    agent_output_to_output_messages,
+    kickoff_messages_to_input_messages,
+    task_to_input_messages,
+    tool_definitions,
+    tool_description,
+    tool_name,
+)
+
+if TYPE_CHECKING:
+    from crewai import Agent
+    from crewai.tools.base_tool import BaseTool
+    from crewai.tools.structured_tool import CrewStructuredTool
+    from crewai.utilities.types import LLMMessage
+
+_InstanceT = TypeVar("_InstanceT")
+
+_Wrapper: TypeAlias = Callable[
+    [Callable[..., Any], _InstanceT, tuple[Any, ...], dict[str, Any]], Any
+]
+
+
+@dataclass(frozen=True)
+class _AgentCall:
+    agent: Agent
+    task: Task | None
+
+
+_CURRENT_AGENT_CALL: ContextVar[_AgentCall | None] = ContextVar(
+    "opentelemetry_crewai_agent_call", default=None
+)
+_NATIVE_TOOL_CALL_ID: ContextVar[str | None] = ContextVar(
+    "opentelemetry_crewai_native_tool_call_id", default=None
+)
+
+
+@contextmanager
+def _agent_scope(agent: Agent, task: Task | None) -> Iterator[None]:
+    token = _CURRENT_AGENT_CALL.set(_AgentCall(agent, task))
+    try:
+        yield
+    finally:
+        _CURRENT_AGENT_CALL.reset(token)
+
+
+def _is_retry(agent: Agent, task: object) -> bool:
+    current = _CURRENT_AGENT_CALL.get()
+    return (
+        current is not None and current.agent is agent and current.task is task
+    )
+
+
+def _request_model(agent: Agent) -> str | None:
+    llm = agent.llm
+    if not isinstance(llm, BaseLLM) or not llm.model:
+        return None
+    if llm.is_litellm and "/" in llm.model:
+        return llm.model.partition("/")[2]
+    return llm.model
+
+
+def _start_agent(
+    handler: TelemetryHandler, agent: Agent
+) -> LocalAgentInvocation:
+    invocation = handler.invoke_local_agent(
+        agent_name=agent.role or None,
+        request_model=_request_model(agent),
+        _attach_to_context=False,
+    )
+    invocation.agent_description = agent.goal or None
+    return invocation
+
+
+def _record_agent_output(
+    invocation: LocalAgentInvocation, result: object
+) -> None:
+    if invocation.should_capture_content:
+        invocation.output_messages = agent_output_to_output_messages(result)
+
+
+def _start_execute_task(
+    handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
+) -> LocalAgentInvocation:
+    invocation = _start_agent(handler, agent)
+    tools = bound.get("tools")
+    invocation.tool_definitions = tool_definitions(
+        tools if tools is not None else agent.tools or []
+    )
+    task = bound.get("task")
+    context = bound.get("context")
+    if invocation.should_capture_content and isinstance(task, Task):
+        invocation.input_messages = task_to_input_messages(
+            task, context if isinstance(context, str) else None
+        )
+    return invocation
+
+
+def agent_execute_task(handler: TelemetryHandler) -> _Wrapper[Agent]:
+    def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Agent,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        bound = bind_arguments(wrapped, args, kwargs)
+        task = bound.get("task")
+        if _is_retry(instance, task):
+            return wrapped(*args, **kwargs)
+        invocation = _start_execute_task(handler, instance, bound)
+        with (
+            invocation,
+            _agent_scope(instance, task if isinstance(task, Task) else None),
+        ):
+            result = wrapped(*args, **kwargs)
+            _record_agent_output(invocation, result)
+        return result
+
+    return wrapper
+
+
+def agent_aexecute_task(handler: TelemetryHandler) -> _Wrapper[Agent]:
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Agent,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        bound = bind_arguments(wrapped, args, kwargs)
+        task = bound.get("task")
+        if _is_retry(instance, task):
+            return await wrapped(*args, **kwargs)
+        invocation = _start_execute_task(handler, instance, bound)
+        with (
+            invocation,
+            _agent_scope(instance, task if isinstance(task, Task) else None),
+        ):
+            result = await wrapped(*args, **kwargs)
+            _record_agent_output(invocation, result)
+        return result
+
+    return wrapper
+
+
+def _restores_checkpoint(bound: dict[str, Any]) -> bool:
+    # ``from_checkpoint`` (a ``CheckpointConfig``) is absent on older CrewAI.
+    checkpoint = bound.get("from_checkpoint")
+    return getattr(checkpoint, "restore_from", None) is not None
+
+
+def _start_kickoff(
+    handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
+) -> LocalAgentInvocation:
+    invocation = _start_agent(handler, agent)
+    invocation.tool_definitions = tool_definitions(agent.tools or [])
+    messages = bound.get("messages")
+    if invocation.should_capture_content and isinstance(messages, (str, list)):
+        invocation.input_messages = kickoff_messages_to_input_messages(
+            cast("str | list[LLMMessage]", messages)
+        )
+    return invocation
+
+
+def agent_kickoff(handler: TelemetryHandler) -> _Wrapper[Agent]:
+    def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Agent,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        bound = bind_arguments(wrapped, args, kwargs)
+        if _restores_checkpoint(bound) or is_inside_event_loop():
+            return wrapped(*args, **kwargs)
+        invocation = _start_kickoff(handler, instance, bound)
+        with invocation, _agent_scope(instance, None):
+            result = wrapped(*args, **kwargs)
+            _record_agent_output(invocation, result)
+        return result
+
+    return wrapper
+
+
+def agent_kickoff_async(handler: TelemetryHandler) -> _Wrapper[Agent]:
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Agent,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        bound = bind_arguments(wrapped, args, kwargs)
+        if _restores_checkpoint(bound):
+            return await wrapped(*args, **kwargs)
+        invocation = _start_kickoff(handler, instance, bound)
+        with invocation, _agent_scope(instance, None):
+            result = await wrapped(*args, **kwargs)
+            _record_agent_output(invocation, result)
+        return result
+
+    return wrapper
+
+
+@contextmanager
+def _consume_native_tool_call_id() -> Iterator[str | None]:
+    call_id = _NATIVE_TOOL_CALL_ID.get()
+    token = _NATIVE_TOOL_CALL_ID.set(None)
+    try:
+        yield call_id
+    finally:
+        _NATIVE_TOOL_CALL_ID.reset(token)
+
+
+def _start_tool(
+    handler: TelemetryHandler, tool: CrewAITool, tool_call_id: str | None
+) -> ToolInvocation:
+    current = _CURRENT_AGENT_CALL.get()
+    invocation = handler.tool(
+        tool_name(tool),
+        tool_type="function",
+        agent_name=(current.agent.role or None) if current else None,
+        _attach_to_context=False,
+    )
+    invocation.tool_call_id = tool_call_id
+    invocation.tool_description = tool_description(tool)
+    return invocation
+
+
+def _record_tool_result(invocation: ToolInvocation, result: object) -> None:
+    if invocation.should_capture_content:
+        invocation.tool_result = object_to_any_value(result)
+
+
+def _start_run(
+    handler: TelemetryHandler,
+    tool: BaseTool,
+    tool_call_id: str | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ToolInvocation:
+    invocation = _start_tool(handler, tool, tool_call_id)
+    if invocation.should_capture_content:
+        invocation.arguments = object_to_any_value(
+            bind_arguments(tool._run, args, kwargs) if args else kwargs
+        )
+    return invocation
+
+
+def tool_run(handler: TelemetryHandler) -> _Wrapper[BaseTool]:
+    def wrapper(
+        wrapped: Callable[..., Any],
+        instance: BaseTool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        with _consume_native_tool_call_id() as tool_call_id:
+            invocation = _start_run(
+                handler, instance, tool_call_id, args, kwargs
+            )
+            with invocation:
+                result = wrapped(*args, **kwargs)
+                _record_tool_result(invocation, result)
+        return result
+
+    return wrapper
+
+
+def tool_arun(handler: TelemetryHandler) -> _Wrapper[BaseTool]:
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: BaseTool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        with _consume_native_tool_call_id() as tool_call_id:
+            invocation = _start_run(
+                handler, instance, tool_call_id, args, kwargs
+            )
+            with invocation:
+                result = await wrapped(*args, **kwargs)
+                _record_tool_result(invocation, result)
+        return result
+
+    return wrapper
+
+
+def _start_invoke(
+    handler: TelemetryHandler,
+    tool: CrewStructuredTool,
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ToolInvocation:
+    invocation = _start_tool(handler, tool, None)
+    if invocation.should_capture_content:
+        bound = bind_arguments(wrapped, args, kwargs)
+        invocation.arguments = tool_arguments_to_any_value(bound.get("input"))
+    return invocation
+
+
+def structured_tool_invoke(
+    handler: TelemetryHandler,
+) -> _Wrapper[CrewStructuredTool]:
+    def wrapper(
+        wrapped: Callable[..., Any],
+        instance: CrewStructuredTool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        invocation = _start_invoke(handler, instance, wrapped, args, kwargs)
+        with invocation:
+            result = wrapped(*args, **kwargs)
+            _record_tool_result(invocation, result)
+        return result
+
+    return wrapper
+
+
+def structured_tool_ainvoke(
+    handler: TelemetryHandler,
+) -> _Wrapper[CrewStructuredTool]:
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: CrewStructuredTool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        invocation = _start_invoke(handler, instance, wrapped, args, kwargs)
+        with invocation:
+            result = await wrapped(*args, **kwargs)
+            _record_tool_result(invocation, result)
+        return result
+
+    return wrapper
+
+
+@contextmanager
+def _native_tool_call_id(call_id: str | None) -> Iterator[None]:
+    token = _NATIVE_TOOL_CALL_ID.set(call_id)
+    try:
+        yield
+    finally:
+        _NATIVE_TOOL_CALL_ID.reset(token)
+
+
+def native_tool_call(
+    wrapped: Callable[..., Any],
+    instance: object,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Wrap ``AgentExecutor._execute_single_native_tool_call(tool_call)``."""
+    tool_call = bind_arguments(wrapped, args, kwargs).get("tool_call")
+    info = extract_tool_call_info(tool_call)
+    call_id = info[0] if info is not None else None
+    if call_id == f"call_{id(tool_call)}":
+        call_id = None
+    with _native_tool_call_id(call_id):
+        return wrapped(*args, **kwargs)
+
+
+def crew_native_tool_call(
+    wrapped: Callable[..., Any],
+    instance: object,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Wrap ``CrewAgentExecutor._execute_single_native_tool_call(*, call_id)``."""
+    call_id = kwargs.get("call_id")
+    with _native_tool_call_id(call_id if isinstance(call_id, str) else None):
+        return wrapped(*args, **kwargs)
