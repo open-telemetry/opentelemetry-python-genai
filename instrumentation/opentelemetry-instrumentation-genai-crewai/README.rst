@@ -2,7 +2,7 @@ OpenTelemetry CrewAI Instrumentation
 ====================================
 
 This library instruments `CrewAI <https://github.com/crewAIInc/crewAI>`_ agents
-and tools with the OpenTelemetry Generative AI semantic conventions.
+and tools with OpenTelemetry GenAI semantic conventions.
 
 Recorded operations:
 
