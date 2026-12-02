@@ -230,11 +230,14 @@ class TestOpenAIAgentsDisableTraceExport(unittest.TestCase):
             ("0", False),
             ("", False),
         ]:
-            with self.subTest(env_value=env_value), patch.dict(
-                os.environ,
-                {
-                    "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT": env_value,
-                },
+            with (
+                self.subTest(env_value=env_value),
+                patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT": env_value,
+                    },
+                ),
             ):
                 self.assertIs(
                     get_openai_agents_disable_trace_export(), expected
