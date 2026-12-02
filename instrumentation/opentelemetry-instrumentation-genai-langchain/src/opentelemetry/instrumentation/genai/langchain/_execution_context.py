@@ -34,6 +34,7 @@ from opentelemetry.instrumentation.genai.langchain._run_context import (
 )
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _defer_chat_model_start,
+    _DeferredChatModelStart,
     _InvocationManager,
 )
 from opentelemetry.instrumentation.utils import unwrap
@@ -68,6 +69,10 @@ class _PendingCacheLookup:
 
 _pending_cache_lookup: ContextVar[_PendingCacheLookup | None] = ContextVar(
     "otel_langchain_pending_cache_lookup", default=None
+)
+
+_generate_defer_target: ContextVar[_DeferredChatModelStart | None] = (
+    ContextVar("otel_langchain_generate_defer_target", default=None)
 )
 
 
@@ -107,7 +112,7 @@ def _wrap_cache_lookup(original: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(original)
     def sync(
         wrapped: Callable[..., Any],
-        instance: Any,
+        instance: BaseCache,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
@@ -117,15 +122,16 @@ def _wrap_cache_lookup(original: Callable[..., Any]) -> Callable[..., Any]:
         token = _pending_cache_lookup.set(None)
         try:
             result = wrapped(*args, **kwargs)
-        finally:
+        except BaseException:
             _pending_cache_lookup.reset(token)
+            raise
         _complete_cache_lookup(pending, result)
         return result
 
     @wraps(original)
     async def asynchronous(
         wrapped: Callable[..., Any],
-        instance: Any,
+        instance: BaseCache,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
@@ -137,8 +143,9 @@ def _wrap_cache_lookup(original: Callable[..., Any]) -> Callable[..., Any]:
         token = _pending_cache_lookup.set(None)
         try:
             result = await wrapped(*args, **kwargs)
-        finally:
+        except BaseException:
             _pending_cache_lookup.reset(token)
+            raise
         _complete_cache_lookup(pending, result)
         return result
 
@@ -160,24 +167,44 @@ class _ExecutionContext:
         self._patched: list[tuple[Any, str]] = []
         self._cache_patch_lock = Lock()
         self._wrapped_cache_methods: set[tuple[type[Any], str]] = set()
+        self._uninstrumented = False
 
     def _ensure_cache_wrapped(
         self, cache_cls: type[BaseCache], *, asynchronous: bool
-    ) -> None:
+    ) -> bool:
         method_name = "alookup" if asynchronous else "lookup"
         owner = _defining_class(cache_cls, method_name)
         key = (owner, method_name)
-        if key in self._wrapped_cache_methods:
-            return
+        if not self._uninstrumented and key in self._wrapped_cache_methods:
+            return True
         with self._cache_patch_lock:
+            if self._uninstrumented:
+                return False
             if key in self._wrapped_cache_methods:
-                return
+                return True
             original = getattr(owner, method_name)
             wrap_function_wrapper(
                 owner, method_name, _wrap_cache_lookup(original)
             )
             self._patched.append((owner, method_name))
             self._wrapped_cache_methods.add(key)
+            return True
+
+    @contextmanager
+    def _generate_defer_scope(self, instance: BaseChatModel) -> Iterator[None]:
+        deferred = (
+            _DeferredChatModelStart(self._invocations)
+            if _resolve_llm_cache(instance) is not None
+            else None
+        )
+        token = _generate_defer_target.set(deferred)
+        try:
+            yield
+        finally:
+            _generate_defer_target.reset(token)
+            if deferred is not None:
+                for run_id in deferred.run_ids:
+                    self._invocations.discard_pending_invocation(run_id)
 
     def _wrap_generate(
         self, original: Callable[..., Any]
@@ -189,13 +216,8 @@ class _ExecutionContext:
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            token = _defer_chat_model_start.set(
-                _resolve_llm_cache(instance) is not None
-            )
-            try:
+            with self._generate_defer_scope(instance):
                 return wrapped(*args, **kwargs)
-            finally:
-                _defer_chat_model_start.reset(token)
 
         @wraps(original)
         async def asynchronous(
@@ -204,13 +226,56 @@ class _ExecutionContext:
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            token = _defer_chat_model_start.set(
-                _resolve_llm_cache(instance) is not None
-            )
-            try:
+            with self._generate_defer_scope(instance):
                 return await wrapped(*args, **kwargs)
-            finally:
-                _defer_chat_model_start.reset(token)
+
+        return asynchronous if iscoroutinefunction(original) else sync
+
+    @contextmanager
+    def _chat_model_start_defer_scope(self) -> Iterator[None]:
+        deferred = _generate_defer_target.get()
+        if deferred is not None:
+            _generate_defer_target.set(None)
+        token = _defer_chat_model_start.set(deferred)
+        try:
+            yield
+        finally:
+            _defer_chat_model_start.reset(token)
+
+    def _wrap_chat_model_start(
+        self, original: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        @wraps(original)
+        def sync(
+            wrapped: Callable[..., Any],
+            instance: BaseCallbackManager,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            with self._chat_model_start_defer_scope():
+                return _start_run(
+                    wrapped,
+                    instance,
+                    args,
+                    kwargs,
+                    refresh_handlers=self._refresh_handlers,
+                )
+
+        @wraps(original)
+        async def asynchronous(
+            wrapped: Callable[..., Any],
+            instance: BaseCallbackManager,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            with self._chat_model_start_defer_scope():
+                return await _astart_run(
+                    wrapped,
+                    instance,
+                    args,
+                    kwargs,
+                    refresh_handlers=self._refresh_handlers,
+                )
 
         return asynchronous if iscoroutinefunction(original) else sync
 
@@ -223,7 +288,7 @@ class _ExecutionContext:
         asynchronous: bool,
     ) -> Iterator[None]:
         llm_cache = _resolve_llm_cache(instance)
-        defer_token = _defer_chat_model_start.set(False)
+        defer_token = _defer_chat_model_start.set(None)
         try:
             if llm_cache is None:
                 self._invocations.start_pending_invocation(run_id)
@@ -231,9 +296,14 @@ class _ExecutionContext:
                     yield
                 return
 
-            self._ensure_cache_wrapped(
+            if not self._ensure_cache_wrapped(
                 type(llm_cache), asynchronous=asynchronous
-            )
+            ):
+                with self._activate(run_id):
+                    self._invocations.discard_pending_invocation(run_id)
+                    yield
+                return
+
             with ExitStack() as stack:
                 lookup_token = _pending_cache_lookup.set(
                     _PendingCacheLookup(run_id, self._invocations, stack)
@@ -428,19 +498,50 @@ class _ExecutionContext:
         return False
 
     def instrument(self) -> None:
+        with self._cache_patch_lock:
+            self._uninstrumented = False
         patched_generate_with_cache: dict[str, bool] = {}
         for module_name, class_name, method in _METHODS:
             patched_generate_with_cache[method] = self._patch(
                 module_name, class_name, method, self._wrap
             )
-        if patched_generate_with_cache.get("_generate_with_cache"):
+
+        patched_cb_start: dict[str, bool] = {}
+        for class_name, wrapper in (
+            ("CallbackManager", _start_run),
+            ("AsyncCallbackManager", _astart_run),
+        ):
+            for method in (
+                "on_chat_model_start",
+                "on_chain_start",
+                "on_tool_start",
+                "on_retriever_start",
+            ):
+                patched = self._patch(
+                    "langchain_core.callbacks.manager",
+                    class_name,
+                    method,
+                    self._wrap_chat_model_start
+                    if method == "on_chat_model_start"
+                    else lambda _original, wrapper=wrapper: partial(
+                        wrapper, refresh_handlers=self._refresh_handlers
+                    ),
+                )
+                if method == "on_chat_model_start":
+                    patched_cb_start[class_name] = patched
+
+        if patched_generate_with_cache.get(
+            "_generate_with_cache"
+        ) and patched_cb_start.get("CallbackManager"):
             self._patch(
                 _CHAT_MODEL_MODULE,
                 _CHAT_MODEL_CLASS,
                 "generate",
                 self._wrap_generate,
             )
-        if patched_generate_with_cache.get("_agenerate_with_cache"):
+        if patched_generate_with_cache.get(
+            "_agenerate_with_cache"
+        ) and patched_cb_start.get("AsyncCallbackManager"):
             self._patch(
                 _CHAT_MODEL_MODULE,
                 _CHAT_MODEL_CLASS,
@@ -531,25 +632,6 @@ class _ExecutionContext:
                 self._wrap_batch,
             )
 
-        for class_name, wrapper in (
-            ("CallbackManager", _start_run),
-            ("AsyncCallbackManager", _astart_run),
-        ):
-            for method in (
-                "on_chat_model_start",
-                "on_chain_start",
-                "on_tool_start",
-                "on_retriever_start",
-            ):
-                self._patch(
-                    "langchain_core.callbacks.manager",
-                    class_name,
-                    method,
-                    lambda _original, wrapper=wrapper: partial(
-                        wrapper, refresh_handlers=self._refresh_handlers
-                    ),
-                )
-
         for module_name, class_name, methods in (
             (
                 "langchain_core.language_models.chat_models",
@@ -612,6 +694,7 @@ class _ExecutionContext:
 
     def uninstrument(self) -> None:
         with self._cache_patch_lock:
+            self._uninstrumented = True
             for owner, name in reversed(self._patched):
                 unwrap(owner, name)
             self._patched.clear()

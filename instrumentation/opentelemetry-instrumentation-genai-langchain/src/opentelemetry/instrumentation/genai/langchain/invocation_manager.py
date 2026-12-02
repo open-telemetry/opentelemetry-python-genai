@@ -1,6 +1,8 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -18,13 +20,21 @@ from opentelemetry.util.genai.invocation import (
 )
 
 __all__ = [
+    "_DeferredChatModelStart",
     "_InvocationManager",
     "_PromptContext",
     "_defer_chat_model_start",
 ]
 
-_defer_chat_model_start: ContextVar[bool] = ContextVar(
-    "otel_langchain_defer_chat_model_start", default=False
+
+@dataclass(slots=True)
+class _DeferredChatModelStart:
+    invocations: _InvocationManager
+    run_ids: list[UUID] = field(default_factory=lambda: list[UUID]())
+
+
+_defer_chat_model_start: ContextVar[_DeferredChatModelStart | None] = (
+    ContextVar("otel_langchain_defer_chat_model_start", default=None)
 )
 
 _AnyInvocation: TypeAlias = (

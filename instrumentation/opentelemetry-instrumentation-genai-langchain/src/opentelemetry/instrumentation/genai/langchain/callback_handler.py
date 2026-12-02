@@ -606,12 +606,17 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.record_agent_call(parent_run_id)
             return llm_invocation
 
-        if _defer_chat_model_start.get():
+        deferred = _defer_chat_model_start.get()
+        if (
+            deferred is not None
+            and deferred.invocations is self._invocation_manager
+        ):
             self._invocation_manager.add_pending_invocation(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
                 starter=_start_invocation,
             )
+            deferred.run_ids.append(run_id)
             return
 
         llm_invocation = _start_invocation()
