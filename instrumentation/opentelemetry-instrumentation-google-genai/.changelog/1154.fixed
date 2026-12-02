@@ -1,0 +1,1 @@
+Record `gen_ai.request.top_k` as an int, as the semantic conventions define, instead of the float the SDK config carries.
