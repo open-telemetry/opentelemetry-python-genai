@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A public Anthropic client over a mock SSE transport that records the
-current span at every body chunk read."""
+current span at every body chunk read, and the assertions on what it saw."""
 
 from __future__ import annotations
 
@@ -150,3 +150,27 @@ def async_observed_client(
             )
         ),
     )
+
+
+def assert_reads_under_chat(
+    span_exporter: Any, caller: trace.Span, seen: list[trace.SpanContext]
+) -> Any:
+    """Return the ``chat`` span: a child of ``caller`` that every read ran under."""
+    (chat,) = [
+        s for s in span_exporter.get_finished_spans() if s.name != "caller"
+    ]
+    assert chat.parent is not None
+    assert chat.parent.span_id == caller.get_span_context().span_id
+    assert seen
+    assert all(
+        span_context == chat.get_span_context() for span_context in seen
+    )
+    return chat
+
+
+def assert_no_detach_errors(caplog: Any) -> None:
+    assert not [
+        r
+        for r in caplog.records
+        if r.name == "opentelemetry.context" and r.levelno >= 40
+    ]

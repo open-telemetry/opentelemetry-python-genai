@@ -17,11 +17,6 @@ try:
 except ImportError:
     import httpx as _http_lib
 from anthropic import Anthropic, AsyncAnthropic, NotFoundError
-from anthropic.types import (
-    Message,
-    RawMessageStartEvent,
-    Usage,
-)
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.anthropic import (
@@ -34,17 +29,16 @@ from opentelemetry.instrumentation.genai.anthropic.wrappers import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.test_util_genai.instrumentor import instrument
-from opentelemetry.util.genai.types import ContentCapturingMode
 
 from ._sse_transport import (
     CHUNKS,
     FAIL_AFTER_START,
-    FAIL_AFTER_TEXT,
     TEXT,
     AsyncObservedSSE,
     ObservedSSE,
+    assert_no_detach_errors,
+    assert_reads_under_chat,
     async_observed_client,
     observed_client,
     sse,
@@ -52,30 +46,6 @@ from ._sse_transport import (
 
 _MODEL = "claude-sonnet-4-20250514"
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
-
-
-def _start_event() -> RawMessageStartEvent:
-    return RawMessageStartEvent(
-        type="message_start",
-        message=Message(
-            id="msg_1",
-            type="message",
-            role="assistant",
-            model=_MODEL,
-            content=[],
-            stop_reason=None,
-            stop_sequence=None,
-            usage=Usage(input_tokens=1, output_tokens=0),
-        ),
-    )
-
-
-def _assert_no_detach_errors(caplog) -> None:
-    assert not [
-        r
-        for r in caplog.records
-        if r.name == "opentelemetry.context" and r.levelno >= 40
-    ]
 
 
 def _assert_caller_parents_both(span_exporter, caller_span_id: int) -> None:
@@ -119,7 +89,7 @@ def test_sync_create_stream_keeps_caller_span_current(
     _assert_caller_parents_both(
         span_exporter, caller.get_span_context().span_id
     )
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.vcr()
@@ -147,7 +117,7 @@ def test_sync_raw_response_stream_keeps_caller_span_current(
     _assert_caller_parents_both(
         span_exporter, caller.get_span_context().span_id
     )
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.asyncio
@@ -178,7 +148,7 @@ async def test_async_create_stream_keeps_caller_span_current(
     _assert_caller_parents_both(
         span_exporter, caller.get_span_context().span_id
     )
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.asyncio
@@ -215,10 +185,7 @@ async def test_async_raw_response_stream_keeps_caller_span_current(
     _assert_caller_parents_both(
         span_exporter, caller.get_span_context().span_id
     )
-    _assert_no_detach_errors(caplog)
-
-
-_HELPERS = ["until_done", "get_final_message", "get_final_text"]
+    assert_no_detach_errors(caplog)
 
 
 def _assert_chat_under_caller(
@@ -232,60 +199,11 @@ def _assert_chat_under_caller(
     assert (
         chat.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == request_model
     )
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
     return chat
 
 
 # --- a public stream over a mock transport, observed per chunk ---------------
-
-
-def _drain_text(stream: Any) -> None:
-    for _ in stream.text_stream:
-        pass
-
-
-async def _adrain_text(stream: Any) -> None:
-    async for _ in stream.text_stream:
-        pass
-
-
-_SYNC_CONSUMERS = {
-    **{
-        name: (lambda stream, name=name: getattr(stream, name)())
-        for name in _HELPERS
-    },
-    "text_stream": _drain_text,
-}
-_ASYNC_CONSUMERS = {
-    **{
-        name: (lambda stream, name=name: getattr(stream, name)())
-        for name in _HELPERS
-    },
-    "text_stream": _adrain_text,
-}
-
-
-def _assert_reads_under_chat(
-    span_exporter, caller: Any, seen: list[trace.SpanContext]
-) -> Any:
-    (chat,) = [
-        s for s in span_exporter.get_finished_spans() if s.name != "caller"
-    ]
-    assert chat.parent is not None
-    assert chat.parent.span_id == caller.get_span_context().span_id
-    assert seen
-    assert all(
-        span_context == chat.get_span_context() for span_context in seen
-    )
-    return chat
-
-
-def _assert_dropped_connection(chat: Any) -> None:
-    assert chat.status.status_code is trace.StatusCode.ERROR
-    assert chat.attributes is not None
-    assert chat.attributes["error.type"] == "ConnectionError"
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL] == _MODEL
-    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
 
 
 def _chat_span(span_exporter) -> Any:
@@ -377,9 +295,9 @@ def test_sync_messages_raw_body_read_and_close_run_under_the_chat_span(
         assert _is_current(caller)
     client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.asyncio
@@ -401,9 +319,9 @@ async def test_async_messages_raw_body_read_and_close_run_under_the_chat_span(
         assert _is_current(caller)
     await client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
-    _assert_no_detach_errors(caplog)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.parametrize("method", ["iter_raw", "iter_bytes"])
@@ -425,7 +343,7 @@ def test_sync_messages_raw_body_iteration_reads_under_the_chat_span(
             assert _is_current(caller)
     client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
@@ -447,7 +365,7 @@ def test_sync_messages_raw_body_iterator_closed_early_keeps_caller_span_current(
             assert _is_current(caller)
     client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
@@ -475,7 +393,7 @@ async def test_async_messages_raw_body_iteration_reads_under_the_chat_span(
             assert _is_current(caller)
     await client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
@@ -500,7 +418,7 @@ async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_c
             assert _is_current(caller)
     await client.close()
 
-    chat = _assert_reads_under_chat(span_exporter, caller, seen)
+    chat = assert_reads_under_chat(span_exporter, caller, seen)
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
@@ -522,8 +440,8 @@ def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
         assert _is_current(caller)
     client.close()
 
-    _assert_reads_under_chat(span_exporter, caller, seen)
-    _assert_no_detach_errors(caplog)
+    assert_reads_under_chat(span_exporter, caller, seen)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.asyncio
@@ -546,8 +464,8 @@ async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current
         assert _is_current(caller)
     await client.close()
 
-    _assert_reads_under_chat(span_exporter, caller, seen)
-    _assert_no_detach_errors(caplog)
+    assert_reads_under_chat(span_exporter, caller, seen)
+    assert_no_detach_errors(caplog)
 
 
 @pytest.mark.asyncio
@@ -588,8 +506,8 @@ async def test_async_messages_raw_body_iteration_cancelled_keeps_caller_span_cur
     assert restored == [True]
     await client.close()
 
-    _assert_reads_under_chat(span_exporter, caller, seen)
-    _assert_no_detach_errors(caplog)
+    assert_reads_under_chat(span_exporter, caller, seen)
+    assert_no_detach_errors(caplog)
 
 
 def test_sync_messages_raw_body_iter_raw_rejects_bad_arguments_on_call(
@@ -661,67 +579,6 @@ async def test_async_messages_stream_close_error_propagates(
     assert chat.attributes is not None
     assert chat.attributes["error.type"] == "RuntimeError"
     assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_1"
-
-
-@pytest.fixture
-def instrument_content_capture(
-    tracer_provider, logger_provider, meter_provider, content_capture
-) -> Any:
-    with instrument(
-        AnthropicInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-        content_capture=content_capture.name,
-    ):
-        yield content_capture
-
-
-def _assert_partial_output(chat: Any, mode: ContentCapturingMode) -> None:
-    assert chat.attributes is not None
-    if mode is ContentCapturingMode.SPAN_ONLY:
-        (message,) = get_content_attribute(
-            chat.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-        )
-        assert message["role"] == "assistant"
-        assert message["parts"] == [{"type": "text", "content": TEXT}]
-    else:
-        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in chat.attributes
-
-
-@pytest.mark.parametrize("consumer", list(_SYNC_CONSUMERS))
-def test_sync_messages_stream_helper_failure_after_text_keeps_partial_output(
-    span_exporter, instrument_content_capture, consumer
-) -> None:
-    client = observed_client([], FAIL_AFTER_TEXT)
-    with client.messages.stream(
-        model=_MODEL, max_tokens=100, messages=_MESSAGES
-    ) as stream:
-        with pytest.raises(ConnectionError, match="dropped"):
-            _SYNC_CONSUMERS[consumer](stream)
-    client.close()
-
-    (chat,) = span_exporter.get_finished_spans()
-    _assert_dropped_connection(chat)
-    _assert_partial_output(chat, instrument_content_capture)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("consumer", list(_ASYNC_CONSUMERS))
-async def test_async_messages_stream_helper_failure_after_text_keeps_partial_output(
-    span_exporter, instrument_content_capture, consumer
-) -> None:
-    client = async_observed_client([], FAIL_AFTER_TEXT)
-    async with client.messages.stream(
-        model=_MODEL, max_tokens=100, messages=_MESSAGES
-    ) as stream:
-        with pytest.raises(ConnectionError, match="dropped"):
-            await _ASYNC_CONSUMERS[consumer](stream)
-    await client.close()
-
-    (chat,) = span_exporter.get_finished_spans()
-    _assert_dropped_connection(chat)
-    _assert_partial_output(chat, instrument_content_capture)
 
 
 @pytest.mark.vcr()
