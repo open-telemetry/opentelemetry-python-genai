@@ -26,4 +26,5 @@ httpx==0.27.2
 importlib-metadata==6.11.0
 packaging==24.0
 
+# util-genai floor is always the unreleased current minor, so it installs from the workspace.
 -e util/opentelemetry-util-genai

@@ -31,6 +31,11 @@
    Target library dependencies in tests/requirements.latest.txt must have upper bounds or pins
    (e.g., `~= major.minor` or `== major.minor.patch`) to prevent newly released major versions from
    breaking test runs unexpectedly.
+
+5. util-genai pin invariant:
+   Instrumentation packages pin `opentelemetry-util-genai` to the current util minor
+   (e.g. `>= 1.4b0.dev, <1.5`) so util can change its API between minors.
+   `version_utils.py bump --dev` / `--major` moves the pin.
 """
 
 from __future__ import annotations
@@ -48,7 +53,13 @@ scripts_dir = Path(__file__).resolve().parent
 if str(scripts_dir) not in sys.path:
     sys.path.insert(0, str(scripts_dir))
 
-from version_utils import get_version_file_path, get_version_from_file
+from version_utils import (
+    UTIL_GENAI,
+    get_version_file_path,
+    get_version_from_file,
+    parse_major_minor,
+    util_genai_specifier,
+)
 
 
 def get_declared_requirements(pyproject: dict) -> list[Requirement]:
@@ -250,76 +261,40 @@ def check_workspace_dependencies(
     return errors
 
 
-def _release_target(version: Version) -> Version:
-    return Version(version.public.split(".dev")[0])
+def check_util_genai_pin(
+    pkg_dir: Path,
+    pyproject: dict,
+    workspace_packages: dict[str, tuple[Path, str]],
+) -> list[str]:
+    """Verify an instrumentation pins util-genai to the current util minor."""
+    if pkg_dir.parent.name != "instrumentation" or (
+        UTIL_GENAI not in workspace_packages
+    ):
+        return []
 
+    util_version = workspace_packages[UTIL_GENAI][1]
+    major, minor = parse_major_minor(util_version)
+    expected = util_genai_specifier(util_version)
 
-def strip_released_local_installs(repo_root: Path) -> list[Path]:
-    """Drop oldest-requirements local installs of workspace deps whose floor is already released.
-
-    Returns the modified requirements files.
-    """
-    workspace_packages = get_workspace_packages(repo_root)
-    workspace_dirs = _workspace_dirs(workspace_packages)
-    modified: list[Path] = []
-
-    for pkg_dir, _ in workspace_packages.values():
-        oldest_path = pkg_dir / "tests" / "requirements.oldest.txt"
-        if not oldest_path.is_file():
+    errors: list[str] = []
+    for req in get_declared_requirements(pyproject):
+        if canonicalize_name(req.name) != UTIL_GENAI:
             continue
-
-        pyproject = tomllib.loads(
-            (pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
-        )
-
-        released: set[str] = set()
-        for req in get_declared_requirements(pyproject):
-            name = canonicalize_name(req.name)
-            if name not in workspace_packages:
-                continue
-            floor = next(
-                (
-                    spec.version
-                    for spec in req.specifier
-                    if spec.operator in (">=", "==", "~=")
-                ),
-                None,
+        specs = {s.operator: s.version for s in req.specifier}
+        floor = specs.get(">=")
+        upper = specs.get("<")
+        if (
+            len(req.specifier) != 2
+            or floor is None
+            or upper is None
+            or parse_major_minor(floor) != (major, minor)
+            or Version(upper) != Version(f"{major}.{minor + 1}")
+        ):
+            errors.append(
+                f"{pkg_dir.name}: '{req}' must pin {UTIL_GENAI} to the current minor, "
+                f"e.g. '{UTIL_GENAI} {expected}'."
             )
-            if floor is None:
-                continue
-            try:
-                floor_target = _release_target(Version(floor))
-                current_target = _release_target(
-                    Version(workspace_packages[name][1])
-                )
-            except Exception:
-                continue
-            if floor_target < current_target:
-                released.add(name)
-
-        if not released:
-            continue
-
-        lines = oldest_path.read_text(encoding="utf-8").splitlines(
-            keepends=True
-        )
-        kept = []
-        for raw in lines:
-            line = raw.split("#", 1)[0].strip()
-            if line and (
-                _match_local_package(
-                    line, oldest_path, repo_root, workspace_dirs
-                )
-                in released
-            ):
-                continue
-            kept.append(raw)
-
-        if len(kept) != len(lines):
-            oldest_path.write_text("".join(kept), encoding="utf-8")
-            modified.append(oldest_path)
-
-    return modified
+    return errors
 
 
 def declared_dep_names(pyproject: dict) -> set[str]:
@@ -556,6 +531,11 @@ def main() -> int:
                 repo_root,
                 workspace_packages,
             )
+        )
+
+        # Check 5: instrumentations pin util-genai to the current minor
+        errors.extend(
+            check_util_genai_pin(pkg_dir, pyproject, workspace_packages)
         )
 
     if errors:

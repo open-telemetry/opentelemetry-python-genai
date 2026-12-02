@@ -255,10 +255,8 @@ version={version}
         self.assertEqual(ret, 1)
 
 
-class TestBumpStripsReleasedLocalInstalls(unittest.TestCase):
+class TestBumpPinsUtilGenai(unittest.TestCase):
     UTIL = "opentelemetry-util-genai"
-    PKG = "opentelemetry-instrumentation-test"
-    OTHER = "opentelemetry-instrumentation-other"
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -282,24 +280,19 @@ class TestBumpStripsReleasedLocalInstalls(unittest.TestCase):
         (pkg_dir / version_rel).write_text(
             f'__version__ = "{version}"\n', encoding="utf-8"
         )
-        return pkg_dir
+        return pkg_dir / "pyproject.toml"
 
-    def setup_repo(self, version: str, util_floor: str, oldest: str) -> Path:
+    def setup_repo(self, version: str, deps: list[str]) -> Path:
         (self.repo_root / "eachdist.ini").write_text(
             f"[prerelease]\nversion={version}\n", encoding="utf-8"
         )
         self.write_package("util", self.UTIL, version, [])
-        self.write_package("instrumentation", self.OTHER, version, [])
-        pkg_dir = self.write_package(
+        return self.write_package(
             "instrumentation",
-            self.PKG,
+            "opentelemetry-instrumentation-test",
             version,
-            [f"{self.UTIL} >= {util_floor}, < 2"],
+            deps,
         )
-        oldest_path = pkg_dir / "tests" / "requirements.oldest.txt"
-        oldest_path.parent.mkdir()
-        oldest_path.write_text(oldest, encoding="utf-8")
-        return oldest_path
 
     def bump(self, flag: str) -> None:
         from version_utils import main as version_utils_main
@@ -309,29 +302,36 @@ class TestBumpStripsReleasedLocalInstalls(unittest.TestCase):
             0,
         )
 
-    def test_dev_bump_strips_released_floor_local_installs(self):
-        oldest_path = self.setup_repo(
-            "1.2b0",
-            "1.2b0.dev",
-            "# header comment\n"
-            "-e util/opentelemetry-util-genai\n"
-            "foo==1.0\n"
-            "../../util/opentelemetry-util-genai  # trailing comment\n",
+    def test_dev_bump_moves_pin_to_next_minor(self):
+        pyproject = self.setup_repo(
+            "1.4b0",
+            [
+                f"{self.UTIL}[wrapt] >= 1.4b0.dev, <1.5",
+                "opentelemetry-util-genai-other >= 1.0, <2",
+                f"{self.UTIL} >= 1.4b0.dev, <1.5; python_version >= '3.10'",
+            ],
         )
         self.bump("--dev")
-        self.assertEqual(
-            oldest_path.read_text(encoding="utf-8"),
-            "# header comment\nfoo==1.0\n",
+        content = pyproject.read_text(encoding="utf-8")
+        self.assertIn(f'"{self.UTIL}[wrapt] >= 1.5b0.dev, <1.6"', content)
+        self.assertIn('"opentelemetry-util-genai-other >= 1.0, <2"', content)
+        self.assertIn(
+            f"\"{self.UTIL} >= 1.5b0.dev, <1.6; python_version >= '3.10'\"",
+            content,
         )
 
-    def test_release_bump_keeps_current_cycle_local_installs(self):
-        content = "-e util/opentelemetry-util-genai\nfoo==1.0\n"
-        oldest_path = self.setup_repo("1.2b0.dev", "1.2b0.dev", content)
+    def test_major_bump_moves_pin_to_next_major(self):
+        pyproject = self.setup_repo(
+            "1.4b0", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
+        )
+        self.bump("--major")
+        self.assertIn(
+            f'"{self.UTIL} >= 2.0b0.dev, <2.1"',
+            pyproject.read_text(encoding="utf-8"),
+        )
+
+    def test_release_bump_keeps_pin(self):
+        dep = f"{self.UTIL} >= 1.4b0.dev, <1.5"
+        pyproject = self.setup_repo("1.4b0.dev", [dep])
         self.bump("--release")
-        self.assertEqual(oldest_path.read_text(encoding="utf-8"), content)
-
-    def test_dev_bump_keeps_undeclared_local_installs(self):
-        content = "-e instrumentation/opentelemetry-instrumentation-other\n"
-        oldest_path = self.setup_repo("1.2b0", "1.2b0", content)
-        self.bump("--dev")
-        self.assertEqual(oldest_path.read_text(encoding="utf-8"), content)
+        self.assertIn(f'"{dep}"', pyproject.read_text(encoding="utf-8"))

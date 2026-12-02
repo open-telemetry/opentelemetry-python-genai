@@ -125,7 +125,6 @@ jobs:
       ref: ${{ needs.enumerate.outputs.ref }}
       on_main: true
       sync_main: false
-      bump_after_release: false
 
   finalize:
     needs: [enumerate, publish, github_release]

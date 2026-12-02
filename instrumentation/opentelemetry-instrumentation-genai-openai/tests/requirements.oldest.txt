@@ -30,5 +30,5 @@ importlib-metadata==6.11.0
 packaging==24.0
 
 
-# Drop this once opentelemetry-util-genai 1.4b0 is published.
+# util-genai floor is always the unreleased current minor, so it installs from the workspace.
 -e util/opentelemetry-util-genai[wrapt]

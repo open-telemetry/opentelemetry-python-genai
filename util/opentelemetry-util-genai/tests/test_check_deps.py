@@ -14,6 +14,7 @@ try:
     from check_deps import (
         check_instruments_match,
         check_latest_requirements,
+        check_util_genai_pin,
         check_workspace_dependencies,
     )
 finally:
@@ -439,3 +440,50 @@ class TestCheckLatestRequirements(unittest.TestCase):
         errors = check_latest_requirements(self.pkg_dir, pyproject)
         self.assertEqual(len(errors), 1)
         self.assertIn("missing an upper bound or pin", errors[0])
+
+
+class TestCheckUtilGenaiPin(unittest.TestCase):
+    UTIL = "opentelemetry-util-genai"
+
+    def setUp(self):
+        self.workspace_packages = {
+            self.UTIL: (Path("util") / self.UTIL, "1.4b0.dev"),
+        }
+        self.pkg_dir = (
+            Path("instrumentation") / "opentelemetry-instrumentation-test"
+        )
+
+    def check(self, dep: str, pkg_dir: Path | None = None) -> list[str]:
+        pyproject = {
+            "project": {
+                "name": "opentelemetry-instrumentation-test",
+                "dependencies": [dep],
+            }
+        }
+        return check_util_genai_pin(
+            pkg_dir or self.pkg_dir, pyproject, self.workspace_packages
+        )
+
+    def test_current_minor_pin_passes(self):
+        self.assertEqual(
+            self.check(f"{self.UTIL}[wrapt] >= 1.4b0.dev, <1.5"), []
+        )
+        self.assertEqual(self.check(f"{self.UTIL} >= 1.4b0, <1.5"), [])
+
+    def test_major_upper_bound_fails(self):
+        self.assertEqual(len(self.check(f"{self.UTIL} >= 1.4b0.dev, <2")), 1)
+
+    def test_previous_minor_floor_fails(self):
+        self.assertEqual(len(self.check(f"{self.UTIL} >= 1.3b0, <1.5")), 1)
+
+    def test_missing_upper_bound_fails(self):
+        self.assertEqual(len(self.check(f"{self.UTIL} >= 1.4b0.dev")), 1)
+
+    def test_non_instrumentation_package_skipped(self):
+        self.assertEqual(
+            self.check(
+                f"{self.UTIL} >= 1.0b0, <2",
+                Path("util") / "opentelemetry-test-util-genai",
+            ),
+            [],
+        )

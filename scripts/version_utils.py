@@ -86,6 +86,43 @@ def parse_major_minor(version: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
+UTIL_GENAI = "opentelemetry-util-genai"
+
+_UTIL_GENAI_REQ = re.compile(
+    rf'"{UTIL_GENAI}(?P<extras>\[[^\]]*\])?(?=[\s<>=~!;"])[^";]*(?P<marker>;[^"]*)?"'
+)
+
+
+def util_genai_specifier(util_version: str) -> str:
+    """Specifier that pins instrumentations to the util-genai minor they're developed against."""
+    major, minor = parse_major_minor(util_version)
+    return f">= {util_version}, <{major}.{minor + 1}"
+
+
+def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
+    """Rewrite the util-genai requirement in every instrumentation pyproject.toml.
+
+    Returns the modified files.
+    """
+    spec = util_genai_specifier(util_version)
+    modified: list[Path] = []
+    for pyproject_path in sorted(
+        repo_root.glob("instrumentation/*/pyproject.toml")
+    ):
+        content = pyproject_path.read_text(encoding="utf-8")
+        new_content = _UTIL_GENAI_REQ.sub(
+            lambda m: (
+                f'"{UTIL_GENAI}{m.group("extras") or ""} {spec}'
+                f'{m.group("marker") or ""}"'
+            ),
+            content,
+        )
+        if new_content != content:
+            pyproject_path.write_text(new_content, encoding="utf-8")
+            modified.append(pyproject_path)
+    return modified
+
+
 def bump_minor(version: str) -> str:
     base = version.split(".dev")[0]
     match_semver = re.match(r"^([0-9]+)\.([0-9]+)\.[0-9]+$", base)
@@ -309,13 +346,11 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
                     file=sys.stderr,
                 )
 
-    # Lazy import: check_deps imports this module.
-    from check_deps import strip_released_local_installs
-
-    for path in strip_released_local_installs(repo_root):
-        print(
-            f"Removed local installs of released workspace deps from {path.relative_to(repo_root)}"
-        )
+        if args.dev or args.major:
+            for path in pin_util_genai(repo_root, next_version):
+                print(
+                    f"Pinned {UTIL_GENAI} to {util_genai_specifier(next_version)} in {path.relative_to(repo_root)}"
+                )
 
     return 0
 

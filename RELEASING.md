@@ -1,8 +1,10 @@
 # Release process
 
-Every package releases independently. The default path is a coordinated
-**release-all** workflow; per-package workflows are for urgent or partial
-releases.
+All published packages release together at the same version, like
+`opentelemetry-python-contrib`. Instrumentations pin `opentelemetry-util-genai`
+to the current minor (e.g. `>= 1.4b0.dev, <1.5`), so every minor release ships
+util and every instrumentation, with or without changes. Per-package workflows
+are only for patch releases.
 
 Normal releases are **tag-from-`main`**: each publish creates a tag
 (`<pkg>==<version>`) pointing at the release commit on `main`. Patches are the
@@ -29,11 +31,8 @@ Version cadence on `main`:
   cut a backport branch from its tag (see
   [Backport patch](#backport-patch-older-line)) — this is the same procedure
   whether the release is the latest or an older one.
-- **Major bumps are maintainer-led.** Trigger the `Bump package major version`
-  workflow (documented below) when you're ready to move a package to the next
-  major line. The `Bump package minor version` workflow exists to jump the
-  minor ahead of a release without shipping; it happens only when a maintainer
-  explicitly asks for it.
+- **Major bumps are maintainer-led.** See
+  [Bumping to the next major](#bumping-to-the-next-major).
 
 ## Release model
 
@@ -49,16 +48,14 @@ version.
 | Patch a released version | Commits + tags on the release branch | Branch from the tag (lazy) |
 | Branch sprawl | One branch per package per minor | Branches only for patches |
 
-## Bulk release (default)
-
-For releasing every package that has towncrier changelog fragments:
+## Release
 
 1. Run the
    [`Prepare release`](./.github/workflows/prepare-release.yml)
-   workflow against `main`. Leave the `package` input empty for the bulk case.
-   - Finds packages with fragments under `.changelog/`.
+   workflow against `main`.
    - Opens one combined PR on `main` that drops `.dev` suffixes and runs
-     `towncrier build` for each eligible package.
+     `towncrier build` for every package in `[release_packages]`. Packages
+     without fragments get a "No significant changes" entry.
    - Labels the PR `release`.
 2. Review and merge the prepare PR.
 3. The
@@ -67,47 +64,24 @@ For releasing every package that has towncrier changelog fragments:
    it manually against `main`).
    - Publishes each ready package to PyPI.
    - Creates a GitHub release tag (`<pkg>==<version>`) on `main` for each.
-   - Opens a PR bumping released packages to the next minor `.dev` version.
-     The bump also removes local installs from `tests/requirements.oldest.txt`
-     for workspace dependencies whose declared floor is now released.
+   - Opens a PR bumping all packages to the next minor `.dev` version and
+     moving the instrumentations' `opentelemetry-util-genai` pin to that minor.
 4. Review and merge the post-release version-bump PR.
 
-Packages without changelog fragments are skipped during prepare and logged in
-the workflow output.
-
-## Single-package release
-
-Use when only one package needs to ship, or the rest of the workspace is not
-ready for a bulk release. The version type (patch vs minor vs major) depends
-on what's currently in `version.py` on `main` — see [Version model](#version-model).
-
-1. Run
-   [`Prepare release`](./.github/workflows/prepare-release.yml)
-   against `main` and set the `package` input to the target package. The
-   workflow opens a PR that drops the `.dev` suffix and runs
-   `towncrier build` for just that package (still labelled `release`).
-2. Review and merge the prepare PR.
-3. Either wait for `Release all` to fire on the merged prepare PR, or run
-   [`Release package`](./.github/workflows/release-package.yml)
-   against `main` for that one package.
-4. Review and merge the post-release version-bump PR opened by the release
-   workflow.
-
-## Bumping to the next minor or major
+## Bumping to the next major
 
 The minor advances automatically as the last step of every release (see
-[Version model](#version-model)). Jumping the minor ahead of a release, or
-moving to the next major line, is a maintainer decision:
+[Version model](#version-model)). Moving to the next major line is a
+maintainer decision and applies to all packages at once:
 
-- [`Bump package minor version`](./.github/workflows/bump-package-minor.yml)
-  opens a PR that edits `version.py` from `X.YbN(.dev)` to `X.(Y+1)b0.dev`.
-- [`Bump package major version`](./.github/workflows/bump-package-major.yml)
-  opens a PR that edits `version.py` from `X.YbN(.dev)` to `(X+1).0b0.dev`.
+```sh
+uv run --only-group packaging ./scripts/version_utils.py bump --major
+```
 
-Merge the bump PR first, then follow the normal
-[bulk](#bulk-release-default) or
-[single-package](#single-package-release) release flow. `Prepare release`
-picks up the new dev version verbatim.
+It moves every `version.py` and `eachdist.ini` to `(X+1).0b0.dev` and the
+instrumentations' `opentelemetry-util-genai` pin to `>= (X+1).0b0.dev, <(X+1).1`.
+Open a PR with the result, merge it, then follow the normal [release](#release)
+flow.
 
 ## Backport patch (older line)
 
@@ -147,10 +121,8 @@ When a new package is ready to ship:
 1. Add its name to the `packages=` list under `[release_packages]` in
    `eachdist.ini`. Packages not listed here are skipped by the release
    workflows.
-2. Add the package to the dropdown options in the workflow files that offer
-   a package selector: `release-package.yml`, `prepare-release.yml`,
-   `prepare-backport-patch.yml`, `bump-package-minor.yml`, and
-   `bump-package-major.yml`.
+2. Add the package to the dropdown options in `release-package.yml` and
+   `prepare-backport-patch.yml`.
 3. Create the PyPI project and register **two** trusted publishers (*Manage*
    → *Publishing* → *Add a new pending publisher*), one for each workflow
    that publishes. For detailed instructions, refer to PyPI's documentation on
@@ -191,11 +163,6 @@ gh attestation verify <wheel-or-sdist-file> \
 ```
 
 ## Troubleshooting
-
-### No packages found during `Prepare release`
-
-At least one publishable package needs a towncrier fragment under
-`.changelog/` (any file other than `.gitkeep` / `.gitignore`).
 
 ### PyPI publish failed mid-workflow
 
