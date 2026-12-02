@@ -62,6 +62,7 @@ from opentelemetry.util.genai.types import (
     TextPart,
     ToolCallRequestPart,
     ToolCallResponsePart,
+    TranscriptionPart,
     Uri,
     UriPart,
 )
@@ -420,6 +421,10 @@ class TestTelemetryHandler(unittest.TestCase):
         )
         factories = (
             ("inference", lambda: handler.inference("test-provider")),
+            (
+                "realtime_inference",
+                lambda: handler.realtime_inference("test-provider"),
+            ),
             ("local_agent", handler.invoke_local_agent),
             (
                 "remote_agent",
@@ -511,6 +516,7 @@ class TestTelemetryHandler(unittest.TestCase):
         parts = [
             TextPart(content=""),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             CompactionPart(id="", content=""),
             BlobPart(
@@ -535,6 +541,7 @@ class TestTelemetryHandler(unittest.TestCase):
         expected = (
             {"content": "", "type": "text"},
             {"content": "thinking", "type": "reasoning"},
+            {"content": "spoken", "type": "transcription"},
             {"type": "compaction"},
             {"id": "", "content": "", "type": "compaction"},
             {"modality": "image", "content": b"\x00\xff", "type": "blob"},
@@ -2002,6 +2009,7 @@ class TestMessageModels(unittest.TestCase):
             RetrievalDocument(),
             TextPart(content="hello"),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             BlobPart(mime_type=None, modality="image", content=b"data"),
             FilePart(mime_type=None, modality="document", file_id="file"),
