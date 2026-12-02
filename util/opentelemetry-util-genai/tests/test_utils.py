@@ -71,6 +71,7 @@ from opentelemetry.util.genai.utils import (
     gen_ai_json_dumps,
     get_argument,
     get_content_capturing_mode,
+    get_openai_agents_disable_trace_export,
     get_signature,
     image_from_url,
     object_to_any_value,
@@ -216,6 +217,44 @@ class TestShouldCaptureContent(unittest.TestCase):
             )
         self.assertEqual(len(cm.output), 1)
         self.assertIn("INVALID_VALUE is not a valid option for ", cm.output[0])
+
+
+class TestOpenAIAgentsDisableTraceExport(unittest.TestCase):
+    def test_get_openai_agents_disable_trace_export(self):
+        for env_value, expected in [
+            ("true", True),
+            ("TRUE", True),
+            (" 1 ", True),
+            ("false", False),
+            ("FALSE", False),
+            ("0", False),
+            ("", False),
+        ]:
+            with self.subTest(env_value=env_value), patch.dict(
+                os.environ,
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT": env_value,
+                },
+            ):
+                self.assertIs(
+                    get_openai_agents_disable_trace_export(), expected
+                )
+
+    def test_get_openai_agents_disable_trace_export_unset(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertIs(get_openai_agents_disable_trace_export(), False)
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT": "INVALID",
+        },
+    )
+    def test_get_openai_agents_disable_trace_export_invalid_value(self):
+        with self.assertLogs(level="WARNING") as cm:
+            self.assertIs(get_openai_agents_disable_trace_export(), False)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("invalid is not a valid option for ", cm.output[0])
 
 
 class TestTelemetryHandler(unittest.TestCase):
