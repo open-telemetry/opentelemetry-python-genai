@@ -9,8 +9,9 @@ import asyncio
 import importlib.util
 import io
 import json
+import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,14 +21,18 @@ from dspy.utils.exceptions import LMInvalidRequestError
 from genai_mock_server import app
 from werkzeug.serving import make_server
 
+from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 MODEL = "openai/gpt-4o-mini"
 PROMPT = "Describe the weather."
@@ -41,15 +46,32 @@ if importlib.util.find_spec("litellm"):
 class MockServer:
     url: str = ""
     requests: list[dict[str, Any]] = field(default_factory=list)
+    on_request: Callable[[dict[str, Any]], None] | None = None
+    response_factory: (
+        Callable[[dict[str, Any]], dict[str, Any] | None] | None
+    ) = None
 
     def __call__(self, environ: dict[str, Any], start_response: Any) -> Any:
         size = int(environ.get("CONTENT_LENGTH") or 0)
         raw = environ["wsgi.input"].read(size)
         environ["wsgi.input"] = io.BytesIO(raw)
         if environ["REQUEST_METHOD"] == "POST":
-            self.requests.append(
-                {"path": environ["PATH_INFO"], "body": json.loads(raw)}
-            )
+            record = {"path": environ["PATH_INFO"], "body": json.loads(raw)}
+            self.requests.append(record)
+            if self.on_request is not None:
+                self.on_request(record)
+            if self.response_factory is not None:
+                custom = self.response_factory(record)
+                if custom is not None:
+                    payload = json.dumps(custom).encode("utf-8")
+                    start_response(
+                        "200 OK",
+                        [
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", str(len(payload))),
+                        ],
+                    )
+                    return [payload]
         return app(environ, start_response)
 
 
@@ -91,6 +113,7 @@ def call_lm(
     asynchronous: bool,
     explicit: bool,
     prompt: str = PROMPT,
+    **call_kwargs: Any,
 ) -> Any:
     argument: Any = prompt
     if explicit:
@@ -109,8 +132,8 @@ def call_lm(
                 model=MODEL, prompt=prompt, temperature=0.2, max_tokens=40
             )
     if asynchronous:
-        return asyncio.run(lm.acall(argument))
-    return lm(argument)
+        return asyncio.run(lm.acall(argument, **call_kwargs))
+    return lm(argument, **call_kwargs)
 
 
 def assert_http(server: MockServer) -> None:
@@ -264,15 +287,66 @@ def test_native_http_error(
 
 
 class _CountingSpanProcessor(SpanProcessor):
-    def __init__(self) -> None:
+    def __init__(
+        self, *, excluded_names: frozenset[str] = frozenset()
+    ) -> None:
+        self.excluded_names = excluded_names
         self.started = 0
         self.ended = 0
 
     def on_start(self, span: Span, parent_context: Any = None) -> None:
-        self.started += 1
+        if span.name not in self.excluded_names:
+            self.started += 1
 
     def on_end(self, span: ReadableSpan) -> None:
-        self.ended += 1
+        if span.name not in self.excluded_names:
+            self.ended += 1
+
+
+def _reset_dspy_memory_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+
+def _metrics_by_name(metric_reader: InMemoryMetricReader) -> dict[str, Any]:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    return {
+        metric.name: metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+def _assert_no_context_errors(caplog: pytest.LogCaptureFixture) -> None:
+    context_records = [
+        record
+        for record in caplog.records
+        if record.name.startswith("opentelemetry.context")
+        and record.levelno >= logging.WARNING
+    ]
+    assert context_records == []
+
+
+def _assert_content_capture(
+    span: ReadableSpan,
+    mode: ContentCapturingMode,
+    *,
+    expect_input: bool = True,
+    expect_output: bool = True,
+) -> None:
+    attributes = span.attributes or {}
+    if mode is ContentCapturingMode.SPAN_ONLY:
+        if expect_input:
+            assert GenAI.GEN_AI_INPUT_MESSAGES in attributes
+        if expect_output:
+            assert GenAI.GEN_AI_OUTPUT_MESSAGES in attributes
+        else:
+            assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attributes
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attributes
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -281,17 +355,93 @@ class _CountingSpanProcessor(SpanProcessor):
 def test_http_cache_hit_skips_span_and_metrics(
     mock_server: MockServer,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    content_capture: ContentCapturingMode,
     tracer_provider: Any,
     logger_provider: Any,
     meter_provider: Any,
     span_exporter: Any,
-    metric_reader: Any,
+    metric_reader: InMemoryMetricReader,
     asynchronous: bool,
     explicit: bool,
     engine: str,
 ) -> None:
-    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
-    dspy.cache.reset_memory_cache()
+    _reset_dspy_memory_cache(monkeypatch)
+    counter = _CountingSpanProcessor(excluded_names=frozenset({"parent"}))
+    tracer_provider.add_span_processor(counter)
+    tracer = tracer_provider.get_tracer(__name__)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="opentelemetry.context"),
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ),
+        tracer.start_as_current_span("parent") as parent_span,
+    ):
+        parent_ctx = context.get_current()
+        lm = make_lm(mock_server, engine, cache=True)
+        first = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+        assert context.get_current() is parent_ctx
+        second = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+        assert context.get_current() is parent_ctx
+        third = call_lm(
+            lm,
+            asynchronous=asynchronous,
+            explicit=explicit,
+            prompt="Describe the seasons.",
+        )
+        assert context.get_current() is parent_ctx
+
+    _assert_no_context_errors(caplog)
+    assert_result(first, explicit)
+    assert_result(second, explicit)
+    assert_result(third, explicit)
+    assert len(mock_server.requests) == 2
+
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name != "parent"
+    ]
+    assert len(spans) == 2
+    assert counter.started == 2
+    assert counter.ended == 2
+    for span in spans:
+        assert span.parent is not None
+        assert span.parent.span_id == parent_span.get_span_context().span_id
+        assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+        assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+        _assert_content_capture(span, content_capture)
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 2
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 4
+    assert sum(p.sum for p in token_points) == 74
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_keyword_overrides(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    engine: str,
+) -> None:
+    _reset_dspy_memory_cache(monkeypatch)
     counter = _CountingSpanProcessor()
     tracer_provider.add_span_processor(counter)
 
@@ -300,40 +450,449 @@ def test_http_cache_hit_skips_span_and_metrics(
         tracer_provider=tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
-        content_capture="SPAN_ONLY",
     ):
-        lm = make_lm(mock_server, engine, cache=True)
-        first = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
-        second = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
-        third = call_lm(
-            lm,
+        uncached_lm = make_lm(mock_server, engine, cache=False)
+        first = call_lm(
+            uncached_lm,
             asynchronous=asynchronous,
-            explicit=explicit,
-            prompt="Describe the seasons.",
+            explicit=False,
+            cache=True,
+        )
+        second = call_lm(
+            uncached_lm,
+            asynchronous=asynchronous,
+            explicit=False,
+            cache=True,
         )
 
-    assert_result(first, explicit)
-    assert_result(second, explicit)
-    assert_result(third, explicit)
+        cached_lm = make_lm(mock_server, engine, cache=True)
+        third = call_lm(
+            cached_lm,
+            asynchronous=asynchronous,
+            explicit=False,
+            cache=False,
+        )
+
+    assert_result(first, explicit=False)
+    assert_result(second, explicit=False)
+    assert_result(third, explicit=False)
+    assert len(mock_server.requests) == 2
+    assert len(span_exporter.get_finished_spans()) == 2
+    assert counter.started == 2
+    assert counter.ended == 2
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 2
+
+
+@pytest.mark.skipif(
+    not hasattr(dspy, "LMRequest"),
+    reason="dspy.LMRequest cache config requires DSPy 3.3",
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "as_keyword", [False, True], ids=["positional", "keyword"]
+)
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_lm_request_cache_settings(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    as_keyword: bool,
+    engine: str,
+) -> None:
+    _reset_dspy_memory_cache(monkeypatch)
+    counter = _CountingSpanProcessor()
+    tracer_provider.add_span_processor(counter)
+
+    def invoke(lm: dspy.LM, req: Any, **call_kwargs: Any) -> Any:
+        if as_keyword:
+            if asynchronous:
+                return asyncio.run(lm.acall(request=req, **call_kwargs))
+            return lm(request=req, **call_kwargs)
+        if asynchronous:
+            return asyncio.run(lm.acall(req, **call_kwargs))
+        return lm(req, **call_kwargs)
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        uncached_lm = make_lm(mock_server, engine, cache=False)
+        req_cache_on = dspy.LMRequest.from_call(
+            model=MODEL,
+            prompt=PROMPT,
+            temperature=0.2,
+            max_tokens=40,
+            cache=True,
+        )
+        first = invoke(uncached_lm, req_cache_on)
+        second = invoke(uncached_lm, req_cache_on)
+        # Call-keyword cache=False overrides request.config.cache.enabled=True.
+        third = invoke(uncached_lm, req_cache_on, cache=False)
+
+        cached_lm = make_lm(mock_server, engine, cache=True)
+        req_cache_off = dspy.LMRequest.from_call(
+            model=MODEL,
+            prompt="Describe the tides.",
+            temperature=0.2,
+            max_tokens=40,
+            cache=False,
+        )
+        fourth = invoke(cached_lm, req_cache_off)
+        fifth = invoke(cached_lm, req_cache_off)
+        # Call-keyword cache=True overrides request.config.cache.enabled=False.
+        sixth = invoke(cached_lm, req_cache_off, cache=True)
+        seventh = invoke(cached_lm, req_cache_off, cache=True)
+
+    for res in (first, second, third, fourth, fifth, sixth, seventh):
+        assert_result(res, explicit=True)
+
+    # 1st miss + 2nd hit + 3rd miss + 4th miss + 5th miss + 6th miss + 7th hit = 5 HTTP calls.
+    assert len(mock_server.requests) == 5
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 5
+    assert counter.started == 5
+    assert counter.ended == 5
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 5
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 10
+    assert sum(p.sum for p in token_points) == 185
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_enabled_provider_error(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    content_capture: ContentCapturingMode,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    engine: str,
+) -> None:
+    _reset_dspy_memory_cache(monkeypatch)
+    counter = _CountingSpanProcessor(excluded_names=frozenset({"parent"}))
+    tracer_provider.add_span_processor(counter)
+    tracer = tracer_provider.get_tracer(__name__)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="opentelemetry.context"),
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ),
+        tracer.start_as_current_span("parent") as parent_span,
+    ):
+        parent_ctx = context.get_current()
+        lm = make_lm(mock_server, engine, cache=True)
+        with pytest.raises(
+            LMInvalidRequestError, match="mock server rejected"
+        ):
+            if asynchronous:
+                asyncio.run(lm.acall("[MOCK_BAD_REQUEST]"))
+            else:
+                lm("[MOCK_BAD_REQUEST]")
+        assert context.get_current() is parent_ctx
+        assert trace.get_current_span() is parent_span
+
+    _assert_no_context_errors(caplog)
+    assert len(mock_server.requests) == 1
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name != "parent"
+    ]
+    assert len(spans) == 1
+    assert counter.started == 1
+    assert counter.ended == 1
+    span = spans[0]
+    assert span.parent is not None
+    assert span.parent.span_id == parent_span.get_span_context().span_id
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == "dspy.utils.exceptions.LMInvalidRequestError"
+    )
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+    _assert_content_capture(span, content_capture, expect_output=False)
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 1
+    assert (
+        duration_points[0].attributes[error_attributes.ERROR_TYPE]
+        == "dspy.utils.exceptions.LMInvalidRequestError"
+    )
+    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in by_name
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_enabled_async_cancellation(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    content_capture: ContentCapturingMode,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    engine: str,
+) -> None:
+    _reset_dspy_memory_cache(monkeypatch)
+    counter = _CountingSpanProcessor(excluded_names=frozenset({"parent"}))
+    tracer_provider.add_span_processor(counter)
+    tracer = tracer_provider.get_tracer(__name__)
+
+    request_entered = threading.Event()
+    release_request = threading.Event()
+
+    def block_until_cancelled(_record: dict[str, Any]) -> None:
+        request_entered.set()
+        release_request.wait(timeout=5)
+
+    mock_server.on_request = block_until_cancelled
+
+    async def run_cancelled() -> tuple[Any, Any, Any]:
+        with tracer.start_as_current_span("parent") as parent_span:
+            parent_ctx = context.get_current()
+            lm = make_lm(mock_server, engine, cache=True)
+            task = asyncio.create_task(lm.acall(PROMPT))
+            try:
+                entered = await asyncio.to_thread(request_entered.wait, 5)
+                assert entered
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release_request.set()
+            return (
+                parent_span,
+                parent_ctx,
+                (context.get_current(), trace.get_current_span()),
+            )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="opentelemetry.context"),
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ),
+    ):
+        parent_span, parent_ctx, (after_ctx, after_span) = asyncio.run(
+            run_cancelled()
+        )
+
+    assert after_ctx is parent_ctx
+    assert after_span is parent_span
+    _assert_no_context_errors(caplog)
+    assert len(mock_server.requests) == 1
+
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name != "parent"
+    ]
+    assert len(spans) == 1
+    assert counter.started == 1
+    assert counter.ended == 1
+    span = spans[0]
+    assert span.parent is not None
+    assert span.parent.span_id == parent_span.get_span_context().span_id
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == "asyncio.exceptions.CancelledError"
+    )
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+    _assert_content_capture(span, content_capture, expect_output=False)
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 1
+    assert (
+        duration_points[0].attributes[error_attributes.ERROR_TYPE]
+        == "asyncio.exceptions.CancelledError"
+    )
+    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in by_name
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_enabled_concurrent_async_misses(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    content_capture: ContentCapturingMode,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    engine: str,
+) -> None:
+    _reset_dspy_memory_cache(monkeypatch)
+    counter = _CountingSpanProcessor(excluded_names=frozenset({"parent"}))
+    tracer_provider.add_span_processor(counter)
+    tracer = tracer_provider.get_tracer(__name__)
+
+    barrier = threading.Barrier(2, timeout=5)
+    prompt_responses = {
+        "Prompt alpha.": ("chatcmpl-alpha", "Alpha answer.", 11, 7),
+        "Prompt beta.": ("chatcmpl-beta", "Beta answer.", 31, 19),
+    }
+
+    def sync_overlap(_record: dict[str, Any]) -> None:
+        barrier.wait()
+
+    def build_response(record: dict[str, Any]) -> dict[str, Any] | None:
+        content = record["body"]["messages"][-1]["content"]
+        if content not in prompt_responses:
+            return None
+        resp_id, answer, prompt_tokens, completion_tokens = prompt_responses[
+            content
+        ]
+        return {
+            "id": resp_id,
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+
+    mock_server.on_request = sync_overlap
+    mock_server.response_factory = build_response
+
+    async def run_concurrent() -> tuple[Any, Any, Any, Any, Any]:
+        with tracer.start_as_current_span("parent") as parent_span:
+            parent_ctx = context.get_current()
+            lm = make_lm(mock_server, engine, cache=True)
+            first_pair = await asyncio.gather(
+                lm.acall("Prompt alpha."),
+                lm.acall("Prompt beta."),
+            )
+            assert context.get_current() is parent_ctx
+            second_pair = await asyncio.gather(
+                lm.acall("Prompt alpha."),
+                lm.acall("Prompt beta."),
+            )
+            assert context.get_current() is parent_ctx
+            return (
+                parent_span,
+                parent_ctx,
+                first_pair,
+                second_pair,
+                (context.get_current(), trace.get_current_span()),
+            )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="opentelemetry.context"),
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ),
+    ):
+        (
+            parent_span,
+            parent_ctx,
+            first_pair,
+            second_pair,
+            (after_ctx, after_span),
+        ) = asyncio.run(run_concurrent())
+
+    assert after_ctx is parent_ctx
+    assert after_span is parent_span
+    _assert_no_context_errors(caplog)
+    assert first_pair == [["Alpha answer."], ["Beta answer."]]
+    assert second_pair == first_pair
     assert len(mock_server.requests) == 2
 
-    spans = span_exporter.get_finished_spans()
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name != "parent"
+    ]
     assert len(spans) == 2
     assert counter.started == 2
     assert counter.ended == 2
 
-    metrics_data = metric_reader.get_metrics_data()
-    assert metrics_data is not None
-    by_name = {
-        metric.name: metric
-        for rm in metrics_data.resource_metrics
-        for sm in rm.scope_metrics
-        for metric in sm.metrics
-    }
+    by_id = {s.attributes[GenAI.GEN_AI_RESPONSE_ID]: s for s in spans}
+    assert set(by_id) == {"chatcmpl-alpha", "chatcmpl-beta"}
+    for prompt, (
+        resp_id,
+        answer,
+        in_tokens,
+        out_tokens,
+    ) in prompt_responses.items():
+        span = by_id[resp_id]
+        assert span.parent is not None
+        assert span.parent.span_id == parent_span.get_span_context().span_id
+        assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == in_tokens
+        assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == out_tokens
+        _assert_content_capture(span, content_capture)
+        if content_capture is ContentCapturingMode.SPAN_ONLY:
+            assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES][0][
+                "parts"
+            ] == ({"type": "text", "content": prompt},)
+            assert span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0][
+                "parts"
+            ] == ({"type": "text", "content": answer},)
+
+    by_name = _metrics_by_name(metric_reader)
     duration_points = list(
-        by_name["gen_ai.client.operation.duration"].data.data_points
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
     )
     assert sum(p.count for p in duration_points) == 2
-    token_points = list(by_name["gen_ai.client.token.usage"].data.data_points)
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
     assert sum(p.count for p in token_points) == 4
-    assert sum(p.sum for p in token_points) == 74
+    assert sum(p.sum for p in token_points) == 68
