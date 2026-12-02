@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.google_genai import (
+    GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY,
     GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
@@ -808,6 +809,54 @@ class NonStreamingTestCase(TestCase):
                 event.attributes["extra_attribute_key"]
                 == "extra_attribute_value"
             )
+        finally:
+            context_api.detach(tok)
+
+    def test_log_has_event_only_extra_attributes_but_span_does_not(self):
+        # The event-only context channel must land on the operation.details
+        # event but never leak onto the span (the opposite of the shared
+        # extra_attributes channel above).
+        self.configure_valid_response(text="Yep, it works!")
+        tok = context_api.attach(
+            context_api.set_value(
+                GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+                {
+                    "event_only_key": "event_only_value",
+                    "shared_key": "event_value",
+                },
+                context=context_api.set_value(
+                    GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+                    {"shared_key": "span_value"},
+                ),
+            )
+        )
+        try:
+            self.generate_content(
+                model="gemini-2.0-flash",
+                contents="Does this work?",
+            )
+            span = self.otel.get_span_named(
+                "generate_content gemini-2.0-flash"
+            )
+            self.assertNotIn("event_only_key", span.attributes)
+            self.assertEqual(span.attributes["shared_key"], "span_value")
+            self.otel.assert_has_event_named(
+                "gen_ai.client.inference.operation.details"
+            )
+            event = self.otel.get_event_named(
+                "gen_ai.client.inference.operation.details"
+            )
+            self.assertEqual(
+                event.attributes["event_only_key"], "event_only_value"
+            )
+            self.assertEqual(event.attributes["shared_key"], "event_value")
+            (duration_metric,) = self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.duration"
+            )
+            self.assertTrue(duration_metric.data.data_points)
+            for point in duration_metric.data.data_points:
+                self.assertNotIn("event_only_key", point.attributes)
+                self.assertNotIn("shared_key", point.attributes)
         finally:
             context_api.detach(tok)
 

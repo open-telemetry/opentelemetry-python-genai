@@ -140,6 +140,13 @@ class InferenceData(ContextData):
     usage_text_cache_read_input_tokens: int | None = None
     usage_text_input_tokens: int | None = None
     usage_text_output_tokens: int | None = None
+    # Caller attributes recorded on the operation.details event only (never
+    # on the span or metrics). Kept on the inference data container so it
+    # does not reorder positional fields of other invocation data classes.
+    event_attributes: dict[str, AttributeValue] = field(
+        default_factory=dict[str, AttributeValue],
+        metadata={"merge_by_key": True},
+    )
 
 
 class InferenceInvocation(GenAIInvocation):
@@ -231,6 +238,15 @@ class InferenceInvocation(GenAIInvocation):
             severity_number=SeverityNumber.DEBUG,
             event_name="gen_ai.client.inference.operation.details",
         )
+
+    @property
+    def event_attributes(self) -> dict[str, AttributeValue]:
+        """Additional attributes for the operation.details event only."""
+        return self.data.event_attributes
+
+    @event_attributes.setter
+    def event_attributes(self, attributes: dict[str, AttributeValue]) -> None:
+        self.data.event_attributes = attributes
 
     @property
     def provider(self) -> str | None:
@@ -971,6 +987,9 @@ class InferenceInvocation(GenAIInvocation):
         attributes.update(self._get_attributes())
         attributes.update(self._get_message_attributes(for_span=False))
         attributes.update(self.attributes)
+        # event_attributes are operation.details-event only: never on the
+        # span, and win collisions with ``attributes`` on the event.
+        attributes.update(self.event_attributes)
         if _is_active_completion_hook(self._completion_hook):
             # Hooks run before emission and may mutate the content models.
             attributes = dict(BoundedAttributes(attributes=attributes))
