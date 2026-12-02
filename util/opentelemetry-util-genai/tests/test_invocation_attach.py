@@ -137,6 +137,61 @@ def test_default_attaches_on_creation(
     assert get_current_span() is caller_span
 
 
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _FACTORIES["realtime_inference"],
+        _FACTORIES["user_speech"],
+    ],
+    ids=["realtime_inference", "user_speech"],
+)
+def test_realtime_factories_do_not_attach_by_default(
+    handler: TelemetryHandler,
+    caller_span: Any,
+    factory: Callable[..., GenAIInvocation],
+) -> None:
+    invocation = factory(handler)
+    assert get_current_span() is caller_span
+
+    with invocation:
+        assert get_current_span() is invocation.span
+
+    assert get_current_span() is caller_span
+    assert invocation._finished
+
+
+def test_overlapping_realtime_inference_and_user_speech_keep_sibling_parent(
+    handler: TelemetryHandler,
+    caller_span: Any,
+    span_exporter: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turn1 = handler.realtime_inference("prov")
+    assert get_current_span() is caller_span
+
+    speech = handler.user_speech(provider="prov")
+    assert get_current_span() is caller_span
+
+    # Barge-in: previous turn finishes while user speech is still active.
+    turn1.stop()
+    assert get_current_span() is caller_span
+
+    speech.stop()
+    assert get_current_span() is caller_span
+
+    turn2 = handler.realtime_inference("prov")
+    turn2.stop()
+    assert get_current_span() is caller_span
+
+    caller_span_id = caller_span.get_span_context().span_id
+    by_id = {s.context.span_id: s for s in span_exporter.get_finished_spans()}
+    for inv in (turn1, speech, turn2):
+        span = by_id[inv.span.get_span_context().span_id]
+        assert span.parent is not None
+        assert span.parent.span_id == caller_span_id
+    assert _no_context_errors(caplog)
+
+
 class _SyncWrapper(SyncStreamWrapper[str]):
     def __init__(self, stream: Any, invocation: GenAIInvocation) -> None:
         super().__init__(stream, invocation)

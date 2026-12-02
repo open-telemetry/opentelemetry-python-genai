@@ -126,7 +126,7 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
         error_type_resolver: ErrorTypeResolver | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
-        _attach_to_context: bool = True,
+        _attach_to_context: bool = False,
         conversation_id: str | None = None,
     ) -> None:
         start_attributes: dict[str, AttributeValue] = {
@@ -280,7 +280,7 @@ class UserSpeechInvocation(GenAIInvocation):
         error_type_resolver: ErrorTypeResolver | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
-        _attach_to_context: bool = True,
+        _attach_to_context: bool = False,
     ) -> None:
         start_attributes: dict[str, AttributeValue] = {
             k: v

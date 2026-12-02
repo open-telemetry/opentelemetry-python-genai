@@ -313,10 +313,14 @@ class TelemetryHandler:
         realtime_session_id: str | None = None,
         error_type_resolver: ErrorTypeResolver | None = None,
         context: Context | None = None,
-        _attach_to_context: bool = True,
+        _attach_to_context: bool = False,
         conversation_id: str | None = None,
     ) -> RealtimeInferenceInvocation:
-        """Returns a ``realtime_inference`` invocation. Starts span when called."""
+        """Returns a ``realtime_inference`` invocation. Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
         return RealtimeInferenceInvocation(
             self._tracer,
             self._instruments,
@@ -341,9 +345,13 @@ class TelemetryHandler:
         realtime_session_id: str | None = None,
         error_type_resolver: ErrorTypeResolver | None = None,
         context: Context | None = None,
-        _attach_to_context: bool = True,
+        _attach_to_context: bool = False,
     ) -> UserSpeechInvocation:
-        """Returns a ``user_speech`` invocation (INTERNAL span kind). Starts span when called."""
+        """Returns a ``user_speech`` invocation (INTERNAL span kind). Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
         return UserSpeechInvocation(
             self._tracer,
             self._instruments,
