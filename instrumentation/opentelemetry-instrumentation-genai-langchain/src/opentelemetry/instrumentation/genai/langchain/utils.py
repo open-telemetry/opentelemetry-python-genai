@@ -645,10 +645,19 @@ def extract_token_usage(
         "output_tokens",
         usage.get("completion_tokens", usage.get("candidates_token_count")),
     )
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+        # Anthropic reports cached input separately from uncached input.
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            cache_tokens = usage.get(key)
+            if isinstance(cache_tokens, int) and not isinstance(
+                cache_tokens, bool
+            ):
+                input_tokens += cache_tokens
+    else:
+        input_tokens = None
+
     return (
-        input_tokens
-        if isinstance(input_tokens, int) and not isinstance(input_tokens, bool)
-        else None,
+        input_tokens,
         output_tokens
         if isinstance(output_tokens, int)
         and not isinstance(output_tokens, bool)

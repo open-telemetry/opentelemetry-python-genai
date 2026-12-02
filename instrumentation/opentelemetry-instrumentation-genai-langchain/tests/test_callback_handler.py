@@ -960,6 +960,45 @@ async def test_chat_token_details(
             id="anthropic",
         ),
         pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 5,
+                }
+            },
+            None,
+            (19, 7),
+            id="anthropic-cache-inclusive-input",
+        ),
+        pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 5,
+                }
+            },
+            None,
+            (8, 0),
+            id="anthropic-zero-uncached-input",
+        ),
+        pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": True,
+                    "cache_creation_input_tokens": 1.5,
+                }
+            },
+            None,
+            (11, 7),
+            id="anthropic-invalid-cache-counts",
+        ),
+        pytest.param(
             None,
             {"prompt_token_count": 11, "candidates_token_count": 7},
             (11, 7),
@@ -967,7 +1006,14 @@ async def test_chat_token_details(
         ),
         pytest.param(
             None,
-            {"input_tokens": 11, "output_tokens": 7},
+            {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "input_token_details": {
+                    "cache_read": 3,
+                    "cache_creation": 5,
+                },
+            },
             (11, 7),
             id="normalized-generation-usage",
         ),
