@@ -335,3 +335,23 @@ class TestBumpPinsUtilGenai(unittest.TestCase):
         pyproject = self.setup_repo("1.4b0.dev", [dep])
         self.bump("--release")
         self.assertIn(f'"{dep}"', pyproject.read_text(encoding="utf-8"))
+
+    def test_util_patch_bump_strips_local_util_installs(self):
+        pyproject = self.setup_repo(
+            "1.4b0", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
+        )
+        oldest_path = pyproject.parent / "tests" / "requirements.oldest.txt"
+        oldest_path.parent.mkdir()
+        oldest_path.write_text(
+            "foo==1.0\n-e util/opentelemetry-util-genai\n", encoding="utf-8"
+        )
+        from version_utils import main as version_utils_main
+
+        self.assertEqual(
+            version_utils_main(
+                argv=["bump", "--package", self.UTIL, "--patch"],
+                repo_root=self.repo_root,
+            ),
+            0,
+        )
+        self.assertEqual(oldest_path.read_text(encoding="utf-8"), "foo==1.0\n")

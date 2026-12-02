@@ -261,6 +261,78 @@ def check_workspace_dependencies(
     return errors
 
 
+def _release_target(version: Version) -> Version:
+    return Version(version.public.split(".dev")[0])
+
+
+def strip_released_local_installs(repo_root: Path) -> list[Path]:
+    """Drop oldest-requirements local installs of workspace deps whose floor is already released.
+
+    Returns the modified requirements files.
+    """
+    workspace_packages = get_workspace_packages(repo_root)
+    workspace_dirs = _workspace_dirs(workspace_packages)
+    modified: list[Path] = []
+
+    for pkg_dir, _ in workspace_packages.values():
+        oldest_path = pkg_dir / "tests" / "requirements.oldest.txt"
+        if not oldest_path.is_file():
+            continue
+
+        pyproject = tomllib.loads(
+            (pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
+        )
+
+        released: set[str] = set()
+        for req in get_declared_requirements(pyproject):
+            name = canonicalize_name(req.name)
+            if name not in workspace_packages:
+                continue
+            floor = next(
+                (
+                    spec.version
+                    for spec in req.specifier
+                    if spec.operator in (">=", "==", "~=")
+                ),
+                None,
+            )
+            if floor is None:
+                continue
+            try:
+                floor_target = _release_target(Version(floor))
+                current_target = _release_target(
+                    Version(workspace_packages[name][1])
+                )
+            except Exception:
+                continue
+            if floor_target < current_target:
+                released.add(name)
+
+        if not released:
+            continue
+
+        lines = oldest_path.read_text(encoding="utf-8").splitlines(
+            keepends=True
+        )
+        kept = []
+        for raw in lines:
+            line = raw.split("#", 1)[0].strip()
+            if line and (
+                _match_local_package(
+                    line, oldest_path, repo_root, workspace_dirs
+                )
+                in released
+            ):
+                continue
+            kept.append(raw)
+
+        if len(kept) != len(lines):
+            oldest_path.write_text("".join(kept), encoding="utf-8")
+            modified.append(oldest_path)
+
+    return modified
+
+
 def check_util_genai_pin(
     pkg_dir: Path,
     pyproject: dict,

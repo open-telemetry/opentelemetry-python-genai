@@ -352,6 +352,14 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
                     f"Pinned {UTIL_GENAI} to {util_genai_specifier(next_version)} in {path.relative_to(repo_root)}"
                 )
 
+    # Lazy import: check_deps imports this module.
+    from check_deps import strip_released_local_installs
+
+    for path in strip_released_local_installs(repo_root):
+        print(
+            f"Removed local installs of released workspace deps from {path.relative_to(repo_root)}"
+        )
+
     return 0
 
 
