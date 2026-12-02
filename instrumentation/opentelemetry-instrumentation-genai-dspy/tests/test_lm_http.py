@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib.util
 import io
 import json
@@ -896,3 +897,136 @@ def test_http_cache_enabled_concurrent_async_misses(
     )
     assert sum(p.count for p in token_points) == 4
     assert sum(p.sum for p in token_points) == 68
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_global_cache_disabled_emits_each_call(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    engine: str,
+) -> None:
+    monkeypatch.setattr(dspy, "cache", dspy.cache)
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+    counter = _CountingSpanProcessor()
+    tracer_provider.add_span_processor(counter)
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        lm = make_lm(mock_server, engine, cache=True)
+        first = call_lm(lm, asynchronous=asynchronous, explicit=False)
+        second = call_lm(lm, asynchronous=asynchronous, explicit=False)
+
+    assert_result(first, explicit=False)
+    assert_result(second, explicit=False)
+    assert len(mock_server.requests) == 2
+    assert len(span_exporter.get_finished_spans()) == 2
+    assert counter.started == 2
+    assert counter.ended == 2
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 2
+
+
+class _MinimalCustomCache(dspy.clients.Cache):
+    """Custom cache overriding __init__/get/put without built-in tier flags."""
+
+    def __init__(self) -> None:
+        self._store: dict[str, Any] = {}
+
+    def get(
+        self,
+        request: dict[str, Any],
+        ignored_args_for_cache_key: list[str] | None = None,
+    ) -> Any:
+        key = self.cache_key(request, ignored_args_for_cache_key)
+        value = self._store.get(key)
+        return copy.deepcopy(value) if value is not None else None
+
+    def put(
+        self,
+        request: dict[str, Any],
+        value: Any,
+        ignored_args_for_cache_key: list[str] | None = None,
+        enable_memory_cache: bool = True,
+    ) -> None:
+        key = self.cache_key(request, ignored_args_for_cache_key)
+        self._store[key] = copy.deepcopy(value)
+
+
+class _ExternalBackendCustomCache(_MinimalCustomCache):
+    """Custom cache with built-in memory/disk flags disabled, backed externally."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enable_memory_cache = False
+        self.enable_disk_cache = False
+
+
+@pytest.mark.parametrize(
+    "cache_factory",
+    [_MinimalCustomCache, _ExternalBackendCustomCache],
+    ids=["no_tier_attrs", "disabled_tier_attrs"],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_custom_cache_hit_skips_span_and_metrics(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    cache_factory: type[dspy.clients.Cache],
+    asynchronous: bool,
+    engine: str,
+) -> None:
+    monkeypatch.setattr(dspy, "cache", cache_factory())
+    counter = _CountingSpanProcessor()
+    tracer_provider.add_span_processor(counter)
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        lm = make_lm(mock_server, engine, cache=True)
+        first = call_lm(lm, asynchronous=asynchronous, explicit=False)
+        second = call_lm(lm, asynchronous=asynchronous, explicit=False)
+
+    assert_result(first, explicit=False)
+    assert_result(second, explicit=False)
+    assert len(mock_server.requests) == 1
+    assert len(span_exporter.get_finished_spans()) == 1
+    assert counter.started == 1
+    assert counter.ended == 1
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 1
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 2
+    assert sum(p.sum for p in token_points) == 37

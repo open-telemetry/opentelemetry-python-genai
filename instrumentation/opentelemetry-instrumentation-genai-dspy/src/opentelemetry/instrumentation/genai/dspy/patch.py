@@ -838,6 +838,23 @@ def _resolve_lm_cache_enabled(
     return bool(instance.cache)
 
 
+def _is_dspy_cache_active() -> bool:
+    import dspy
+    from dspy.clients.cache import Cache
+
+    cache: object = getattr(dspy, "cache", None)
+    if cache is None:
+        return False
+    cache_dict: object = getattr(cache, "__dict__", None)
+    has_instance_get = isinstance(cache_dict, dict) and "get" in cache_dict
+    if not has_instance_get and getattr(type(cache), "get", None) is Cache.get:
+        return bool(
+            getattr(cache, "enable_memory_cache", False)
+            or getattr(cache, "enable_disk_cache", False)
+        )
+    return callable(getattr(cache, "get", None))
+
+
 def _can_defer_lm_invocation(
     instance: LM,
     args: tuple[Any, ...],
@@ -852,10 +869,9 @@ def _can_defer_lm_invocation(
         return False
     if not _resolve_lm_cache_enabled(instance, args, kwargs):
         return False
-    import dspy
-
-    if not (dspy.cache.enable_memory_cache or dspy.cache.enable_disk_cache):
+    if not _is_dspy_cache_active():
         return False
+    import dspy
 
     method_name = "aforward" if asynchronous else "forward"
     return method_name not in vars(instance) and getattr(
