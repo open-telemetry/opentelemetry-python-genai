@@ -43,16 +43,6 @@ class WorkflowScenario(Scenario):
             advice_id="genai_expected_attribute_missing",
             message_substring="server.address",
         ),
-        # The pinned semconv registry predates workflow names moving from
-        # `gen_ai.workflow.name` to `gen_ai.agent.name`.
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="gen_ai.workflow.name",
-        ),
-        ExpectedViolation(
-            advice_id="genai_span_name_format",
-            message_substring="gen_ai.workflow.name",
-        ),
     )
 
     def run(

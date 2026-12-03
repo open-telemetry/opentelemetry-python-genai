@@ -68,7 +68,7 @@ _span_name_keyed_attr["embeddings"]        := "gen_ai.request.model"
 _span_name_keyed_attr["execute_tool"]      := "gen_ai.tool.name"
 _span_name_keyed_attr["invoke_agent"]      := "gen_ai.agent.name"
 _span_name_keyed_attr["create_agent"]      := "gen_ai.agent.name"
-_span_name_keyed_attr["invoke_workflow"]   := "gen_ai.workflow.name"
+_span_name_keyed_attr["invoke_workflow"]   := "gen_ai.agent.name"
 _span_name_keyed_attr["retrieval"]         := "gen_ai.data_source.id"
 
 # Span name SHOULD be `{op}` (when the keyed attribute is absent) or
@@ -198,11 +198,12 @@ _retrieval_expected := {
 }
 
 # Invoke workflow. Only gen_ai.operation.name is unconditionally required;
-# gen_ai.workflow.name is conditionally required "when available" but is
-# effectively always known where a workflow is instrumented, so flag it.
+# gen_ai.agent.name (the workflow name) is conditionally required "when
+# available" but is effectively always known where a workflow is
+# instrumented, so flag it.
 _invoke_workflow_expected := {
 	"gen_ai.operation.name",
-	"gen_ai.workflow.name",
+	"gen_ai.agent.name",
 }
 
 # Per expected attribute, one violation if missing.

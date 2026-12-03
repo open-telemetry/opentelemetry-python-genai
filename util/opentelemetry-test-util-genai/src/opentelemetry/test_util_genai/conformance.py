@@ -190,6 +190,22 @@ def _seen_metric_names(report: LiveCheckReport) -> set[str]:
     return {name for name, count in seen.items() if count}
 
 
+def metric_data_points(
+    report: LiveCheckReport, name: str, attributes: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Data points of metric ``name`` carrying every attribute in ``attributes``."""
+    return [
+        point
+        for entry in report["samples"]
+        if "metric" in entry and entry["metric"]["name"] == name
+        for point in entry["metric"]["data_points"]
+        if attributes.items()
+        <= {
+            attr["name"]: attr["value"] for attr in point["attributes"]
+        }.items()
+    ]
+
+
 def _seen_span_operations(report: LiveCheckReport) -> dict[str, int]:
     """`gen_ai.operation.name` counts across the report's span samples."""
     counts: dict[str, int] = {}

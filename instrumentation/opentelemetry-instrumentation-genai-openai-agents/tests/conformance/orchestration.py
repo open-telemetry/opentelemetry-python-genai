@@ -34,6 +34,7 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
+    metric_data_points,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -90,16 +91,6 @@ class OrchestrationScenario(Scenario):
             advice_id="genai_expected_attribute_missing",
             message_substring="gen_ai.tool.call.id",
         ),
-        # The pinned semconv registry predates workflow names moving from
-        # `gen_ai.workflow.name` to `gen_ai.agent.name`.
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="gen_ai.workflow.name",
-        ),
-        ExpectedViolation(
-            advice_id="genai_span_name_format",
-            message_substring="gen_ai.workflow.name",
-        ),
     )
 
     def run(
@@ -135,6 +126,12 @@ class OrchestrationScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
+        (workflow_duration,) = metric_data_points(
+            report,
+            "gen_ai.invoke_agent.duration",
+            {"gen_ai.operation.name": "invoke_workflow"},
+        )
+        assert workflow_duration["count"] == 1
         agent_names = {
             attr["value"]
             for entry in report["samples"]
