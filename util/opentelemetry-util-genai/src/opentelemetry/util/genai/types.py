@@ -214,6 +214,18 @@ class ReasoningPart(_AnyValueMapping):
 
 
 @dataclass()
+class TranscriptionPart(_AnyValueMapping):
+    """Represents a text transcript of spoken audio, captured as a standalone part.
+
+    This model is specified as part of semconv in `GenAI messages Python models - TranscriptionPart
+    <https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/non-normative/models.py>`__.
+    """
+
+    content: str
+    type: Literal["transcription"] = "transcription"
+
+
+@dataclass()
 class CompactionPart(_AnyValueMapping):
     """Represents a server-side context compaction event.
 
@@ -393,6 +405,7 @@ MessagePart = Union[
     FilePart,
     UriPart,
     ReasoningPart,
+    TranscriptionPart,
     CompactionPart,
     GenericPart,  # Deprecated, kept for backwards compatibility.
 ]
