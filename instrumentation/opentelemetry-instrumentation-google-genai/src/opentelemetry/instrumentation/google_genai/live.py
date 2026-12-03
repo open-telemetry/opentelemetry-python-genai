@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
+from os import environ
 from typing import Final, cast
 from urllib.parse import urlsplit
 
@@ -21,6 +22,9 @@ from google.genai.types import (
     Content,
     ContentUnion,
     ContentUnionDict,
+    GenerationConfig,
+    HttpOptions,
+    LiveConnectConfig,
     LiveConnectConfigOrDict,
     LiveServerContent,
     LiveServerMessage,
@@ -35,15 +39,17 @@ from opentelemetry.context import Context, get_current
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
+from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
-    Error,
     RealtimeInferenceInvocation,
     UserSpeechInvocation,
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
+    ContentCapturingMode,
     InputMessage,
     MessagePart,
     Modality,
@@ -55,11 +61,14 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
     TranscriptionPart,
 )
-from opentelemetry.util.genai.utils import get_argument
+from opentelemetry.util.genai.utils import (
+    get_argument,
+    get_content_capturing_mode,
+)
 
 from ._error_type import resolve_error_type
 from .client_info import get_client_info
-from .generate_content import _to_tool_definition
+from .generate_content import _to_tool_definition_async
 from .message import _to_part, to_system_instructions
 
 _MAX_BUFFERED_MEDIA_BYTES: Final = 4 * 1024 * 1024
@@ -87,38 +96,35 @@ def _strip_model_prefix(model: str | None) -> str | None:
     return model_str
 
 
-def _snake_to_camel(name: str) -> str:
-    head, *tail = name.split("_")
-    return head + "".join(part.capitalize() for part in tail)
-
-
-def _get_config_field(config: object, name: str) -> object:
+def _normalize_live_config(
+    config: LiveConnectConfigOrDict | None,
+) -> LiveConnectConfig | None:
     if config is None:
         return None
+    if isinstance(config, LiveConnectConfig):
+        return config
     if isinstance(config, Mapping):
-        mapping = cast(Mapping[str, object], config)
-        if name in mapping and mapping[name] is not None:
-            return mapping[name]
-        camel = _snake_to_camel(name)
-        if camel in mapping:
-            return mapping[camel]
-        return mapping.get(name)
-    return getattr(config, name, None)
+        try:
+            return LiveConnectConfig.model_validate(config)
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+    return None
 
 
-def _get_live_config_field(
-    config: LiveConnectConfigOrDict | None, name: str
-) -> object:
-    val = _get_config_field(config, name)
-    if val is not None:
-        return val
-    gen_config = _get_config_field(config, "generation_config")
-    return _get_config_field(gen_config, name)
+def _normalize_http_options(raw_http_options: object) -> HttpOptions | None:
+    if isinstance(raw_http_options, HttpOptions):
+        return raw_http_options
+    if isinstance(raw_http_options, Mapping):
+        try:
+            return HttpOptions.model_validate(raw_http_options)
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+    return None
 
 
 def _extract_live_endpoint_info(
     live_instance: AsyncLive,
-    config: LiveConnectConfigOrDict | None = None,
+    config: LiveConnectConfig | None = None,
 ) -> tuple[str, str | None, int | None]:
     """Return ``(provider, server_address, server_port)`` for an ``AsyncLive`` instance."""
     is_vertex, server_address = get_client_info(live_instance)
@@ -128,13 +134,13 @@ def _extract_live_endpoint_info(
         else GenAI.GenAiProviderNameValues.GCP_GEMINI.value
     )
     api_client: object = getattr(live_instance, "_api_client", None)
+    client_http_options = _normalize_http_options(
+        getattr(api_client, "_http_options", None)
+    )
+    config_http_options = config.http_options if config is not None else None
     raw_url = (
-        _get_config_field(
-            _get_config_field(config, "http_options"), "base_url"
-        )
-        or _get_config_field(
-            getattr(api_client, "_http_options", None), "base_url"
-        )
+        (config_http_options.base_url if config_http_options else None)
+        or (client_http_options.base_url if client_http_options else None)
         or getattr(api_client, "custom_base_url", None)
     )
     if raw_url:
@@ -149,21 +155,25 @@ def _extract_live_endpoint_info(
 
 
 def _resolve_output_type(
-    config: LiveConnectConfigOrDict | None, is_vertex: bool
+    config: LiveConnectConfig | None,
+    gen_config: GenerationConfig | None,
+    is_vertex: bool,
 ) -> str | None:
-    modalities = _get_live_config_field(config, "response_modalities")
-    if isinstance(modalities, Sequence) and not isinstance(modalities, str):
-        seq_modalities = cast(Sequence[object], modalities)
-        if seq_modalities:
-            upper_modalities = [
-                str(getattr(m, "value", m)).upper() for m in seq_modalities
-            ]
-            if any(m.endswith("AUDIO") for m in upper_modalities):
-                return GenAI.GenAiOutputTypeValues.SPEECH.value
-            if any(m.endswith("TEXT") for m in upper_modalities):
-                return GenAI.GenAiOutputTypeValues.TEXT.value
-            if any(m.endswith("IMAGE") for m in upper_modalities):
-                return GenAI.GenAiOutputTypeValues.IMAGE.value
+    modalities = (
+        config.response_modalities
+        if config is not None and config.response_modalities
+        else (
+            gen_config.response_modalities if gen_config is not None else None
+        )
+    )
+    if modalities:
+        upper_modalities = [m.value.upper() for m in modalities]
+        if any(m.endswith("AUDIO") for m in upper_modalities):
+            return GenAI.GenAiOutputTypeValues.SPEECH.value
+        if any(m.endswith("TEXT") for m in upper_modalities):
+            return GenAI.GenAiOutputTypeValues.TEXT.value
+        if any(m.endswith("IMAGE") for m in upper_modalities):
+            return GenAI.GenAiOutputTypeValues.IMAGE.value
     if is_vertex:
         # Vertex AI Live defaults responseModalities to ["AUDIO"] when omitted.
         return GenAI.GenAiOutputTypeValues.SPEECH.value
@@ -184,7 +194,7 @@ def _extract_system_instruction(
         return []
 
 
-def _extract_tool_definitions(
+async def _extract_tool_definitions_async(
     tools: ToolListUnion | ToolListUnionDict | None,
 ) -> list[ToolDefinition]:
     if (
@@ -205,7 +215,7 @@ def _extract_tool_definitions(
                 continue
         try:
             definitions.extend(
-                _to_tool_definition(cast(ToolUnionDict, tool_item))
+                await _to_tool_definition_async(cast(ToolUnionDict, tool_item))
             )
         except Exception:  # pylint: disable=broad-exception-caught
             continue
@@ -274,6 +284,13 @@ class _PendingTranscriptBucket:
     sealed: bool = False
 
 
+@dataclass
+class _PendingSend:
+    callback: Callable[[], None] | None = None
+    completed: bool = False
+    succeeded: bool = False
+
+
 @dataclass(eq=False)
 class _ActiveGeneration:
     invocation: RealtimeInferenceInvocation
@@ -301,9 +318,7 @@ class _ActiveGeneration:
     turn_complete: bool = False
     accepting_input_transcription: bool = True
 
-    def flush_current_turn_output_message(
-        self, finish_reason: str | None
-    ) -> OutputMessage | None:
+    def flush_current_turn_output_message(self) -> OutputMessage | None:
         parts: list[MessagePart] = []
         if self.output_thought_deltas:
             parts.append(
@@ -343,7 +358,6 @@ class _ActiveGeneration:
         msg = OutputMessage(
             role="assistant",
             parts=parts,
-            finish_reason=finish_reason,
         )
         self.completed_output_messages.append(msg)
         return msg
@@ -370,8 +384,9 @@ class _LiveSessionTracker:
         realtime_session_id: str | None,
         server_address: str | None,
         server_port: int | None,
-        config: LiveConnectConfigOrDict | None,
+        config: LiveConnectConfig | None,
         caller_context: Context,
+        capture_realtime_content: bool,
     ) -> None:
         self._telemetry_handler = telemetry_handler
         self.provider = provider
@@ -380,17 +395,32 @@ class _LiveSessionTracker:
         self.server_address = server_address
         self.server_port = server_port
         self.caller_context = caller_context
+        self._capture_realtime_content = capture_realtime_content
 
-        self.output_type = _resolve_output_type(config, is_vertex)
-        raw_max_tokens = _get_live_config_field(config, "max_output_tokens")
+        gen_config = config.generation_config if config is not None else None
+        self.output_type = _resolve_output_type(config, gen_config, is_vertex)
         self.max_tokens = (
-            int(raw_max_tokens)
-            if isinstance(raw_max_tokens, (int, float))
-            and not isinstance(raw_max_tokens, bool)
+            config.max_output_tokens
+            if config is not None and config.max_output_tokens is not None
+            else (
+                gen_config.max_output_tokens
+                if gen_config is not None
+                else None
+            )
+        )
+        # thinking_config was added after google-genai==1.32.0.
+        thinking_config: object = (
+            getattr(config, "thinking_config", None)
+            if config is not None
             else None
         )
-        thinking_config = _get_live_config_field(config, "thinking_config")
-        thinking_level = _get_config_field(thinking_config, "thinking_level")
+        if thinking_config is None and gen_config is not None:
+            thinking_config = getattr(gen_config, "thinking_config", None)
+        thinking_level: object = (
+            getattr(thinking_config, "thinking_level", None)
+            if thinking_config is not None
+            else None
+        )
         self.reasoning_level = (
             str(getattr(thinking_level, "value", thinking_level))
             if thinking_level is not None
@@ -404,6 +434,7 @@ class _LiveSessionTracker:
         self._pending_input_transcripts: deque[_PendingTranscriptBucket] = (
             deque()
         )
+        self._pending_sends: deque[_PendingSend] = deque()
         self._active_gen: _ActiveGeneration | None = None
         self._speech_invocation: UserSpeechInvocation | None = None
         self._awaiting_trailing_turn_complete: bool = False
@@ -412,20 +443,18 @@ class _LiveSessionTracker:
 
         # Raw system instructions / tool definitions are parsed lazily only
         # when a generation actually captures content.
-        self._raw_system_instruction = cast(
-            ContentUnion | ContentUnionDict | None,
-            _get_live_config_field(config, "system_instruction"),
-        )
-        self._raw_tools = cast(
-            ToolListUnion | ToolListUnionDict | None,
-            _get_live_config_field(config, "tools"),
+        self._raw_system_instruction: (
+            ContentUnion | ContentUnionDict | None
+        ) = config.system_instruction if config is not None else None
+        self._raw_tools: ToolListUnion | ToolListUnionDict | None = (
+            config.tools if config is not None else None
         )
         self.system_instruction: list[SystemInstructionPart] = []
         self.tool_definitions: list[ToolDefinition] = []
         self._system_instruction_dirty: bool = True
         self._tool_definitions_dirty: bool = True
 
-    def _refresh_context(self) -> None:
+    async def _refresh_context(self) -> None:
         if self._system_instruction_dirty:
             self._system_instruction_dirty = False
             self.system_instruction = _extract_system_instruction(
@@ -433,7 +462,31 @@ class _LiveSessionTracker:
             )
         if self._tool_definitions_dirty:
             self._tool_definitions_dirty = False
-            self.tool_definitions = _extract_tool_definitions(self._raw_tools)
+            self.tool_definitions = await _extract_tool_definitions_async(
+                self._raw_tools
+            )
+
+    def enqueue_send(self) -> _PendingSend:
+        entry = _PendingSend()
+        self._pending_sends.append(entry)
+        return entry
+
+    def complete_send(
+        self,
+        entry: _PendingSend,
+        callback: Callable[[], None] | None = None,
+    ) -> None:
+        entry.completed = True
+        entry.succeeded = callback is not None
+        entry.callback = callback
+        while self._pending_sends and self._pending_sends[0].completed:
+            head = self._pending_sends.popleft()
+            if (
+                head.succeeded
+                and head.callback is not None
+                and not self._session_finalized
+            ):
+                head.callback()
 
     def _append_pending_input_transcript(self, text: str) -> None:
         if (
@@ -478,7 +531,6 @@ class _LiveSessionTracker:
             return
         speech = self._speech_invocation
         self._speech_invocation = None
-        speech.realtime_session_id = self.realtime_session_id
         if error is not None:
             speech.fail(error)
         else:
@@ -514,7 +566,7 @@ class _LiveSessionTracker:
             self._raw_tools = tools
             self._tool_definitions_dirty = True
 
-    def ensure_active_generation(self) -> _ActiveGeneration:
+    async def ensure_active_generation(self) -> _ActiveGeneration:
         if self._active_gen is None:
             self._awaiting_trailing_turn_complete = False
             invocation = self._telemetry_handler.realtime_inference(
@@ -527,8 +579,9 @@ class _LiveSessionTracker:
                 context=get_current(),
             )
             capture_content = invocation.should_capture_content
+            self._capture_realtime_content = capture_content
             if capture_content:
-                self._refresh_context()
+                await self._refresh_context()
             invocation.output_type = self.output_type
             if self.max_tokens is not None:
                 invocation.max_tokens = self.max_tokens
@@ -551,10 +604,9 @@ class _LiveSessionTracker:
         self,
         active_gen: _ActiveGeneration,
         finish_reason: str,
-        error: Error | BaseException | None = None,
+        error: BaseException | None = None,
     ) -> None:
         invocation = active_gen.invocation
-        invocation.realtime_session_id = self.realtime_session_id
         capture_content = invocation.should_capture_content
 
         if capture_content:
@@ -567,7 +619,7 @@ class _LiveSessionTracker:
                         parts=[TranscriptionPart(content=input_transcript)],
                     )
                 ]
-            active_gen.flush_current_turn_output_message(finish_reason)
+            active_gen.flush_current_turn_output_message()
             invocation.output_messages = active_gen.completed_output_messages
             if active_gen.system_instruction:
                 invocation.system_instruction = active_gen.system_instruction
@@ -575,7 +627,6 @@ class _LiveSessionTracker:
                 invocation.tool_definitions = active_gen.tool_definitions
 
         invocation.finish_reasons = [finish_reason]
-        invocation.output_type = self.output_type
 
         usage = active_gen.usage_metadata
         if usage is not None:
@@ -624,7 +675,9 @@ class _LiveSessionTracker:
         else:
             invocation.stop()
 
-    def on_server_message(self, message: LiveServerMessage | None) -> None:
+    async def on_server_message(
+        self, message: LiveServerMessage | None
+    ) -> None:
         if self._session_finalized:
             return
         self.terminal_error = None
@@ -679,7 +732,7 @@ class _LiveSessionTracker:
                         self._active_gen.input_transcript_deltas.append(
                             str(input_tx.text)
                         )
-                elif self._telemetry_handler.should_capture_content():
+                elif self._capture_realtime_content:
                     self._append_pending_input_transcript(str(input_tx.text))
 
         provider_reason = _turn_complete_reason(server_content)
@@ -738,7 +791,7 @@ class _LiveSessionTracker:
                 self._pop_pending_input_transcript()
             return
 
-        active_gen = self.ensure_active_generation()
+        active_gen = await self.ensure_active_generation()
         capture_content = active_gen.invocation.should_capture_content
 
         if usage_metadata is not None:
@@ -856,16 +909,13 @@ class _LiveSessionTracker:
                 active_gen, finish_reason=completed_reason, error=None
             )
             return
-        gen_error: Error | BaseException = (
-            error
-            if error is not None
-            else Error(
-                message="Session closed before generation completed",
-                type=ErrorTypeValues.OTHER.value,
+        if error is not None:
+            self._populate_and_finish_generation(
+                active_gen, finish_reason="error", error=error
             )
-        )
+            return
         self._populate_and_finish_generation(
-            active_gen, finish_reason="error", error=gen_error
+            active_gen, finish_reason="interrupted", error=None
         )
 
     def on_error(self, exc: BaseException) -> None:
@@ -876,6 +926,7 @@ class _LiveSessionTracker:
         if self._session_finalized:
             return
         self._session_finalized = True
+        self._pending_sends.clear()
         self._close_active_operations(error=error)
         effective_error = error if error is not None else self.terminal_error
         self._telemetry_handler.emit_realtime_session_ended(
@@ -905,19 +956,22 @@ def _wrap_send_method(
 
     @functools.wraps(orig)
     async def wrapped(*args: object, **kwargs: object) -> object:
+        pending = tracker.enqueue_send() if on_success is not None else None
         try:
             res = orig(*args, **kwargs)
             if inspect.isawaitable(res):
                 res = await res
         except BaseException as exc:
+            if pending is not None:
+                tracker.complete_send(pending, None)
             if not (
                 ignore_validation_errors
                 and isinstance(exc, (ValueError, TypeError))
             ):
                 tracker.on_error(exc)
             raise
-        if on_success is not None:
-            on_success(args, kwargs)
+        if pending is not None and on_success is not None:
+            tracker.complete_send(pending, lambda: on_success(args, kwargs))
         return res
 
     with contextlib.suppress(Exception):
@@ -981,7 +1035,7 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
             except BaseException as exc:
                 tracker.on_error(exc)
                 raise
-        tracker.on_server_message(message)
+        await tracker.on_server_message(message)
         return message
 
     setattr(session, "_receive", wrapped_receive)
@@ -1006,24 +1060,35 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
         setattr(session, "close", wrapped_close)
 
 
+def _default_capture_realtime_content(
+    telemetry_handler: TelemetryHandler,
+) -> bool:
+    return telemetry_handler.should_capture_content() and (
+        get_content_capturing_mode() != ContentCapturingMode.EVENT_ONLY
+        or bool(environ.get(OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK))
+    )
+
+
 @contextlib.asynccontextmanager
 async def _connect_context_manager(
     live_instance: AsyncLive,
     original_connect: Callable[..., AbstractAsyncContextManager[AsyncSession]],
     telemetry_handler: TelemetryHandler,
+    capture_realtime_content: bool,
     *args: object,
     **kwargs: object,
 ) -> AsyncIterator[AsyncSession]:
     bound_args = (live_instance, *args)
     raw_model = get_argument("model", original_connect, bound_args, kwargs)
     model = str(raw_model) if raw_model is not None else None
-    config = cast(
+    raw_config = cast(
         LiveConnectConfigOrDict | None,
         get_argument("config", original_connect, bound_args, kwargs),
     )
+    normalized_config = _normalize_live_config(raw_config)
     request_model_name = _strip_model_prefix(model)
     provider, server_address, server_port = _extract_live_endpoint_info(
-        live_instance, config=config
+        live_instance, config=normalized_config
     )
     api_client: object = getattr(live_instance, "_api_client", None)
     is_vertex = bool(getattr(api_client, "vertexai", False))
@@ -1053,8 +1118,9 @@ async def _connect_context_manager(
                 realtime_session_id=realtime_session_id,
                 server_address=server_address,
                 server_port=server_port,
-                config=config,
+                config=normalized_config,
                 caller_context=caller_context,
+                capture_realtime_content=capture_realtime_content,
             )
             _wrap_session(session, tracker)
             yield session
@@ -1076,10 +1142,17 @@ class _LiveMethodsSnapshot:
 
 def instrument_live(
     telemetry_handler: TelemetryHandler,
+    *,
+    capture_realtime_content: bool | None = None,
 ) -> _LiveMethodsSnapshot:
     """Instrument ``AsyncLive.connect`` on ``google.genai.live``."""
     snapshot = _LiveMethodsSnapshot()
     original_connect = snapshot._original_connect
+    effective_capture = (
+        capture_realtime_content
+        if capture_realtime_content is not None
+        else _default_capture_realtime_content(telemetry_handler)
+    )
 
     @functools.wraps(original_connect)
     def instrumented_connect(
@@ -1089,6 +1162,7 @@ def instrument_live(
             self,
             original_connect,
             telemetry_handler,
+            effective_capture,
             *args,
             **kwargs,
         )
