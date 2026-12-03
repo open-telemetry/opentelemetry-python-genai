@@ -764,48 +764,58 @@ async def test_partial_deltas_and_message_snapshots(
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
 
 
-def test_request_message_parts() -> None:
-    from qwenpaw.schemas import (
-        AgentRequest,
-        FileContent,
-        ImageContent,
-        Message,
-        Role,
-        TextContent,
-        VideoContent,
-    )
+@pytest.mark.asyncio
+async def test_request_message_parts(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+) -> None:
+    from qwenpaw.schemas import FileContent, ImageContent, VideoContent
 
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        input_messages_from_request,
-    )
-
-    request = AgentRequest(
-        input=[
-            Message(
-                role=Role.USER,
-                content=[
-                    TextContent(text="describe"),
-                    ImageContent(
-                        image_url="https://example.invalid/image.png"
-                    ),
-                    VideoContent(
-                        video_url="https://example.invalid/video.mp4"
-                    ),
-                    FileContent(file_url="https://example.invalid/file.pdf"),
-                ],
-            )
+    request = runtime_request()
+    request.input[0].content.extend(
+        [
+            ImageContent(image_url="https://example.invalid/image.png"),
+            VideoContent(video_url="https://example.invalid/video.mp4"),
+            FileContent(file_url="https://example.invalid/file.pdf"),
         ]
     )
-    (message,) = input_messages_from_request(request)
-    assert message.role == "user"
-    assert [
-        (part.type, getattr(part, "modality", None)) for part in message.parts
-    ] == [
-        ("text", None),
-        ("uri", "image"),
-        ("uri", "video"),
-        ("uri", "document"),
-    ]
+    with instrument(
+        QwenPawInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        await drain(make_runtime().run(request))
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    if content_capture.name == "SPAN_ONLY":
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert message["role"] == "user"
+        assert message["parts"] == (
+            {"type": "text", "content": "/test"},
+            {
+                "type": "uri",
+                "modality": "image",
+                "uri": "https://example.invalid/image.png",
+            },
+            {
+                "type": "uri",
+                "modality": "video",
+                "uri": "https://example.invalid/video.mp4",
+            },
+            {
+                "type": "uri",
+                "modality": "document",
+                "uri": "https://example.invalid/file.pdf",
+            },
+        )
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -1066,54 +1076,105 @@ async def test_error_preserves_unfinished_second_block(
     assert span.attributes[ERROR_TYPE] == error_type
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["image", "video", "file", "audio"])
-def test_inline_request_media(kind: str) -> None:
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        input_messages_from_request,
-    )
-    from opentelemetry.util.genai.types import BlobPart
-
+async def test_inline_request_media(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+    kind: str,
+) -> None:
     block = {"type": kind}
     if kind == "audio":
         block.update(data="YWJj", format="wav")
     else:
         block[f"{kind}_url"] = "data:application/octet-stream;base64,YWJj"
-    (message,) = input_messages_from_request(
-        {"input": [{"role": "user", "content": [block]}]}
-    )
-    (part,) = message.parts
-    assert isinstance(part, BlobPart)
-    assert part.content == b"abc"
-    assert part.modality == ("document" if kind == "file" else kind)
-    assert part.mime_type == (
-        "audio/wav" if kind == "audio" else "application/octet-stream"
-    )
+    request = runtime_request().model_dump(mode="json")
+    request["input"][0]["content"].append(block)
+    with instrument(
+        QwenPawInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        await drain(make_runtime().run(request))
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    if content_capture.name == "SPAN_ONLY":
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert message["role"] == "user"
+        assert message["parts"] == (
+            {"type": "text", "content": "/test"},
+            {
+                "type": "blob",
+                "content": b"abc",
+                "modality": "document" if kind == "file" else kind,
+                "mime_type": (
+                    "audio/wav"
+                    if kind == "audio"
+                    else "application/octet-stream"
+                ),
+            },
+        )
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("audio_format", [None, "ogg"])
-def test_audio_only_request(audio_format: str | None) -> None:
-    from qwenpaw.schemas import AgentRequest, AudioContent, Message, Role
+async def test_audio_only_request(
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    content_capture: Any,
+    audio_format: str | None,
+) -> None:
+    from types import SimpleNamespace
 
-    from opentelemetry.instrumentation.genai.qwenpaw.runtime import (
-        input_messages_from_request,
-    )
-    from opentelemetry.util.genai.types import UriPart
+    from agentscope.event import EventType
+    from qwenpaw.schemas import AudioContent
+
+    async def reply_stream(*, inputs: Any) -> Any:
+        del inputs
+        for kind, delta in [
+            (EventType.TEXT_BLOCK_START, ""),
+            (EventType.TEXT_BLOCK_DELTA, "Audio received."),
+            (EventType.TEXT_BLOCK_END, ""),
+        ]:
+            yield SimpleNamespace(
+                type=kind, block_id="reply", delta=delta, metadata={}
+            )
 
     url = "https://example.invalid/voice.ogg"
-    (message,) = input_messages_from_request(
-        AgentRequest(
-            input=[
-                Message(
-                    role=Role.USER,
-                    content=[AudioContent(data=url, format=audio_format)],
-                )
-            ]
+    request = runtime_request()
+    request.input[0].content = [AudioContent(data=url, format=audio_format)]
+    with (
+        instrument(
+            QwenPawInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture.name,
+        ),
+        patched_runtime_agent(reply_stream) as runtime,
+    ):
+        await drain(runtime.run(request))
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    if content_capture.name == "SPAN_ONLY":
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert message["role"] == "user"
+        assert message["parts"] == (
+            {"type": "uri", "uri": url, "modality": "audio"},
         )
-    )
-    assert message.role == "user"
-    assert message.parts == [
-        UriPart(uri=url, modality="audio", mime_type=None)
-    ]
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.asyncio
