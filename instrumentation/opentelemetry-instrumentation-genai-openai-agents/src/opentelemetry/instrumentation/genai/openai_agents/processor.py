@@ -53,13 +53,13 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     WorkflowInvocation,
 )
-from opentelemetry.util.genai.types import Error, ToolDefinition
+from opentelemetry.util.genai.types import Error
 from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
 )
 
-from ._utils import get_tool_definitions
+from ._utils import TurnTools, get_turn_tools
 
 
 class GenAITracingProcessor(TracingProcessor):
@@ -86,7 +86,7 @@ class GenAITracingProcessor(TracingProcessor):
             weakref.WeakValueDictionary()
         )
         self._first_turn_tools: weakref.WeakKeyDictionary[
-            LocalAgentInvocation, list[ToolDefinition] | None
+            LocalAgentInvocation, TurnTools | None
         ] = weakref.WeakKeyDictionary()
 
     def on_trace_start(self, trace: Trace) -> None:
@@ -192,14 +192,14 @@ class GenAITracingProcessor(TracingProcessor):
             if isinstance(span_data, ResponseSpanData)
             else None
         )
-        definitions = (
-            None if response is None else get_tool_definitions(response.tools)
+        turn_tools = (
+            None if response is None else get_turn_tools(response.tools)
         )
         if invocation not in self._first_turn_tools:
-            self._first_turn_tools[invocation] = definitions
-            if definitions:
-                invocation.tool_definitions = definitions
-        elif definitions != self._first_turn_tools[invocation]:
+            self._first_turn_tools[invocation] = turn_tools
+            if turn_tools is not None and turn_tools.definitions:
+                invocation.tool_definitions = turn_tools.definitions
+        elif turn_tools != self._first_turn_tools[invocation]:
             invocation.tool_definitions = None
 
     def _get_agent(self, span_id: str) -> LocalAgentInvocation | None:

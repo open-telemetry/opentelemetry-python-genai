@@ -7,6 +7,7 @@ import gc
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import openai
 import pytest
 from agents import RunHooks
 from agents.tracing.span_data import (
@@ -94,6 +95,18 @@ def _lookup_tool() -> FunctionTool:
 
 def _response(*tools: Tool | dict[str, object]) -> Response:
     return Response.model_construct(tools=list(tools))
+
+
+def _billing_namespace(*members: str) -> dict[str, object]:
+    return {
+        "type": "namespace",
+        "name": "billing",
+        "tools": [{"type": "function", "name": member} for member in members],
+    }
+
+
+def _docs_mcp(**config: object) -> dict[str, object]:
+    return {"type": "mcp", "server_label": "docs", **config}
 
 
 def _run_agent(
@@ -730,6 +743,31 @@ def test_tool_definitions_recorded_when_every_turn_matches(
             id="no-response-between-matching-turns",
         ),
         pytest.param((None, None), id="every-turn-no-response"),
+        pytest.param(
+            (
+                _response(_billing_namespace("refund", "invoice")),
+                _response(_billing_namespace("invoice")),
+            ),
+            id="namespace-member-disabled",
+            marks=pytest.mark.skipif(
+                not hasattr(openai.types.responses, "NamespaceTool"),
+                reason="This openai version has no namespace tools",
+            ),
+        ),
+        pytest.param(
+            (
+                _response(_docs_mcp(allowed_tools=["read"])),
+                _response(_docs_mcp(allowed_tools=["read", "write"])),
+            ),
+            id="mcp-allowed-tools-changed",
+        ),
+        pytest.param(
+            (
+                _response(_docs_mcp(allowed_tools={"read_only": True})),
+                _response(_docs_mcp(allowed_tools={"read_only": False})),
+            ),
+            id="mcp-tool-filter-changed",
+        ),
     ],
 )
 def test_tool_definitions_omitted(
@@ -757,41 +795,28 @@ def test_tool_definitions_omitted(
 
 
 @pytest.mark.parametrize(
-    ("first", "later", "name"),
+    ("first", "later"),
     [
         pytest.param(
-            {
-                "type": "namespace",
-                "name": "billing",
-                "tools": [{"type": "function", "name": "refund"}],
-            },
-            {"type": "namespace", "name": "billing", "tools": []},
-            "billing",
-            id="namespace-member-disabled",
-        ),
-        pytest.param(
-            {"type": "mcp", "server_label": "docs", "allowed_tools": ["a"]},
-            {"type": "mcp", "server_label": "docs", "allowed_tools": ["b"]},
-            "docs",
-            id="mcp-allowed-tools-changed",
-        ),
-        pytest.param(
-            {"type": "mcp", "server_label": "docs", "authorization": "t1"},
-            {"type": "mcp", "server_label": "docs", "authorization": "t2"},
-            "docs",
+            _docs_mcp(authorization="t1"),
+            _docs_mcp(authorization="t2"),
             id="mcp-token-refreshed",
+        ),
+        pytest.param(
+            _docs_mcp(require_approval="always"),
+            _docs_mcp(require_approval="never"),
+            id="mcp-require-approval-changed",
         ),
     ],
 )
-def test_tool_definitions_compared_as_recorded(
+def test_tool_settings_changes_keep_tool_definitions(
     first: dict[str, object],
     later: dict[str, object],
-    name: str,
     tracer_provider: TracerProvider,
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Config the recorded definitions don't carry isn't compared."""
+    """Settings and credentials don't change which tools are available."""
     monkeypatch.setenv(
         OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
     )
@@ -803,7 +828,7 @@ def test_tool_definitions_compared_as_recorded(
     (agent_span,) = span_exporter.get_finished_spans()
     assert agent_span.attributes is not None
     assert agent_span.attributes["gen_ai.tool.definitions"] == (
-        {"name": name, "type": first["type"]},
+        {"name": "docs", "type": "mcp"},
     )
 
 
