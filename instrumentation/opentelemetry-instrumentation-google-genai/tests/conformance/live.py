@@ -6,9 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
-from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import patch
 
@@ -28,34 +25,7 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-
-class _ConformanceWebSocket:
-    def __init__(self, server_frames: list[dict[str, Any]]) -> None:
-        self._frames = list(server_frames)
-
-    async def send(self, payload: str | bytes) -> None:
-        pass
-
-    async def recv(self, decode: bool = True) -> bytes | str:  # pylint: disable=unused-argument
-        if not self._frames:
-            return b"{}"
-        encoded = json.dumps(self._frames.pop(0)).encode("utf-8")
-        return encoded if not decode else encoded.decode("utf-8")
-
-    async def close(self) -> None:
-        pass
-
-
-def _make_ws_connect(ws: _ConformanceWebSocket):
-    @contextlib.asynccontextmanager
-    async def _ws_connect(
-        uri: str,  # pylint: disable=unused-argument
-        additional_headers: Any = None,  # pylint: disable=unused-argument
-        **kwargs: Any,  # pylint: disable=unused-argument
-    ) -> AsyncIterator[_ConformanceWebSocket]:
-        yield ws
-
-    return _ws_connect
+from ..common.live_transport import FakeLiveWebSocket, make_fake_ws_connect
 
 
 def _attr(span: dict[str, Any], name: str) -> Any:
@@ -173,7 +143,7 @@ class LiveScenario(Scenario):
                 },
             },
         ]
-        ws = _ConformanceWebSocket(server_frames)
+        ws = FakeLiveWebSocket(server_frames)
 
         async def _drive() -> None:
             client = Client(
@@ -201,7 +171,7 @@ class LiveScenario(Scenario):
                 async for _ in session.receive():
                     pass
 
-        with patch("google.genai.live.ws_connect", _make_ws_connect(ws)):
+        with patch("google.genai.live.ws_connect", make_fake_ws_connect(ws)):
             with instrument(
                 GoogleGenAiSdkInstrumentor(),
                 tracer_provider=tracer_provider,
@@ -278,7 +248,7 @@ class LiveMultimodalAndToolsScenario(Scenario):
         vcr: Any,  # pylint: disable=unused-argument
     ) -> None:
         # Session 1: Gemini 2.5 (two-generation tool exchange + image/video/text input)
-        ws_25 = _ConformanceWebSocket(
+        ws_25 = FakeLiveWebSocket(
             [
                 {"setupComplete": {}},
                 {
@@ -318,7 +288,7 @@ class LiveMultimodalAndToolsScenario(Scenario):
             ]
         )
         # Session 2: Gemini 3.1 (single-generation tool exchange)
-        ws_31 = _ConformanceWebSocket(
+        ws_31 = FakeLiveWebSocket(
             [
                 {"setupComplete": {}},
                 {
@@ -347,15 +317,6 @@ class LiveMultimodalAndToolsScenario(Scenario):
                 },
             ]
         )
-        sockets = [ws_25, ws_31]
-
-        @contextlib.asynccontextmanager
-        async def _multi_ws_connect(
-            uri: str,  # pylint: disable=unused-argument
-            additional_headers: Any = None,  # pylint: disable=unused-argument
-            **kwargs: Any,  # pylint: disable=unused-argument
-        ) -> AsyncIterator[_ConformanceWebSocket]:
-            yield sockets.pop(0)
 
         async def _drive() -> None:
             client = Client(
@@ -436,7 +397,10 @@ class LiveMultimodalAndToolsScenario(Scenario):
                             ]
                         )
 
-        with patch("google.genai.live.ws_connect", _multi_ws_connect):
+        with patch(
+            "google.genai.live.ws_connect",
+            make_fake_ws_connect(ws_25, ws_31),
+        ):
             with instrument(
                 GoogleGenAiSdkInstrumentor(),
                 tracer_provider=tracer_provider,
@@ -498,7 +462,7 @@ class LiveNoContentScenario(Scenario):
         logger_provider: LoggerProvider,
         vcr: Any,  # pylint: disable=unused-argument
     ) -> None:
-        ws = _ConformanceWebSocket(
+        ws = FakeLiveWebSocket(
             [
                 {"setupComplete": {}},
                 {
@@ -535,7 +499,7 @@ class LiveNoContentScenario(Scenario):
                 async for _ in session.receive():
                     pass
 
-        with patch("google.genai.live.ws_connect", _make_ws_connect(ws)):
+        with patch("google.genai.live.ws_connect", make_fake_ws_connect(ws)):
             with instrument(
                 GoogleGenAiSdkInstrumentor(),
                 tracer_provider=tracer_provider,

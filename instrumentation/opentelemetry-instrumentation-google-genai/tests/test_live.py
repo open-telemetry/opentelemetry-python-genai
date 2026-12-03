@@ -43,6 +43,13 @@ from opentelemetry.util.genai.environment_variables import (
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+from .common.live_transport import (
+    FakeLiveWebSocket as _FakeWebSocket,
+)
+from .common.live_transport import (
+    make_fake_ws_connect as _make_fake_ws_connect,
+)
+
 
 class _FakeAsyncSession:
     """Fake google.genai.live.AsyncSession for deterministic unit tests."""
@@ -119,22 +126,6 @@ def _make_fake_connect(fake_session: _FakeAsyncSession):
         yield fake_session
 
     return _fake_connect
-
-
-@pytest.fixture
-def instrumented_live(
-    tracer_provider, logger_provider, meter_provider, monkeypatch
-):
-    monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
-    )
-    with instrument(
-        GoogleGenAiSdkInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-    ):
-        yield
 
 
 @pytest.mark.asyncio
@@ -305,7 +296,8 @@ async def test_live_voice_turn_spans_events_and_metrics(
     output_msgs = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["role"] == "assistant"
-    assert output_msgs[0]["finish_reason"] == "stop"
+    assert "finish_reason" not in output_msgs[0]
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     part_types = [p["type"] for p in output_msgs[0]["parts"]]
     assert part_types == ["reasoning", "blob", "transcription"]
     assert output_msgs[0]["parts"][2]["content"] == "Hello there friend."
@@ -494,7 +486,7 @@ async def test_live_gemini_2_5_two_generation_tool_call(
     assert span1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 40
     assert span1.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     s1_out = span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
-    assert s1_out[0]["finish_reason"] == "tool_call"
+    assert "finish_reason" not in s1_out[0]
     assert s1_out[0]["parts"][0]["type"] == "tool_call"
     assert s1_out[0]["parts"][0]["name"] == "get_weather"
 
@@ -635,16 +627,16 @@ async def test_live_gemini_3_single_generation_parallel_tool_calls_and_followup_
 
     out_msgs_1 = span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert len(out_msgs_1) == 1
-    assert out_msgs_1[0]["finish_reason"] == "stop"
+    assert "finish_reason" not in out_msgs_1[0]
 
     # Second turn sent client-side text without server input_transcription, so
     # gen_ai.input.messages is omitted
+    assert span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert GenAI.GEN_AI_INPUT_MESSAGES not in span2.attributes
     assert span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
         {
             "role": "assistant",
             "parts": ({"type": "text", "content": "You are welcome!"},),
-            "finish_reason": "stop",
         },
     )
 
@@ -872,46 +864,6 @@ async def test_live_interleaved_events_speech_across_generations_and_error_spans
     ] == ("error",)
 
 
-class _FakeWebSocket:
-    """Deterministic fake websocket transport for public genai.Client replay tests."""
-
-    def __init__(self, server_frames: list[dict[str, Any] | BaseException]):
-        self._frames = list(server_frames)
-        self.sent_frames: list[dict[str, Any]] = []
-
-    async def send(self, payload: str | bytes) -> None:
-        raw = (
-            payload.decode("utf-8")
-            if isinstance(payload, bytes)
-            else str(payload)
-        )
-        self.sent_frames.append(json.loads(raw))
-
-    async def recv(self, decode: bool = True) -> bytes | str:  # pylint: disable=unused-argument
-        if not self._frames:
-            return b"{}"
-        item = self._frames.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        encoded = json.dumps(item).encode("utf-8")
-        return encoded if not decode else encoded.decode("utf-8")
-
-    async def close(self) -> None:
-        pass
-
-
-def _make_fake_ws_connect(fake_ws: _FakeWebSocket):
-    @contextlib.asynccontextmanager
-    async def _ws_connect(
-        uri: str,  # pylint: disable=unused-argument
-        additional_headers: Any = None,  # pylint: disable=unused-argument
-        **kwargs: Any,  # pylint: disable=unused-argument
-    ) -> AsyncIterator[_FakeWebSocket]:
-        yield fake_ws
-
-    return _ws_connect
-
-
 @pytest.mark.asyncio
 async def test_live_public_client_transport_replay_zero_settings_and_client_content(
     span_exporter,
@@ -1055,12 +1007,12 @@ async def test_live_public_client_transport_replay_zero_settings_and_client_cont
     assert GenAI.GEN_AI_REQUEST_SEED not in attrs
 
     # Client-side outbound send_client_content inputs are omitted from gen_ai.input.messages
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
     assert attrs[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
         {
             "role": "assistant",
             "parts": ({"type": "text", "content": "Hello back!"},),
-            "finish_reason": "stop",
         },
     )
 
@@ -1397,7 +1349,7 @@ async def test_live_generation_complete_before_turn_complete_preserves_end_times
 
 
 @pytest.mark.asyncio
-async def test_live_session_closed_before_generation_completes_fails_span(
+async def test_live_session_closed_before_generation_completes_records_interrupted(
     span_exporter,
     metric_reader,
     tracer_provider,
@@ -1427,13 +1379,15 @@ async def test_live_session_closed_before_generation_completes_fails_span(
             async with live.connect(
                 model="gemini-2.5-flash-native-audio-preview-12-2025",
             ) as session:
-                # Receive first chunk, then exit session before completion frame
+                # Receive first chunk, then exit session deliberately without error
                 await session._receive()
 
     (span,) = span_exporter.get_finished_spans()
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
-    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("error",)
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is None or not any(
@@ -2056,12 +2010,14 @@ async def test_live_transactional_sends_failed_requests_retries_and_session_send
     # Client-side outbound inputs (send_realtime_input, send_client_content,
     # send_tool_response, send) are omitted from gen_ai.input.messages.
     for idx, span in enumerate(inf_spans, start=1):
+        assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+            "stop",
+        )
         assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
         assert span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
             {
                 "role": "assistant",
                 "parts": ({"type": "text", "content": f"Reply {idx}."},),
-                "finish_reason": "stop",
             },
         )
 
@@ -2263,6 +2219,9 @@ async def test_live_in_progress_turn_complete_does_not_freeze_mark_end(
 ):
     from google import genai
 
+    if not hasattr(genai_types, "InteractionStatus"):
+        pytest.skip("google-genai SDK does not expose InteractionStatus")
+
     fake_ws = _FakeWebSocket(
         [
             {"setupComplete": {}},
@@ -2273,6 +2232,7 @@ async def test_live_in_progress_turn_complete_does_not_freeze_mark_end(
                         "parts": [{"text": "Step 1..."}],
                     },
                     "turnComplete": True,
+                    "interactionStatus": "IN_PROGRESS",
                 }
             },
             {
@@ -2282,43 +2242,43 @@ async def test_live_in_progress_turn_complete_does_not_freeze_mark_end(
                         "parts": [{"text": "Step 2 done."}],
                     },
                     "turnComplete": True,
+                    "interactionStatus": "IDLE",
                 }
             },
         ]
     )
-    completion_calls = [False, True]
 
-    with (
-        patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
-        patch.object(
-            live_module,
-            "_is_interaction_complete",
-            side_effect=lambda sc: (
-                completion_calls.pop(0)
-                if sc is not None and completion_calls
-                else False
-            ),
-        ),
-    ):
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
         with instrument(
             GoogleGenAiSdkInstrumentor(),
             tracer_provider=tracer_provider,
             logger_provider=logger_provider,
             meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
         ):
             client = genai.Client(api_key="test-key", vertexai=False)
             async with client.aio.live.connect(
-                model="gemini-2.5-flash-native-audio-preview-12-2025",
+                model="gemini-3.8-live-extended-thinking",
             ) as session:
-                # Frame 1 has turnComplete=True, but _is_interaction_complete is False (in progress)
-                await session._receive()
-                await asyncio.sleep(0.05)
-                # Frame 2 completes the interaction
-                await session._receive()
+                received_chunks = 0
+                async for _ in session.receive():
+                    received_chunks += 1
+                    if received_chunks == 1:
+                        # Generation must remain open while interactionStatus is IN_PROGRESS.
+                        assert span_exporter.get_finished_spans() == ()
+                        await asyncio.sleep(0.05)
 
     (span,) = span_exporter.get_finished_spans()
+    assert received_chunks == 2
     span_duration_s = (span.end_time - span.start_time) / 1e9
     assert span_duration_s >= 0.04
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    assert span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "Step 1...Step 2 done."},),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -3722,7 +3682,11 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
     inf_a = by_op_a["realtime_inference"]
     assert speech_a.status.status_code == StatusCode.UNSET
     assert (speech_a.end_time - speech_a.start_time) / 1e9 < 0.04
-    assert inf_a.status.status_code == StatusCode.ERROR
+    assert inf_a.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in inf_a.attributes
+    assert inf_a.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
     assert (inf_a.end_time - inf_a.start_time) / 1e9 < 0.04
 
     logs_a = [log.log_record for log in log_exporter.get_finished_logs()]
@@ -4144,20 +4108,20 @@ async def test_live_interrupted_before_first_output_retires_queued_input_without
     span1, span2, span3 = spans
 
     assert GenAI.GEN_AI_INPUT_MESSAGES not in span1.attributes
+    assert span1.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
         {
             "role": "assistant",
             "parts": ({"type": "text", "content": "Answer to Turn 2"},),
-            "finish_reason": "stop",
         },
     )
 
     assert GenAI.GEN_AI_INPUT_MESSAGES not in span2.attributes
+    assert span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
         {
             "role": "assistant",
             "parts": ({"type": "text", "content": "Answer to Turn 3"},),
-            "finish_reason": "stop",
         },
     )
 
@@ -4169,11 +4133,11 @@ async def test_live_interrupted_before_first_output_retires_queued_input_without
             ),
         },
     )
+    assert span3.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span3.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
         {
             "role": "assistant",
             "parts": ({"type": "text", "content": "Answer to audio 2"},),
-            "finish_reason": "stop",
         },
     )
 
@@ -5056,3 +5020,273 @@ async def test_live_non_conversational_model_session_error_records_ended_event(
         "gen_ai.client.realtime_session.ended",
     ]
     assert events[1].attributes["error.type"] == "ConnectionError"
+
+
+@pytest.mark.asyncio
+async def test_live_event_only_without_hook_does_not_buffer_pending_input_transcripts(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    monkeypatch,
+):
+    from google import genai
+
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "EVENT_ONLY"
+    )
+    created_trackers: list[live_module._LiveSessionTracker] = []
+    orig_tracker_init = live_module._LiveSessionTracker.__init__
+
+    def _spy_tracker_init(self, *args, **kwargs):
+        orig_tracker_init(self, *args, **kwargs)
+        created_trackers.append(self)
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "inputTranscription": {
+                        "text": "Should not be buffered in EVENT_ONLY"
+                    }
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Reply"}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
+        patch.object(
+            live_module._LiveSessionTracker, "__init__", _spy_tracker_init
+        ),
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                # Consume inputTranscription before any model output starts.
+                await session._receive()
+                assert len(created_trackers) == 1
+                assert len(created_trackers[0]._pending_input_transcripts) == 0
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_live_concurrent_send_realtime_input_preserves_speech_boundary_order(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    start_entered = asyncio.Event()
+    release_start = asyncio.Event()
+
+    class _OutOfOrderWebSocket(_FakeWebSocket):
+        async def send(self, payload: str | bytes) -> None:
+            raw = (
+                payload.decode("utf-8")
+                if isinstance(payload, bytes)
+                else str(payload)
+            )
+            frame = json.loads(raw)
+            realtime_input = (
+                frame.get("realtime_input") or frame.get("realtimeInput") or {}
+            )
+            if (
+                "activity_start" in realtime_input
+                or "activityStart" in realtime_input
+            ):
+                start_entered.set()
+                await release_start.wait()
+            await super().send(payload)
+
+    ws = _OutOfOrderWebSocket([{"setupComplete": {}}])
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                start_task = asyncio.create_task(
+                    session.send_realtime_input(
+                        activity_start=genai_types.ActivityStart()
+                    )
+                )
+                await start_entered.wait()
+                # activity_end finishes its await while activity_start is still blocked.
+                await session.send_realtime_input(
+                    activity_end=genai_types.ActivityEnd()
+                )
+                release_start.set()
+                await start_task
+                # Both spans must have opened and closed in call order before session exit.
+                assert len(span_exporter.get_finished_spans()) == 1
+                await asyncio.sleep(0.03)
+
+    (speech_span,) = span_exporter.get_finished_spans()
+    assert speech_span.attributes[GenAI.GEN_AI_OPERATION_NAME] == "user_speech"
+    assert (speech_span.end_time - speech_span.start_time) / 1e9 < 0.02
+
+    # Failed activity_start (e.g. validation error) must be discarded cleanly
+    # so subsequent boundary updates still run in order.
+    span_exporter.clear()
+    ws_retry = _FakeWebSocket([{"setupComplete": {}}])
+    with patch(
+        "google.genai.live.ws_connect", _make_fake_ws_connect(ws_retry)
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                with pytest.raises(ValueError):
+                    await session.send_realtime_input(
+                        activity_start=genai_types.ActivityStart(),
+                        activity_end=genai_types.ActivityEnd(),
+                    )
+                await session.send_realtime_input(
+                    activity_start=genai_types.ActivityStart()
+                )
+                await session.send_realtime_input(
+                    activity_end=genai_types.ActivityEnd()
+                )
+
+    (speech_span_2,) = span_exporter.get_finished_spans()
+    assert (
+        speech_span_2.attributes[GenAI.GEN_AI_OPERATION_NAME] == "user_speech"
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_mcp_client_session_tools_resolved_through_public_client(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    monkeypatch,
+):
+    import sys
+    import types as py_types
+    from unittest.mock import AsyncMock
+
+    from google import genai
+    from pydantic import BaseModel
+
+    from opentelemetry.instrumentation.google_genai import (
+        generate_content as gc_module,
+    )
+
+    if not hasattr(genai_types, "_validate_tool_list"):
+        pytest.skip(
+            "google-genai SDK requires mcp installed before import for MCP tools"
+        )
+
+    class _StubMcpTool(BaseModel):
+        name: str
+        description: str | None = None
+        inputSchema: dict[str, Any] = {}
+
+    class _StubListToolsResult(BaseModel):
+        tools: list[_StubMcpTool]
+
+    class _StubMcpClientSession:
+        def __init__(self, tools: list[_StubMcpTool]) -> None:
+            self.list_tools = AsyncMock(
+                return_value=_StubListToolsResult(tools=tools)
+            )
+
+    mcp_mod = py_types.ModuleType("mcp")
+    mcp_types_mod = py_types.ModuleType("mcp.types")
+    setattr(mcp_types_mod, "Tool", _StubMcpTool)
+    setattr(mcp_mod, "Tool", _StubMcpTool)
+    setattr(mcp_mod, "ClientSession", _StubMcpClientSession)
+    setattr(mcp_mod, "types", mcp_types_mod)
+    monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+    monkeypatch.setitem(sys.modules, "mcp.types", mcp_types_mod)
+    monkeypatch.setattr(gc_module, "_is_mcp_imported", True)
+    monkeypatch.setattr(gc_module, "McpTool", _StubMcpTool)
+    monkeypatch.setattr(gc_module, "McpClientSession", _StubMcpClientSession)
+
+    mcp_tool = _StubMcpTool(
+        name="mcp_search",
+        description="Search docs via MCP session",
+        inputSchema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+        },
+    )
+    mcp_session = _StubMcpClientSession([mcp_tool])
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Done"}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            config = genai_types.LiveConnectConfig(
+                response_modalities=[genai_types.Modality.TEXT],
+                tools=[mcp_session],
+            )
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+                config=config,
+            ) as session:
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    tool_defs = span.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS]
+    assert [t["name"] for t in tool_defs] == ["mcp_search"]
+    assert tool_defs[0]["description"] == "Search docs via MCP session"
