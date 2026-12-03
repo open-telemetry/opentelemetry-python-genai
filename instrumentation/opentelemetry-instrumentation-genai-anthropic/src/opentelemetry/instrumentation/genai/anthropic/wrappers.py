@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractContextManager
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -88,6 +89,8 @@ if TYPE_CHECKING:
 
 
 ResponseFormatT = TypeVar("ResponseFormatT")
+_EventT = TypeVar("_EventT")
+_EventT_co = TypeVar("_EventT_co", covariant=True)
 accumulate_event = cast("Callable[..., Message] | None", _sdk_accumulate_event)
 beta_accumulate_event = cast(
     "Callable[..., ParsedBetaMessage[Any]] | None", _sdk_beta_accumulate_event
@@ -121,9 +124,77 @@ if beta_accumulate_event is not None:
 _accumulation_disabled = False
 
 
+class _ReadScope(Protocol):
+    def _execution_context(self) -> AbstractContextManager[None]: ...
+
+    def _finalize_failure(self, error: BaseException) -> None: ...
+
+
 class _StreamWrapperWithStream(Protocol):
     @property
     def stream(self) -> object: ...
+
+
+class _SdkEventStream(Protocol[_EventT_co]):
+    _iterator: Iterator[_EventT_co]
+
+
+class _AsyncSdkEventStream(Protocol[_EventT_co]):
+    _iterator: AsyncIterator[_EventT_co]
+
+
+def _scope_sdk_events(
+    stream: _SdkEventStream[_EventT], wrapper: _ReadScope
+) -> None:
+    """Read ``MessageStream``'s own event iterator under the invocation.
+
+    ``text_stream``, ``until_done()`` and ``get_final_*()`` drain that iterator
+    on the SDK object directly, bypassing the wrapper's scoped reads.
+    """
+    try:
+        events = stream._iterator
+    except AttributeError:
+        # Private SDK attribute: leave other stream shapes alone.
+        return
+
+    def scoped() -> Iterator[_EventT]:
+        while True:
+            with wrapper._execution_context():
+                try:
+                    event = next(events)
+                except StopIteration:
+                    return
+                except BaseException as error:
+                    # Before ``activate()`` fails it, so partial output is kept.
+                    wrapper._finalize_failure(error)
+                    raise
+            yield event
+
+    stream._iterator = scoped()
+
+
+def _ascope_sdk_events(
+    stream: _AsyncSdkEventStream[_EventT], wrapper: _ReadScope
+) -> None:
+    """Async counterpart of ``_scope_sdk_events``."""
+    try:
+        events = stream._iterator
+    except AttributeError:
+        return
+
+    async def scoped() -> AsyncIterator[_EventT]:
+        while True:
+            with wrapper._execution_context():
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    return
+                except BaseException as error:
+                    wrapper._finalize_failure(error)
+                    raise
+            yield event
+
+    stream._iterator = scoped()
 
 
 def _set_response_attributes(
@@ -337,7 +408,9 @@ class MessagesStreamWrapper(
 
     @property
     def response(self) -> _http_lib.Response:
-        return finalize_on_close(self.stream.response, self._stop)
+        return finalize_on_close(
+            self.stream.response, self._stop, self._execution_context
+        )
 
     @property
     def stream(
@@ -395,7 +468,9 @@ class AsyncMessagesStreamWrapper(
 
     @property
     def response(self) -> _http_lib.Response:
-        return finalize_on_aclose(self.stream.response, self._stop)
+        return finalize_on_aclose(
+            self.stream.response, self._stop, self._execution_context
+        )
 
     @property
     def stream(
@@ -455,18 +530,21 @@ class MessagesStreamManagerWrapper(
     def _enter_manager(
         self, invocation: InferenceInvocation
     ) -> MessageStream[ResponseFormatT] | BetaMessageStream[ResponseFormatT]:
-        try:
-            return super()._enter_manager(invocation)
-        finally:
-            invocation.input_messages = (
-                self._self_messages_capture.extract(get_input_messages) or []
-            )
-            invocation.system_instruction = (
-                self._self_system_capture.extract(get_system_instruction) or []
-            )
-            invocation.tool_definitions = self._self_tools_capture.extract(
-                get_tool_definitions
-            )
+        with invocation.activate():
+            try:
+                return super()._enter_manager(invocation)
+            finally:
+                invocation.input_messages = (
+                    self._self_messages_capture.extract(get_input_messages)
+                    or []
+                )
+                invocation.system_instruction = (
+                    self._self_system_capture.extract(get_system_instruction)
+                    or []
+                )
+                invocation.tool_definitions = self._self_tools_capture.extract(
+                    get_tool_definitions
+                )
 
     def _wrap_stream(
         self,
@@ -475,12 +553,14 @@ class MessagesStreamManagerWrapper(
         ),
         invocation: InferenceInvocation,
     ) -> MessagesStreamWrapper[ResponseFormatT]:
-        return MessagesStreamWrapper(
+        wrapper = MessagesStreamWrapper(
             stream,
             invocation,
             self._self_capture_content,
             is_beta=self._self_is_beta,
         )
+        _scope_sdk_events(stream, wrapper)
+        return wrapper
 
 
 class AsyncMessagesStreamManagerWrapper(
@@ -524,18 +604,21 @@ class AsyncMessagesStreamManagerWrapper(
         AsyncMessageStream[ResponseFormatT]
         | BetaAsyncMessageStream[ResponseFormatT]
     ):
-        try:
-            return await super()._enter_manager(invocation)
-        finally:
-            invocation.input_messages = (
-                self._self_messages_capture.extract(get_input_messages) or []
-            )
-            invocation.system_instruction = (
-                self._self_system_capture.extract(get_system_instruction) or []
-            )
-            invocation.tool_definitions = self._self_tools_capture.extract(
-                get_tool_definitions
-            )
+        with invocation.activate():
+            try:
+                return await super()._enter_manager(invocation)
+            finally:
+                invocation.input_messages = (
+                    self._self_messages_capture.extract(get_input_messages)
+                    or []
+                )
+                invocation.system_instruction = (
+                    self._self_system_capture.extract(get_system_instruction)
+                    or []
+                )
+                invocation.tool_definitions = self._self_tools_capture.extract(
+                    get_tool_definitions
+                )
 
     def _wrap_stream(
         self,
@@ -545,9 +628,11 @@ class AsyncMessagesStreamManagerWrapper(
         ),
         invocation: InferenceInvocation,
     ) -> AsyncMessagesStreamWrapper[ResponseFormatT]:
-        return AsyncMessagesStreamWrapper(
+        wrapper = AsyncMessagesStreamWrapper(
             stream,
             invocation,
             self._self_capture_content,
             is_beta=self._self_is_beta,
         )
+        _ascope_sdk_events(stream, wrapper)
+        return wrapper
