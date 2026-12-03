@@ -4,6 +4,7 @@
 """Tests for Agent.run() instrumentation (invoke_agent spans)."""
 # pylint: disable=redefined-outer-name
 
+import gc
 import inspect
 import json
 from collections import UserList
@@ -1034,6 +1035,46 @@ def test_assistant_run_early_close_records_counts(
     }
     assert observations[TOOL_CALLS_METRIC] == {
         "EarlyCloseCountBot": (1, 0),
+    }
+
+
+@pytest.mark.vcr()
+def test_assistant_run_abandoned_iterator_records_counts(
+    tracer_provider,
+    span_exporter,
+    metric_reader,
+    instrument_no_content,
+):
+    """Dropping a partially consumed Assistant.run() iterator finalizes as error once."""
+    tracer = tracer_provider.get_tracer(__name__)
+    bot = Assistant(
+        llm=_prompt_llm_cfg(),
+        name="AbandonedCountBot",
+    )
+    with tracer.start_as_current_span("caller") as caller_span:
+        run_iter = bot.run([{"role": "user", "content": "Start talking."}])
+        first_chunk = next(run_iter)
+        assert first_chunk[-1]["content"] == "Chunk one "
+        del run_iter
+        gc.collect()
+        with tracer.start_as_current_span("after") as after_span:
+            pass
+
+    assert after_span.parent is not None
+    assert after_span.parent.span_id == caller_span.context.span_id
+
+    (agent_span,) = _spans_named(
+        span_exporter, "invoke_agent AbandonedCountBot"
+    )
+    assert agent_span.status.status_code == StatusCode.ERROR
+    assert agent_span.status.description == "abandoned stream"
+
+    observations = _call_observations(metric_reader)
+    assert observations[INFERENCE_CALLS_METRIC] == {
+        "AbandonedCountBot": (1, 1),
+    }
+    assert observations[TOOL_CALLS_METRIC] == {
+        "AbandonedCountBot": (1, 0),
     }
 
 

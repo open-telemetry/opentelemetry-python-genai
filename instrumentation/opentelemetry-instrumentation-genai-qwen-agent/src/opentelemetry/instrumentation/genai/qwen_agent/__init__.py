@@ -36,6 +36,7 @@ API
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from functools import partial
 from typing import Any
 
 from wrapt import wrap_function_wrapper
@@ -99,6 +100,9 @@ class QwenAgentInstrumentor(BaseInstrumentor):
 
     def _instrument(self, **kwargs: Any) -> None:
         """Enable Qwen-Agent instrumentation."""
+        from qwen_agent.agents.doc_qa import ParallelDocQA
+        from qwen_agent.memory.memory import Memory
+
         handler = TelemetryHandler(
             tracer_provider=kwargs.get("tracer_provider"),
             meter_provider=kwargs.get("meter_provider"),
@@ -109,13 +113,17 @@ class QwenAgentInstrumentor(BaseInstrumentor):
             instrumentation_scope_version=__version__,
             content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
+        excluded_types = (Memory, ParallelDocQA)
 
         # Positional arguments for wrapt 1.x/2.x compatibility (wrapt 2.x
         # renamed the first parameter from ``module`` to ``target``).
         wrap_function_wrapper(
             _AGENT_MODULE,
             "Agent.run",
-            _with_handler(wrap_agent_run, handler),
+            _with_handler(
+                partial(wrap_agent_run, excluded_types=excluded_types),
+                handler,
+            ),
         )
         wrap_function_wrapper(
             _AGENT_MODULE,

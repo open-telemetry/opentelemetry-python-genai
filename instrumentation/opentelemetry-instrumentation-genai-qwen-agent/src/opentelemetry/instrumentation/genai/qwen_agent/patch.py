@@ -26,9 +26,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from qwen_agent.agents.doc_qa import ParallelDocQA
-from qwen_agent.memory.memory import Memory
-
 from opentelemetry.context import get_value, set_value
 from opentelemetry.instrumentation.genai.qwen_agent.utils import (
     convert_to_final_output_messages,
@@ -121,12 +118,14 @@ def wrap_agent_run(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     handler: TelemetryHandler,
+    *,
+    excluded_types: tuple[type[Any], ...] = (),
 ) -> Any:
     """Wrapper for ``Agent.run()`` producing an ``invoke_agent`` span."""
     # Agent.run() is a generator function; calling it never raises.
     result = wrapped(*args, **kwargs)
     messages: Any = get_argument("messages", wrapped, args, kwargs, default=[])
-    if isinstance(instance, (Memory, ParallelDocQA)):
+    if isinstance(instance, excluded_types):
         invocation = create_agent_invocation(handler, instance, messages)
     else:
         run_context = _AgentRunContext(agent=instance)
