@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from qwen_agent.agent import Agent
 from qwen_agent.agents import Assistant
+from qwen_agent.agents.doc_qa import ParallelDocQA
 from qwen_agent.llm import base as qwen_llm_base
 from qwen_agent.llm import function_calling as qwen_fn_call
 from qwen_agent.llm.base import ModelServiceError
@@ -794,6 +795,71 @@ def test_assistant_file_run_excludes_memory_from_call_counts(
     }
     assert observations[TOOL_CALLS_METRIC] == {
         "FileAssistant": (1, 0),
+    }
+
+
+@pytest.mark.vcr()
+def test_parallel_doc_qa_excludes_orchestrator_from_call_counts(
+    tmp_path,
+    monkeypatch,
+    span_exporter,
+    metric_reader,
+    instrument_no_content,
+):
+    """ParallelDocQA delegates to sub-agents and does not emit 0-call counts."""
+
+    class _TestRetrievalTool(BaseTool):
+        name = "retrieval"
+        description = "Retrieve snippets from local files."
+        parameters = []
+
+        def call(self, params, **kwargs):
+            return json.dumps(
+                [
+                    {
+                        "url": "guide.txt",
+                        "text": ["Telemetry counts matter."],
+                    }
+                ]
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _TestRetrievalTool)
+    doc_path = tmp_path / "guide.txt"
+    doc_path.write_text("Telemetry counts matter.", encoding="utf-8")
+
+    bot = ParallelDocQA(
+        llm=_prompt_llm_cfg(),
+        name="ParallelDocQABot",
+    )
+    responses = list(
+        bot.run(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"file": str(doc_path)},
+                        {"text": "Summarize the guide."},
+                    ],
+                }
+            ]
+        )
+    )
+    assert "telemetry counts matter" in responses[-1][-1]["content"].lower()
+    assert (
+        len(_spans_named(span_exporter, "invoke_agent ParallelDocQABot")) == 1
+    )
+
+    observations = _call_observations(metric_reader)
+    assert observations[INFERENCE_CALLS_METRIC] == {
+        "ParallelDocQAMember": (1, 1),
+        "GenKeyword": (1, 1),
+        "ParallelDocQASummary": (1, 1),
+    }
+    assert observations[TOOL_CALLS_METRIC] == {
+        "ParallelDocQAMember": (1, 0),
+        "GenKeyword": (1, 0),
+        "ParallelDocQASummary": (1, 0),
     }
 
 
