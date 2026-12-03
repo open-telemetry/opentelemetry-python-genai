@@ -157,10 +157,10 @@ class _ChatStreamMixin:
                 finish_reason=map_finish_reason(choice.finish_reason),
                 parts=[],
             )
-            if choice.text_content:
-                message.parts.append(
-                    TextPart(content="".join(choice.text_content))
-                )
+            # OpenAI-compatible servers such as vLLM stream `content: ""` on
+            # the role and finish chunks, so an empty join means no text.
+            if text := "".join(choice.text_content):
+                message.parts.append(TextPart(content=text))
             # A refused completion streams its text in `refusal` deltas
             # instead of `content`.
             if refusal := "".join(choice.refusal):
