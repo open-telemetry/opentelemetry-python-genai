@@ -1126,6 +1126,16 @@ async def test_inline_request_media(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audio_format", [None, "ogg"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid/voice.ogg",
+        "/tmp/voice.ogg",
+        "voice.ogg",
+        "~/voice.ogg",
+        r"C:\media\voice.ogg",
+    ],
+)
 async def test_audio_only_request(
     tracer_provider: Any,
     logger_provider: Any,
@@ -1133,6 +1143,7 @@ async def test_audio_only_request(
     span_exporter: Any,
     content_capture: Any,
     audio_format: str | None,
+    url: str,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1150,7 +1161,6 @@ async def test_audio_only_request(
                 type=kind, block_id="reply", delta=delta, metadata={}
             )
 
-    url = "https://example.invalid/voice.ogg"
     request = runtime_request()
     request.input[0].content = [AudioContent(data=url, format=audio_format)]
     with (

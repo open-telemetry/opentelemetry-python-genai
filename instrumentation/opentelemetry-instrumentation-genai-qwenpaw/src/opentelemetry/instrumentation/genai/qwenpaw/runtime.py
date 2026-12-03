@@ -105,7 +105,12 @@ def _part(
             ):
                 try:
                     if not urlsplit(uri).scheme:
-                        uri = f"data:audio/{audio_format};base64,{uri}"
+                        part = image_from_url(
+                            f"data:audio/{audio_format};base64,{uri}",
+                            modality="audio",
+                        )
+                        if part is not None:
+                            return part
                 except ValueError:
                     pass
             return image_from_url(
