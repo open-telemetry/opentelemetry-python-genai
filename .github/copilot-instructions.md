@@ -13,7 +13,7 @@ and a duplicate review comment is noise:
 | Gate | Covers |
 | --- | --- |
 | `precommit` (ruff, ruff-format, uv-lock, rstcheck) | Lint rules, formatting, import order, line length, `uv.lock` freshness, RST syntax |
-| `typecheck` (pyright, strict) | Type errors and unused `type: ignore` in packages listed under `[tool.pyright] include` |
+| `typecheck` (pyright, strict) | Type errors in packages listed under `[tool.pyright] include` |
 | `spellcheck` (codespell) | Spelling in code, docs, and comments |
 | `shellcheck` | Shell script correctness in `scripts/*.sh` |
 | `readme` | `README.rst` renders on PyPI |
@@ -48,8 +48,8 @@ duplication, stale or restating comments, and untyped code are.
   # Set the model on the invocation
   invocation.request_model = model
   ```
-- **Types.** Flag `Any`/`object` annotations and `getattr`/`hasattr` on objects whose type is
-  known. Pyright does not catch these.
+- **Types.** Flag `Any`/`object` annotations, `type: ignore` comments, and `getattr`/`hasattr`
+  on objects whose type is known. Pyright does not catch these.
 - **User-facing docs** (`README.rst`, public API docstrings, changelog fragments). Flag text
   that is verbose, mentions private names or implementation details, contains boilerplate, or no
   longer matches the behavior. Changelog fragments are one short line; flag fragments for
