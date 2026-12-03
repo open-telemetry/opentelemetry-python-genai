@@ -5206,10 +5206,6 @@ async def test_live_mcp_client_session_tools_resolved_through_public_client(
     from google import genai
     from pydantic import BaseModel
 
-    from opentelemetry.instrumentation.google_genai import (
-        generate_content as gc_module,
-    )
-
     if not hasattr(genai_types, "_validate_tool_list"):
         pytest.skip(
             "google-genai SDK requires mcp installed before import for MCP tools"
@@ -5237,9 +5233,6 @@ async def test_live_mcp_client_session_tools_resolved_through_public_client(
     setattr(mcp_mod, "types", mcp_types_mod)
     monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
     monkeypatch.setitem(sys.modules, "mcp.types", mcp_types_mod)
-    monkeypatch.setattr(gc_module, "_is_mcp_imported", True)
-    monkeypatch.setattr(gc_module, "McpTool", _StubMcpTool)
-    monkeypatch.setattr(gc_module, "McpClientSession", _StubMcpClientSession)
 
     mcp_tool = _StubMcpTool(
         name="mcp_search",
@@ -5286,7 +5279,60 @@ async def test_live_mcp_client_session_tools_resolved_through_public_client(
                 async for _ in session.receive():
                     pass
 
+    mcp_session.list_tools.assert_awaited_once()
     (span,) = span_exporter.get_finished_spans()
     tool_defs = span.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS]
     assert [t["name"] for t in tool_defs] == ["mcp_search"]
     assert tool_defs[0]["description"] == "Search docs via MCP session"
+
+
+@pytest.mark.asyncio
+async def test_live_ensure_active_generation_fails_invocation_on_context_error(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Hello"}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
+        patch.object(
+            live_module,
+            "_extract_tool_definitions",
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            with pytest.raises(RuntimeError, match="boom"):
+                async with client.aio.live.connect(
+                    model="gemini-2.5-flash-native-audio-preview-12-2025",
+                ) as session:
+                    async for _ in session.receive():
+                        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
