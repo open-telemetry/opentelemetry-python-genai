@@ -7,10 +7,6 @@ import json
 import logging
 import os
 
-try:
-    import httpx2 as httpx
-except ImportError:
-    import httpx
 import openai._base_client as base_client
 import pytest
 from openai import (
