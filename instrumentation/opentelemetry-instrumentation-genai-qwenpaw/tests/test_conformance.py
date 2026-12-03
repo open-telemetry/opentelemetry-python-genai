@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from importlib.metadata import version
 from typing import Any
 
@@ -24,6 +25,17 @@ from opentelemetry.test_util_genai.conformance import (
 from .conformance.invoke_agent import InvokeAgentScenario
 from .conformance.runtime_error import RuntimeErrorScenario
 from .conformance.runtime_messages import RuntimeMessagesScenario
+
+
+@pytest.fixture(scope="module", autouse=True)
+def load_qwenpaw_runtime() -> None:
+    # Cold SDK imports can exceed Weaver's inactivity timeout on CI runners.
+    # Module fixtures run before the function-scoped Weaver receiver starts.
+    import_module(
+        "qwenpaw.runtime.runtime"
+        if int(version("qwenpaw").split(".")[0]) >= 2
+        else "qwenpaw.app.runner.runner"
+    )
 
 
 @pytest.mark.parametrize(
