@@ -26,6 +26,7 @@ from .interactions import (
     uninstrument_interactions,
 )
 from .live import (
+    _LiveMethodsSnapshot,
     instrument_live,
     uninstrument_live,
 )
@@ -38,7 +39,7 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
     _generate_content_snapshot: object | None = None
     _interactions_snapshot: object | None = None
     _embedding_snapshot: object | None = None
-    _live_snapshot: object | None = None
+    _live_snapshot: _LiveMethodsSnapshot | None = None
 
     def __init__(
         self, generate_content_config_key_allowlist: AllowList | None = None

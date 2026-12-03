@@ -385,12 +385,17 @@ async def test_live_gemini_2_5_two_generation_tool_call(
                 ]
             )
         ),
-        # Trailing completion frame after tool_call must not start a phantom generation
+        # Trailing completion frame after tool_call carries usage_metadata and
+        # closes the tool-call generation cleanly.
         genai_types.LiveServerMessage(
             server_content=genai_types.LiveServerContent(
                 generation_complete=True,
                 turn_complete=True,
-            )
+            ),
+            usage_metadata=genai_types.UsageMetadata(
+                prompt_token_count=40,
+                response_token_count=8,
+            ),
         ),
     ]
     gen2_messages: list[genai_types.LiveServerMessage | BaseException] = [
@@ -486,6 +491,8 @@ async def test_live_gemini_2_5_two_generation_tool_call(
         "tool_call",
     )
     assert span1.attributes[GenAI.GEN_AI_OUTPUT_TYPE] == "speech"
+    assert span1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 40
+    assert span1.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     s1_out = span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert s1_out[0]["finish_reason"] == "tool_call"
     assert s1_out[0]["parts"][0]["type"] == "tool_call"
@@ -1640,6 +1647,16 @@ async def test_live_public_client_tool_exchange_2_5_and_3_1_and_callable_tools(
             },
             {
                 "serverContent": {
+                    "generationComplete": True,
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 25,
+                    "responseTokenCount": 6,
+                },
+            },
+            {
+                "serverContent": {
                     "modelTurn": {
                         "role": "model",
                         "parts": [{"text": "It is 21C in Paris."}],
@@ -1740,6 +1757,8 @@ async def test_live_public_client_tool_exchange_2_5_and_3_1_and_callable_tools(
                                 )
                             ]
                         )
+                async for _ in session.receive():
+                    pass
 
             async with client.aio.live.connect(
                 model="gemini-3.1-flash-live-preview",
@@ -1770,6 +1789,8 @@ async def test_live_public_client_tool_exchange_2_5_and_3_1_and_callable_tools(
     assert s25_1.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "tool_call",
     )
+    assert s25_1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+    assert s25_1.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
     tools_defs = s25_1.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS]
     assert tools_defs[0]["name"] == "get_weather"
 
@@ -4529,3 +4550,509 @@ async def test_live_mcp_tool_definitions_preserved_in_connect_and_context_update
         tools_turn2 = spans[1].attributes[GenAI.GEN_AI_TOOL_DEFINITIONS]
         assert [t["name"] for t in tools_turn2] == ["mcp_calendar"]
         assert tools_turn2[0]["description"] == "Search calendar via MCP"
+
+
+@pytest.mark.asyncio
+async def test_live_2x_transcription_after_tool_call_keeps_two_spans_and_usage(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "data": "AQEBAQ==",
+                                    "mimeType": "audio/pcm;rate=24000",
+                                }
+                            }
+                        ],
+                    }
+                }
+            },
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "c1",
+                            "name": "get_weather",
+                            "args": {"city": "Paris"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "outputTranscription": {"text": "Let me check."}
+                }
+            },
+            {
+                "serverContent": {
+                    "generationComplete": True,
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "responseTokenCount": 5,
+                },
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "18C"}],
+                    },
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 20,
+                    "responseTokenCount": 3,
+                },
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                async for _ in session.receive():
+                    pass
+                await session.send_tool_response(
+                    function_responses=[
+                        genai_types.FunctionResponse(
+                            id="c1",
+                            name="get_weather",
+                            response={"t": 18},
+                        )
+                    ]
+                )
+                async for _ in session.receive():
+                    pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    span1, span2 = spans
+
+    assert span1.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "tool_call",
+    )
+    assert span1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert span1.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    out1 = span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
+    assert len(out1) == 1
+    assert [p["type"] for p in out1[0]["parts"]] == [
+        "blob",
+        "transcription",
+        "tool_call",
+    ]
+    assert out1[0]["parts"][1]["content"] == "Let me check."
+    assert out1[0]["parts"][2]["name"] == "get_weather"
+
+    assert span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    assert span2.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 20
+    assert span2.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 3
+    out2 = span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
+    assert out2[0]["parts"] == ({"type": "text", "content": "18C"},)
+
+
+@pytest.mark.asyncio
+async def test_live_gemini_4_non_blocking_and_thinking_tool_exchanges(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    has_interaction_status = hasattr(genai_types, "InteractionStatus")
+
+    # Session 1: gemini-4-live non-blocking tool call (filler + turnComplete,
+    # then result starts a second turn -> 2 spans).
+    ws_non_blocking = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "nb-1",
+                            "name": "get_weather",
+                            "args": {"city": "Berlin"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Checking Berlin weather..."}],
+                    },
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "responseTokenCount": 6,
+                },
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Berlin is 15C."}],
+                    },
+                    "turnComplete": True,
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 24,
+                    "responseTokenCount": 7,
+                },
+            },
+        ]
+    )
+
+    # Session 2: gemini-4-live with thinking: turnComplete carries
+    # interactionStatus=IN_PROGRESS until IDLE -> 1 span, intermediate tool
+    # call excluded from gen_ai.output.messages.
+    ws_thinking = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "th-1",
+                            "name": "get_weather",
+                            "args": {"city": "Rome"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Let me look that up."}],
+                    },
+                    "generationComplete": True,
+                    "turnComplete": True,
+                    "interactionStatus": "IN_PROGRESS",
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": " Rome is 25C."}],
+                    },
+                    "turnComplete": True,
+                    "interactionStatus": "IDLE",
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 30,
+                    "responseTokenCount": 14,
+                },
+            },
+        ]
+    )
+
+    sockets = (
+        [ws_non_blocking, ws_thinking]
+        if has_interaction_status
+        else [ws_non_blocking]
+    )
+
+    @contextlib.asynccontextmanager
+    async def _multi_ws_connect(
+        uri: str,  # pylint: disable=unused-argument
+        additional_headers: Any = None,  # pylint: disable=unused-argument
+        **kwargs: Any,  # pylint: disable=unused-argument
+    ) -> AsyncIterator[_FakeWebSocket]:
+        yield sockets.pop(0)
+
+    with patch("google.genai.live.ws_connect", _multi_ws_connect):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-4-live",
+            ) as session:
+                async for _ in session.receive():
+                    pass
+                await session.send_tool_response(
+                    function_responses=[
+                        genai_types.FunctionResponse(
+                            id="nb-1",
+                            name="get_weather",
+                            response={"temp_c": 15},
+                        )
+                    ]
+                )
+                async for _ in session.receive():
+                    pass
+
+            if has_interaction_status:
+                async with client.aio.live.connect(
+                    model="gemini-4-live",
+                ) as session:
+                    async for msg in session.receive():
+                        if msg.tool_call:
+                            await session.send_tool_response(
+                                function_responses=[
+                                    genai_types.FunctionResponse(
+                                        id="th-1",
+                                        name="get_weather",
+                                        response={"temp_c": 25},
+                                    )
+                                ]
+                            )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (3 if has_interaction_status else 2)
+
+    nb_span1, nb_span2 = spans[0], spans[1]
+    assert nb_span1.attributes[GenAI.GEN_AI_REQUEST_MODEL] == "gemini-4-live"
+    assert nb_span1.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert nb_span1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert [
+        p["type"]
+        for p in nb_span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"]
+    ] == ["text"]
+
+    assert nb_span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert nb_span2.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 24
+    assert nb_span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"] == (
+        {"type": "text", "content": "Berlin is 15C."},
+    )
+
+    if has_interaction_status:
+        th_span = spans[2]
+        assert th_span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+            "stop",
+        )
+        assert th_span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 30
+        assert th_span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 14
+        th_parts = th_span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"]
+        assert all(p["type"] != "tool_call" for p in th_parts)
+        assert th_parts == (
+            {"type": "text", "content": "Let me look that up. Rome is 25C."},
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_tool_call_no_content_records_finish_reason(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "nc-1",
+                            "name": "get_weather",
+                            "args": {"city": "London"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {
+                    "promptTokenCount": 14,
+                    "responseTokenCount": 4,
+                },
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="NO_CONTENT",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "tool_call",
+    )
+    assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 14
+    assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 4
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_name,expected_model",
+    [
+        (
+            "gemini-3.5-live-translate-preview",
+            "gemini-3.5-live-translate-preview",
+        ),
+        ("models/gemini-4-live-translate", "gemini-4-live-translate"),
+        ("gemini-3.5-transcribe-live", "gemini-3.5-transcribe-live"),
+    ],
+)
+async def test_live_non_conversational_models_skip_realtime_inference(
+    model_name: str,
+    expected_model: str,
+    span_exporter,
+    log_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "inputTranscription": {"text": "Bonjour"},
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "data": "AQEBAQ==",
+                                    "mimeType": "audio/pcm;rate=24000",
+                                }
+                            },
+                            {"text": "Hello"},
+                        ],
+                    },
+                    "outputTranscription": {"text": "Hello"},
+                }
+            },
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "responseTokenCount": 20,
+                },
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_AND_EVENT",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(model=model_name) as session:
+                await session.send_realtime_input(
+                    audio=genai_types.Blob(
+                        data=b"\x00\x01" * 32,
+                        mime_type="audio/pcm;rate=16000",
+                    )
+                )
+                async for _ in session.receive():
+                    pass
+
+    assert span_exporter.get_finished_spans() == ()
+
+    events = [
+        log.log_record
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name
+    ]
+    assert [e.event_name for e in events] == [
+        "gen_ai.client.realtime_session.started",
+        "gen_ai.client.realtime_session.ended",
+    ]
+    for ev in events:
+        assert ev.attributes[GenAI.GEN_AI_REQUEST_MODEL] == expected_model
+        assert ev.attributes["gen_ai.realtime_session.id"]
+        assert "error.type" not in ev.attributes
+
+
+@pytest.mark.asyncio
+async def test_live_non_conversational_model_session_error_records_ended_event(
+    span_exporter,
+    log_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            ConnectionError("socket dropped"),
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            with pytest.raises(ConnectionError, match="socket dropped"):
+                async with client.aio.live.connect(
+                    model="gemini-3.5-transcribe-live",
+                ) as session:
+                    async for _ in session.receive():
+                        pass
+
+    assert span_exporter.get_finished_spans() == ()
+    events = [
+        log.log_record
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name
+    ]
+    assert [e.event_name for e in events] == [
+        "gen_ai.client.realtime_session.started",
+        "gen_ai.client.realtime_session.ended",
+    ]
+    assert events[1].attributes["error.type"] == "ConnectionError"
