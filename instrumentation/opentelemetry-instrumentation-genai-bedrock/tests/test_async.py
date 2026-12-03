@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 from typing import Any
@@ -17,6 +18,7 @@ from botocore.stub import Stubber
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock.patch import (
+    _handle_async_invoke_model,
     patch_bedrock,
     unpatch_bedrock,
 )
@@ -1516,3 +1518,55 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
     assert seen == [span.context.span_id]
     assert content.seen
     assert set(content.seen) == {span.context.span_id}
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_records_the_file_like_body(
+    tracer_provider,
+    span_exporter,
+) -> None:
+    """The async path extracts from the body the SDK read, after the call.
+
+    The async client is driven through the handler with the SDK call replaced,
+    because vcrpy does not patch aiohttp: what the fake does is the one thing
+    the transport does with a request body, read it. The capture, the
+    extraction and its placement in the ``finally`` are the real ones.
+    """
+    from types import SimpleNamespace
+
+    request = json.dumps(
+        {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 50,
+            "temperature": 0.3,
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    ).encode()
+    body = io.BytesIO(request)
+
+    async def sdk_call(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # What the transport does with the body it was handed, and nothing else.
+        assert kwargs["api_params"]["body"].read() == request
+        return {"body": io.BytesIO(b"{}")}
+
+    instance = SimpleNamespace(
+        meta=SimpleNamespace(
+            endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com"
+        )
+    )
+    api_params = {
+        "modelId": "anthropic.claude-3-sonnet-20240229-v1:0",
+        "body": body,
+    }
+    await _handle_async_invoke_model(
+        sdk_call,
+        instance,
+        (),
+        api_params,
+        api_params,
+        TelemetryHandler(tracer_provider=tracer_provider),
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
