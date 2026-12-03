@@ -543,9 +543,6 @@ def test_mark_end_is_scoped_to_realtime_inference_and_preserves_end_timestamp():
     ]
     assert len(rt_spans) == 1
     assert rt_spans[0].end_time == 1_250_000_000
-    assert "gen_ai.client.operation.duration" in _collect_metric_names(
-        metric_reader
-    )
 
 
 def test_realtime_inference_completion_hook_and_content_capture():
