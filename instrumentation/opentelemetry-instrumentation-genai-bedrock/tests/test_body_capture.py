@@ -14,7 +14,52 @@ from opentelemetry.instrumentation.genai.bedrock._body_capture import (
     capture_body,
 )
 
-from .bedrock_endpoint import RecordingBody
+
+class RecordingBody(io.BytesIO):
+    """A seekable file-like request body that records the calls made on it.
+
+    It is a real ``io.IOBase``, as a body the SDKs accept has to be, and as the
+    bodies callers pass in usually are (``io.BytesIO``, an open file).
+    ``chunk_size`` limits how much a single read returns, which is how a body
+    that is only read in parts is reproduced.
+    """
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        position: int = 0,
+        chunk_size: int | None = None,
+    ) -> None:
+        super().__init__(data)
+        self._chunk_size = chunk_size
+        self._calls: list[str] = []
+        self.seek(position)
+
+    @property
+    def calls(self) -> tuple[str, ...]:
+        """Every call made on the body, in order."""
+        return tuple(self._calls)
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self._chunk_size is not None and (
+            size is None or size < 0 or size > self._chunk_size
+        ):
+            size = self._chunk_size
+        data = super().read(size)
+        self._calls.append(f"read({size})")
+        return data
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        position = super().seek(offset, whence)
+        self._calls.append(f"seek({offset}, {whence})")
+        return position
+
+    def tell(self) -> int:
+        position = super().tell()
+        self._calls.append("tell")
+        return position
+
 
 DATA = b'{"max_tokens": 50, "temperature": 0.3}'
 

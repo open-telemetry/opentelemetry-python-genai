@@ -1,0 +1,22 @@
+# Synthetic interaction: the request botocore builds for a file-like body, and
+# the 403 the service returns for a rejected credential.
+interactions:
+- request:
+    body: '{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, "temperature": 0.3, "top_p": 0.9, "top_k": 40, "system": "You are a helpful assistant.", "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]}'
+    headers:
+      Content-Type:
+      - application/json
+    method: POST
+    uri: https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-3-sonnet-20240229-v1%3A0/invoke
+  response:
+    body:
+      string: '{"message": "The security token included in the request is invalid."}'
+    headers:
+      Content-Type:
+      - application/json
+      x-amzn-errortype:
+      - AccessDeniedException
+    status:
+      code: 403
+      message: Forbidden
+version: 1

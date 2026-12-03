@@ -1,3 +1,5 @@
+# Synthetic interaction: the request botocore builds for a file-like body,
+# and the response the service returns; not a recorded capture.
 interactions:
 - request:
     body: '{"inputText": "Hello world", "dimensions": 512, "normalize": true}'
