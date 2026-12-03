@@ -24,9 +24,7 @@ traces flow only through OpenTelemetry. Defaults to ``false``. An explicit
 def get_openai_agents_disable_trace_export() -> bool:
     """Gets whether OpenAI Agents native trace export is disabled from the associated envvar. Defaulting to ``False``."""
     envvar = (
-        os.environ.get(
-            OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT, ""
-        )
+        os.environ.get(OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT, "")
         .strip()
         .lower()
     )

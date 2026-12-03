@@ -61,11 +61,11 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
 
-from .package import _instruments
-from .processor import GenAIRunHooks, GenAITracingProcessor
 from .environment_variables import (
     get_openai_agents_disable_trace_export,
 )
+from .package import _instruments
+from .processor import GenAIRunHooks, GenAITracingProcessor
 
 __all__ = ["OpenAIAgentsInstrumentor"]
 
