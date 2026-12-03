@@ -27,6 +27,8 @@ from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
+from .finish_reason_utils import FINISH_REASONS, assert_finish_reason
+
 _has_async_portkey = AsyncPortkey is not None
 
 
@@ -290,28 +292,8 @@ async def test_async_prompt_completions_error_handling(
         )
 
 
-_FINISH_REASONS = [
-    ("TOOL_CALLS", "tool_call"),
-    ("tool_use", "tool_call"),
-    ("MAX_TOKENS", "length"),
-]
-
-
-def _assert_finish_reason(span, expected: str, content_capture) -> None:
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        expected,
-    )
-    output_messages = span.attributes.get(
-        GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-    )
-    if content_capture is None:
-        assert output_messages is None
-    else:
-        assert output_messages[0]["finish_reason"] == expected
-
-
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
-@pytest.mark.parametrize("raw, expected", _FINISH_REASONS)
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
 def test_sync_prompt_completions_normalizes_finish_reason(
     raw,
     expected,
@@ -338,7 +320,7 @@ def test_sync_prompt_completions_normalizes_finish_reason(
         )
 
         (span,) = span_exporter.get_finished_spans()
-        _assert_finish_reason(span, expected, content_capture)
+        assert_finish_reason(span, expected, content_capture)
 
 
 @pytest.mark.skipif(
@@ -346,7 +328,7 @@ def test_sync_prompt_completions_normalizes_finish_reason(
 )
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
-@pytest.mark.parametrize("raw, expected", _FINISH_REASONS)
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
 async def test_async_prompt_completions_normalizes_finish_reason(
     raw,
     expected,
@@ -373,4 +355,4 @@ async def test_async_prompt_completions_normalizes_finish_reason(
         )
 
         (span,) = span_exporter.get_finished_spans()
-        _assert_finish_reason(span, expected, content_capture)
+        assert_finish_reason(span, expected, content_capture)

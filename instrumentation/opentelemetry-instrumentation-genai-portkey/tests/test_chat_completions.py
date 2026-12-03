@@ -34,6 +34,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
 from .conformance.tool_calling import ToolCallingScenario
+from .finish_reason_utils import FINISH_REASONS, assert_finish_reason
 
 _has_async_portkey = AsyncPortkey is not None
 
@@ -142,8 +143,8 @@ def _create_mock_chat_completion(
     )
 
 
-def _setup_mock_chat(client: Portkey, mock_resp: SimpleNamespace) -> None:
-    raw_dict = {
+def _raw_chat_response(mock_resp: SimpleNamespace) -> dict[str, Any]:
+    return {
         "id": mock_resp.id,
         "model": mock_resp.model,
         "choices": [
@@ -177,6 +178,10 @@ def _setup_mock_chat(client: Portkey, mock_resp: SimpleNamespace) -> None:
         },
     }
 
+
+def _setup_mock_chat(client: Portkey, mock_resp: SimpleNamespace) -> None:
+    raw_dict = _raw_chat_response(mock_resp)
+
     def mock_create(*args: Any, **kwargs: Any) -> MagicMock:
         _consume_chat_request(*args, **kwargs)
         return mock_raw
@@ -198,26 +203,7 @@ def _setup_mock_chat(client: Portkey, mock_resp: SimpleNamespace) -> None:
 def _setup_async_mock_chat(
     client: AsyncPortkey, mock_resp: SimpleNamespace
 ) -> None:
-    raw_dict = {
-        "id": mock_resp.id,
-        "model": mock_resp.model,
-        "choices": [
-            {
-                "index": c.index,
-                "message": {
-                    "role": c.message.role,
-                    "content": c.message.content,
-                },
-                "finish_reason": c.finish_reason,
-            }
-            for c in mock_resp.choices
-        ],
-        "usage": {
-            "prompt_tokens": mock_resp.usage.prompt_tokens,
-            "completion_tokens": mock_resp.usage.completion_tokens,
-            "total_tokens": mock_resp.usage.total_tokens,
-        },
-    }
+    raw_dict = _raw_chat_response(mock_resp)
 
     async def async_mock_create(*args: Any, **kwargs: Any) -> MagicMock:
         _consume_chat_request(*args, **kwargs)
@@ -1620,34 +1606,8 @@ def test_tool_calling_cassette_records_semconv_finish_reasons(
     ] == ("stop",)
 
 
-_FINISH_REASONS = [
-    ("tool_calls", "tool_call"),
-    ("TOOL_CALLS", "tool_call"),
-    ("function_call", "tool_call"),
-    ("STOP", "stop"),
-    ("tool_use", "tool_call"),
-    ("end_turn", "stop"),
-    ("stop_sequence", "stop"),
-    ("max_tokens", "length"),
-    ("MAX_TOKENS", "length"),
-]
-
-
-def _assert_finish_reason(span, expected: str, content_capture) -> None:
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        expected,
-    )
-    output_messages = span.attributes.get(
-        GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-    )
-    if content_capture is None:
-        assert output_messages is None
-    else:
-        assert output_messages[0]["finish_reason"] == expected
-
-
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
-@pytest.mark.parametrize("raw, expected", _FINISH_REASONS)
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
 def test_sync_chat_completions_normalizes_finish_reason(
     raw,
     expected,
@@ -1672,7 +1632,7 @@ def test_sync_chat_completions_normalizes_finish_reason(
         )
 
         (span,) = span_exporter.get_finished_spans()
-        _assert_finish_reason(span, expected, content_capture)
+        assert_finish_reason(span, expected, content_capture)
 
 
 @pytest.mark.skipif(
@@ -1680,7 +1640,7 @@ def test_sync_chat_completions_normalizes_finish_reason(
 )
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
-@pytest.mark.parametrize("raw, expected", _FINISH_REASONS)
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
 async def test_async_chat_completions_normalizes_finish_reason(
     raw,
     expected,
@@ -1707,7 +1667,7 @@ async def test_async_chat_completions_normalizes_finish_reason(
         )
 
         (span,) = span_exporter.get_finished_spans()
-        _assert_finish_reason(span, expected, content_capture)
+        assert_finish_reason(span, expected, content_capture)
 
 
 _GET_WEATHER_CALL = {
@@ -1720,15 +1680,15 @@ _GET_WEATHER_CALL = {
 }
 
 
+_STOP_CASES = [
+    ("STOP", [_GET_WEATHER_CALL], "tool_call"),
+    ("stop", [_GET_WEATHER_CALL], "tool_call"),
+    ("STOP", None, "stop"),
+]
+
+
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
-@pytest.mark.parametrize(
-    "raw, tool_calls, expected",
-    [
-        ("STOP", [_GET_WEATHER_CALL], "tool_call"),
-        ("stop", [_GET_WEATHER_CALL], "tool_call"),
-        ("STOP", None, "stop"),
-    ],
-)
+@pytest.mark.parametrize("raw, tool_calls, expected", _STOP_CASES)
 def test_sync_chat_completions_stop_with_tool_calls_is_tool_call(
     raw,
     tool_calls,
@@ -1761,4 +1721,44 @@ def test_sync_chat_completions_stop_with_tool_calls_is_tool_call(
         )
 
         (span,) = span_exporter.get_finished_spans()
-        _assert_finish_reason(span, expected, content_capture)
+        assert_finish_reason(span, expected, content_capture)
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey, reason="AsyncPortkey not available"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+@pytest.mark.parametrize("raw, tool_calls, expected", _STOP_CASES)
+async def test_async_chat_completions_stop_with_tool_calls_is_tool_call(
+    raw,
+    tool_calls,
+    expected,
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        ap = AsyncPortkey(api_key="test_pk", provider="google")
+        _setup_async_mock_chat(
+            ap,
+            _create_mock_chat_completion(
+                content="", finish_reason=raw, tool_calls=tool_calls
+            ),
+        )
+
+        await ap.chat.completions.create(
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            model="gemini-2.5-flash",
+        )
+
+        (span,) = span_exporter.get_finished_spans()
+        assert_finish_reason(span, expected, content_capture)
