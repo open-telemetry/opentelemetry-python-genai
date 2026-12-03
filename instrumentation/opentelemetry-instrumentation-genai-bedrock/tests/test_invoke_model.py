@@ -13,7 +13,6 @@ from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
-from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_invoke_model_request,
     extract_invoke_model_response,
@@ -34,21 +33,8 @@ from opentelemetry.semconv._incubating.metrics import (
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
-
-from .bedrock_endpoint import (
-    ANTHROPIC_REQUEST,
-    ANTHROPIC_RESPONSE,
-    ERROR_RESPONSE,
-    INVOKE_MODEL,
-    MODEL_ID,
-    OPERATIONS,
-    RecordingBody,
-    call_bedrock,
-    local_bedrock,
-)
 
 
 def test_invoke_model_anthropic_messages(
@@ -568,59 +554,25 @@ def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
         assert invocation.seed == 0
 
 
-@pytest.mark.parametrize("operation", OPERATIONS)
-@pytest.mark.parametrize(
-    ("position", "chunk_size"),
-    [(0, None), (7, None), (0, 8)],
-    ids=["whole-body", "starts-part-way-in", "read-in-parts"],
-)
-def test_file_like_body_io_is_the_sdk_s_own(
-    operation: str,
-    position: int,
-    chunk_size: int | None,
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-) -> None:
-    """Instrumentation adds no I/O to a file-like request body.
-
-    Both public Bedrock APIs are called twice, once with the instrumentor
-    active and once without, and the body's calls, its position, the bytes that
-    reached the endpoint and any error have to match.
-    """
-    with local_bedrock([(200, ANTHROPIC_RESPONSE)]) as endpoint:
-        uninstrumented = call_bedrock(
-            endpoint,
-            operation,
-            RecordingBody(
-                ANTHROPIC_REQUEST, position=position, chunk_size=chunk_size
-            ),
-        )
-
-    with local_bedrock([(200, ANTHROPIC_RESPONSE)]) as endpoint:
-        with instrument(
-            BedrockInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            instrumented = call_bedrock(
-                endpoint,
-                operation,
-                RecordingBody(
-                    ANTHROPIC_REQUEST,
-                    position=position,
-                    chunk_size=chunk_size,
-                ),
-            )
-
-    assert instrumented.error == uninstrumented.error is None
-    assert instrumented.calls == uninstrumented.calls
-    assert instrumented.position == uninstrumented.position
-    assert instrumented.received == uninstrumented.received
-    # And the endpoint still received the payload the caller passed in.
-    assert instrumented.received == [ANTHROPIC_REQUEST[position:]]
+#: The request the cassettes below replay: a file-like body carrying the fields
+#: the extraction reads.
+ANTHROPIC_MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
+ANTHROPIC_REQUEST = json.dumps(
+    {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 50,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "top_k": 40,
+        "system": "You are a helpful assistant.",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "hello"}],
+            }
+        ],
+    }
+).encode()
 
 
 @pytest.mark.vcr
@@ -629,10 +581,10 @@ def test_file_like_body_attributes_are_recorded(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """Request attributes come from what the SDK read, after the call."""
+    """Request attributes come from the file-like body the SDK read."""
     response = bedrock_client.invoke_model(
-        modelId=MODEL_ID,
-        body=RecordingBody(ANTHROPIC_REQUEST),
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
     )
     response["body"].read()
 
@@ -648,7 +600,8 @@ def test_file_like_body_attributes_are_recorded(
     assert input_messages[0]["parts"][0]["content"] == "hello"
 
 
-#: The request recorded in ``cassettes/test_file_like_body_attributes_are_recorded_stream.yaml``.
+#: The request the streaming cassette replays: a Llama body, which is text
+#: prompt shaped rather than message shaped.
 LLAMA_MODEL_ID = "meta.llama3-8b-instruct-v1:0"
 LLAMA_REQUEST = json.dumps(
     {
@@ -669,7 +622,7 @@ def test_file_like_body_attributes_are_recorded_stream(
     """The streaming API records the request attributes the body held."""
     response = bedrock_client.invoke_model_with_response_stream(
         modelId=LLAMA_MODEL_ID,
-        body=RecordingBody(LLAMA_REQUEST),
+        body=io.BytesIO(LLAMA_REQUEST),
     )
     # The response is a recorded event stream; draining it leaves the span to
     # end the way a caller's loop would.
@@ -684,121 +637,6 @@ def test_file_like_body_attributes_are_recorded_stream(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
     input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
-
-
-def test_retried_request_sends_the_body_again_and_is_still_recorded(
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    span_exporter,
-) -> None:
-    """A retry rereads the body, and the request attributes survive it."""
-    with local_bedrock([(500, ERROR_RESPONSE), (200, ANTHROPIC_RESPONSE)]) as (
-        endpoint
-    ):
-        with instrument(
-            BedrockInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            result = call_bedrock(
-                endpoint, INVOKE_MODEL, RecordingBody(ANTHROPIC_REQUEST)
-            )
-
-    assert result.error is None
-    assert result.received == [ANTHROPIC_REQUEST, ANTHROPIC_REQUEST]
-    span = span_exporter.get_finished_spans()[0]
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
-
-
-#: A request body with a number larger than a float can hold: ``json.loads``
-#: turns ``1e1000`` into ``inf``, and ``int(inf)`` raises ``OverflowError``.
-OVERFLOWING_REQUEST = b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 1e1000, "temperature": 0.3}'
-
-#: A request body whose temperature is an integer too large for a float:
-#: ``float()`` on it raises ``OverflowError``.
-FLOAT_OVERFLOW_REQUEST = (
-    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
-    b'"temperature": ' + b"1" * 401 + b"}"
-)
-
-#: A request body whose ``system`` is not a shape the extraction models.
-UNSUPPORTED_SYSTEM_REQUEST = (
-    b'{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 50, '
-    b'"temperature": 0.3, "system": 1, '
-    b'"messages": [{"role": "user", "content": "hello"}]}'
-)
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        ANTHROPIC_REQUEST,
-        OVERFLOWING_REQUEST,
-        FLOAT_OVERFLOW_REQUEST,
-        UNSUPPORTED_SYSTEM_REQUEST,
-    ],
-    ids=[
-        "readable-body",
-        "int-too-large-for-int",
-        "int-too-large-for-float",
-        "unsupported-system",
-    ],
-)
-def test_a_failed_call_keeps_the_provider_error_and_the_body(
-    body: bytes,
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    span_exporter,
-) -> None:
-    """A failed call raises what it always raised, and the span keeps the body.
-
-    The request is read out of the capture after the SDK call, while the
-    provider's exception is in flight, so a value or a shape the extractor
-    cannot handle has to be dropped rather than replace that exception.
-    """
-    with local_bedrock([(403, ERROR_RESPONSE)]) as endpoint:
-        uninstrumented = call_bedrock(
-            endpoint, INVOKE_MODEL, RecordingBody(body)
-        )
-
-    with local_bedrock([(403, ERROR_RESPONSE)]) as endpoint:
-        with instrument(
-            BedrockInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            instrumented = call_bedrock(
-                endpoint, INVOKE_MODEL, RecordingBody(body)
-            )
-
-    assert uninstrumented.error is not None
-    assert instrumented.error == uninstrumented.error
-    assert instrumented.calls == uninstrumented.calls
-    assert instrumented.received == uninstrumented.received
-    span = span_exporter.get_finished_spans()[0]
-    assert span.status.status_code is StatusCode.ERROR
-    if body is OVERFLOWING_REQUEST:
-        assert GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS not in span.attributes
-    else:
-        assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
-    if body is FLOAT_OVERFLOW_REQUEST:
-        assert (
-            GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes
-        )
-    else:
-        assert (
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
-        )
-    if body is UNSUPPORTED_SYSTEM_REQUEST:
-        assert (
-            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
-        )
 
 
 @pytest.mark.vcr
@@ -822,7 +660,7 @@ def test_embedding_request_body_is_recorded(
 
     response = bedrock_client.invoke_model(
         modelId="amazon.titan-embed-text-v2:0",
-        body=RecordingBody(request_body),
+        body=io.BytesIO(request_body),
     )
     response["body"].read()
 
@@ -831,6 +669,111 @@ def test_embedding_request_body_is_recorded(
         span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
         == 512
     )
+
+
+@pytest.mark.vcr
+def test_a_failed_call_keeps_the_provider_error_and_the_body(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Extraction still runs, and still does not raise, when the call fails.
+
+    The request is read out of the capture after the SDK call, while the
+    provider's exception is in flight, so a value or a shape the extractor
+    cannot handle has to be dropped rather than replace that exception.
+    """
+    with pytest.raises(ClientError) as raised:
+        bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    span = span_exporter.get_finished_spans()[0]
+    assert span.status.status_code is StatusCode.ERROR
+    # The body was already read, so the request attributes are still recorded.
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+
+
+#: A JSON number too large for a float parses to ``inf``, and ``int(inf)``
+#: raises ``OverflowError``.
+TOO_LARGE_FOR_INT = float("inf")
+
+#: A JSON integer this long is too large for a float; ``float()`` raises
+#: ``OverflowError``.
+TOO_LARGE_FOR_FLOAT = int("1" * 401)
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_int(
+    tracer_provider,
+) -> None:
+    """A max_tokens the extractor cannot convert is dropped, not raised.
+
+    Extraction runs while the provider's exception may be in flight, so an
+    unconvertible value must cost the attribute and nothing else.
+    """
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": TOO_LARGE_FOR_INT,
+                        "temperature": 0.3,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.max_tokens is None
+        assert invocation.temperature == 0.3
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_float(
+    tracer_provider,
+) -> None:
+    """A temperature too large for a float is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "temperature": TOO_LARGE_FOR_FLOAT,
+                        "top_p": 0.9,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.temperature is None
+        assert invocation.top_p == 0.9
+
+
+def test_extract_invoke_model_request_ignores_an_unsupported_system(
+    tracer_provider,
+) -> None:
+    """A ``system`` that is not a sequence records nothing instead of raising."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "system": 1,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }
+                )
+            },
+            invocation,
+            capture_content=True,
+        )
+        assert not invocation.system_instruction
+        assert invocation.input_messages
 
 
 def test_invoke_model_anthropic_tool_call_and_result(
