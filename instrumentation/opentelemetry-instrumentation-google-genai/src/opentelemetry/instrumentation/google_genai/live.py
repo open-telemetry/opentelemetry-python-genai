@@ -8,8 +8,15 @@ import functools
 import inspect
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import environ
 from typing import Final, cast
@@ -68,10 +75,13 @@ from opentelemetry.util.genai.utils import (
 
 from ._error_type import resolve_error_type
 from .client_info import get_client_info
-from .generate_content import _to_tool_definition_async
+from .generate_content import _to_tool_definition
 from .message import _to_part, to_system_instructions
 
 _MAX_BUFFERED_MEDIA_BYTES: Final = 4 * 1024 * 1024
+_RESOLVED_LIVE_CONFIG: ContextVar[list[LiveConnectConfig] | None] = ContextVar(
+    "otel_google_genai_resolved_live_config", default=None
+)
 
 
 def _is_non_conversational_live_model(model: str | None) -> bool:
@@ -194,7 +204,7 @@ def _extract_system_instruction(
         return []
 
 
-async def _extract_tool_definitions_async(
+def _extract_tool_definitions(
     tools: ToolListUnion | ToolListUnionDict | None,
 ) -> list[ToolDefinition]:
     if (
@@ -215,7 +225,7 @@ async def _extract_tool_definitions_async(
                 continue
         try:
             definitions.extend(
-                await _to_tool_definition_async(cast(ToolUnionDict, tool_item))
+                _to_tool_definition(cast(ToolUnionDict, tool_item))
             )
         except Exception:  # pylint: disable=broad-exception-caught
             continue
@@ -454,7 +464,7 @@ class _LiveSessionTracker:
         self._system_instruction_dirty: bool = True
         self._tool_definitions_dirty: bool = True
 
-    async def _refresh_context(self) -> None:
+    def _refresh_context(self) -> None:
         if self._system_instruction_dirty:
             self._system_instruction_dirty = False
             self.system_instruction = _extract_system_instruction(
@@ -462,9 +472,7 @@ class _LiveSessionTracker:
             )
         if self._tool_definitions_dirty:
             self._tool_definitions_dirty = False
-            self.tool_definitions = await _extract_tool_definitions_async(
-                self._raw_tools
-            )
+            self.tool_definitions = _extract_tool_definitions(self._raw_tools)
 
     def enqueue_send(self) -> _PendingSend:
         entry = _PendingSend()
@@ -566,7 +574,7 @@ class _LiveSessionTracker:
             self._raw_tools = tools
             self._tool_definitions_dirty = True
 
-    async def ensure_active_generation(self) -> _ActiveGeneration:
+    def ensure_active_generation(self) -> _ActiveGeneration:
         if self._active_gen is None:
             self._awaiting_trailing_turn_complete = False
             invocation = self._telemetry_handler.realtime_inference(
@@ -578,26 +586,32 @@ class _LiveSessionTracker:
                 error_type_resolver=resolve_error_type,
                 context=get_current(),
             )
-            capture_content = invocation.should_capture_content
-            self._capture_realtime_content = capture_content
-            if capture_content:
-                await self._refresh_context()
-            invocation.output_type = self.output_type
-            if self.max_tokens is not None:
-                invocation.max_tokens = self.max_tokens
-            if self.reasoning_level is not None:
-                invocation.reasoning_level = self.reasoning_level
+            try:
+                capture_content = invocation.should_capture_content
+                self._capture_realtime_content = capture_content
+                if capture_content:
+                    self._refresh_context()
+                invocation.output_type = self.output_type
+                if self.max_tokens is not None:
+                    invocation.max_tokens = self.max_tokens
+                if self.reasoning_level is not None:
+                    invocation.reasoning_level = self.reasoning_level
 
-            self._active_gen = _ActiveGeneration(
-                invocation=invocation,
-                input_transcript_deltas=self._pop_pending_input_transcript(),
-                system_instruction=(
-                    list(self.system_instruction) if capture_content else []
-                ),
-                tool_definitions=(
-                    list(self.tool_definitions) if capture_content else []
-                ),
-            )
+                self._active_gen = _ActiveGeneration(
+                    invocation=invocation,
+                    input_transcript_deltas=self._pop_pending_input_transcript(),
+                    system_instruction=(
+                        list(self.system_instruction)
+                        if capture_content
+                        else []
+                    ),
+                    tool_definitions=(
+                        list(self.tool_definitions) if capture_content else []
+                    ),
+                )
+            except BaseException as exc:
+                invocation.fail(exc)
+                raise
         return self._active_gen
 
     def _populate_and_finish_generation(
@@ -675,9 +689,7 @@ class _LiveSessionTracker:
         else:
             invocation.stop()
 
-    async def on_server_message(
-        self, message: LiveServerMessage | None
-    ) -> None:
+    def on_server_message(self, message: LiveServerMessage | None) -> None:
         if self._session_finalized:
             return
         self.terminal_error = None
@@ -791,7 +803,7 @@ class _LiveSessionTracker:
                 self._pop_pending_input_transcript()
             return
 
-        active_gen = await self.ensure_active_generation()
+        active_gen = self.ensure_active_generation()
         capture_content = active_gen.invocation.should_capture_content
 
         if usage_metadata is not None:
@@ -1035,7 +1047,7 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
             except BaseException as exc:
                 tracker.on_error(exc)
                 raise
-        await tracker.on_server_message(message)
+        tracker.on_server_message(message)
         return message
 
     setattr(session, "_receive", wrapped_receive)
@@ -1096,8 +1108,16 @@ async def _connect_context_manager(
 
     session_error: BaseException | None = None
     tracker: _LiveSessionTracker | None = None
+    resolved_slot: list[LiveConnectConfig] = []
+    token = _RESOLVED_LIVE_CONFIG.set(resolved_slot)
     try:
         async with original_connect(live_instance, *args, **kwargs) as session:
+            if token is not None:
+                _RESOLVED_LIVE_CONFIG.reset(token)
+                token = None
+            effective_config = (
+                resolved_slot[-1] if resolved_slot else normalized_config
+            )
             raw_session_id = getattr(session, "session_id", None)
             realtime_session_id = (
                 str(raw_session_id) if raw_session_id else str(uuid.uuid4())
@@ -1118,7 +1138,7 @@ async def _connect_context_manager(
                 realtime_session_id=realtime_session_id,
                 server_address=server_address,
                 server_port=server_port,
-                config=normalized_config,
+                config=effective_config,
                 caller_context=caller_context,
                 capture_realtime_content=capture_realtime_content,
             )
@@ -1128,6 +1148,8 @@ async def _connect_context_manager(
         session_error = exc
         raise
     finally:
+        if token is not None:
+            _RESOLVED_LIVE_CONFIG.reset(token)
         if tracker is not None:
             tracker.finalize_session(error=session_error)
 
@@ -1135,9 +1157,18 @@ async def _connect_context_manager(
 class _LiveMethodsSnapshot:
     def __init__(self) -> None:
         self._original_connect = AsyncLive.connect
+        self._original_t_live_connect_config: object | None = getattr(
+            genai_live, "_t_live_connect_config", None
+        )
 
     def restore(self) -> None:
         setattr(AsyncLive, "connect", self._original_connect)
+        if self._original_t_live_connect_config is not None:
+            setattr(
+                genai_live,
+                "_t_live_connect_config",
+                self._original_t_live_connect_config,
+            )
 
 
 def instrument_live(
@@ -1148,6 +1179,28 @@ def instrument_live(
     """Instrument ``AsyncLive.connect`` on ``google.genai.live``."""
     snapshot = _LiveMethodsSnapshot()
     original_connect = snapshot._original_connect
+    original_t_config = snapshot._original_t_live_connect_config
+    if callable(original_t_config):
+
+        @functools.wraps(original_t_config)
+        async def instrumented_t_live_connect_config(
+            *args: object, **kwargs: object
+        ) -> LiveConnectConfig:
+            resolved = await cast(
+                Callable[..., Awaitable[LiveConnectConfig]],
+                original_t_config,
+            )(*args, **kwargs)
+            slot = _RESOLVED_LIVE_CONFIG.get()
+            if slot is not None:
+                slot.append(resolved)
+            return resolved
+
+        setattr(
+            genai_live,
+            "_t_live_connect_config",
+            instrumented_t_live_connect_config,
+        )
+
     effective_capture = (
         capture_realtime_content
         if capture_realtime_content is not None
