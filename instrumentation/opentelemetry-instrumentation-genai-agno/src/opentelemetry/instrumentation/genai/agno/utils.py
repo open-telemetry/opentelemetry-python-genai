@@ -153,12 +153,26 @@ def total_input_tokens(
     return total
 
 
+@dataclass(frozen=True)
+class UnobservableUsage:
+    """A continuation whose earlier usage the instrumentation cannot see.
+
+    ``continue_run(run_id=...)`` makes agno reload the paused run, including its
+    cumulative metrics, from agno's own storage. This instrumentation does not
+    read that store, so there is no baseline to subtract; recording the result
+    would attribute the paused run's tokens to the continuation's span.
+    """
+
+
+UNOBSERVABLE_USAGE = UnobservableUsage()
+
+
 def record_token_usage(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     metrics: RunMetrics | WorkflowMetrics | None,
     provider: str | None = None,
     *,
-    baseline: UsageBaseline | None = None,
+    baseline: UsageBaseline | UnobservableUsage | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
@@ -173,8 +187,12 @@ def record_token_usage(
     ``baseline`` is the counters the run already reported when this span
     started. agno accumulates a resumed run into the same metrics object, so
     the result of a continuation carries the paused run's tokens too; passing
-    the baseline records only what the continuation added.
+    the baseline records only what the continuation added. A continuation whose
+    earlier usage cannot be observed passes ``UNOBSERVABLE_USAGE`` instead:
+    reporting the cumulative total would bill the paused run's prompt twice.
     """
+    if isinstance(baseline, UnobservableUsage):
+        return
     if not isinstance(invocation, LocalAgentInvocation) or not isinstance(
         metrics, _run_metrics_cls()
     ):
@@ -243,7 +261,7 @@ class UsageBaseline:
     cache_read_tokens: int
     cache_write_tokens: int
     output_tokens: int
-    models: tuple[tuple[str, str, int, int, int], ...] = ()
+    models: tuple[tuple[str, str, str, int, int, int], ...] = ()
     source: Any = field(default=None, compare=False)
 
     def applies_to(self, metrics: Any) -> bool:
@@ -257,11 +275,20 @@ class UsageBaseline:
 
     def model_counters(
         self,
-    ) -> dict[tuple[str, str], tuple[int, int, int]]:
-        """Per-model counters, keyed the way ``details`` entries identify one."""
+    ) -> dict[tuple[str, str, str], tuple[int, int, int]]:
+        """Per-model counters, keyed the way ``details`` entries identify one.
+
+        agno keys ``details`` by the model's role in the run (``model``,
+        ``output_model``, ``parser_model``) and a run can use the same provider
+        and model id in more than one role, so the role is part of the key.
+        """
         return {
-            (provider, model_id): (input_tokens, cache_read, cache_write)
-            for provider, model_id, input_tokens, cache_read, cache_write in (
+            (role, provider, model_id): (
+                input_tokens,
+                cache_read,
+                cache_write,
+            )
+            for role, provider, model_id, input_tokens, cache_read, cache_write in (
                 self.models
             )
         }
@@ -271,15 +298,16 @@ def usage_baseline(metrics: Any) -> UsageBaseline | None:
     """Snapshot a run's counters, or ``None`` when there is nothing to offset."""
     if not isinstance(metrics, _run_metrics_cls()):
         return None
-    models: list[tuple[str, str, int, int, int]] = []
+    models: list[tuple[str, str, str, int, int, int]] = []
     details = getattr(metrics, "details", None)
     if isinstance(details, dict):
-        for entries in cast("dict[str, Any]", details).values():
+        for role, entries in cast("dict[str, Any]", details).items():
             if not isinstance(entries, (list, tuple)):
                 continue
             for entry in cast("Sequence[Any]", entries):
                 models.append(
                     (
+                        str(role),
                         str(getattr(entry, "provider", "") or ""),
                         str(getattr(entry, "id", "") or ""),
                         safe_int(getattr(entry, "input_tokens", None)) or 0,
@@ -316,7 +344,7 @@ def _per_model_input_tokens(
     known = baseline.model_counters() if baseline is not None else {}
     total = 0
     counted = False
-    for entries in typed.values():
+    for role, entries in typed.items():
         if not isinstance(entries, (list, tuple)):
             continue
         for entry in cast("Sequence[Any]", entries):
@@ -326,6 +354,7 @@ def _per_model_input_tokens(
             if input_tokens is None and cache_read is None:
                 continue
             key = (
+                str(role),
                 str(getattr(entry, "provider", "") or ""),
                 str(getattr(entry, "id", "") or ""),
             )

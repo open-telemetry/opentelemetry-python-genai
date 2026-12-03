@@ -1730,7 +1730,10 @@ def test_continue_run_stream_records_the_added_usage_once(
         agent.continue_run(run_response=first, stream=True, stream_events=True)
     )
 
-    spans = span_exporter.get_finished_spans()
+    finished = span_exporter.get_finished_spans()
+    spans = [
+        span for span in finished if span.name.startswith("invoke_agent ")
+    ]
     assert len(spans) == 2
     resumed_input = spans[1].attributes[
         GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
@@ -1778,24 +1781,19 @@ def test_resumed_stream_without_a_provider_uses_the_runs_provider(
         if hasattr(agno.agent, "_run")
         else "agno.agent.agent.Agent._continue_run_stream"
     )
-    # agno 2.x resolves a run_id through its storage and wants the paused run
-    # handed over instead; both reach the continuation wrapper under test.
-    resume: dict[str, Any] = {"run_id": "run-continued"}
-    if not hasattr(agno.agent, "_run"):
-        from agno.agent import RunOutput
+    from agno.agent import RunOutput
 
-        resume = {
-            "run_response": RunOutput(
-                run_id="run-continued", session_id="resumed-session"
-            )
-        }
+    # The paused run is handed over, so the wrapper has a baseline; this one
+    # carries no metrics, so the continuation's own counts are recorded as the
+    # stream reports them and the provider is what the assertion is about.
+    paused = RunOutput(run_id="run-continued", session_id="resumed-session")
     with patch(dispatch_target, side_effect=dispatch):
         list(
             agent.continue_run(
+                run_response=paused,
                 stream=True,
                 stream_events=True,
                 session_id="resumed-session",
-                **resume,
             )
         )
 
@@ -1817,3 +1815,105 @@ def _external_lookup_tool() -> Any:
         raise AssertionError("the caller runs this tool outside agno")
 
     return lookup_order
+
+
+def _nested_team_that_fails_before_its_own_completion() -> Team:
+    """An outer Team that delegates to an inner Team, then dies.
+
+    The inner team completes and its ``TeamRunCompleted`` is forwarded on the
+    outer stream with the inner team's run id; the outer team's own completion
+    never arrives.
+    """
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+
+    def answer(content: str, input_tokens: int, output_tokens: int) -> Any:
+        return ModelResponse(
+            content=content,
+            response_usage=metrics_cls(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+            ),
+        )
+
+    def delegate(member_id: str, call_id: str, input_tokens: int) -> Any:
+        return ModelResponse(
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "delegate_task_to_member",
+                        "arguments": json.dumps(
+                            {"member_id": member_id, "task": "do the task"}
+                        ),
+                    },
+                }
+            ],
+            response_usage=metrics_cls(
+                input_tokens=input_tokens, output_tokens=1, total_tokens=1
+            ),
+        )
+
+    class LeaderModel(ScriptedModel):
+        """A leader that runs out of responses, i.e. dies mid-delegation."""
+
+        def _next(self) -> Any:
+            if not self.responses:
+                raise RuntimeError("the leader failed after delegating")
+            return self.responses.pop(0)
+
+        def invoke(self, *args: Any, **kwargs: Any) -> Any:
+            return self._next()
+
+        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield self._next()
+
+    worker = Agent(
+        name="researcher",
+        model=ScriptedModel(
+            [answer("the answer", 11, 3)], provider="OpenAI", model_id="gpt-x"
+        ),
+    )
+    inner = Team(
+        name="subteam",
+        members=[worker],
+        model=LeaderModel(
+            [delegate("researcher", "call_2", 5), answer("inner", 7, 2)],
+            provider="Anthropic",
+        ),
+    )
+    return Team(
+        name="crew",
+        members=[inner],
+        model=LeaderModel(
+            [delegate("subteam", "call_1", 3)], provider="Anthropic"
+        ),
+    )
+
+
+def test_team_stream_does_not_take_a_nested_teams_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A nested team's TeamRunCompleted is not the outer team's usage.
+
+    Both carry the ``Team`` event prefix, so ownership has to follow the run
+    id: the inner team's 12 input and 3 output tokens belong to its own span,
+    and the outer span, which never completed, records none.
+    """
+    team = _nested_team_that_fails_before_its_own_completion()
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
+    except TypeError:
+        pytest.skip("this agno does not accept a Team as a member")
+    except RuntimeError:
+        pass
+
+    usage = _team_usage(span_exporter.get_finished_spans())
+    assert usage["invoke_agent subteam"] == (12, 3)
+    assert usage["invoke_agent crew"] == (None, None)

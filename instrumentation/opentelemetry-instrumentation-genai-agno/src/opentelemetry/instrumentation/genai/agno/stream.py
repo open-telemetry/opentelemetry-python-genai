@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     AgnoRunOutput = RunOutput | TeamRunOutput | WorkflowRunOutput
 
 from opentelemetry.instrumentation.genai.agno.utils import (
+    UnobservableUsage,
     UsageBaseline,
     _get_property_value,
     extract_model_finish_reasons,
@@ -84,12 +85,33 @@ def _provider_for_run(
 
 
 def _is_team_event(event_name: str, chunk_type: str) -> bool:
-    """Whether a chunk belongs to the team's own run rather than a member's.
+    """Whether a chunk carries a team's own event rather than a member's.
 
-    agno prefixes its team events with ``Team`` and forwards member events
-    unchanged, so the prefix is what separates the two on one stream.
+    agno prefixes a team's events with ``Team`` and forwards member events
+    unchanged, but a team can hold another team, whose events carry the prefix
+    too; the run id is what tells the two apart on one stream.
     """
     return event_name.startswith("Team") or chunk_type.startswith("Team")
+
+
+def _belongs_to_the_team(
+    chunk: Any,
+    event_name: str,
+    chunk_type: str,
+    team_run_id: str | None,
+) -> bool:
+    """Whether this chunk is the team's own event and not a member's.
+
+    A member's events can be forwarded on the team's stream, and a nested team
+    member emits ``TeamRunCompleted`` as well, so the ``Team`` prefix alone
+    attributes the child's usage to the parent span. The run id the team's own
+    start event carried is the ownership test; the prefix stays as a fallback
+    for agno versions that name no run id.
+    """
+    run_id = str(getattr(chunk, "run_id", None) or "")
+    if team_run_id and run_id:
+        return run_id == team_run_id
+    return _is_team_event(event_name, chunk_type)
 
 
 class _AgentStreamMixin:
@@ -100,8 +122,9 @@ class _AgentStreamMixin:
     _self_finish_reason: str
     _self_model_provider: str | None = None
     _self_run_providers: dict[str, str]
-    _self_usage_baseline: UsageBaseline | None = None
+    _self_usage_baseline: UsageBaseline | UnobservableUsage | None = None
     _self_is_team: bool = False
+    _self_team_run_id: str | None = None
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
@@ -126,12 +149,23 @@ class _AgentStreamMixin:
         if provider and self._self_model_provider is None:
             self._self_model_provider = provider
 
+        # The team's own start event names the run the team span stands for;
+        # every event carrying another run id came from a member.
+        if (
+            self._self_is_team
+            and self._self_team_run_id is None
+            and _is_team_event(event_name, chunk_type)
+            and event_name.endswith("RunStarted")
+            and str(getattr(chunk, "run_id", None) or "")
+        ):
+            self._self_team_run_id = str(chunk.run_id)
+
         # A Team stream forwards its members' own events, and a member's
         # completion carries that member's usage. Recording it here would
         # attribute the member's tokens to the team span, which is what the
         # member's own invoke_agent span already reports.
-        if not (
-            self._self_is_team and not _is_team_event(event_name, chunk_type)
+        if not self._self_is_team or _belongs_to_the_team(
+            chunk, event_name, chunk_type, self._self_team_run_id
         ):
             record_token_usage(
                 self._self_agent_invocation,
@@ -235,7 +269,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         invocation: LocalAgentInvocation,
         capture_content: bool,
         *,
-        baseline: UsageBaseline | None = None,
+        baseline: UsageBaseline | UnobservableUsage | None = None,
         provider_fallback: str | None = None,
         is_team: bool = False,
     ) -> None:
@@ -260,7 +294,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         invocation: LocalAgentInvocation,
         capture_content: bool,
         *,
-        baseline: UsageBaseline | None = None,
+        baseline: UsageBaseline | UnobservableUsage | None = None,
         provider_fallback: str | None = None,
         is_team: bool = False,
     ) -> None:

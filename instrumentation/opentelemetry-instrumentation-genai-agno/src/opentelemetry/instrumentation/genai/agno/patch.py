@@ -68,6 +68,8 @@ from opentelemetry.instrumentation.genai.agno.stream import (
     register_model_delegate_stream,
 )
 from opentelemetry.instrumentation.genai.agno.utils import (
+    UNOBSERVABLE_USAGE,
+    UnobservableUsage,
     UsageBaseline,
     _get_property_value,
     extract_model_finish_reasons,
@@ -967,7 +969,7 @@ def _set_invocation_output(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     result: object | None,
     capture_content: bool,
-    baseline: UsageBaseline | None = None,
+    baseline: UsageBaseline | UnobservableUsage | None = None,
 ) -> None:
     if capture_content and result is not None:
         output_str = _extract_output_content(result)
@@ -993,18 +995,20 @@ def _continuation_usage_baseline(
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> UsageBaseline | None:
+) -> UsageBaseline | UnobservableUsage | None:
     """The usage a resumed run had already reported before this span.
 
     ``continue_run(run_response=...)`` hands back the paused run, whose metrics
     agno keeps accumulating into, so the continuation's result includes the
     tokens the earlier span already recorded. Resuming by ``run_id`` alone
     reads the run from agno's storage, which this instrumentation does not
-    touch, so there is no baseline to subtract in that case.
+    touch, so there is no baseline to subtract and the result would be the
+    running total; the caller leaves usage unset rather than bill the paused
+    prompt twice.
     """
     run_response = get_argument("run_response", wrapped, args, kwargs)
     if run_response is None:
-        return None
+        return UNOBSERVABLE_USAGE
     return usage_baseline(getattr(run_response, "metrics", None))
 
 
