@@ -291,6 +291,12 @@ class LiveMultimodalAndToolsScenario(Scenario):
                             }
                         ]
                     },
+                },
+                {
+                    "serverContent": {
+                        "generationComplete": True,
+                        "turnComplete": True,
+                    },
                     "usageMetadata": {
                         "promptTokenCount": 40,
                         "responseTokenCount": 8,
@@ -382,8 +388,11 @@ class LiveMultimodalAndToolsScenario(Scenario):
                     ),
                     turn_complete=True,
                 )
-                msg = await session._receive()
-                assert msg.tool_call is not None
+                saw_tool_call = False
+                async for msg in session.receive():
+                    if msg.tool_call is not None:
+                        saw_tool_call = True
+                assert saw_tool_call
                 await session.send_tool_response(
                     function_responses=[
                         genai_types.FunctionResponse(
