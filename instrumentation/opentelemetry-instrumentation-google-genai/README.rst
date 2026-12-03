@@ -94,6 +94,12 @@ expose per-turn or per-generation correlation IDs to reliably match outbound cli
 server generations. When content capture and input audio transcription are enabled, server-reported
 ``input_transcription`` is still captured in ``gen_ai.input.messages``.
 
+For non-conversational Gemini Live translation and transcription models (models whose names contain
+``-live-translate`` or ``-transcribe-live``), ``realtime_inference`` spans are skipped by default
+because audio streams continuously without conversational turn boundaries; session lifecycle events
+(``gen_ai.client.realtime_session.started`` and ``gen_ai.client.realtime_session.ended``) are still
+emitted.
+
 
 Enabling message content
 ************************

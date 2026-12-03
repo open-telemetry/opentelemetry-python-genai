@@ -62,8 +62,20 @@ from .client_info import get_client_info
 from .generate_content import _to_tool_definition
 from .message import _to_part, to_system_instructions
 
-_ORIGINAL_ASYNC_LIVE_CONNECT = AsyncLive.connect
 _MAX_BUFFERED_MEDIA_BYTES: Final = 4 * 1024 * 1024
+
+
+def _is_non_conversational_live_model(model: str | None) -> bool:
+    """Return True for continuous translation/transcription Live models.
+
+    These models stream audio continuously without conversational turn
+    boundaries; per the realtime semantic conventions, instrumentation skips
+    ``realtime_inference`` spans for them by default.
+    """
+    if not model:
+        return False
+    lower = model.lower()
+    return "-live-translate" in lower or "-transcribe-live" in lower
 
 
 def _strip_model_prefix(model: str | None) -> str | None:
@@ -231,13 +243,28 @@ def _is_interaction_complete(
     return bool(getattr(server_content, "turn_complete", False))
 
 
+def _is_interaction_ongoing(
+    server_content: LiveServerContent | None,
+    interaction_complete: bool,
+) -> bool:
+    """Return True when ``server_content`` signals an ongoing multi-turn interaction."""
+    if server_content is None or interaction_complete:
+        return False
+    status: object = getattr(server_content, "interaction_status", None)
+    if status is not None:
+        status_str = str(getattr(status, "value", status)).upper()
+        if status_str and status_str != "INTERACTION_STATUS_UNSPECIFIED":
+            return status_str != "IDLE"
+    return bool(server_content.turn_complete)
+
+
 def _completed_finish_reason(active_gen: _ActiveGeneration) -> str | None:
     if active_gen.turn_complete_reason:
         return active_gen.turn_complete_reason
     if active_gen.interrupted:
         return "interrupted"
     if active_gen.generation_complete or active_gen.turn_complete:
-        return "stop"
+        return "tool_call" if active_gen.has_pending_tool_call else "stop"
     return None
 
 
@@ -265,6 +292,8 @@ class _ActiveGeneration:
     output_text_deltas: list[str] = field(default_factory=list)
     output_thought_deltas: list[str] = field(default_factory=list)
     output_other_parts: list[MessagePart] = field(default_factory=list)
+    pending_tool_calls: list[ToolCallRequestPart] = field(default_factory=list)
+    has_pending_tool_call: bool = False
     usage_metadata: UsageMetadata | None = None
     turn_complete_reason: str | None = None
     interrupted: bool = False
@@ -305,6 +334,9 @@ class _ActiveGeneration:
         if self.output_other_parts:
             parts.extend(self.output_other_parts)
             self.output_other_parts.clear()
+        if self.pending_tool_calls:
+            parts.extend(self.pending_tool_calls)
+            self.pending_tool_calls.clear()
 
         if not parts:
             return None
@@ -365,11 +397,8 @@ class _LiveSessionTracker:
             else None
         )
 
-        # Gemini Live 3.x models report the tool request and spoken answer
-        # within a single generation; 2.x models report them as two sibling
-        # generations.
-        self.uses_single_generation_tool_exchange: bool = "gemini-3" in (
-            (request_model or "").lower()
+        self._skip_realtime_inference: bool = (
+            _is_non_conversational_live_model(request_model)
         )
 
         self._pending_input_transcripts: deque[_PendingTranscriptBucket] = (
@@ -626,6 +655,9 @@ class _LiveSessionTracker:
             elif "END" in vad_str or "EOS" in vad_str:
                 self._stop_user_speech()
 
+        if self._skip_realtime_inference:
+            return
+
         is_interrupted = bool(
             server_content is not None and server_content.interrupted
         )
@@ -652,6 +684,9 @@ class _LiveSessionTracker:
 
         provider_reason = _turn_complete_reason(server_content)
         interaction_complete = _is_interaction_complete(server_content)
+        interaction_ongoing = _is_interaction_ongoing(
+            server_content, interaction_complete
+        )
         has_model_output = bool(
             server_content is not None
             and (
@@ -667,6 +702,7 @@ class _LiveSessionTracker:
         )
         has_completion_signal = bool(
             server_content is not None
+            and not interaction_ongoing
             and (
                 is_interrupted
                 or is_generation_complete
@@ -712,6 +748,17 @@ class _LiveSessionTracker:
             if provider_reason is not None:
                 active_gen.turn_complete_reason = provider_reason
 
+            model_turn = server_content.model_turn
+            if (
+                model_turn is not None
+                and model_turn.parts
+                and active_gen.has_pending_tool_call
+            ):
+                # A tool call followed by more model output in the same span is
+                # intermediate and stays out of gen_ai.output.messages.
+                active_gen.has_pending_tool_call = False
+                active_gen.pending_tool_calls.clear()
+
             if capture_content:
                 output_tx = server_content.output_transcription
                 if output_tx is not None and output_tx.text:
@@ -719,7 +766,6 @@ class _LiveSessionTracker:
                         str(output_tx.text)
                     )
 
-                model_turn = server_content.model_turn
                 if model_turn is not None and model_turn.parts:
                     for part in model_turn.parts:
                         converted = _to_part(
@@ -760,47 +806,34 @@ class _LiveSessionTracker:
 
             if server_content.interrupted:
                 active_gen.interrupted = True
-            if server_content.generation_complete:
+            if server_content.generation_complete and not interaction_ongoing:
                 active_gen.generation_complete = True
             if interaction_complete:
                 active_gen.turn_complete = True
             if has_completion_signal:
                 active_gen.invocation.mark_end()
 
-        if (
-            has_tool_call
-            and tool_call is not None
-            and not self.uses_single_generation_tool_exchange
-        ):
+        if has_tool_call and tool_call is not None:
+            active_gen.has_pending_tool_call = True
             if capture_content:
-                tool_parts: list[MessagePart] = [
-                    ToolCallRequestPart(
-                        id=fc.id,
-                        name=fc.name or "",
-                        arguments=dict(fc.args) if fc.args is not None else {},
+                for fc in tool_call.function_calls or []:
+                    active_gen.pending_tool_calls.append(
+                        ToolCallRequestPart(
+                            id=fc.id,
+                            name=fc.name or "",
+                            arguments=(
+                                dict(fc.args) if fc.args is not None else {}
+                            ),
+                        )
                     )
-                    for fc in (tool_call.function_calls or [])
-                ]
-                active_gen.flush_current_turn_output_message(
-                    finish_reason=None
-                )
-                active_gen.completed_output_messages.append(
-                    OutputMessage(
-                        role="assistant",
-                        parts=tool_parts,
-                        finish_reason="tool_call",
-                    )
-                )
-            self._active_gen = None
-            self._awaiting_trailing_turn_complete = not interaction_complete
-            self._populate_and_finish_generation(
-                active_gen, finish_reason="tool_call"
-            )
-            return
 
         if interaction_complete:
-            finish_reason = active_gen.turn_complete_reason or (
-                "interrupted" if active_gen.interrupted else "stop"
+            finish_reason = (
+                active_gen.turn_complete_reason
+                or ("interrupted" if active_gen.interrupted else None)
+                or (
+                    "tool_call" if active_gen.has_pending_tool_call else "stop"
+                )
             )
             self._active_gen = None
             self._populate_and_finish_generation(
@@ -1064,11 +1097,6 @@ def instrument_live(
     return snapshot
 
 
-def uninstrument_live(
-    snapshot: _LiveMethodsSnapshot | None = None,
-) -> None:
+def uninstrument_live(snapshot: _LiveMethodsSnapshot) -> None:
     """Restore ``AsyncLive.connect`` on ``google.genai.live``."""
-    if snapshot is not None:
-        snapshot.restore()
-        return
-    setattr(AsyncLive, "connect", _ORIGINAL_ASYNC_LIVE_CONNECT)
+    snapshot.restore()
