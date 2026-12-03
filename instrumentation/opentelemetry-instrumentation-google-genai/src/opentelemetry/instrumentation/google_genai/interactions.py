@@ -3,19 +3,33 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
+import os
 from collections.abc import (
     AsyncIterable,
-    Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from sys import float_info
-from typing import Any, cast
+from types import UnionType
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
 try:
     # Google GenAI < 2.9.0
@@ -24,6 +38,18 @@ try:
         AsyncInteractionsResource,
         InteractionsResource,
     )
+    from google.genai._interactions.types.audio_content import AudioContent
+    from google.genai._interactions.types.document_content import (
+        DocumentContent,
+    )
+    from google.genai._interactions.types.function import Function
+    from google.genai._interactions.types.function_call_step import (
+        FunctionCallStep,
+    )
+    from google.genai._interactions.types.function_result_step import (
+        FunctionResultStep,
+    )
+    from google.genai._interactions.types.image_content import ImageContent
     from google.genai._interactions.types.interaction import Interaction, Usage
     from google.genai._interactions.types.interaction_create_params import (
         Input,
@@ -32,8 +58,20 @@ try:
         InteractionSSEEvent,
     )
     from google.genai._interactions.types.step import Step
+    from google.genai._interactions.types.text_content import TextContent
+    from google.genai._interactions.types.tool import MCPServer, Tool
+    from google.genai._interactions.types.user_input_step import UserInputStep
+    from google.genai._interactions.types.video_content import VideoContent
 
     _HAS_INTERACTIONS = True
+    _STREAMS_ON_TRUTHY = True
+    _MODEL_DUMP_EXCLUDE_UNSET = True
+    _USES_LEGACY_INTERACTIONS = True
+
+    def _request_capture_target(
+        instance: InteractionsResource | AsyncInteractionsResource,
+    ) -> object:
+        return instance._client
 except ImportError:
     try:
         # Google GenAI >= 2.9.0
@@ -48,51 +86,57 @@ except ImportError:
             Interactions as InteractionsResource,
         )
         from google.genai._gaos.types.interactions import (
+            AudioContent,
+            DocumentContent,
+            Function,
+            FunctionCallStep,
+            FunctionResultStep,
+            ImageContent,
             Interaction,
             InteractionSSEEvent,
+            MCPServer,
             Step,
+            TextContent,
+            Tool,
             Usage,
+            UserInputStep,
+            VideoContent,
         )
         from google.genai._gaos.types.interactions import (
             InteractionsInput as Input,
         )
 
         _HAS_INTERACTIONS = True
+        _STREAMS_ON_TRUTHY = False
+        _MODEL_DUMP_EXCLUDE_UNSET = False
+        _USES_LEGACY_INTERACTIONS = False
+
+        def _request_capture_target(
+            instance: InteractionsResource | AsyncInteractionsResource,
+        ) -> object:
+            return instance
     except ImportError:
+        if TYPE_CHECKING:
+            raise
         _HAS_INTERACTIONS = False
+        _STREAMS_ON_TRUTHY = False
+        _MODEL_DUMP_EXCLUDE_UNSET = False
+        _USES_LEGACY_INTERACTIONS = False
+        # Only names referenced at module/test import time when interactions
+        # are unavailable.
+        InteractionsResource = None
+        AsyncInteractionsResource = None
+        Interaction = None
+        InteractionSSEEvent = object
 
-        # Placeholders for older versions where interactions are not supported
-        class InteractionsResource:
-            create = None
-            get = None
 
-        class AsyncInteractionsResource:
-            create = None
-            get = None
+try:
+    # Google GenAI >= 2.34.0
+    from google.genai.errors import ContinuationInterruptedError
+except ImportError:
 
-        class Interaction:
-            model = None
-            usage = None
-
-        class Usage:
-            total_input_tokens = None
-            total_output_tokens = None
-            total_thought_tokens = None
-
-        class Input:
-            pass
-
-        class InteractionSSEEvent:
-            pass
-
-        class Step:
-            pass
-
-        class Stream:
-            pass
-
-        class AsyncStream:
-            pass
+    class ContinuationInterruptedError(Exception):
+        partial_interaction: Interaction | None = None
 
 
 from wrapt import wrap_function_wrapper
@@ -117,6 +161,7 @@ from opentelemetry.util.genai.stream import (
     SyncStreamWrapper,
 )
 from opentelemetry.util.genai.types import (
+    BlobPart,
     Error,
     FunctionToolDefinition,
     GenericToolDefinition,
@@ -134,8 +179,31 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
     UriPart,
 )
+from opentelemetry.util.genai.utils import decode_base64
 
 _logger = logging.getLogger(__name__)
+
+
+def _union_model_types(annotation: object) -> tuple[type[object], ...]:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _union_model_types(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        models: list[type[object]] = []
+        for arg in get_args(annotation):
+            models.extend(_union_model_types(arg))
+        return tuple(models)
+    if isinstance(annotation, type):
+        return (annotation,)
+    return ()
+
+
+_STEP_MODEL_TYPES: tuple[type[object], ...] = (
+    _union_model_types(Step) if _HAS_INTERACTIONS else ()
+)
+_TOOL_MODEL_TYPES: tuple[type[object], ...] = (
+    _union_model_types(Tool) if _HAS_INTERACTIONS else ()
+)
 
 # Interaction.status values that differ from the gen_ai.response.status value
 # set. `in_progress`, `completed`, `failed`, `cancelled` and `incomplete` are
@@ -163,30 +231,42 @@ _INTERACTION_STATUS_FINISH_REASONS: dict[str, str] = {
 
 
 class _InteractionsMethodsSnapshot:
-    def __init__(self) -> None:
-        self._original_create = InteractionsResource.create
-        self._original_create_code = InteractionsResource.create.__code__
-        self._original_async_create = AsyncInteractionsResource.create
-        self._original_async_create_code = (
-            AsyncInteractionsResource.create.__code__
-        )
+    def __init__(
+        self,
+        create_class: type[InteractionsResource],
+        async_create_class: type[AsyncInteractionsResource],
+        extra_methods: Sequence[tuple[type[object], str]] = (),
+    ) -> None:
+        self._create_class = create_class
+        self._async_create_class = async_create_class
+        self._original_create = create_class.create
+        self._original_create_code = create_class.create.__code__
+        self._original_async_create = async_create_class.create
+        self._original_async_create_code = async_create_class.create.__code__
         self._original_get = InteractionsResource.get
         self._original_get_code = InteractionsResource.get.__code__
         self._original_async_get = AsyncInteractionsResource.get
         self._original_async_get_code = AsyncInteractionsResource.get.__code__
+        self._extra_methods = [
+            (owner, name, getattr(owner, name))
+            for owner, name in extra_methods
+        ]
 
     def restore(self) -> None:
         self._original_create.__code__ = self._original_create_code
         self._original_async_create.__code__ = self._original_async_create_code
 
-        InteractionsResource.create = self._original_create
-        AsyncInteractionsResource.create = self._original_async_create
+        self._create_class.create = self._original_create
+        self._async_create_class.create = self._original_async_create
 
         self._original_get.__code__ = self._original_get_code
         self._original_async_get.__code__ = self._original_async_get_code
 
         InteractionsResource.get = self._original_get
         AsyncInteractionsResource.get = self._original_async_get
+
+        for owner, name, original in self._extra_methods:
+            setattr(owner, name, original)
 
 
 # Magic incantation used by native Google ADK instrumentation to identify
@@ -202,52 +282,100 @@ def _apply_interaction_response_attributes(
     invocation: InferenceInvocation | RemoteAgentInvocation,
     telemetry_handler: TelemetryHandler,
     streamed_parts: list[MessagePart] | None = None,
+    hop_usages: Sequence[Usage] | None = None,
 ) -> None:
-    if isinstance(invocation, InferenceInvocation):
-        invocation.response_model_name = response.model
-        if getattr(response, "id", None):
-            invocation.response_id = response.id
+    _apply_response_identity(invocation, response)
 
-    usage = response.usage or Usage()
-
-    invocation.input_tokens = usage.total_input_tokens
-    invocation.output_tokens = usage.total_output_tokens
-    invocation.cache_read_input_tokens = usage.total_cached_tokens
-
-    if isinstance(invocation, InferenceInvocation):
-        invocation.thinking_tokens = usage.total_thought_tokens
-
-        invocation.set_input_tokens(
-            _modality_tokens(usage, "input_tokens_by_modality")
-        )
-        invocation.set_output_tokens(
-            _modality_tokens(usage, "output_tokens_by_modality")
-        )
-        invocation.set_cache_read_input_tokens(
-            _modality_tokens(usage, "cached_tokens_by_modality")
-        )
+    if hop_usages is None:
+        hop_usages = [response.usage] if response.usage is not None else []
+    _apply_usage(invocation, hop_usages)
 
     finish_reason = _interaction_finish_reason(_get_field(response, "status"))
     if finish_reason:
         invocation.finish_reasons = [finish_reason]
 
     if telemetry_handler.should_capture_content():
-        messages = _interactions_response_to_messages(
-            response, finish_reason=None
+        if streamed_parts:
+            invocation.output_messages = _streamed_output_messages(
+                streamed_parts
+            )
+        else:
+            invocation.output_messages = _interactions_response_to_messages(
+                response, finish_reason=None
+            )
+
+
+def _apply_response_identity(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    interaction: Interaction,
+) -> None:
+    if isinstance(invocation, InferenceInvocation):
+        invocation.response_model_name = interaction.model
+        if interaction.id:
+            invocation.response_id = interaction.id
+
+
+def _apply_usage(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    hop_usages: Sequence[Usage],
+) -> None:
+    """Record token usage summed across automatic continuation hops.
+
+    Every hop re-prefills and bills the prompt, so the summed input tokens
+    exceed the prompt size.
+    """
+    if not hop_usages:
+        return
+    invocation.input_tokens = _sum_tokens(
+        usage.total_input_tokens for usage in hop_usages
+    )
+    invocation.output_tokens = _sum_tokens(
+        usage.total_output_tokens for usage in hop_usages
+    )
+    invocation.cache_read_input_tokens = _sum_tokens(
+        usage.total_cached_tokens for usage in hop_usages
+    )
+
+    if isinstance(invocation, InferenceInvocation):
+        invocation.thinking_tokens = _sum_tokens(
+            usage.total_thought_tokens for usage in hop_usages
         )
-        if streamed_parts and not _has_content(messages):
-            messages = _streamed_output_messages(streamed_parts)
-        invocation.output_messages = messages
+        invocation.set_input_tokens(
+            _modality_tokens(hop_usages, "input_tokens_by_modality")
+        )
+        invocation.set_output_tokens(
+            _modality_tokens(hop_usages, "output_tokens_by_modality")
+        )
+        invocation.set_cache_read_input_tokens(
+            _modality_tokens(hop_usages, "cached_tokens_by_modality")
+        )
 
 
-def _modality_tokens(usage: Any, name: str) -> ModalityTokens | None:
-    entries = _get_field(usage, name)
-    if entries is None:
+def _sum_tokens(counts: Iterable[int | None]) -> int | None:
+    present = [count for count in counts if count is not None]
+    return sum(present) if present else None
+
+
+def _modality_tokens(
+    hop_usages: Sequence[Usage], name: str
+) -> ModalityTokens | None:
+    totals: dict[str, int | None] = {}
+    reported = False
+    for usage in hop_usages:
+        entries = _get_field(usage, name)
+        if entries is None:
+            continue
+        reported = True
+        for entry in entries:
+            modality = _get_field(entry, "modality") or ""
+            tokens = _get_field(entry, "tokens")
+            if modality not in totals:
+                totals[modality] = tokens
+            else:
+                totals[modality] = _sum_tokens((totals[modality], tokens))
+    if not reported:
         return None
-    return [
-        (_get_field(entry, "modality") or "", _get_field(entry, "tokens"))
-        for entry in entries
-    ]
+    return list(totals.items())
 
 
 def _get_field(obj: Any, name: str) -> Any:
@@ -278,9 +406,8 @@ _SERVER_TOOL_RESPONSE_NAMES = {
     "url_context_result": "url_context",
 }
 
-_TOOL_STEP_TYPES = {
+_OUTPUT_TOOL_STEP_TYPES = {
     "function_call",
-    "function_result",
     *_SERVER_TOOL_CALL_NAMES,
     *_SERVER_TOOL_RESPONSE_NAMES,
 }
@@ -297,10 +424,9 @@ def _to_server_tool_part(
     if tool_name is None and response_name is None:
         return None
 
-    if isinstance(item, dict):
-        payload = dict(item)
-    else:
-        payload = item.model_dump(exclude_none=True, mode="json")
+    payload = dict(item) if isinstance(item, dict) else _as_payload(item)
+    if payload is None:
+        return None
 
     item_id = payload.pop("id", None)
     call_id = payload.pop("call_id", None)
@@ -323,36 +449,112 @@ def _to_server_tool_part(
     )
 
 
-def _interaction_item_to_part(
+def _interaction_output_item_to_part(
     item: Step | dict[str, object],
 ) -> MessagePart | None:
-    if isinstance(item, dict):
-        item_type = item.get("type")
+    if isinstance(item, FunctionCallStep):
+        return ToolCallRequestPart(
+            id=item.id if isinstance(item.id, str) else None,
+            name=item.name if isinstance(item.name, str) else "",
+            arguments=item.arguments,
+        )
+    if isinstance(item, dict) and item.get("type") == "function_call":
         item_id = item.get("id")
         name = item.get("name")
-        arguments = item.get("arguments")
-        call_id = item.get("call_id")
-        result = item.get("result")
-    else:
-        item_type = item.type
-        item_id = item.id if item_type == "function_call" else None
-        name = item.name if item_type == "function_call" else None
-        arguments = item.arguments if item_type == "function_call" else None
-        call_id = item.call_id if item_type == "function_result" else None
-        result = item.result if item_type == "function_result" else None
-
-    if item_type == "function_call":
         return ToolCallRequestPart(
             id=item_id if isinstance(item_id, str) else None,
             name=name if isinstance(name, str) else "",
-            arguments=arguments,
-        )
-    if item_type == "function_result":
-        return ToolCallResponsePart(
-            id=call_id if isinstance(call_id, str) else None,
-            response=result,
+            arguments=item.get("arguments"),
         )
     return _to_server_tool_part(item)
+
+
+def _interaction_item_to_part(
+    item: Step | dict[str, object],
+) -> MessagePart | None:
+    if isinstance(item, FunctionResultStep):
+        return ToolCallResponsePart(
+            id=item.call_id if isinstance(item.call_id, str) else None,
+            response=item.result,
+        )
+    if isinstance(item, dict) and item.get("type") == "function_result":
+        call_id = item.get("call_id")
+        return ToolCallResponsePart(
+            id=call_id if isinstance(call_id, str) else None,
+            response=item.get("result"),
+        )
+    return _interaction_output_item_to_part(item)
+
+
+_MEDIA_CONTENT_MODALITIES: dict[str, Modality] = {
+    "audio": Modality.AUDIO,
+    "document": Modality.DOCUMENT,
+    "image": Modality.IMAGE,
+    "video": Modality.VIDEO,
+}
+
+
+def _media_to_part(
+    *,
+    modality: Modality,
+    mime_type: str | None,
+    uri: str | None,
+    data: str | None,
+) -> MessagePart | None:
+    if uri:
+        return UriPart(
+            mime_type=mime_type,
+            modality=modality,
+            uri=uri,
+        )
+    if data:
+        decoded = decode_base64(data)
+        if decoded is None:
+            return None
+        return BlobPart(
+            mime_type=mime_type,
+            modality=modality,
+            content=decoded,
+        )
+    return None
+
+
+def _content_item_to_part(
+    item: object,
+) -> MessagePart | None:
+    if isinstance(item, str):
+        return TextPart(content=item)
+    if isinstance(item, TextContent):
+        return TextPart(content=item.text)
+    if isinstance(
+        item, (AudioContent, DocumentContent, ImageContent, VideoContent)
+    ):
+        return _media_to_part(
+            modality=_MEDIA_CONTENT_MODALITIES[item.type],
+            mime_type=item.mime_type,
+            uri=item.uri,
+            data=item.data,
+        )
+    if isinstance(item, dict):
+        item_dict = cast(dict[str, object], item)
+        item_type = item_dict.get("type")
+        if item_type == "text" or (item_type is None and "text" in item_dict):
+            # The SDK types untyped content blocks as text before sending.
+            text = item_dict.get("text")
+            return TextPart(content=text if isinstance(text, str) else "")
+        if isinstance(item_type, str) and (
+            modality := _MEDIA_CONTENT_MODALITIES.get(item_type)
+        ):
+            mime_type = item_dict.get("mime_type")
+            uri = item_dict.get("uri")
+            data = item_dict.get("data")
+            return _media_to_part(
+                modality=modality,
+                mime_type=mime_type if isinstance(mime_type, str) else None,
+                uri=uri if isinstance(uri, str) else None,
+                data=data if isinstance(data, str) else None,
+            )
+    return None
 
 
 # Logic for parsing Input is tricky:
@@ -373,35 +575,52 @@ def _interactions_input_to_messages(
             )
         ]
 
-    if not isinstance(input_data, Sequence):
+    if isinstance(input_data, (bytes, bytearray)) or not isinstance(
+        input_data, Sequence
+    ):
         input_data = [input_data]
 
     parts: list[MessagePart] = []
     for item in input_data:
-        if isinstance(item, str):
-            parts.append(TextPart(content=item))
+        if isinstance(item, UserInputStep):
+            user_input_content: Sequence[object] | None = item.content or ()
+        elif isinstance(item, dict) and item.get("type") == "user_input":
+            content = cast(dict[str, object], item).get("content")
+            user_input_content = (
+                content
+                if isinstance(content, Sequence)
+                and not isinstance(content, (str, bytes, bytearray))
+                else ()
+            )
+        else:
+            user_input_content = None
+
+        if user_input_content is not None:
+            for sub_item in user_input_content:
+                if (part := _content_item_to_part(sub_item)) is not None:
+                    parts.append(part)
             continue
 
-        item_type = _get_field(item, "type")
-        message_part = None
         if isinstance(item, dict):
-            message_part = _interaction_item_to_part(item)
-        elif item_type in _TOOL_STEP_TYPES:
-            message_part = _interaction_item_to_part(cast(Step, item))
+            item_dict = cast(dict[str, object], item)
+            if (part := _interaction_item_to_part(item_dict)) is not None or (
+                part := _content_item_to_part(item_dict)
+            ) is not None:
+                parts.append(part)
+            continue
 
-        if message_part is not None:
-            parts.append(message_part)
-        elif item_type == "text":
-            part = TextPart(content=_get_field(item, "text") or "")
+        if (part := _content_item_to_part(item)) is not None:
             parts.append(part)
-        elif item_type == "document":
-            part = UriPart(
-                mime_type=_get_field(item, "mime_type"),
-                modality=Modality.DOCUMENT,
-                uri=_get_field(item, "uri") or "",
-            )
-            parts.append(part)
+            continue
 
+        if isinstance(item, _STEP_MODEL_TYPES):
+            if (
+                part := _interaction_item_to_part(cast(Step, item))
+            ) is not None:
+                parts.append(part)
+
+    if not parts:
+        return []
     return [InputMessage(role=Role.USER.value, parts=parts)]
 
 
@@ -434,7 +653,7 @@ def _interactions_response_to_messages(
 ) -> list[OutputMessage]:
     parts: list[MessagePart] = []
     for step in interaction.steps or []:
-        if part := _interaction_item_to_part(step):
+        if part := _interaction_output_item_to_part(step):
             parts.append(part)
             continue
         if step.type != "model_output":
@@ -445,9 +664,10 @@ def _interactions_response_to_messages(
                 parts.append(TextPart(content=text))
 
     if not any(isinstance(part, TextPart) for part in parts):
-        parts.append(
-            TextPart(content=_get_interaction_output_text(interaction))
-        )
+        if output_text := _get_interaction_output_text(interaction):
+            parts.append(TextPart(content=output_text))
+    if not parts:
+        return []
     return [
         OutputMessage(
             role=Role.ASSISTANT.value,
@@ -500,16 +720,7 @@ def _interaction_tool_definitions(
         The tool definitions declared on the interaction, or None when it
         declares none that map to a semconv tool definition.
     """
-    tools = _get_field(interaction, "tools")
-    if not isinstance(tools, Sequence) or isinstance(tools, (str, bytes)):
-        return None
-    dumped: list[Any] = []
-    for tool in tools:
-        if isinstance(tool, dict):
-            dumped.append(tool)
-        elif hasattr(tool, "model_dump"):
-            dumped.append(tool.model_dump(exclude_none=True, mode="json"))
-    return _maybe_get_tool_definitions(dumped)
+    return _maybe_get_tool_definitions(_get_field(interaction, "tools"))
 
 
 def _apply_fetched_interaction_attributes(
@@ -556,8 +767,9 @@ def _apply_fetched_interaction_attributes(
 class _InteractionStreamMixin:
     """Event handling shared by the interaction stream wrappers.
 
-    A completion event carries the interaction's metadata but no steps, so the
-    output is rebuilt from the ``step.start`` / ``step.delta`` events.
+    A completion event usually carries the interaction's metadata but no
+    steps, so the output is rebuilt from the ``step.start`` / ``step.delta``
+    events.
     """
 
     _self_invocation: Any
@@ -591,9 +803,12 @@ class _InteractionStreamMixin:
                     )
             return
         if interaction := _interaction_from_event(chunk):
-            self._self_last_interaction = interaction
+            self._process_completed_interaction(interaction)
         else:
             self._process_other_event(chunk)
+
+    def _process_completed_interaction(self, interaction: Interaction) -> None:
+        self._self_last_interaction = interaction
 
     def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
         """Handle an event that is neither a step nor the completion."""
@@ -603,9 +818,12 @@ class _InteractionStreamMixin:
     ) -> None:
         raise NotImplementedError
 
+    def _streamed_parts(self) -> list[MessagePart]:
+        return self._self_content.parts()
+
     def _record_response(self) -> None:
         try:
-            streamed_parts = self._self_content.parts()
+            streamed_parts = self._streamed_parts()
         except Exception:  # pylint: disable=broad-exception-caught
             # Same as a failed accumulation: drop the captured output.
             streamed_parts = []
@@ -630,9 +848,53 @@ class _InteractionStreamMixin:
 
 
 class _CreateStreamMixin(_InteractionStreamMixin):
-    """Records a streamed ``interactions.create``."""
+    """Records a streamed ``interactions.create``.
+
+    With automatic continuation, each hop ends in its own completion event
+    carrying that hop's usage, so usage is summed over all of them and the rest
+    is taken from the last one. Each hop also numbers its steps from 0 again,
+    so a hop's output is rebuilt when it completes and kept apart from the next.
+    """
 
     _self_invocation: InferenceInvocation | RemoteAgentInvocation
+    _self_hop_usages: list[Usage]
+    _self_closed_hop_parts: list[MessagePart]
+
+    def _process_completed_interaction(self, interaction: Interaction) -> None:
+        super()._process_completed_interaction(interaction)
+        if interaction.usage is not None:
+            self._self_hop_usages.append(interaction.usage)
+        self._close_hop(interaction)
+
+    def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
+        # A hop resumed from a mid-hop checkpoint starts without the dropped
+        # hop ever completing.
+        if _get_field(chunk, "event_type") == "interaction.created":
+            self._close_hop(None)
+
+    def _close_hop(self, completed: Interaction | None) -> None:
+        """Keep the hop's output apart from the next hop's reused indices."""
+        if not self._self_capture_content:
+            return
+        try:
+            parts = self._self_content.parts()
+            if not parts and completed is not None:
+                # A hop's completion may also carry its steps; they repeat
+                # the streamed output, so they stand in only when nothing
+                # streamed.
+                parts = _interaction_content_parts(completed)
+            self._self_closed_hop_parts.extend(parts)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Same as a failed accumulation: drop the captured output.
+            self._self_capture_content = False
+            self._self_closed_hop_parts = []
+            _logger.debug(
+                "Failed to rebuild interaction stream content", exc_info=True
+            )
+        self._self_content = _StreamedContent()
+
+    def _streamed_parts(self) -> list[MessagePart]:
+        return [*self._self_closed_hop_parts, *super()._streamed_parts()]
 
     def _record_interaction(
         self, interaction: Interaction, streamed_parts: list[MessagePart]
@@ -642,11 +904,26 @@ class _CreateStreamMixin(_InteractionStreamMixin):
             self._self_invocation,
             self._self_telemetry_handler,
             streamed_parts=streamed_parts,
+            hop_usages=self._self_hop_usages,
         )
 
     def _on_stream_end(self) -> None:
         self._record_response()
         self._self_invocation.stop()
+
+    def _on_stream_error(self, error: BaseException) -> None:
+        if self._self_last_interaction is not None:
+            _apply_response_identity(
+                self._self_invocation, self._self_last_interaction
+            )
+        _apply_usage(self._self_invocation, self._self_hop_usages)
+        # Only closed hops: output after the last hop boundary is regenerated
+        # when the caller resumes from its continuation token.
+        if self._self_capture_content and self._self_closed_hop_parts:
+            self._self_invocation.output_messages = _streamed_output_messages(
+                self._self_closed_hop_parts
+            )
+        super()._on_stream_error(error)
 
 
 class InteractionsStreamWrapper(
@@ -660,6 +937,8 @@ class InteractionsStreamWrapper(
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
+        self._self_hop_usages = []
+        self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
 
 
@@ -674,25 +953,9 @@ class AsyncInteractionsStreamWrapper(
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
+        self._self_hop_usages = []
+        self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
-        self._self_stream_close: Callable[[], Awaitable[object]] | None = (
-            getattr(stream, "close", None)
-        )
-        self._self_closing = False
-
-    async def _close(self) -> None:
-        # google-genai >= 2.34 replaces the stream's `close` with one that
-        # calls the `close` it read from this wrapper, which would recurse.
-        # Close the stream directly on the re-entrant call. See #1032.
-        if self._self_closing:
-            if self._self_stream_close is not None:
-                await self._self_stream_close()
-            return
-        self._self_closing = True
-        try:
-            await super()._close()
-        finally:
-            self._self_closing = False
 
 
 def _maybe_json(value: str) -> Any:
@@ -725,7 +988,10 @@ def _as_payload(value: Any) -> dict[str, Any] | None:
     if isinstance(value, dict):
         return {key: _as_json_value(item) for key, item in value.items()}
     if hasattr(value, "model_dump"):
-        dumped = value.model_dump(exclude_none=True, mode="json")
+        dumped = value.model_dump(
+            exclude_unset=_MODEL_DUMP_EXCLUDE_UNSET,
+            mode="json",
+        )
         return dumped if isinstance(dumped, dict) else None
     return None
 
@@ -780,8 +1046,9 @@ class _StreamedContent:
         # A resumed stream picks up mid-interaction, so an index whose
         # step.start went to the dropped connection has no type yet and stays
         # eligible. A thought delta carries an opaque signature rather than
-        # text, so it contributes nothing either way.
-        if entry["type"] == "thought":
+        # text, and user_input / function_result steps are caller inputs rather
+        # than model output, so they contribute nothing either way.
+        if entry["type"] in ("thought", "user_input", "function_result"):
             return
         delta = _get_field(chunk, "delta")
         if delta is None:
@@ -795,7 +1062,7 @@ class _StreamedContent:
     def _merge_delta(entry: dict[str, Any], delta: Any) -> None:
         """Fold a delta's structured fields into the step's payload."""
         delta_type = _get_field(delta, "type")
-        if entry["payload"] is None and delta_type in _TOOL_STEP_TYPES:
+        if entry["payload"] is None and delta_type in _OUTPUT_TOOL_STEP_TYPES:
             # The step.start was delivered to a connection that dropped.
             entry["payload"] = {"type": delta_type}
         payload = entry["payload"]
@@ -839,7 +1106,7 @@ class _StreamedContent:
                         **payload,
                         "arguments": _maybe_json("".join(entry["arguments"])),
                     }
-                if part := _interaction_item_to_part(payload):
+                if part := _interaction_output_item_to_part(payload):
                     parts.append(part)
                     continue
             # Only a model output step carries output text. A resumed stream may
@@ -853,6 +1120,21 @@ class _StreamedContent:
             if text := _step_content_text(payload) + "".join(entry["text"]):
                 parts.append(TextPart(content=text))
         return parts
+
+
+def _interaction_content_parts(interaction: Interaction) -> list[MessagePart]:
+    """The parts of an interaction's own steps, without empty placeholders."""
+    if not interaction.steps:
+        return []
+    messages = _interactions_response_to_messages(
+        interaction, finish_reason=None
+    )
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if not isinstance(part, TextPart) or part.content
+    ]
 
 
 def _streamed_output_messages(parts: list[MessagePart]) -> list[OutputMessage]:
@@ -977,53 +1259,98 @@ class AsyncFetchInteractionStreamWrapper(
         self._init_stream_state(telemetry_handler)
 
 
+_GENERIC_TOOL_TYPES = frozenset(
+    {
+        "bash",
+        "code_execution",
+        "filesystem",
+        "file_search",
+        "google_maps",
+        "google_search",
+        "url_context",
+        "computer_use",
+    }
+)
+
+
+def _tool_definition_from_model(tool: Tool) -> ToolDefinition | None:
+    if isinstance(tool, Function):
+        return FunctionToolDefinition(
+            name=tool.name or "function",
+            description=tool.description,
+            parameters=tool.parameters,
+        )
+    if isinstance(tool, MCPServer):
+        return GenericToolDefinition(
+            name=tool.name or tool.url or "mcp_server",
+            type="mcp_server",
+        )
+    if tool.type in _GENERIC_TOOL_TYPES:
+        return GenericToolDefinition(
+            name=tool.type,
+            type=tool.type,
+        )
+    return None
+
+
 # See https://ai.google.dev/gemini-api/docs/function-calling
 def _maybe_get_tool_definitions(
-    tools: Any | None,
+    tools: object,
 ) -> list[ToolDefinition] | None:
     if not isinstance(tools, Sequence) or isinstance(tools, (str, bytes)):
         return None
     definitions: list[ToolDefinition] = []
-    for tool in tools:
-        # Tool must be a list of dictionaries
-        if not isinstance(tool, dict):
+    for raw_tool in tools:
+        if isinstance(raw_tool, _TOOL_MODEL_TYPES):
+            if definition := _tool_definition_from_model(cast(Tool, raw_tool)):
+                definitions.append(definition)
             continue
+        if not isinstance(raw_tool, dict):
+            continue
+        tool = cast(dict[str, object], raw_tool)
         # This is currently a required field and the SDK will raise an error if it isn't present or
         # takes on a type field that isn't supported.
         tool_type = tool.get("type")
-        if tool_type in (
-            "bash",
-            "code_execution",
-            "filesystem",
-            "file_search",
-            "google_maps",
-            "google_search",
-            "url_context",
-            "computer_use",
-        ):
+        if not isinstance(tool_type, str):
+            continue
+        if tool_type in _GENERIC_TOOL_TYPES:
+            name = tool.get("name")
             definitions.append(
                 GenericToolDefinition(
-                    name=tool.get("name") or tool_type,
+                    name=name if isinstance(name, str) and name else tool_type,
                     type=tool_type,
                 )
             )
-
         elif tool_type == "mcp_server":
             # Name and uri are optional.
-            name = tool.get("name") or tool.get("url") or "mcp_server"
+            name = tool.get("name")
+            url = tool.get("url")
+            resolved_name = (
+                name
+                if isinstance(name, str) and name
+                else url
+                if isinstance(url, str) and url
+                else "mcp_server"
+            )
             # GenericToolDefinition only has 2 fields (name and type). It'd be useful to
             # add support for extra fields somehow, so we can put the URI in here.
             definitions.append(
                 GenericToolDefinition(
-                    name=name,
+                    name=resolved_name,
                     type="mcp_server",
                 )
             )
         elif tool_type == "function":
+            name = tool.get("name")
+            description = tool.get("description")
             definitions.append(
                 FunctionToolDefinition(
-                    name=tool.get("name") or "function",
-                    description=tool.get("description"),
+                    name=name
+                    if isinstance(name, str) and name
+                    else "function",
+                    description=(
+                        description if isinstance(description, str) else None
+                    ),
                     parameters=tool.get("parameters"),
                 )
             )
@@ -1161,11 +1488,117 @@ def _apply_interaction_request_attributes(
         )
 
 
+# The strings a pydantic bool field accepts as true, compared case-insensitively.
+_TRUE_STREAM_STRINGS = frozenset({"1", "true", "yes", "on", "t", "y"})
+
+
+def _requests_stream(value: object) -> bool:
+    """Whether the SDK sends a create request with this ``stream`` as streaming.
+
+    Google GenAI >= 2.9.0 validates ``stream`` as a pydantic bool and rejects
+    other values before sending; older SDKs stream on any truthy value.
+    """
+    if _STREAMS_ON_TRUTHY:
+        return bool(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.lower() in _TRUE_STREAM_STRINGS
+    return False
+
+
+@dataclass
+class _PendingInputCapture:
+    target: object
+    raw_input: Input | None
+    transformed_input: Input | None = None
+    captured: bool = False
+
+    def record(self, transformed_input: Input | None) -> None:
+        self.transformed_input = transformed_input
+        self.captured = True
+
+    def apply(
+        self, invocation: InferenceInvocation | RemoteAgentInvocation
+    ) -> None:
+        invocation.input_messages = _interactions_input_to_messages(
+            self.transformed_input if self.captured else self.raw_input
+        )
+
+
+_ACTIVE_INPUT_CAPTURE: ContextVar[_PendingInputCapture | None] = ContextVar(
+    "google_genai_interactions_input_capture", default=None
+)
+
+
+def _is_file_backed_media_dict(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    item_dict = cast(dict[str, object], item)
+    item_type = item_dict.get("type")
+    if (
+        not isinstance(item_type, str)
+        or item_type not in _MEDIA_CONTENT_MODALITIES
+    ):
+        return False
+    return isinstance(item_dict.get("data"), (io.IOBase, os.PathLike))
+
+
+def _has_file_backed_media(input_data: object) -> bool:
+    if input_data is None or isinstance(input_data, (str, bytes, bytearray)):
+        return False
+    items: Sequence[object] = (
+        cast(Sequence[object], input_data)
+        if isinstance(input_data, Sequence)
+        else (input_data,)
+    )
+    for item in items:
+        if _is_file_backed_media_dict(item):
+            return True
+        if not isinstance(item, dict):
+            continue
+        item_dict = cast(dict[str, object], item)
+        item_type = item_dict.get("type")
+        if item_type == "user_input":
+            nested = item_dict.get("content")
+        elif item_type == "function_result":
+            nested = item_dict.get("result")
+        else:
+            continue
+        if isinstance(nested, Sequence) and not isinstance(
+            nested, (str, bytes, bytearray)
+        ):
+            nested_items = cast(Sequence[object], nested)
+            if any(_is_file_backed_media_dict(sub) for sub in nested_items):
+                return True
+    return False
+
+
+@contextmanager
+def _activate_input_capture(
+    capture: _PendingInputCapture | None,
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+) -> Iterator[None]:
+    if capture is None:
+        yield
+        return
+    token = _ACTIVE_INPUT_CAPTURE.set(capture)
+    try:
+        yield
+    finally:
+        _ACTIVE_INPUT_CAPTURE.reset(token)
+        capture.apply(invocation)
+
+
 def _start_interactions_invocation(
     telemetry_handler: TelemetryHandler,
     instance: InteractionsResource | AsyncInteractionsResource,
     request: Mapping[str, object],
-) -> InferenceInvocation | RemoteAgentInvocation:
+) -> tuple[
+    InferenceInvocation | RemoteAgentInvocation, _PendingInputCapture | None
+]:
     # Vertex AI does not support the interactions API yet, but eventually will.
     # SDK will raise an exception if model or agent is not passed or if input data is not passed.
     is_vertex, server_address = _get_client_info(instance)
@@ -1192,21 +1625,55 @@ def _start_interactions_invocation(
             error_type_resolver=resolve_error_type,
             _attach_to_context=False,
         )
-    invocation.tool_definitions = _maybe_get_tool_definitions(
-        _get_field(request, "tools")
-    )
+    # Raw-response streams are returned unparsed, never reaching the stream
+    # wrapper that would otherwise flag the request.
+    if isinstance(invocation, InferenceInvocation) and _requests_stream(
+        _get_field(request, "stream")
+    ):
+        invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
+    input_capture: _PendingInputCapture | None = None
     if telemetry_handler.should_capture_content():
-        invocation.input_messages = _interactions_input_to_messages(
-            _get_field(request, "input")
+        invocation.tool_definitions = _maybe_get_tool_definitions(
+            _get_field(request, "tools")
         )
+        raw_input = _get_field(request, "input")
+        if _has_file_backed_media(raw_input):
+            # Defer extraction until the SDK encodes file-backed media inputs so
+            # files are never eagerly read before SDK validation.
+            input_capture = _PendingInputCapture(
+                target=_request_capture_target(instance),
+                raw_input=raw_input,
+            )
+        else:
+            invocation.input_messages = _interactions_input_to_messages(
+                raw_input
+            )
         if system_instruction := _get_field(request, "system_instruction"):
             invocation.system_instruction = [
                 TextPart(content=system_instruction)
             ]
 
-    return invocation
+    return invocation, input_capture
+
+
+def _record_interrupted_hops(
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    telemetry_handler: TelemetryHandler,
+    error: ContinuationInterruptedError,
+) -> None:
+    """Record the hops that completed before automatic continuation failed."""
+    partial = error.partial_interaction
+    if partial is None:
+        return
+    _apply_response_identity(invocation, partial)
+    if partial.usage is not None:
+        _apply_usage(invocation, [partial.usage])
+    if telemetry_handler.should_capture_content() and (
+        parts := _interaction_content_parts(partial)
+    ):
+        invocation.output_messages = _streamed_output_messages(parts)
 
 
 def _create_instrumented_interactions_create(
@@ -1227,12 +1694,22 @@ def _create_instrumented_interactions_create(
         kwargs: dict[str, Any],
     ) -> Interaction | InteractionsStreamWrapper:
         request = _interaction_request(kwargs)
-        invocation = _start_interactions_invocation(
+        invocation, input_capture = _start_interactions_invocation(
             telemetry_handler, instance, request
         )
 
         with invocation.activate():
-            response = wrapped(*args, **kwargs)
+            with _activate_input_capture(input_capture, invocation):
+                try:
+                    response = wrapped(*args, **kwargs)
+                except ContinuationInterruptedError as exc:
+                    _record_interrupted_hops(
+                        invocation, telemetry_handler, exc
+                    )
+                    raise
+            if _is_unparsed_response(response):
+                invocation.stop()
+                return response
             if _is_interaction_stream(response, request):
                 return InteractionsStreamWrapper(
                     response,
@@ -1266,12 +1743,22 @@ def _create_instrumented_async_interactions_create(
         kwargs: dict[str, Any],
     ) -> Interaction | AsyncInteractionsStreamWrapper:
         request = _interaction_request(kwargs)
-        invocation = _start_interactions_invocation(
+        invocation, input_capture = _start_interactions_invocation(
             telemetry_handler, instance, request
         )
 
         with invocation.activate():
-            response = await wrapped(*args, **kwargs)
+            with _activate_input_capture(input_capture, invocation):
+                try:
+                    response = await wrapped(*args, **kwargs)
+                except ContinuationInterruptedError as exc:
+                    _record_interrupted_hops(
+                        invocation, telemetry_handler, exc
+                    )
+                    raise
+            if _is_unparsed_response(response):
+                invocation.stop()
+                return response
             if _is_interaction_stream(response, request):
                 return AsyncInteractionsStreamWrapper(
                     response,
@@ -1300,12 +1787,12 @@ def _is_fetched_interaction(result: object) -> bool:
 
 
 def _is_unparsed_response(result: object) -> bool:
-    """Whether a ``get`` result is a response whose body is still unread.
+    """Whether a ``create`` or ``get`` result's body is still unread.
 
-    ``with_raw_response`` and ``with_streaming_response`` route through this
-    same method but hand back an unparsed response (which exposes ``parse``) or
-    a context manager. Reading either here would consume a body the caller has
-    not asked for yet, so they are recorded as request-only spans.
+    ``with_raw_response`` and ``with_streaming_response`` route through the
+    same methods but hand back an unparsed response (which exposes ``parse``)
+    or a context manager. Reading either here would consume a body the caller
+    has not asked for yet, so they are recorded as request-only spans.
     """
     return hasattr(result, "parse")
 
@@ -1486,13 +1973,117 @@ def uninstrument_interactions(snapshot: object) -> None:
     snapshot.restore()
 
 
+def _create_resource_classes() -> tuple[
+    type[InteractionsResource], type[AsyncInteractionsResource]
+]:
+    try:
+        # Google GenAI >= 2.9.0. `client.interactions` is this subclass, whose
+        # `create` calls the base one once per automatic continuation hop.
+        from google.genai._gaos.google_genai import (
+            AsyncGeminiNextGenInteractions,
+            GeminiNextGenInteractions,
+        )
+    except ImportError:
+        return InteractionsResource, AsyncInteractionsResource
+    return GeminiNextGenInteractions, AsyncGeminiNextGenInteractions
+
+
+def _create_request_capture_hooks() -> tuple[
+    tuple[type[object], str, Callable[..., Any]], ...
+]:
+    if _USES_LEGACY_INTERACTIONS:
+        from google.genai._interactions._base_client import (
+            AsyncAPIClient,
+            SyncAPIClient,
+        )
+        from google.genai._interactions._models import FinalRequestOptions
+
+        def _record_legacy_request(
+            instance: SyncAPIClient | AsyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> None:
+            capture = _ACTIVE_INPUT_CAPTURE.get()
+            if (
+                capture is not None
+                and not capture.captured
+                and capture.target is instance
+            ):
+                options = args[1] if len(args) > 1 else kwargs.get("options")
+                if isinstance(options, FinalRequestOptions) and isinstance(
+                    options.json_data, dict
+                ):
+                    json_data = cast(dict[str, object], options.json_data)
+                    capture.record(
+                        cast("Input | None", json_data.get("input"))
+                    )
+
+        def _observe_legacy_sync_request(
+            wrapped: Callable[..., Any],
+            instance: SyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            _record_legacy_request(instance, args, kwargs)
+            return wrapped(*args, **kwargs)
+
+        async def _observe_legacy_async_request(
+            wrapped: Callable[..., Any],
+            instance: AsyncAPIClient,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            _record_legacy_request(instance, args, kwargs)
+            return await wrapped(*args, **kwargs)
+
+        return (
+            (SyncAPIClient, "request", _observe_legacy_sync_request),
+            (AsyncAPIClient, "request", _observe_legacy_async_request),
+        )
+
+    from google.genai._gaos.basesdk import AsyncBaseSDK, BaseSDK
+    from google.genai._gaos.models import CreateInteractionRequest
+
+    def _observe_gaos_build_request(
+        wrapped: Callable[..., Any],
+        instance: BaseSDK | AsyncBaseSDK,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        capture = _ACTIVE_INPUT_CAPTURE.get()
+        if (
+            capture is not None
+            and not capture.captured
+            and capture.target is instance
+        ):
+            req = (
+                kwargs.get("request")
+                if "request" in kwargs
+                else (args[4] if len(args) > 4 else None)
+            )
+            if isinstance(req, CreateInteractionRequest):
+                capture.record(req.body.input)
+        return wrapped(*args, **kwargs)
+
+    return (
+        (BaseSDK, "_build_request", _observe_gaos_build_request),
+        (AsyncBaseSDK, "_build_request_async", _observe_gaos_build_request),
+    )
+
+
 def instrument_interactions(
     telemetry_handler: TelemetryHandler,
 ) -> object | None:
     if not _HAS_INTERACTIONS:
         return None
 
-    snapshot = _InteractionsMethodsSnapshot()
+    create_class, async_create_class = _create_resource_classes()
+    request_hooks = _create_request_capture_hooks()
+    snapshot = _InteractionsMethodsSnapshot(
+        create_class,
+        async_create_class,
+        extra_methods=[(owner, name) for owner, name, _ in request_hooks],
+    )
 
     try:
         import google.genai._interactions.resources.interactions  # noqa: F401
@@ -1507,14 +2098,14 @@ def instrument_interactions(
         async_class = "AsyncInteractions"
 
     wrapped = wrap_function_wrapper(
-        module_path,
-        f"{sync_class}.create",
+        create_class,
+        "create",
         _create_instrumented_interactions_create(telemetry_handler),
     )
     _set_co_filename(wrapped)
     wrapped2 = wrap_function_wrapper(
-        module_path,
-        f"{async_class}.create",
+        async_create_class,
+        "create",
         _create_instrumented_async_interactions_create(telemetry_handler),
     )
     _set_co_filename(wrapped2)
@@ -1531,4 +2122,6 @@ def instrument_interactions(
         _create_instrumented_async_interactions_get(telemetry_handler),
     )
     _set_co_filename(wrapped4)
+    for owner, name, wrapper in request_hooks:
+        wrap_function_wrapper(owner, name, wrapper)
     return snapshot

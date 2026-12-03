@@ -26,6 +26,14 @@ are generated.
 ``interactions.get`` emits a ``fetch_response`` span. A fetch performs no inference, so the token
 counts carried by the fetched interaction describe its original generation and are not recorded.
 
+``with_raw_response.create`` and ``with_streaming_response.create`` emit request-only spans.
+Reading or parsing the returned response does not add response attributes, output content or
+token usage to those spans.
+
+An ``interactions.create`` call that the SDK automatically continues across several requests emits
+one span. Its token counts are summed across those requests, so ``gen_ai.usage.input_tokens``
+includes the prompt re-sent with each one.
+
 Installation
 ------------
 
