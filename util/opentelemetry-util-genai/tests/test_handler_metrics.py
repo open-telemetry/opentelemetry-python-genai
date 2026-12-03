@@ -839,3 +839,59 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             7.0,
             places=3,
         )
+
+    def test_inference_cache_hit_marks_span_drops_tokens_and_suppresses_metrics(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.response_model_name = "model-v1"
+        invocation.response_id = "resp-123"
+        invocation.input_tokens = 15
+        invocation.output_tokens = 9
+        invocation.cache_read_input_tokens = 4
+        invocation.cache_hit = True
+        invocation.stop()
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0].attributes
+        self.assertIsNotNone(attrs)
+        assert attrs is not None
+        self.assertIs(attrs.get("gen_ai.response.cache_hit"), True)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_MODEL), "model-v1")
+        self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_ID), "resp-123")
+        self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, attrs)
+        self.assertNotIn(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, attrs)
+        self.assertNotIn(GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, attrs)
+
+        metrics = self._harvest_metrics()
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
+
+    def test_inference_cache_hit_false_records_normal_telemetry(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.input_tokens = 5
+        invocation.output_tokens = 7
+        invocation.cache_hit = False
+        invocation.stop()
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0].attributes
+        self.assertIsNotNone(attrs)
+        assert attrs is not None
+        self.assertNotIn("gen_ai.response.cache_hit", attrs)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS), 5)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS), 7)
+
+        metrics = self._harvest_metrics()
+        self.assertIn("gen_ai.client.operation.duration", metrics)
+        self.assertIn("gen_ai.client.token.usage", metrics)
