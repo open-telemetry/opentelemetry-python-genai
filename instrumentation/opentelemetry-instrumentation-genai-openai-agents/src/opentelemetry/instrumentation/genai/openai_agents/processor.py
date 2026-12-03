@@ -40,6 +40,7 @@ from agents.tracing import Span, Trace, TracingProcessor, get_current_span
 from agents.tracing.span_data import (
     AgentSpanData,
     FunctionSpanData,
+    GenerationSpanData,
     ResponseSpanData,
 )
 
@@ -52,7 +53,7 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     WorkflowInvocation,
 )
-from opentelemetry.util.genai.types import Error
+from opentelemetry.util.genai.types import Error, ToolDefinition
 from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
@@ -81,8 +82,11 @@ class GenAITracingProcessor(TracingProcessor):
         self._agent_spans: weakref.WeakValueDictionary[str, Span[Any]] = (
             weakref.WeakValueDictionary()
         )
+        self._turn_spans: weakref.WeakValueDictionary[str, Span[Any]] = (
+            weakref.WeakValueDictionary()
+        )
         self._first_turn_tools: weakref.WeakKeyDictionary[
-            LocalAgentInvocation, list[dict[str, Any]] | None
+            LocalAgentInvocation, list[ToolDefinition] | None
         ] = weakref.WeakKeyDictionary()
 
     def on_trace_start(self, trace: Trace) -> None:
@@ -118,6 +122,11 @@ class GenAITracingProcessor(TracingProcessor):
             agent_span = self._agent_spans.get(span.parent_id)
             if agent_span is not None:
                 self._agent_spans[span.span_id] = agent_span
+                if (
+                    span.parent_id == agent_span.span_id
+                    and span_data.type == "turn"
+                ):
+                    self._turn_spans[span.span_id] = span
         if isinstance(span_data, FunctionSpanData):
             invocation = self._handler.tool(
                 name=span_data.name,
@@ -131,9 +140,12 @@ class GenAITracingProcessor(TracingProcessor):
         # instrumentation; the rest have no semconv yet.
 
     def on_span_end(self, span: Span[Any]) -> None:
-        if isinstance(span.span_data, ResponseSpanData):
+        if isinstance(
+            span.span_data, (ResponseSpanData, GenerationSpanData)
+        ) and self._is_agent_turn(span):
             self._record_tool_definitions(span.span_id, span.span_data)
         self._agent_spans.pop(span.span_id, None)
+        self._turn_spans.pop(span.span_id, None)
         invocation = self._invocations.pop(span, None)
         if invocation is None:
             return
@@ -159,25 +171,35 @@ class GenAITracingProcessor(TracingProcessor):
             return
         invocation.stop()
 
+    def _is_agent_turn(self, span: Span[Any]) -> bool:
+        """Whether a model-call span is one of its agent's own turns."""
+        agent_span = self._agent_spans.get(span.span_id)
+        return agent_span is not None and (
+            span.parent_id == agent_span.span_id
+            or span.parent_id in self._turn_spans
+        )
+
     def _record_tool_definitions(
-        self, span_id: str, span_data: ResponseSpanData
+        self,
+        span_id: str,
+        span_data: ResponseSpanData | GenerationSpanData,
     ) -> None:
         invocation = self._get_agent(span_id)
         if invocation is None or not invocation.should_capture_content:
             return
-        response = span_data.response
-        tools = (
-            None
-            if response is None
-            else [tool.model_dump() for tool in response.tools]
+        response = (
+            span_data.response
+            if isinstance(span_data, ResponseSpanData)
+            else None
+        )
+        definitions = (
+            None if response is None else get_tool_definitions(response.tools)
         )
         if invocation not in self._first_turn_tools:
-            self._first_turn_tools[invocation] = tools
-            if response is not None:
-                definitions = get_tool_definitions(response.tools)
-                if definitions:
-                    invocation.tool_definitions = definitions
-        elif tools != self._first_turn_tools[invocation]:
+            self._first_turn_tools[invocation] = definitions
+            if definitions:
+                invocation.tool_definitions = definitions
+        elif definitions != self._first_turn_tools[invocation]:
             invocation.tool_definitions = None
 
     def _get_agent(self, span_id: str) -> LocalAgentInvocation | None:
@@ -205,6 +227,7 @@ class GenAITracingProcessor(TracingProcessor):
                 pass
         self._invocations.clear()
         self._agent_spans.clear()
+        self._turn_spans.clear()
         self._first_turn_tools.clear()
 
     def force_flush(self) -> None:  # pragma: no cover - nothing to flush

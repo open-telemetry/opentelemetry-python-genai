@@ -730,49 +730,6 @@ def test_tool_definitions_recorded_when_every_turn_matches(
             id="no-response-between-matching-turns",
         ),
         pytest.param((None, None), id="every-turn-no-response"),
-        pytest.param(
-            (
-                _response(
-                    {
-                        "type": "namespace",
-                        "name": "billing",
-                        "description": "Billing tools.",
-                        "tools": [
-                            {"type": "function", "name": "refund"},
-                            {"type": "function", "name": "invoice"},
-                        ],
-                    }
-                ),
-                _response(
-                    {
-                        "type": "namespace",
-                        "name": "billing",
-                        "description": "Billing tools.",
-                        "tools": [{"type": "function", "name": "invoice"}],
-                    }
-                ),
-            ),
-            id="namespace-member-disabled",
-        ),
-        pytest.param(
-            (
-                _response(
-                    {
-                        "type": "mcp",
-                        "server_label": "docs",
-                        "allowed_tools": ["read"],
-                    }
-                ),
-                _response(
-                    {
-                        "type": "mcp",
-                        "server_label": "docs",
-                        "allowed_tools": ["read", "write"],
-                    }
-                ),
-            ),
-            id="mcp-allowed-tools-changed",
-        ),
     ],
 )
 def test_tool_definitions_omitted(
@@ -797,6 +754,142 @@ def test_tool_definitions_omitted(
     assert "gen_ai.tool.definitions" not in agent_span.attributes
     (call,) = hook.on_completion.call_args_list
     assert call.kwargs["tool_definitions"] is None
+
+
+@pytest.mark.parametrize(
+    ("first", "later", "name"),
+    [
+        pytest.param(
+            {
+                "type": "namespace",
+                "name": "billing",
+                "tools": [{"type": "function", "name": "refund"}],
+            },
+            {"type": "namespace", "name": "billing", "tools": []},
+            "billing",
+            id="namespace-member-disabled",
+        ),
+        pytest.param(
+            {"type": "mcp", "server_label": "docs", "allowed_tools": ["a"]},
+            {"type": "mcp", "server_label": "docs", "allowed_tools": ["b"]},
+            "docs",
+            id="mcp-allowed-tools-changed",
+        ),
+        pytest.param(
+            {"type": "mcp", "server_label": "docs", "authorization": "t1"},
+            {"type": "mcp", "server_label": "docs", "authorization": "t2"},
+            "docs",
+            id="mcp-token-refreshed",
+        ),
+    ],
+)
+def test_tool_definitions_compared_as_recorded(
+    first: dict[str, object],
+    later: dict[str, object],
+    name: str,
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Config the recorded definitions don't carry isn't compared."""
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(processor, _response(first), _response(later))
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert agent_span.attributes["gen_ai.tool.definitions"] == (
+        {"name": name, "type": first["type"]},
+    )
+
+
+def test_model_call_inside_tool_is_not_an_agent_turn(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    agent = _Span(AgentSpanData(name="weather_agent"))
+    first_turn, last_turn = (
+        _Span(
+            ResponseSpanData(response=_response(_weather_tool())),
+            parent_id=agent.span_id,
+        )
+        for _ in range(2)
+    )
+    tool = _Span(
+        FunctionSpanData(name="lookup", input=None, output=None),
+        parent_id=agent.span_id,
+    )
+    tool_call = _Span(
+        ResponseSpanData(response=_response()), parent_id=tool.span_id
+    )
+
+    for event, span in [
+        ("start", agent),
+        ("start", first_turn),
+        ("end", first_turn),
+        ("start", tool),
+        ("start", tool_call),
+        ("end", tool_call),
+        ("end", tool),
+        ("start", last_turn),
+        ("end", last_turn),
+        ("end", agent),
+    ]:
+        getattr(processor, f"on_span_{event}")(span)
+
+    (agent_span,) = [
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.name.startswith("invoke_agent")
+    ]
+    assert agent_span.attributes is not None
+    assert [
+        definition["name"]
+        for definition in agent_span.attributes["gen_ai.tool.definitions"]
+    ] == ["get_weather"]
+
+
+@pytest.mark.parametrize("generation_first", [False, True])
+def test_non_responses_turn_omits_tool_definitions(
+    generation_first: bool,
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat Completions and similar turns don't expose the tools sent."""
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    turns: list[Any] = [
+        ResponseSpanData(response=_response(_weather_tool())),
+        GenerationSpanData(),
+    ]
+    if generation_first:
+        turns.reverse()
+
+    agent = _Span(AgentSpanData(name="weather_agent"))
+    processor.on_span_start(agent)
+    for span_data in turns:
+        turn = _Span(span_data, parent_id=agent.span_id)
+        processor.on_span_start(turn)
+        processor.on_span_end(turn)
+    processor.on_span_end(agent)
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert "gen_ai.tool.definitions" not in agent_span.attributes
 
 
 def test_tool_definitions_only_reach_hook_when_capture_disabled(
