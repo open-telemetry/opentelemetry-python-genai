@@ -92,6 +92,9 @@ is set) active alongside OpenTelemetry emission. Pass
 
 Or set ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT=true``.
 
+This replaces all trace processors registered with the Agents SDK, including
+custom ones, until ``uninstrument()`` restores them.
+
 The workflow span name comes from the Agents SDK's own
 ``Runner.run(..., run_config=RunConfig(workflow_name=...))`` knob. Content
 capture is controlled through

@@ -60,12 +60,12 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.genai.utils import (
-    get_openai_agents_disable_trace_export,
-)
 
 from .package import _instruments
 from .processor import GenAIRunHooks, GenAITracingProcessor
+from .environment_variables import (
+    get_openai_agents_disable_trace_export,
+)
 
 __all__ = ["OpenAIAgentsInstrumentor"]
 
@@ -89,7 +89,7 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         processors are restored on ``uninstrument()``.
 
         When omitted, this option follows
-        ``OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT``.
+        ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT``.
     """
 
     # BaseInstrumentor is a singleton: __init__ re-runs on the existing

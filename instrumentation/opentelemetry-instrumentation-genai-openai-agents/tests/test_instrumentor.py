@@ -194,7 +194,8 @@ def test_instrument_with_disable_openai_trace_export_replaces_processors() -> (
     ("env_value", "argument", "replaces_default"),
     [
         ("true", None, True),
-        (" 1 ", None, True),
+        (" TRUE ", None, True),
+        ("1", None, False),
         ("FALSE", None, False),
         ("invalid", None, False),
         ("true", False, False),
@@ -208,7 +209,7 @@ def test_disable_openai_trace_export_environment(
     replaces_default: bool,
 ) -> None:
     monkeypatch.setenv(
-        "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT",
+        "OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT",
         env_value,
     )
     baseline = _registered_processors()

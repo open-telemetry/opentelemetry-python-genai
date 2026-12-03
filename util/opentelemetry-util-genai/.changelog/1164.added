@@ -1,1 +1,0 @@
-Add ``OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT`` and ``get_openai_agents_disable_trace_export()`` for disabling OpenAI Agents native trace export.

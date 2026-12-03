@@ -58,13 +58,3 @@ OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE = (
 The maximum number of concurrent uploads to queue. New uploads will be dropped if the queue is
 full. Defaults to 20.
 """
-
-OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT = (
-    "OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT"
-)
-"""
-.. envvar:: OTEL_INSTRUMENTATION_GENAI_OPENAI_AGENTS_DISABLE_TRACE_EXPORT
-
-Set to ``true`` or ``1`` to disable the OpenAI Agents SDK's native trace export so traces flow
-only through OpenTelemetry. Defaults to ``false``.
-"""
