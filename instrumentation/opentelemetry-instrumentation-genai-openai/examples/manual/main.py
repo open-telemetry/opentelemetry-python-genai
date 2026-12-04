@@ -6,9 +6,8 @@ import os
 
 from openai import OpenAI
 
-# NOTE: OpenTelemetry Python Logs API is in beta
-from opentelemetry import _logs, metrics, trace
-from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+from opentelemetry import logs, metrics, trace
+from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
     OTLPLogExporter,
 )
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -18,8 +17,8 @@ from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.trace import TracerProvider
@@ -32,8 +31,8 @@ trace.get_tracer_provider().add_span_processor(
 )
 
 # configure logging
-_logs.set_logger_provider(LoggerProvider())
-_logs.get_logger_provider().add_log_record_processor(
+logs.set_logger_provider(LoggerProvider())
+logs.get_logger_provider().add_log_record_processor(
     BatchLogRecordProcessor(OTLPLogExporter())
 )
 
