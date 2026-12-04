@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Collection
+from os import environ
 from typing import Any
 
 from opentelemetry.instrumentation.google_genai.version import __version__
@@ -10,7 +11,12 @@ from opentelemetry.logs import get_logger_provider
 from opentelemetry.metrics import get_meter_provider
 from opentelemetry.trace import get_tracer_provider
 from opentelemetry.util.genai.completion_hook import load_completion_hook
+from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+)
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
+from opentelemetry.util.genai.utils import get_content_capturing_mode
 
 from .allowlist_util import AllowList
 from .embeddings import (
@@ -25,6 +31,11 @@ from .interactions import (
     instrument_interactions,
     uninstrument_interactions,
 )
+from .live import (
+    _LiveMethodsSnapshot,
+    instrument_live,
+    uninstrument_live,
+)
 from .package import _instruments
 
 
@@ -34,6 +45,7 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
     _generate_content_snapshot: object | None = None
     _interactions_snapshot: object | None = None
     _embedding_snapshot: object | None = None
+    _live_snapshot: _LiveMethodsSnapshot | None = None
 
     def __init__(
         self, generate_content_config_key_allowlist: AllowList | None = None
@@ -60,9 +72,9 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
             kwargs.get("logger_provider") or get_logger_provider()
         )
         meter_provider = kwargs.get("meter_provider") or get_meter_provider()
-        completion_hook = (
-            kwargs.get("completion_hook") or load_completion_hook()
-        )
+        explicit_hook = kwargs.get("completion_hook")
+        completion_hook = explicit_hook or load_completion_hook()
+        content_capturing_mode = kwargs.get("content_capturing_mode")
         telemetry_handler = TelemetryHandler(
             tracer_provider=tracer_provider,
             meter_provider=meter_provider,
@@ -70,7 +82,22 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
             completion_hook=completion_hook,
             instrumentation_scope_name=__package__,
             instrumentation_scope_version=__version__,
-            content_capturing_mode=kwargs.get("content_capturing_mode"),
+            content_capturing_mode=content_capturing_mode,
+        )
+        resolved_mode = (
+            content_capturing_mode
+            if content_capturing_mode is not None
+            else get_content_capturing_mode()
+        )
+        has_completion_hook = explicit_hook is not None or bool(
+            environ.get(OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK)
+        )
+        capture_realtime_content = (
+            telemetry_handler.should_capture_content()
+            and (
+                resolved_mode != ContentCapturingMode.EVENT_ONLY
+                or has_completion_hook
+            )
         )
         self._generate_content_snapshot = instrument_generate_content(
             telemetry_handler,
@@ -80,6 +107,10 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
             telemetry_handler,
         )
         self._embedding_snapshot = instrument_embeddings(telemetry_handler)
+        self._live_snapshot = instrument_live(
+            telemetry_handler,
+            capture_realtime_content=capture_realtime_content,
+        )
 
     def _uninstrument(self, **kwargs: Any):
         if self._generate_content_snapshot is not None:
@@ -91,3 +122,6 @@ class GoogleGenAiSdkInstrumentor(BaseInstrumentor):
         if self._embedding_snapshot is not None:
             uninstrument_embeddings(self._embedding_snapshot)
             self._embedding_snapshot = None
+        if self._live_snapshot is not None:
+            uninstrument_live(self._live_snapshot)
+            self._live_snapshot = None
