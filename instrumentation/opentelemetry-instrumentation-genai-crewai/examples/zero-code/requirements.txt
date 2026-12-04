@@ -1,8 +1,8 @@
 crewai~=1.15.45
 openai~=3.42.1
 
-opentelemetry-sdk~=1.45.2
-opentelemetry-exporter-otlp-proto-grpc~=1.45.2
+opentelemetry-sdk~=1.46.0
+opentelemetry-exporter-otlp-proto-grpc~=1.46.0
 opentelemetry-distro~=0.64b0
 opentelemetry-instrumentation-genai-crewai~=1.0b0
 opentelemetry-instrumentation-genai-openai~=1.0b0
