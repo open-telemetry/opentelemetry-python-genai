@@ -33,6 +33,7 @@ from opentelemetry.instrumentation.genai.dspy.utils import (
     SENTINEL_TOOL_NAMES,
     LMRequestProtocol,
     _get_field,
+    aggregate_provider_usage,
     apply_usage_to_invocation,
     extract_embedding_dimension,
     extract_input_content,
@@ -642,6 +643,29 @@ def _extract_provider_usage(
     return raw_usage if is_mapping(raw_usage) else None
 
 
+def _has_usage_tokens(usage: object) -> bool:
+    return (
+        _get_field(usage, "input_tokens") is not None
+        or _get_field(usage, "prompt_tokens") is not None
+        or _get_field(usage, "output_tokens") is not None
+        or _get_field(usage, "completion_tokens") is not None
+    )
+
+
+def _extract_provider_usages(
+    responses: Sequence[object],
+) -> Mapping[str, object] | None:
+    raw_usages: list[Mapping[str, object]] = []
+    for response in responses:
+        usage = getattr(response, "usage", None)
+        if usage is not None and not _has_usage_tokens(usage):
+            continue
+        raw_usage = _extract_provider_usage(response)
+        if raw_usage is not None:
+            raw_usages.append(raw_usage)
+    return aggregate_provider_usage(raw_usages)
+
+
 def _set_lm_invocation_response(
     handler: TelemetryHandler,
     invocation: InferenceInvocation,
@@ -710,8 +734,7 @@ def _set_lm_invocation_response(
         )
         provider_usage = None
         if resp_seq is not None:
-            if len(resp_seq) == 1:
-                provider_usage = _extract_provider_usage(resp_seq[0])
+            provider_usage = _extract_provider_usages(resp_seq)
         elif resp_obj is not None:
             provider_usage = _extract_provider_usage(resp_obj)
 

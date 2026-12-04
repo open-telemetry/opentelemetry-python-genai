@@ -573,6 +573,9 @@ def test_react_finish_reason_from_trajectory(
     assert _react_finish_reason(result) == finish_reason
 
 
+@pytest.mark.skipif(not _REACT_IS_V2, reason="requires DSPy 3.5+ ReAct")
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("termination_reason", "finish_reason"),
     [
@@ -583,8 +586,178 @@ def test_react_finish_reason_from_trajectory(
         (None, None),
     ],
 )
-def test_react_finish_reason_from_termination_reason(
-    termination_reason: str | None, finish_reason: str | None
+async def test_react_termination_reason_exported_finish_reasons(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+    termination_reason: str | None,
+    finish_reason: str | None,
 ) -> None:
-    result = dspy.Prediction(answer="4", termination_reason=termination_reason)
-    assert _react_finish_reason(result) == finish_reason
+    from dspy.adapters.types.tool import ToolCalls
+
+    class EmptyToolsPredict:
+        signature = dspy.Signature({})
+
+        def __call__(self, **kwargs: object) -> object:
+            class Pred:
+                next_thought = "Stop loop"
+                tool_calls = ToolCalls(tool_calls=[])
+
+            return Pred()
+
+        async def acall(self, **kwargs: object) -> object:
+            return self(**kwargs)
+
+    def _sync_forced(*args: object, **kwargs: object) -> dspy.Prediction:
+        return dspy.Prediction(
+            answer="4", termination_reason=termination_reason
+        )
+
+    async def _async_forced(
+        *args: object, **kwargs: object
+    ) -> dspy.Prediction:
+        return dspy.Prediction(
+            answer="4", termination_reason=termination_reason
+        )
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        tool = dspy.Tool(
+            async_multiply if use_async else add,
+            name="multiply" if use_async else "add",
+            desc="Math helper.",
+        )
+        react = dspy.ReAct("question -> answer", tools=[tool], max_iters=1)
+        react.react = EmptyToolsPredict()
+        monkeypatch.setattr(react, "_forced_submit", _sync_forced)
+        monkeypatch.setattr(react, "_aforced_submit", _async_forced)
+
+        if use_async:
+            res = await react.aforward(question="What is 2 + 2?")
+        else:
+            res = react(question="What is 2 + 2?")
+        assert res.answer == "4"
+
+    agent_spans = [
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "invoke_agent dspy.ReAct"
+    ]
+    assert len(agent_spans) == 1
+    attrs = agent_spans[0].attributes or {}
+    if finish_reason is None:
+        assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    else:
+        assert attrs.get(GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == (
+            finish_reason,
+        )
+
+
+@pytest.mark.skipif(not _REACT_IS_V2, reason="requires DSPy 3.5+ ReAct")
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("forced_submit_succeeds", [True, False])
+@pytest.mark.parametrize(
+    "error_kind", ["parse_error", "context_window_exceeded"]
+)
+async def test_react_parse_error_and_context_window_exceeded(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    use_async: bool,
+    forced_submit_succeeds: bool,
+    error_kind: str,
+) -> None:
+    from dspy.utils.exceptions import (
+        AdapterParseError,
+        ContextWindowExceededError,
+    )
+
+    def _make_error() -> Exception:
+        if error_kind == "parse_error":
+            return AdapterParseError(
+                "ChatAdapter", dspy.Signature({}), "malformed"
+            )
+        return ContextWindowExceededError(
+            model="openai/gpt-4o", message="Context window exceeded"
+        )
+
+    expected_exc = (
+        AdapterParseError
+        if error_kind == "parse_error"
+        else ContextWindowExceededError
+    )
+    expected_error_type = (
+        f"{expected_exc.__module__}.{expected_exc.__qualname__}"
+    )
+
+    class ErrorThenSubmitPredict:
+        signature = dspy.Signature({})
+
+        def __call__(self, **kwargs: object) -> object:
+            if forced_submit_succeeds and "config" in kwargs:
+                return _make_v2_tool_pred(
+                    "Forced submit",
+                    "submit",
+                    {"answer": "4"},
+                    call_id="call_1",
+                )
+            raise _make_error()
+
+        async def acall(self, **kwargs: object) -> object:
+            return self(**kwargs)
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        tool = dspy.Tool(
+            async_multiply if use_async else add,
+            name="multiply" if use_async else "add",
+            desc="Math helper.",
+        )
+        react = dspy.ReAct("question -> answer", tools=[tool], max_iters=1)
+        react.react = ErrorThenSubmitPredict()
+
+        if forced_submit_succeeds:
+            if use_async:
+                res = await react.aforward(question="What is 2 + 2?")
+            else:
+                res = react(question="What is 2 + 2?")
+            assert res.answer == "4"
+            assert res.termination_reason == "forced_submit"
+        else:
+            with pytest.raises(expected_exc):
+                if use_async:
+                    await react.aforward(question="What is 2 + 2?")
+                else:
+                    react(question="What is 2 + 2?")
+
+    if forced_submit_succeeds:
+        assert_agent_finish_reason(
+            span_exporter, "dspy.ReAct", "error", "NO_CONTENT"
+        )
+        return
+
+    agent_spans = [
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "invoke_agent dspy.ReAct"
+    ]
+    assert len(agent_spans) == 1
+    assert agent_spans[0].status.status_code == StatusCode.ERROR
+    attrs = agent_spans[0].attributes or {}
+    assert attrs.get(error_attributes.ERROR_TYPE) == expected_error_type
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs

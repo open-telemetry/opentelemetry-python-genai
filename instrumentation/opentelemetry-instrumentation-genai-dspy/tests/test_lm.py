@@ -2061,3 +2061,142 @@ async def test_lm_acall_disable_history_keeps_response_metadata(
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_lm_native_multi_candidate_usage_breakdown(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    responses = [
+        dspy.lm15.Response(
+            id="resp_1",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Paris")),
+            finish_reason="stop",
+            usage=dspy.lm15.Usage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_read_tokens=4,
+                cache_write_tokens=2,
+                reasoning_tokens=3,
+                input_audio_tokens=1,
+                output_audio_tokens=2,
+            ),
+            provider_data={
+                "usage": {
+                    "prompt_tokens_details": {
+                        "text_tokens": 6,
+                        "image_tokens": 3,
+                        "audio_tokens": 1,
+                        "cached_tokens_details": {
+                            "text_tokens": 2,
+                            "image_tokens": 1,
+                            "audio_tokens": 1,
+                        },
+                    },
+                    "completion_tokens_details": {
+                        "text_tokens": 4,
+                        "image_tokens": 1,
+                        "audio_tokens": 2,
+                    },
+                }
+            },
+        ),
+        dspy.lm15.Response(
+            id="resp_2",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Lyon")),
+            finish_reason="length",
+            usage=dspy.lm15.Usage(
+                input_tokens=12,
+                output_tokens=7,
+                cache_read_tokens=5,
+                cache_write_tokens=3,
+                reasoning_tokens=2,
+                input_audio_tokens=2,
+                output_audio_tokens=3,
+            ),
+            provider_data={
+                "usage": {
+                    "input_tokens_details": {
+                        "text_tokens": 8,
+                        "image_tokens": 4,
+                        "audio_tokens": 2,
+                        "cached_tokens_details": {
+                            "text_tokens": 3,
+                            "audio_tokens": 2,
+                        },
+                    },
+                    "output_tokens_details": {
+                        "text_tokens": 5,
+                        "image_tokens": 2,
+                        "audio_tokens": 3,
+                    },
+                }
+            },
+        ),
+    ]
+    idx = 0
+
+    def _next(_request: Any) -> Any:
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        engine=_ScriptedEngine(_next),
+        async_engine=_ScriptedAsyncEngine(_next),
+        cache=True,
+    )
+    prompt = f"Two French cities ({use_async})?"
+    if use_async:
+        res = await lm.acall(prompt, n=2)
+    else:
+        res = lm(prompt, n=2)
+    assert res == ["Paris", "Lyon"]
+
+    (span,) = span_exporter.get_finished_spans()
+    expected_attrs = {
+        GenAI.GEN_AI_USAGE_INPUT_TOKENS: 22,
+        GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 12,
+        GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 9,
+        "gen_ai.usage.cache_write.input_tokens": 5,
+        GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 5,
+        "gen_ai.usage.text.input_tokens": 14,
+        "gen_ai.usage.image.input_tokens": 7,
+        "gen_ai.usage.audio.input_tokens": 3,
+        "gen_ai.usage.text.cache_read.input_tokens": 5,
+        "gen_ai.usage.image.cache_read.input_tokens": 1,
+        "gen_ai.usage.audio.cache_read.input_tokens": 3,
+        "gen_ai.usage.text.output_tokens": 9,
+        "gen_ai.usage.image.output_tokens": 3,
+        "gen_ai.usage.audio.output_tokens": 5,
+    }
+    for key, value in expected_attrs.items():
+        assert span.attributes[key] == value
+        assert type(span.attributes[key]) is int
+
+    # Cached repeat must not emit leaked provider_data modality breakdowns.
+    span_exporter.clear()
+    if use_async:
+        cached_res = await lm.acall(prompt, n=2)
+    else:
+        cached_res = lm(prompt, n=2)
+    assert cached_res == ["Paris", "Lyon"]
+    assert idx == 2
+
+    (cached_span,) = span_exporter.get_finished_spans()
+    for key in expected_attrs:
+        assert key not in cached_span.attributes
