@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 from crewai.llms.base_llm import BaseLLM
 from crewai.task import Task
+from crewai.tools.base_tool import Tool
 from crewai.utilities.agent_utils import (
     extract_tool_call_info,
     is_inside_event_loop,
@@ -277,13 +278,16 @@ def _start_run(
     handler: TelemetryHandler,
     tool: BaseTool,
     tool_call_id: str | None,
+    implementation: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> ToolInvocation:
     invocation = _start_tool(handler, tool, tool_call_id)
     if invocation.should_capture_content:
+        if isinstance(tool, Tool):
+            implementation = tool.func
         invocation.arguments = object_to_any_value(
-            bind_arguments(tool._run, args, kwargs) if args else kwargs
+            bind_arguments(implementation, args, kwargs) if args else kwargs
         )
     return invocation
 
@@ -297,7 +301,7 @@ def tool_run(handler: TelemetryHandler) -> _Wrapper[BaseTool]:
     ) -> Any:
         with _consume_native_tool_call_id() as tool_call_id:
             invocation = _start_run(
-                handler, instance, tool_call_id, args, kwargs
+                handler, instance, tool_call_id, instance._run, args, kwargs
             )
             with invocation:
                 result = wrapped(*args, **kwargs)
@@ -316,7 +320,7 @@ def tool_arun(handler: TelemetryHandler) -> _Wrapper[BaseTool]:
     ) -> Any:
         with _consume_native_tool_call_id() as tool_call_id:
             invocation = _start_run(
-                handler, instance, tool_call_id, args, kwargs
+                handler, instance, tool_call_id, instance._arun, args, kwargs
             )
             with invocation:
                 result = await wrapped(*args, **kwargs)

@@ -9,6 +9,7 @@ import asyncio
 import json
 
 import pytest
+from crewai.tools import BaseTool
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -98,6 +99,33 @@ def test_decorated_tool_arun(span_exporter: InMemorySpanExporter) -> None:
 
     attributes = dict(_tool_span(span_exporter).attributes or {})
     assert attributes[GenAI.GEN_AI_TOOL_NAME] == "async_multiply"
+
+
+@pytest.mark.usefixtures("instrument_crewai_with_content")
+@pytest.mark.parametrize(
+    ("tool", "is_async"),
+    [
+        pytest.param(AddTool(), False, id="run"),
+        pytest.param(AddTool(), True, id="arun"),
+        pytest.param(multiply, False, id="decorated_run"),
+        pytest.param(async_multiply, True, id="decorated_arun"),
+    ],
+)
+def test_positional_arguments(
+    span_exporter: InMemorySpanExporter, tool: BaseTool, is_async: bool
+) -> None:
+    for left, right in [(2, 3), (0, -1), (10, 7)]:
+        span_exporter.clear()
+
+        if is_async:
+            asyncio.run(tool.arun(left, right))
+        else:
+            tool.run(left, right=right)
+
+        attributes = dict(_tool_span(span_exporter).attributes or {})
+        assert json.loads(
+            json.dumps(attributes[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS])
+        ) == {"left": left, "right": right}
 
 
 @pytest.mark.usefixtures("instrument_crewai_with_content")
