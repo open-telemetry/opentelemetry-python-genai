@@ -106,6 +106,9 @@ _in_retrieval_invocation: ContextVar[bool] = ContextVar(
 _active_embedding_invocation: ContextVar[EmbeddingInvocation | None] = (
     ContextVar("_active_embedding_invocation", default=None)
 )
+_async_embedder_fallback_pending: ContextVar[bool] = ContextVar(
+    "_async_embedder_fallback_pending", default=False
+)
 _current_lm_history_entry: ContextVar[_LMHistoryMetadata | None] = ContextVar(
     "_current_lm_history_entry", default=None
 )
@@ -300,6 +303,13 @@ def patch_dspy(handler: TelemetryHandler) -> None:
     except (ImportError, AttributeError):
         pass
 
+    react_cls = getattr(import_module(_REACT_MODULE), _REACT_CLASS, None)
+    react_finish_reason: _FinishReasonFn = (
+        _react_v2_finish_reason
+        if isinstance(react_cls, type)
+        and hasattr(react_cls, "_make_submit_tool")
+        else _react_finish_reason
+    )
     react_v2_cls = getattr(
         sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
     )
@@ -311,7 +321,7 @@ def patch_dspy(handler: TelemetryHandler) -> None:
         _react_forward(
             handler,
             _react_agent_name(react_v2_type),
-            _react_finish_reason,
+            react_finish_reason,
         ),
     )
     _wrap_function(
@@ -320,7 +330,7 @@ def patch_dspy(handler: TelemetryHandler) -> None:
         _react_aforward(
             handler,
             _react_agent_name(react_v2_type),
-            _react_finish_reason,
+            react_finish_reason,
         ),
     )
 
@@ -376,7 +386,9 @@ def patch_dspy(handler: TelemetryHandler) -> None:
             _wrap_cached_embedding_fn(
                 embedding_mod,
                 _CACHED_ACOMPUTE_EMBEDDINGS,
-                _embedder_acompute_embeddings(handler),
+                _embedder_acompute_embeddings(
+                    handler, delegates_non_str_to_sync=True
+                ),
             )
             if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
                 _wrap_function(
@@ -1011,9 +1023,7 @@ def _react_agent_name(react_v2_cls: type | None) -> _AgentNameFn:
     return resolve
 
 
-def _react_finish_reason(result: Prediction) -> str | None:
-    if hasattr(result, "termination_reason"):
-        return _react_v2_finish_reason(result)
+def _react_finish_reason(result: Prediction) -> str:
     trajectory: Mapping[str, object] | None = getattr(
         result, "trajectory", None
     )
@@ -1538,8 +1548,12 @@ def _embedder_compute_embeddings(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        if _active_embedding_invocation.get() is not None:
-            return wrapped(*args, **kwargs)
+        if _async_embedder_fallback_pending.get():
+            fallback_token = _async_embedder_fallback_pending.set(False)
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                _async_embedder_fallback_pending.reset(fallback_token)
         model = _extract_model(args, kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
@@ -1558,6 +1572,8 @@ def _embedder_compute_embeddings(
 
 def _embedder_acompute_embeddings(
     handler: TelemetryHandler,
+    *,
+    delegates_non_str_to_sync: bool = False,
 ) -> Callable[..., Any]:
     async def traced_method(
         wrapped: Callable[..., Awaitable[Any]],
@@ -1565,11 +1581,14 @@ def _embedder_acompute_embeddings(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        if _active_embedding_invocation.get() is not None:
-            return await wrapped(*args, **kwargs)
         model = _extract_model(args, kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
+        fallback_token = (
+            _async_embedder_fallback_pending.set(True)
+            if delegates_non_str_to_sync and not isinstance(model, str)
+            else None
+        )
         try:
             with invocation:
                 result = await wrapped(*args, **kwargs)
@@ -1578,6 +1597,8 @@ def _embedder_acompute_embeddings(
                     invocation.dimension_count = dimension_count
                 return result
         finally:
+            if fallback_token is not None:
+                _async_embedder_fallback_pending.reset(fallback_token)
             _active_embedding_invocation.reset(token)
 
     return traced_method

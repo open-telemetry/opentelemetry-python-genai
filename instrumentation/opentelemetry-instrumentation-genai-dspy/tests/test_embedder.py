@@ -686,3 +686,104 @@ async def test_async_embedder_uncached_repeats_and_uninstrument(
     await embedder.acall(["same"])
     assert calls == 3
     assert span_exporter.get_finished_spans() == ()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_embedder_nested_hosted_batches_preserve_separate_spans(
+    mock_server: MockServer,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    if _USES_LITELLM_EMBEDDER:
+
+        def _fake_embedding(
+            model: str, input: list[str], **kwargs: Any
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                model="text-embedding-3-small-2024",
+                data=[{"embedding": [0.1, 0.2, 0.3, 0.4, 0.5]} for _ in input],
+                usage=SimpleNamespace(prompt_tokens=len(input) * 3),
+            )
+
+        fake_litellm = SimpleNamespace(
+            cache=None,
+            embedding=MagicMock(side_effect=_fake_embedding),
+        )
+        monkeypatch.setattr(
+            dspy.clients.embedding,
+            "_get_litellm",
+            lambda: fake_litellm,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            dspy.clients.embedding,
+            "litellm",
+            fake_litellm,
+            raising=False,
+        )
+        api_base = "https://api.example.com:8443/v1"
+        expected_response_model = "text-embedding-3-small-2024"
+        expected_tokens = (6, 3)
+    else:
+        api_base = mock_server.url
+        expected_response_model = "text-embedding-3-small"
+        expected_tokens = (16, 8)
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        inner = dspy.Embedder(
+            "openai/text-embedding-3-small",
+            batch_size=2,
+            caching=False,
+            dimensions=5,
+            api_base=api_base,
+            api_key="local-test-key",
+        )
+
+        def _nested_embed(texts: list[str], **kwargs: Any) -> Any:
+            from opentelemetry import context as otel_context
+
+            ctx_token = otel_context.attach(otel_context.Context())
+            try:
+                return inner(texts)
+            finally:
+                otel_context.detach(ctx_token)
+
+        outer = dspy.Embedder(_nested_embed, caching=False)
+        if use_async:
+            result = await outer.acall(["one", "two", "three"])
+        else:
+            result = outer(["one", "two", "three"])
+        assert result.shape == (3, 5)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    inner_spans = [
+        s for s in spans if s.name == "embeddings text-embedding-3-small"
+    ]
+    outer_spans = [s for s in spans if s.name == "embeddings"]
+    assert len(inner_spans) == 2
+    assert len(outer_spans) == 1
+
+    outer_span = outer_spans[0]
+    outer_attrs = outer_span.attributes or {}
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in outer_attrs
+    assert GenAI.GEN_AI_RESPONSE_MODEL not in outer_attrs
+
+    for inner_span, tokens in zip(inner_spans, expected_tokens, strict=True):
+        inner_attrs = inner_span.attributes or {}
+        assert (
+            inner_attrs.get(GenAI.GEN_AI_RESPONSE_MODEL)
+            == expected_response_model
+        )
+        assert inner_attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS) == tokens

@@ -761,3 +761,53 @@ async def test_react_parse_error_and_context_window_exceeded(
     attrs = agent_spans[0].attributes or {}
     assert attrs.get(error_attributes.ERROR_TYPE) == expected_error_type
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+
+
+@pytest.mark.skipif(_REACT_IS_V2, reason="requires legacy DSPy <3.5 ReAct")
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_react_legacy_termination_reason_output_field_not_leaked(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    use_async: bool,
+) -> None:
+    class TerminationReasonExtract:
+        def __call__(self, **kwargs: object) -> dict[str, str]:
+            return {"termination_reason": "sensitive user output"}
+
+        async def acall(self, **kwargs: object) -> dict[str, str]:
+            return {"termination_reason": "sensitive user output"}
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        tool = dspy.Tool(
+            async_multiply if use_async else add,
+            name="multiply" if use_async else "add",
+            desc="Math helper.",
+        )
+        react = dspy.ReAct("question -> termination_reason", tools=[tool])
+        react.react = MockAsyncPredict() if use_async else MockSyncPredict()
+        react.extract = TerminationReasonExtract()
+
+        if use_async:
+            res = await react.aforward(question="Why did it stop?")
+        else:
+            res = react(question="Why did it stop?")
+        assert res.termination_reason == "sensitive user output"
+
+    assert_agent_finish_reason(
+        span_exporter, "dspy.ReAct", "stop", "NO_CONTENT"
+    )
+    agent_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "invoke_agent dspy.ReAct"
+    )
+    assert "sensitive user output" not in str(agent_span.attributes)
