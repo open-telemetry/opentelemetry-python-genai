@@ -124,6 +124,7 @@ def test_execute_task_span(span_exporter: InMemorySpanExporter) -> None:
     assert GenAI.GEN_AI_AGENT_ID not in attributes
     assert GenAI.GEN_AI_INPUT_MESSAGES not in attributes
     assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attributes
+    assert GenAI.GEN_AI_TOOL_DEFINITIONS not in attributes
 
 
 @pytest.mark.usefixtures("instrument_crewai_with_content")

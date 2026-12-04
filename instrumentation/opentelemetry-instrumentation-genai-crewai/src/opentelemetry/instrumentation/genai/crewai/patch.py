@@ -123,13 +123,15 @@ def _start_execute_task(
     handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
 ) -> LocalAgentInvocation:
     invocation = _start_agent(handler, agent)
+    if not invocation.should_capture_content:
+        return invocation
     tools = bound.get("tools")
     invocation.tool_definitions = tool_definitions(
         tools if tools is not None else agent.tools or []
     )
     task = bound.get("task")
     context = bound.get("context")
-    if invocation.should_capture_content and isinstance(task, Task):
+    if isinstance(task, Task):
         invocation.input_messages = task_to_input_messages(
             task, context if isinstance(context, str) else None
         )
@@ -192,9 +194,11 @@ def _start_kickoff(
     handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
 ) -> LocalAgentInvocation:
     invocation = _start_agent(handler, agent)
+    if not invocation.should_capture_content:
+        return invocation
     invocation.tool_definitions = tool_definitions(agent.tools or [])
     messages = bound.get("messages")
-    if invocation.should_capture_content and isinstance(messages, (str, list)):
+    if isinstance(messages, (str, list)):
         invocation.input_messages = kickoff_messages_to_input_messages(
             cast("str | list[LLMMessage]", messages)
         )
