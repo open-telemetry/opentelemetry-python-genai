@@ -371,6 +371,8 @@ def _make_request(lm: FakeLM, **kwargs: Any) -> Any:
     )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     "parameter,value,attribute,unset_attribute",
     [
@@ -388,9 +390,10 @@ def _make_request(lm: FakeLM, **kwargs: Any) -> Any:
         ),
     ],
 )
-def test_explicit_request_parameters(
+async def test_explicit_request_parameters(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
+    use_async: bool,
     parameter: str,
     value: float,
     attribute: str,
@@ -400,12 +403,22 @@ def test_explicit_request_parameters(
     request = _make_request(lm, **{parameter: value})
 
     if _USES_CUSTOM_ENGINE:
-        lm(request=request)
-        recorded_request = lm.engine.requests[-1]
+        if use_async:
+            await lm.acall(request=request)
+            recorded_request = lm.async_engine.requests[-1]
+        else:
+            lm(request=request)
+            recorded_request = lm.engine.requests[-1]
         assert getattr(recorded_request.config, parameter) == value
     else:
-        with mock.patch.object(lm, "forward", wraps=lm.forward) as forward:
-            lm(request=request)
+        method = "aforward" if use_async else "forward"
+        with mock.patch.object(
+            lm, method, wraps=getattr(lm, method)
+        ) as forward:
+            if use_async:
+                await lm.acall(request=request)
+            else:
+                lm(request=request)
         expected_kwarg = forward.call_args.kwargs.get(
             parameter
         ) or forward.call_args.kwargs.get("max_completion_tokens")
@@ -2200,3 +2213,88 @@ async def test_lm_native_multi_candidate_usage_breakdown(
     (cached_span,) = span_exporter.get_finished_spans()
     for key in expected_attrs:
         assert key not in cached_span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_lm_cached_explicit_request_omits_usage(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    lm = DetailedUsageLM(
+        usage={
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {
+                "cached_tokens": 4,
+                "cache_write_tokens": 2,
+                "text_tokens": 6,
+                "image_tokens": 3,
+                "audio_tokens": 1,
+                "cached_tokens_details": {
+                    "text_tokens": 2,
+                    "image_tokens": 1,
+                    "audio_tokens": 1,
+                },
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 3,
+                "text_tokens": 4,
+                "image_tokens": 1,
+                "audio_tokens": 2,
+            },
+        },
+        cache=True,
+    )
+    request = dspy.lm15.Request(
+        model=lm.model,
+        messages=[dspy.lm15.Message.user(f"Cached request ({use_async})?")],
+    )
+
+    if use_async:
+        res1 = await lm.acall(request)
+    else:
+        res1 = lm(request)
+    assert res1.text == "Paris"
+
+    expected_attrs = {
+        GenAI.GEN_AI_USAGE_INPUT_TOKENS: 10,
+        GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 5,
+        GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 4,
+        "gen_ai.usage.cache_write.input_tokens": 2,
+        GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 3,
+        "gen_ai.usage.text.input_tokens": 6,
+        "gen_ai.usage.image.input_tokens": 3,
+        "gen_ai.usage.audio.input_tokens": 1,
+        "gen_ai.usage.text.cache_read.input_tokens": 2,
+        "gen_ai.usage.image.cache_read.input_tokens": 1,
+        "gen_ai.usage.audio.cache_read.input_tokens": 1,
+        "gen_ai.usage.text.output_tokens": 4,
+        "gen_ai.usage.image.output_tokens": 1,
+        "gen_ai.usage.audio.output_tokens": 2,
+    }
+    (miss_span,) = span_exporter.get_finished_spans()
+    for key, value in expected_attrs.items():
+        assert miss_span.attributes[key] == value
+
+    span_exporter.clear()
+    if use_async:
+        res2 = await lm.acall(request)
+        assert len(lm.async_engine.requests) == 1
+    else:
+        res2 = lm(request)
+        assert len(lm.engine.requests) == 1
+    assert res2.text == "Paris"
+
+    (hit_span,) = span_exporter.get_finished_spans()
+    for key in expected_attrs:
+        assert key not in hit_span.attributes

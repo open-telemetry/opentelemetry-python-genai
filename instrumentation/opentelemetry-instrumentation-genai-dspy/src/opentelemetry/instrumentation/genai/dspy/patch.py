@@ -687,21 +687,28 @@ def _set_lm_invocation_response(
             invocation.response_id = str(resp_id)
 
         provider_usage = _extract_provider_usage(result)
-        usage_as_dict = getattr(result, "usage_as_dict", None)
-        if callable(usage_as_dict):
-            usage_dict = usage_as_dict()
-            if isinstance(usage_dict, Mapping):
-                apply_usage_to_invocation(
-                    invocation,
-                    cast(Mapping[str, Any], usage_dict),
-                    provider_usage=provider_usage,
-                )
-        elif hasattr(result, "usage"):
+        if history_entry is not None and history_entry.usage is not None:
             apply_usage_to_invocation(
                 invocation,
-                getattr(result, "usage"),
+                history_entry.usage,
                 provider_usage=provider_usage,
             )
+        else:
+            usage_as_dict = getattr(result, "usage_as_dict", None)
+            if callable(usage_as_dict):
+                usage_dict = usage_as_dict()
+                if isinstance(usage_dict, Mapping):
+                    apply_usage_to_invocation(
+                        invocation,
+                        cast(Mapping[str, Any], usage_dict),
+                        provider_usage=provider_usage,
+                    )
+            elif hasattr(result, "usage"):
+                apply_usage_to_invocation(
+                    invocation,
+                    getattr(result, "usage"),
+                    provider_usage=provider_usage,
+                )
 
         outputs = getattr(result, "outputs", None)
         if isinstance(outputs, Sequence):

@@ -160,3 +160,86 @@ class LMScenario(Scenario):
         }
         for name, expected in expected_usage.items():
             assert _attr(span, name) == expected, name
+
+
+class LMResponsesScenario(Scenario):
+    expected_spans = {"chat": 1}
+    expected_metrics = (
+        "gen_ai.client.operation.duration",
+        "gen_ai.client.token.usage",
+    )
+    expected_violations = (
+        ExpectedViolation(
+            advice_id="genai_expected_attribute_missing",
+            message_substring="server.address",
+        ),
+    )
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from ..conftest import run_mock_server
+
+        with (
+            run_mock_server() as server,
+            instrument(
+                DSPyInstrumentor(),
+                tracer_provider=tracer_provider,
+                logger_provider=logger_provider,
+                meter_provider=meter_provider,
+                content_capture="SPAN_ONLY",
+            ),
+        ):
+            lm = dspy.LM(
+                "openai/gpt-4o-mini",
+                api_base=server.url,
+                api_key="local-test-key",
+                cache=False,
+                num_retries=0,
+                timeout=5,
+                temperature=0.2,
+                max_tokens=40,
+            )
+            lm("Describe the weather.")
+            assert len(server.requests) == 1
+            assert server.requests[0]["path"] == "/v1/responses"
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        span = next(
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
+        )
+        assert _attr(span, "gen_ai.response.id") == "resp-mock-001"
+        assert _attr(span, "gen_ai.usage.input_tokens") == 25
+        assert _attr(span, "gen_ai.usage.output_tokens") == 12
+        assert _attr(span, "gen_ai.usage.cache_read.input_tokens") == 5
+        assert _attr(span, "gen_ai.usage.cache_write.input_tokens") == 8
+        assert _attr(span, "gen_ai.usage.reasoning.output_tokens") == 3
+        assert _attr(span, "gen_ai.input.messages") == [
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": "Describe the weather."}
+                ],
+            }
+        ]
+        assert _attr(span, "gen_ai.output.messages") == [
+            {
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "text",
+                        "content": "This is a response from the mock server.",
+                    }
+                ],
+                "finish_reason": "stop",
+            }
+        ]
