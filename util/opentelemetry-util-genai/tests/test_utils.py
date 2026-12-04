@@ -1972,6 +1972,12 @@ class TestRole(unittest.TestCase):
 
         self.assertEqual(serialized["role"], "assistant")
 
+    def test_str_and_format_return_the_value(self) -> None:
+        for role in Role:
+            with self.subTest(role=role):
+                self.assertEqual(str(role), role.value)
+                self.assertEqual(f"{role}", role.value)
+
 
 class TestModality(unittest.TestCase):
     def test_values(self) -> None:
