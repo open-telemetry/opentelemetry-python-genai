@@ -47,9 +47,9 @@ _GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID: Final = (
 )
 _GEN_AI_CONVERSATION_COMPACTED: Final = "gen_ai.conversation.compacted"
 _GEN_AI_PROMPT_VERSION: Final = "gen_ai.prompt.version"
-# Provisional attribute pending upstream cache semantic conventions
-# (https://github.com/open-telemetry/semantic-conventions/issues/1747).
-_GEN_AI_RESPONSE_CACHE_HIT: Final = "gen_ai.response.cache_hit"
+# Provisional attribute proposed in
+# https://github.com/open-telemetry/semantic-conventions-genai/pull/789.
+_GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
@@ -85,6 +85,7 @@ class InferenceData(ContextData):
     request_temperature: float | None = None
     request_top_k: int | None = None
     request_top_p: float | None = None
+    response_cached: bool | None = None
     response_finish_reasons: list[str] | None = None
     response_id: str | None = None
     response_model: str | None = None
@@ -109,7 +110,6 @@ class InferenceData(ContextData):
     usage_text_cache_read_input_tokens: int | None = None
     usage_text_input_tokens: int | None = None
     usage_text_output_tokens: int | None = None
-    response_cache_hit: bool | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
@@ -322,19 +322,19 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.conversation_compacted = value
 
     @property
-    def cache_hit(self) -> bool | None:
+    def response_cached(self) -> bool | None:
         """Whether the response was served from a client-side or framework cache.
 
-        When ``True``, records ``gen_ai.response.cache_hit = True`` on the span
+        When ``True``, records ``gen_ai.response.cached = True`` on the span
         and event, omits token usage attributes, and suppresses
         ``gen_ai.client.*`` metrics so cached hits do not skew latency or
         double-count tokens.
         """
-        return self.data.response_cache_hit
+        return self.data.response_cached
 
-    @cache_hit.setter
-    def cache_hit(self, value: bool | None) -> None:
-        self.data.response_cache_hit = value
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self.data.response_cached = value
 
     @property
     def prompt_name(self) -> str | None:
@@ -426,7 +426,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
             )
 
     def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
-        if self.data.response_cache_hit:
+        if self.data.response_cached:
             return {}
         return super()._get_token_usage_attributes()
 
@@ -479,8 +479,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 self.data.response_time_to_first_chunk,
             ),
             (
-                _GEN_AI_RESPONSE_CACHE_HIT,
-                True if self.data.response_cache_hit else None,
+                _GEN_AI_RESPONSE_CACHED,
+                True if self.data.response_cached else None,
             ),
         )
         attrs.update({k: v for k, v in optional_attrs if v is not None})
@@ -573,7 +573,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
             k: v for k, v in attributes.items() if k not in start_keys
         }
         self.span.set_attributes(span_attributes)
-        if not self.data.response_cache_hit:
+        if not self.data.response_cached:
             self._record_client_metrics()
         log_record = self._maybe_create_event()
         self._call_completion_hook(

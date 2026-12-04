@@ -853,7 +853,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         invocation.input_tokens = 15
         invocation.output_tokens = 9
         invocation.cache_read_input_tokens = 4
-        invocation.cache_hit = True
+        invocation.response_cached = True
         invocation.stop()
 
         spans = self.memory_exporter.get_finished_spans()
@@ -861,7 +861,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         attrs = spans[0].attributes
         self.assertIsNotNone(attrs)
         assert attrs is not None
-        self.assertIs(attrs.get("gen_ai.response.cache_hit"), True)
+        self.assertIs(attrs.get("gen_ai.response.cached"), True)
         self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_MODEL), "model-v1")
         self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_ID), "resp-123")
         self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, attrs)
@@ -872,7 +872,9 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         self.assertNotIn("gen_ai.client.operation.duration", metrics)
         self.assertNotIn("gen_ai.client.token.usage", metrics)
 
-    def test_inference_cache_hit_false_records_normal_telemetry(self) -> None:
+    def test_inference_response_cached_false_records_normal_telemetry(
+        self,
+    ) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
             meter_provider=self.meter_provider,
@@ -880,7 +882,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         invocation = handler.inference("prov", request_model="model")
         invocation.input_tokens = 5
         invocation.output_tokens = 7
-        invocation.cache_hit = False
+        invocation.response_cached = False
         invocation.stop()
 
         spans = self.memory_exporter.get_finished_spans()
@@ -888,7 +890,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         attrs = spans[0].attributes
         self.assertIsNotNone(attrs)
         assert attrs is not None
-        self.assertNotIn("gen_ai.response.cache_hit", attrs)
+        self.assertNotIn("gen_ai.response.cached", attrs)
         self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS), 5)
         self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS), 7)
 

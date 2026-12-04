@@ -334,12 +334,12 @@ def test_http_cache_hit_marks_span_and_suppresses_usage_and_metrics(
 
     miss_first, hit_second, miss_third = spans
     for miss_span in (miss_first, miss_third):
-        assert "gen_ai.response.cache_hit" not in miss_span.attributes
+        assert "gen_ai.response.cached" not in miss_span.attributes
         assert miss_span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
         assert miss_span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
         _assert_content_capture(miss_span, content_capture)
 
-    assert hit_second.attributes["gen_ai.response.cache_hit"] is True
+    assert hit_second.attributes["gen_ai.response.cached"] is True
     assert hit_second.attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-mini"
     assert (
         hit_second.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-001"
@@ -402,9 +402,9 @@ def test_http_cache_hit_with_disable_history(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 2
-    assert "gen_ai.response.cache_hit" not in spans[0].attributes
+    assert "gen_ai.response.cached" not in spans[0].attributes
     assert spans[0].attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
-    assert spans[1].attributes["gen_ai.response.cache_hit"] is True
+    assert spans[1].attributes["gen_ai.response.cached"] is True
     assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in spans[1].attributes
     assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in spans[1].attributes
 
@@ -461,12 +461,10 @@ def test_http_cache_hit_concurrent_mixed_async(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 3
     cached_spans = [
-        s
-        for s in spans
-        if s.attributes.get("gen_ai.response.cache_hit") is True
+        s for s in spans if s.attributes.get("gen_ai.response.cached") is True
     ]
     uncached_spans = [
-        s for s in spans if "gen_ai.response.cache_hit" not in s.attributes
+        s for s in spans if "gen_ai.response.cached" not in s.attributes
     ]
     assert len(cached_spans) == 1
     assert len(uncached_spans) == 2

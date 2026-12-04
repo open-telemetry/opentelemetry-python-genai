@@ -583,7 +583,7 @@ def _set_lm_invocation_response(
         history_entry is not None and history_entry.cache_hit
     )
     if is_cache_hit:
-        invocation.cache_hit = True
+        invocation.response_cached = True
 
     invocation.finish_reasons = []
     finish_reasons = invocation.finish_reasons
