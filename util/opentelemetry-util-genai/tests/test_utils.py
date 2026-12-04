@@ -16,8 +16,8 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )

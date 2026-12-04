@@ -48,11 +48,11 @@ Usage:
 
 from __future__ import annotations
 
-from opentelemetry._logs import (
+from opentelemetry.context import Context, get_value
+from opentelemetry.logs import (
     LoggerProvider,
     get_logger,
 )
-from opentelemetry.context import Context, get_value
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace import (
@@ -163,8 +163,8 @@ class TelemetryHandler:
         self._instruments = _Instruments(meter)
         self._logger = get_logger(
             instrumentation_scope_name,
-            version,
-            logger_provider,
+            version=version,
+            logger_provider=logger_provider,
             schema_url=schema_url,
         )
         self._content_capturing_mode = (
