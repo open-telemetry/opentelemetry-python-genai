@@ -21,12 +21,16 @@ from genai_mock_server import app
 from werkzeug.serving import make_server
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 MODEL = "openai/gpt-4o-mini"
 PROMPT = "Describe the weather."
@@ -68,13 +72,15 @@ def mock_server() -> Iterator[MockServer]:
         assert not thread.is_alive()
 
 
-def make_lm(server: MockServer, engine: str = "lm15") -> dspy.LM:
+def make_lm(
+    server: MockServer, engine: str = "lm15", *, cache: bool = False
+) -> dspy.LM:
     return dspy.LM(
         MODEL,
         **({"engine": engine} if hasattr(dspy, "lm15") else {}),
         api_base=server.url,
         api_key="local-test-key",
-        cache=False,
+        cache=cache,
         num_retries=0,
         timeout=5,
         temperature=0.2,
@@ -82,22 +88,28 @@ def make_lm(server: MockServer, engine: str = "lm15") -> dspy.LM:
     )
 
 
-def call_lm(lm: dspy.LM, *, asynchronous: bool, explicit: bool) -> Any:
-    argument: Any = PROMPT
+def call_lm(
+    lm: dspy.LM,
+    *,
+    asynchronous: bool,
+    explicit: bool,
+    prompt: str = PROMPT,
+) -> Any:
+    argument: Any = prompt
     if explicit:
         if hasattr(dspy, "lm15"):
             argument = dspy.lm15.Request(
                 model=MODEL,
                 messages=[
                     dspy.lm15.Message(
-                        role="user", parts=[dspy.lm15.TextPart(text=PROMPT)]
+                        role="user", parts=[dspy.lm15.TextPart(text=prompt)]
                     )
                 ],
                 config=dspy.lm15.Config(temperature=0.2, max_tokens=40),
             )
         else:
             argument = dspy.LMRequest.from_call(
-                model=MODEL, prompt=PROMPT, temperature=0.2, max_tokens=40
+                model=MODEL, prompt=prompt, temperature=0.2, max_tokens=40
             )
     if asynchronous:
         return asyncio.run(lm.acall(argument))
@@ -252,3 +264,225 @@ def test_native_http_error(
     )
     assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in spans[0].attributes
     assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in spans[0].attributes
+
+
+def _metrics_by_name(metric_reader: InMemoryMetricReader) -> dict[str, Any]:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    return {
+        metric.name: metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+def _assert_content_capture(
+    span: ReadableSpan, mode: ContentCapturingMode
+) -> None:
+    attributes = span.attributes or {}
+    if mode is ContentCapturingMode.SPAN_ONLY:
+        assert GenAI.GEN_AI_INPUT_MESSAGES in attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES in attributes
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attributes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_hit_marks_span_and_suppresses_usage_and_metrics(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    content_capture: ContentCapturingMode,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    explicit: bool,
+    engine: str,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        lm = make_lm(mock_server, engine, cache=True)
+        first = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+        second = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+        third = call_lm(
+            lm,
+            asynchronous=asynchronous,
+            explicit=explicit,
+            prompt="Describe the seasons.",
+        )
+
+    assert_result(first, explicit)
+    assert_result(second, explicit)
+    assert_result(third, explicit)
+    assert len(mock_server.requests) == 2
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    miss_first, hit_second, miss_third = spans
+    for miss_span in (miss_first, miss_third):
+        assert "gen_ai.response.cached" not in miss_span.attributes
+        assert miss_span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+        assert miss_span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+        _assert_content_capture(miss_span, content_capture)
+
+    assert hit_second.attributes["gen_ai.response.cached"] is True
+    assert hit_second.attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-mini"
+    assert (
+        hit_second.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-001"
+    )
+    assert hit_second.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in hit_second.attributes
+    assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in hit_second.attributes
+    _assert_content_capture(hit_second, content_capture)
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 2
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 4
+    assert sum(p.sum for p in token_points) == 74
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_hit_with_disable_history(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    explicit: bool,
+    engine: str,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    with (
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ),
+        dspy.context(disable_history=True),
+    ):
+        lm = make_lm(mock_server, engine, cache=True)
+        first = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+        second = call_lm(lm, asynchronous=asynchronous, explicit=explicit)
+
+    assert_result(first, explicit)
+    assert_result(second, explicit)
+    assert len(mock_server.requests) == 1
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert "gen_ai.response.cached" not in spans[0].attributes
+    assert spans[0].attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+    assert spans[1].attributes["gen_ai.response.cached"] is True
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in spans[1].attributes
+    assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in spans[1].attributes
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 1
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 2
+    assert sum(p.sum for p in token_points) == 37
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_http_cache_hit_concurrent_mixed_async(
+    mock_server: MockServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    metric_reader: InMemoryMetricReader,
+    engine: str,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    async def run_mixed(lm: dspy.LM) -> tuple[Any, Any, Any]:
+        warm = await lm.acall(PROMPT)
+        hit, miss = await asyncio.gather(
+            lm.acall(PROMPT),
+            lm.acall("Describe the ocean."),
+        )
+        return warm, hit, miss
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        lm = make_lm(mock_server, engine, cache=True)
+        warm, hit, miss = asyncio.run(run_mixed(lm))
+
+    assert_result(warm, explicit=False)
+    assert_result(hit, explicit=False)
+    assert_result(miss, explicit=False)
+    assert len(mock_server.requests) == 2
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    cached_spans = [
+        s for s in spans if s.attributes.get("gen_ai.response.cached") is True
+    ]
+    uncached_spans = [
+        s for s in spans if "gen_ai.response.cached" not in s.attributes
+    ]
+    assert len(cached_spans) == 1
+    assert len(uncached_spans) == 2
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in cached_spans[0].attributes
+    assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in cached_spans[0].attributes
+    for span in uncached_spans:
+        assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+        assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name[
+            gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        ].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == 2
+    token_points = list(
+        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
+    )
+    assert sum(p.count for p in token_points) == 4
+    assert sum(p.sum for p in token_points) == 74

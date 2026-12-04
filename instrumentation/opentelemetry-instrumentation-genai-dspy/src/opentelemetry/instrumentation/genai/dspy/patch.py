@@ -91,6 +91,7 @@ class _LMHistoryMetadata:
     usage: Any = None
     model: str | None = None
     response_model: str | None = None
+    cache_hit: bool = False
 
 
 _in_retrieval_invocation: ContextVar[bool] = ContextVar(
@@ -504,12 +505,18 @@ def _lm_update_history() -> Callable[..., Any]:
     ) -> Any:
         entry = get_argument("entry", wrapped, args, kwargs)
         if entry is not None:
+            prev = _current_lm_history_entry.get()
+            resp = _get_field(entry, "response")
+            cache_hit = getattr(resp, "cache_hit", None) is True or (
+                prev is not None and prev.cache_hit
+            )
             _current_lm_history_entry.set(
                 _LMHistoryMetadata(
-                    response=_get_field(entry, "response"),
+                    response=resp,
                     usage=_get_field(entry, "usage"),
                     model=_get_field(entry, "model"),
                     response_model=_get_field(entry, "response_model"),
+                    cache_hit=cache_hit,
                 )
             )
         return wrapped(*args, **kwargs)
@@ -532,6 +539,7 @@ def _lm_process_response() -> Callable[..., Any]:
                     usage=getattr(response, "usage", None),
                     model=getattr(instance, "model", None),
                     response_model=getattr(response, "model", None),
+                    cache_hit=getattr(response, "cache_hit", None) is True,
                 )
             )
         return wrapped(*args, **kwargs)
@@ -557,6 +565,7 @@ def _lm_finalize() -> Callable[..., Any]:
                     usage=getattr(result, "usage", None),
                     model=getattr(lm, "model", None),
                     response_model=getattr(result, "response_model", None),
+                    cache_hit=getattr(result, "cache_hit", None) is True,
                 )
             )
         return wrapped(*args, **kwargs)
@@ -570,6 +579,12 @@ def _set_lm_invocation_response(
     result: object,
     history_entry: _LMHistoryMetadata | None = None,
 ) -> None:
+    is_cache_hit = getattr(result, "cache_hit", None) is True or (
+        history_entry is not None and history_entry.cache_hit
+    )
+    if is_cache_hit:
+        invocation.response_cached = True
+
     invocation.finish_reasons = []
     finish_reasons = invocation.finish_reasons
     assert finish_reasons is not None
@@ -584,15 +599,16 @@ def _set_lm_invocation_response(
         if resp_id:
             invocation.response_id = str(resp_id)
 
-        usage_as_dict = getattr(result, "usage_as_dict", None)
-        if callable(usage_as_dict):
-            usage_dict = usage_as_dict()
-            if isinstance(usage_dict, Mapping):
-                apply_usage_to_invocation(
-                    invocation, cast(Mapping[str, Any], usage_dict)
-                )
-        elif hasattr(result, "usage"):
-            apply_usage_to_invocation(invocation, getattr(result, "usage"))
+        if not is_cache_hit:
+            usage_as_dict = getattr(result, "usage_as_dict", None)
+            if callable(usage_as_dict):
+                usage_dict = usage_as_dict()
+                if isinstance(usage_dict, Mapping):
+                    apply_usage_to_invocation(
+                        invocation, cast(Mapping[str, Any], usage_dict)
+                    )
+            elif hasattr(result, "usage"):
+                apply_usage_to_invocation(invocation, getattr(result, "usage"))
 
         outputs = getattr(result, "outputs", None)
         if isinstance(outputs, Sequence):
@@ -617,7 +633,7 @@ def _set_lm_invocation_response(
         if resp_model:
             invocation.response_model_name = str(resp_model)
 
-        if entry.usage is not None:
+        if not is_cache_hit and entry.usage is not None:
             apply_usage_to_invocation(invocation, entry.usage)
 
         resp_obj: Any = entry.response

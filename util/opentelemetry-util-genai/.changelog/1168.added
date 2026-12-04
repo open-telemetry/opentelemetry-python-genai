@@ -1,0 +1,1 @@
+Add `InferenceInvocation.response_cached` to mark client-side cached inference spans with `gen_ai.response.cached`, omit token usage attributes, and suppress `gen_ai.client.*` metrics.
