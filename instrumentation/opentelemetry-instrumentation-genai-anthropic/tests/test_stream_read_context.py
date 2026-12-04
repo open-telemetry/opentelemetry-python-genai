@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from anthropic import APIConnectionError
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.anthropic import (
@@ -33,6 +34,8 @@ from ._sse_transport import (
 )
 
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
+# anthropic>=2.17 wraps stream read errors in APIConnectionError.
+_READ_ERRORS = (ConnectionError, APIConnectionError)
 
 
 def _iterate(stream: Any, caller: trace.Span) -> None:
@@ -109,7 +112,7 @@ def _assert_chat(
 
 def _assert_partial_failure(chat: Any, mode: ContentCapturingMode) -> None:
     assert chat.status.status_code is trace.StatusCode.ERROR
-    assert chat.attributes["error.type"] == "ConnectionError"
+    assert chat.attributes["error.type"].endswith("ConnectionError")
     assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL] == MODEL
     if mode is ContentCapturingMode.SPAN_ONLY:
         (message,) = get_content_attribute(
@@ -152,7 +155,7 @@ def test_sync_stream_read_error_keeps_partial_response(
     client = observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(ConnectionError):
+        with pytest.raises(_READ_ERRORS):
             with client.messages.stream(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
@@ -196,7 +199,7 @@ async def test_async_stream_read_error_keeps_partial_response(
     client = async_observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(ConnectionError):
+        with pytest.raises(_READ_ERRORS):
             async with client.messages.stream(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
