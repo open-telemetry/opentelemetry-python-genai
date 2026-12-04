@@ -17,4 +17,4 @@ llama-index-core>=0.14.26
 openai>=3.42.1
 openai-agents>=0.24.0
 smolagents>=1.26.0
-weaviate-client>=4.23.1
+weaviate-client>=4.25.0
