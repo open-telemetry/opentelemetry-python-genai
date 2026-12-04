@@ -27,9 +27,18 @@ from opentelemetry.semconv.attributes import (
 from opentelemetry.util.genai._inference_invocation import (
     InferenceInvocation,
 )
+from opentelemetry.util.genai.completion_hook import (
+    _NoOpCompletionHook,
+    _SafeCompletionHook,
+)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.stream import AbandonedStreamError
-from opentelemetry.util.genai.types import ContentCapturingMode, Error
+from opentelemetry.util.genai.types import (
+    ContentCapturingMode,
+    Error,
+    OutputMessage,
+    ToolCallResponsePart,
+)
 
 from .test_utils import (
     _create_input_message,
@@ -169,6 +178,100 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
     @patch.dict(
         os.environ,
         {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
+        },
+    )
+    def test_event_messages_with_noop_hooks(self) -> None:
+        for hook in (
+            None,
+            _NoOpCompletionHook(),
+            _SafeCompletionHook(_NoOpCompletionHook()),
+        ):
+            for error in (None, Error(message="failed", type="TestError")):
+                with self.subTest(
+                    hook=type(hook).__name__, failed=error is not None
+                ):
+                    self.log_exporter.clear()
+                    handler = TelemetryHandler(
+                        tracer_provider=self.tracer_provider,
+                        logger_provider=self.logger_provider,
+                        completion_hook=hook,
+                    )
+                    invocation = handler.inference("test-provider")
+                    invocation.input_messages = [
+                        _create_input_message("test query")
+                    ]
+                    invocation.output_messages = [
+                        _create_output_message("test response")
+                    ]
+                    if error is None:
+                        invocation.stop()
+                    else:
+                        invocation.fail(error)
+                    logs = self.log_exporter.get_finished_logs()
+                    self.assertEqual(len(logs), 1)
+                    attrs = logs[0].log_record.attributes
+                    for key, content in (
+                        (GenAI.GEN_AI_INPUT_MESSAGES, "test query"),
+                        (GenAI.GEN_AI_OUTPUT_MESSAGES, "test response"),
+                    ):
+                        self.assertEqual(
+                            attrs[key][0]["parts"][0]["content"], content
+                        )
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
+        },
+    )
+    def test_message_snapshot_precedes_completion_hook(self) -> None:
+        def mutate_messages(*, inputs, outputs, **kwargs) -> None:
+            inputs[0].parts[0].content = "changed"
+            outputs[0].parts[0].response["result"] = "changed"
+            inputs.clear()
+            outputs.clear()
+
+        hook = unittest.mock.MagicMock(on_completion=mutate_messages)
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=self.logger_provider,
+            completion_hook=hook,
+        )
+        for error in (None, Error(message="failed", type="TestError")):
+            with self.subTest(failed=error is not None):
+                self.log_exporter.clear()
+                invocation = handler.inference("test-provider")
+                invocation.input_messages = [_create_input_message("hello")]
+                invocation.output_messages = [
+                    OutputMessage(
+                        role="assistant",
+                        parts=[
+                            ToolCallResponsePart(
+                                response={"result": "original"}, id=None
+                            )
+                        ],
+                    )
+                ]
+                if error is None:
+                    invocation.stop()
+                else:
+                    invocation.fail(error)
+                self.assertEqual(invocation.input_messages, [])
+                self.assertEqual(invocation.output_messages, [])
+                logs = self.log_exporter.get_finished_logs()
+                self.assertEqual(len(logs), 1)
+                attrs = logs[0].log_record.attributes
+                input_part = attrs[GenAI.GEN_AI_INPUT_MESSAGES][0]["parts"][0]
+                output_part = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"][
+                    0
+                ]
+                self.assertEqual(input_part["content"], "hello")
+                self.assertEqual(output_part["response"]["result"], "original")
+
+    @patch.dict(
+        os.environ,
+        {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
         },
     )
@@ -267,6 +370,66 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         self.assertIsNotNone(span.context)
         self.assertEqual(log_record.trace_id, span.context.trace_id)
         self.assertEqual(log_record.span_id, span.context.span_id)
+
+    def test_programmatic_content_mode_overrides_environment(self) -> None:
+        for env_mode in ContentCapturingMode:
+            for mode in [None, *ContentCapturingMode]:
+                with (
+                    self.subTest(env_mode=env_mode, mode=mode),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": env_mode.name,
+                        },
+                    ),
+                ):
+                    self.span_exporter.clear()
+                    self.log_exporter.clear()
+                    handler = TelemetryHandler(
+                        tracer_provider=self.tracer_provider,
+                        logger_provider=self.logger_provider,
+                        content_capturing_mode=mode,
+                    )
+                    invocation = handler.inference(
+                        "test-provider", request_model="default-model"
+                    )
+                    invocation.input_messages = [
+                        _create_input_message("test query")
+                    ]
+                    invocation.output_messages = [
+                        _create_output_message("test response")
+                    ]
+                    invocation.stop()
+
+                    expected_mode = env_mode if mode is None else mode
+                    span_attrs = _get_span_attributes(
+                        _get_single_span(self.span_exporter)
+                    )
+                    (log,) = self.log_exporter.get_finished_logs()
+                    for attrs, capture in (
+                        (
+                            span_attrs,
+                            expected_mode
+                            in (
+                                ContentCapturingMode.SPAN_ONLY,
+                                ContentCapturingMode.SPAN_AND_EVENT,
+                            ),
+                        ),
+                        (
+                            log.log_record.attributes,
+                            expected_mode
+                            in (
+                                ContentCapturingMode.EVENT_ONLY,
+                                ContentCapturingMode.SPAN_AND_EVENT,
+                            ),
+                        ),
+                    ):
+                        self.assertEqual(
+                            GenAI.GEN_AI_INPUT_MESSAGES in attrs, capture
+                        )
+                        self.assertEqual(
+                            GenAI.GEN_AI_OUTPUT_MESSAGES in attrs, capture
+                        )
 
     @patch.dict(
         os.environ,
@@ -446,6 +609,7 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
             content_capturing_mode=ContentCapturingMode.NO_CONTENT,
         )
         self.assertTrue(inv_enabled._emit_event)
+        inv_enabled.stop()
 
         logger_disabled = self.logger_provider.get_logger("test-disabled")
         logger_disabled.enabled = unittest.mock.MagicMock(return_value=False)
@@ -459,6 +623,7 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
             content_capturing_mode=ContentCapturingMode.EVENT_ONLY,
         )
         self.assertFalse(inv_disabled._emit_event)
+        inv_disabled.stop()
 
     @patch.dict(
         os.environ,
