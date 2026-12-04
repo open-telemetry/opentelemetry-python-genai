@@ -11,6 +11,8 @@ import os
 import sys
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -19,17 +21,45 @@ if TYPE_CHECKING:
     from agno.media import Audio, File, Image, Video
 
     # Renamed from agno.models.metrics.Metrics in Agno 3; TYPE_CHECKING keeps 2.x runtime-safe.
-    from agno.metrics import MessageMetrics
+    from agno.metrics import MessageMetrics, RunMetrics
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse
+    from agno.workflow.types import WorkflowMetrics
 
     MediaItem = Image | Audio | Video | File
+
+    def _run_metrics_cls() -> type[RunMetrics]:
+        """Return the agno class that carries token usage for a run."""
+        ...
+
+else:
+
+    @cache
+    def _run_metrics_cls() -> Any:
+        """Return the agno class that carries token usage for a run.
+
+        agno 3.0 moved ``agno.models.metrics.Metrics`` to
+        ``agno.metrics.RunMetrics``, so read the class from the module the
+        installed release ships. Deferred rather than imported at module scope
+        so this module stays importable before agno is installed.
+        """
+        try:
+            from agno.metrics import RunMetrics
+        except ImportError:  # agno < 3.0
+            from agno.models.metrics import Metrics as RunMetrics
+
+        return RunMetrics
+
 
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GenAiProviderNameValues,
 )
-from opentelemetry.util.genai.invocation import InferenceInvocation
+from opentelemetry.util.genai.invocation import (
+    InferenceInvocation,
+    LocalAgentInvocation,
+    WorkflowInvocation,
+)
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -65,6 +95,281 @@ def safe_int(val: Any) -> int | None:
         return int(val)
     except (ValueError, TypeError):
         return None
+
+
+# agno reports cache reads and writes outside ``input_tokens`` for the
+# Anthropic-shaped model classes: Anthropic itself, Bedrock, and the Vertex AI
+# and Azure AI Foundry classes, which inherit the Anthropic ``_get_metrics``
+# while carrying their own provider string. OpenAI, Azure and Gemini fold the
+# cached part into ``input_tokens``, so adding it there would count the same
+# tokens twice. A new provider that inherits the Anthropic accounting belongs
+# in this set.
+_CACHE_TOKENS_OUTSIDE_INPUT = frozenset(
+    {"anthropic", "awsbedrock", "vertexai", "azurefoundry"}
+)
+
+
+def _normalize_provider(provider: str | None) -> str | None:
+    """Reduce agno's provider string to the shape the lookup uses.
+
+    agno sets ``provider`` on each model class ("Anthropic", "AwsBedrock"), and
+    falls back to ``"{name} ({id})"`` when a model leaves it unset.
+    """
+    if not provider:
+        return None
+    name = provider.split(" (")[0]
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def total_input_tokens(
+    input_tokens: int | None,
+    cache_read_input_tokens: int | None,
+    cache_write_input_tokens: int | None,
+    provider: str | None = None,
+) -> int | None:
+    """Fold agno's cached prompt tokens into ``gen_ai.usage.input_tokens``.
+
+    Whether the cached tokens belong in the sum depends on the provider: agno
+    keeps them outside ``input_tokens`` for Anthropic, Bedrock, Vertex AI and
+    Azure AI Foundry, and inside it for OpenAI, Azure and Gemini. An
+    unrecognized or missing provider is left unsummed rather than guessed at.
+
+    Returns ``None`` only when agno reported no counts at all. An explicit
+    zero is a count: a fully cached prompt can arrive as 0 input alongside a
+    non-zero output, and dropping the attribute there would hide it.
+    ``record_token_usage`` is what suppresses a wholly empty metric set.
+    """
+    if (
+        input_tokens is None
+        and cache_read_input_tokens is None
+        and cache_write_input_tokens is None
+    ):
+        return None
+    total = input_tokens or 0
+    if _normalize_provider(provider) in _CACHE_TOKENS_OUTSIDE_INPUT:
+        total += (cache_read_input_tokens or 0) + (
+            cache_write_input_tokens or 0
+        )
+    return total
+
+
+@dataclass(frozen=True)
+class UnobservableUsage:
+    """A continuation whose earlier usage the instrumentation cannot see.
+
+    ``continue_run(run_id=...)`` makes agno reload the paused run, including its
+    cumulative metrics, from agno's own storage. This instrumentation does not
+    read that store, so there is no baseline to subtract; recording the result
+    would attribute the paused run's tokens to the continuation's span.
+    """
+
+
+UNOBSERVABLE_USAGE = UnobservableUsage()
+
+
+def record_token_usage(
+    invocation: LocalAgentInvocation | WorkflowInvocation,
+    metrics: RunMetrics | WorkflowMetrics | None,
+    provider: str | None = None,
+    *,
+    baseline: UsageBaseline | UnobservableUsage | None = None,
+) -> None:
+    """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
+
+    ``provider`` is agno's ``RunOutput.model_provider``; it decides whether the
+    cached prompt tokens sit outside ``input_tokens``. When the metrics carry a
+    per-model ``details`` breakdown, each entry is normalized with its own
+    provider instead, because the aggregate sums every model in the run while
+    ``model_provider`` names only the primary one. Workflow results carry a
+    ``WorkflowMetrics`` with no token fields, and workflow invocations carry no
+    ``input_tokens``, so both are left alone.
+
+    ``baseline`` is the counters the run already reported when this span
+    started. agno accumulates a resumed run into the same metrics object, so
+    the result of a continuation carries the paused run's tokens too; passing
+    the baseline records only what the continuation added. A continuation whose
+    earlier usage cannot be observed passes ``UNOBSERVABLE_USAGE`` instead:
+    reporting the cumulative total would bill the paused run's prompt twice.
+    """
+    if isinstance(baseline, UnobservableUsage):
+        return
+    if not isinstance(invocation, LocalAgentInvocation) or not isinstance(
+        metrics, _run_metrics_cls()
+    ):
+        return
+    if baseline is not None and not baseline.applies_to(metrics):
+        # The result carries its own attempt's counts, not the running total,
+        # so there is nothing of the earlier span's usage in it.
+        baseline = None
+    input_tokens = _run_input_tokens(metrics, provider, baseline)
+    output_tokens = safe_int(metrics.output_tokens)
+    if baseline is not None and output_tokens is not None:
+        output_tokens = max(output_tokens - baseline.output_tokens, 0)
+    if not any((input_tokens, output_tokens)):
+        # All-zero metrics mean agno reported nothing, not that the run used
+        # no tokens.
+        return
+    if input_tokens is not None:
+        invocation.input_tokens = input_tokens
+    if output_tokens is not None:
+        invocation.output_tokens = output_tokens
+
+
+def _run_input_tokens(
+    metrics: RunMetrics,
+    provider: str | None,
+    baseline: UsageBaseline | None = None,
+) -> int | None:
+    """The run's input tokens, with cached prompt tokens folded in per model."""
+    per_model = _per_model_input_tokens(
+        getattr(metrics, "details", None), baseline
+    )
+    if per_model is not None:
+        return per_model
+    input_tokens = safe_int(metrics.input_tokens)
+    cache_read = safe_int(metrics.cache_read_tokens)
+    cache_write = safe_int(metrics.cache_write_tokens)
+    if baseline is not None:
+        input_tokens = _counted_since(input_tokens, baseline.input_tokens)
+        cache_read = _counted_since(cache_read, baseline.cache_read_tokens)
+        cache_write = _counted_since(cache_write, baseline.cache_write_tokens)
+    return total_input_tokens(
+        input_tokens,
+        cache_read,
+        cache_write,
+        provider,
+    )
+
+
+def _counted_since(now: int | None, was: int) -> int | None:
+    """A counter's value now less what it held at the baseline."""
+    if now is None:
+        return None
+    return max(now - was, 0)
+
+
+@dataclass(frozen=True)
+class UsageBaseline:
+    """The token counters a run had reported when a span started.
+
+    A resumed run keeps accumulating into the same metrics object, so a
+    continuation's result repeats the paused run's counts; subtracting this
+    baseline is what keeps the second span from billing the same prompt twice.
+    """
+
+    input_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    output_tokens: int
+    models: tuple[tuple[str, str, str, int, int, int], ...] = ()
+    source: Any = field(default=None, compare=False)
+
+    def applies_to(self, metrics: Any) -> bool:
+        """Whether ``metrics`` is the object this baseline was read from.
+
+        agno accumulates a resumed run into the paused run's metrics, so a
+        continuation's numbers are cumulative exactly when the object is the
+        same one; a stream that reports a fresh per-attempt object is not.
+        """
+        return metrics is self.source
+
+    def model_counters(
+        self,
+    ) -> dict[tuple[str, str, str], tuple[int, int, int]]:
+        """Per-model counters, keyed the way ``details`` entries identify one.
+
+        agno keys ``details`` by the model's role in the run (``model``,
+        ``output_model``, ``parser_model``) and a run can use the same provider
+        and model id in more than one role, so the role is part of the key.
+        """
+        return {
+            (role, provider, model_id): (
+                input_tokens,
+                cache_read,
+                cache_write,
+            )
+            for role, provider, model_id, input_tokens, cache_read, cache_write in (
+                self.models
+            )
+        }
+
+
+def usage_baseline(metrics: Any) -> UsageBaseline | None:
+    """Snapshot a run's counters, or ``None`` when there is nothing to offset."""
+    if not isinstance(metrics, _run_metrics_cls()):
+        return None
+    models: list[tuple[str, str, str, int, int, int]] = []
+    details = getattr(metrics, "details", None)
+    if isinstance(details, dict):
+        for role, entries in cast("dict[str, Any]", details).items():
+            if not isinstance(entries, (list, tuple)):
+                continue
+            for entry in cast("Sequence[Any]", entries):
+                models.append(
+                    (
+                        str(role),
+                        str(getattr(entry, "provider", "") or ""),
+                        str(getattr(entry, "id", "") or ""),
+                        safe_int(getattr(entry, "input_tokens", None)) or 0,
+                        safe_int(getattr(entry, "cache_read_tokens", None))
+                        or 0,
+                        safe_int(getattr(entry, "cache_write_tokens", None))
+                        or 0,
+                    )
+                )
+    return UsageBaseline(
+        source=metrics,
+        input_tokens=safe_int(metrics.input_tokens) or 0,
+        cache_read_tokens=safe_int(metrics.cache_read_tokens) or 0,
+        cache_write_tokens=safe_int(metrics.cache_write_tokens) or 0,
+        output_tokens=safe_int(metrics.output_tokens) or 0,
+        models=tuple(models),
+    )
+
+
+def _per_model_input_tokens(
+    details: Any, baseline: UsageBaseline | None = None
+) -> int | None:
+    """Sum each model's input tokens, normalizing with that model's provider.
+
+    With ``baseline``, only the tokens a model added since the baseline run are
+    counted: a continuation reports the paused run's counts plus its own, and
+    the paused part was already recorded on the first span.
+    """
+    if not isinstance(details, dict):
+        return None
+    typed = cast("dict[str, Any]", details)
+    if not typed:
+        return None
+    known = baseline.model_counters() if baseline is not None else {}
+    total = 0
+    counted = False
+    for role, entries in typed.items():
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in cast("Sequence[Any]", entries):
+            input_tokens = safe_int(getattr(entry, "input_tokens", None))
+            cache_read = safe_int(getattr(entry, "cache_read_tokens", None))
+            cache_write = safe_int(getattr(entry, "cache_write_tokens", None))
+            if input_tokens is None and cache_read is None:
+                continue
+            key = (
+                str(role),
+                str(getattr(entry, "provider", "") or ""),
+                str(getattr(entry, "id", "") or ""),
+            )
+            was_input, was_read, was_write = known.get(key, (0, 0, 0))
+            input_tokens = max((input_tokens or 0) - was_input, 0)
+            cache_read = max((cache_read or 0) - was_read, 0)
+            cache_write = max((cache_write or 0) - was_write, 0)
+            counted = True
+            total += input_tokens
+            if (
+                _normalize_provider(getattr(entry, "provider", None))
+                in _CACHE_TOKENS_OUTSIDE_INPUT
+            ):
+                total += cache_read + cache_write
+    return total if counted else None
 
 
 def safe_float(val: Any) -> float | None:
