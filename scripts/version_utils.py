@@ -12,6 +12,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 
 def find_package_dir(repo_root: Path, package_name: str) -> Path | None:
     for path in sorted(repo_root.glob("instrumentation/*")) + sorted(
@@ -88,15 +91,32 @@ def parse_major_minor(version: str) -> tuple[int, int]:
 
 UTIL_GENAI = "opentelemetry-util-genai"
 
-_UTIL_GENAI_REQ = re.compile(
-    rf'"{UTIL_GENAI}(?P<extras>\[[^\]]*\])?(?=[\s<>=~!;"])[^";]*(?P<marker>;[^"]*)?"'
-)
-
 
 def util_genai_specifier(util_version: str) -> str:
     """Specifier that pins instrumentations to the util-genai minor they're developed against."""
     major, minor = parse_major_minor(util_version)
     return f">= {util_version}, <{major}.{minor + 1}"
+
+
+def _util_genai_deps(pyproject: dict) -> list[str]:
+    project = pyproject.get("project", {})
+    deps = list(project.get("dependencies", []))
+    for extra_deps in project.get("optional-dependencies", {}).values():
+        deps.extend(extra_deps)
+    return [
+        dep
+        for dep in deps
+        if canonicalize_name(Requirement(dep).name) == UTIL_GENAI
+    ]
+
+
+def _pin_requirement(dep: str, spec: str) -> str:
+    extras = sorted(Requirement(dep).extras)
+    extras_str = f"[{','.join(extras)}]" if extras else ""
+    # Keep the marker text as written: packaging re-renders it with double quotes.
+    marker = dep.partition(";")[2]
+    marker_str = f";{marker}" if marker else ""
+    return f"{UTIL_GENAI}{extras_str} {spec}{marker_str}"
 
 
 def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
@@ -110,13 +130,16 @@ def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
         repo_root.glob("instrumentation/*/pyproject.toml")
     ):
         content = pyproject_path.read_text(encoding="utf-8")
-        new_content = _UTIL_GENAI_REQ.sub(
-            lambda m: (
-                f'"{UTIL_GENAI}{m.group("extras") or ""} {spec}'
-                f'{m.group("marker") or ""}"'
-            ),
-            content,
-        )
+        new_content = content
+        for dep in dict.fromkeys(_util_genai_deps(tomllib.loads(content))):
+            pinned = _pin_requirement(dep, spec)
+            quoted = [(f"{q}{dep}{q}", f"{q}{pinned}{q}") for q in "\"'"]
+            if not any(old in new_content for old, _ in quoted):
+                raise ValueError(
+                    f"{pyproject_path}: can't locate '{dep}' to rewrite"
+                )
+            for old, new in quoted:
+                new_content = new_content.replace(old, new)
         if new_content != content:
             pyproject_path.write_text(new_content, encoding="utf-8")
             modified.append(pyproject_path)

@@ -331,6 +331,38 @@ class TestBumpPinsUtilGenai(unittest.TestCase):
             content,
         )
 
+    def test_dev_bump_rewrites_only_declared_deps(self):
+        pyproject = self.setup_repo("1.4b0", [])
+        pyproject.write_text(
+            "[project]\n"
+            'name = "opentelemetry-instrumentation-test"\n'
+            "dependencies = ['opentelemetry_util_genai >= 1.4b0.dev, <1.5']\n"
+            "[project.optional-dependencies]\n"
+            'extra = ["opentelemetry-util-genai[wrapt] >= 1.4b0.dev, <1.5"]\n'
+            "[tool.other]\n"
+            'names = ["opentelemetry-util-genai"]\n'
+            "[tool.hatch.version]\n"
+            'path = "src/version.py"\n',
+            encoding="utf-8",
+        )
+        self.bump("--dev")
+        content = pyproject.read_text(encoding="utf-8")
+        self.assertIn(f"'{self.UTIL} >= 1.5b0.dev, <1.6'", content)
+        self.assertIn(f'"{self.UTIL}[wrapt] >= 1.5b0.dev, <1.6"', content)
+        self.assertIn(f'names = ["{self.UTIL}"]', content)
+
+    def test_dev_bump_rewrites_duplicate_deps(self):
+        dep = f"{self.UTIL} >= 1.4b0.dev, <1.5"
+        pyproject = self.setup_repo("1.4b0", [dep])
+        pyproject.write_text(
+            pyproject.read_text(encoding="utf-8")
+            + f'[project.optional-dependencies]\nextra = ["{dep}"]\n',
+            encoding="utf-8",
+        )
+        self.bump("--dev")
+        content = pyproject.read_text(encoding="utf-8")
+        self.assertEqual(content.count(f'"{self.UTIL} >= 1.5b0.dev, <1.6"'), 2)
+
     def test_major_bump_moves_pin_to_next_major(self):
         pyproject = self.setup_repo(
             "1.4b0", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
