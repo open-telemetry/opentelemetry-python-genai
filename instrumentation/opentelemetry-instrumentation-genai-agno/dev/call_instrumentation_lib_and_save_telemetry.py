@@ -7,18 +7,17 @@ from agno.agent import Agent
 from agno.models.google import Gemini
 from google.protobuf import text_format
 
-from opentelemetry import _logs as logs
-from opentelemetry import trace
-from opentelemetry.exporter.otlp.proto.common._internal import (
-    _log_encoder,
+from opentelemetry import logs, trace
+from opentelemetry.exporter.otlp.proto.common import (
+    log_encoder,
     trace_encoder,
 )
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -47,7 +46,7 @@ logs.set_logger_provider(logger_provider)
 
 def write_logs_to_file(file_name: str):
     log_records = in_memory_log_exporter.get_finished_logs()
-    log_proto = _log_encoder.encode_logs(log_records)
+    log_proto = log_encoder.encode_logs(log_records)
     with open(
         os.path.join(os.getcwd(), file_name + ".textproto"),
         "w",

@@ -21,7 +21,7 @@ with a custom processor:
 
     from typing import Any
 
-    from opentelemetry.sdk._logs import (
+    from opentelemetry.sdk.logs import (
         LogRecordProcessor,
         ReadWriteLogRecord,
     )
@@ -43,8 +43,10 @@ with a custom processor:
                 return
             self._processor.on_emit(log_record)
 
-        def shutdown(self) -> None:
-            self._processor.shutdown()
+        def shutdown(
+            self, timeout_millis: float = 30_000, **kwargs: Any
+        ) -> None:
+            self._processor.shutdown(timeout_millis=timeout_millis, **kwargs)
 
         def force_flush(self, timeout_millis: int = 30000) -> bool:
             return self._processor.force_flush(timeout_millis)

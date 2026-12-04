@@ -73,7 +73,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     to_output_messages,
 )
 from opentelemetry.instrumentation.genai.langchain.version import __version__
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
