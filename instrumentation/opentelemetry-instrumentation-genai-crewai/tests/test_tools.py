@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 
 import pytest
 from crewai.tools import BaseTool
@@ -21,7 +22,13 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import SpanKind, StatusCode
 
-from .scripted import AddTool, FailingTool, async_multiply, multiply
+from .scripted import (
+    TOOL_ERROR,
+    AddTool,
+    FailingTool,
+    async_multiply,
+    multiply,
+)
 
 
 def _tool_span(exporter: InMemorySpanExporter) -> ReadableSpan:
@@ -30,13 +37,44 @@ def _tool_span(exporter: InMemorySpanExporter) -> ReadableSpan:
     return spans[0]
 
 
+# Each tool entry point, called with the add arguments.
+def _run(tool: BaseTool) -> object:
+    return tool.run(left=2, right=3)
+
+
+def _arun(tool: BaseTool) -> object:
+    return asyncio.run(tool.arun(left=2, right=3))
+
+
+def _invoke(tool: BaseTool) -> object:
+    return tool.to_structured_tool().invoke(input={"left": 2, "right": 3})
+
+
+def _ainvoke(tool: BaseTool) -> object:
+    return asyncio.run(
+        tool.to_structured_tool().ainvoke(input={"left": 2, "right": 3})
+    )
+
+
+ENTRY_POINTS = [
+    pytest.param(_run, id="run"),
+    pytest.param(_arun, id="arun"),
+    pytest.param(_invoke, id="invoke"),
+    pytest.param(_ainvoke, id="ainvoke"),
+]
+
+
 @pytest.mark.usefixtures("instrument_crewai")
-def test_run_span(span_exporter: InMemorySpanExporter) -> None:
-    assert AddTool().run(left=2, right=3) == 5
+@pytest.mark.parametrize("call", ENTRY_POINTS)
+def test_tool_span(
+    span_exporter: InMemorySpanExporter, call: Callable[[BaseTool], object]
+) -> None:
+    assert call(AddTool()) == 5
 
     span = _tool_span(span_exporter)
     assert span.name == "execute_tool add"
     assert span.kind is SpanKind.INTERNAL
+    assert span.status.status_code is StatusCode.UNSET
     attributes = dict(span.attributes or {})
     assert attributes[GenAI.GEN_AI_OPERATION_NAME] == "execute_tool"
     assert attributes[GenAI.GEN_AI_TOOL_NAME] == "add"
@@ -49,33 +87,28 @@ def test_run_span(span_exporter: InMemorySpanExporter) -> None:
 
 
 @pytest.mark.usefixtures("instrument_crewai_with_content")
-def test_run_content(span_exporter: InMemorySpanExporter) -> None:
-    AddTool().run(left=2, right=3)
+@pytest.mark.parametrize("call", ENTRY_POINTS)
+def test_tool_content(
+    span_exporter: InMemorySpanExporter, call: Callable[[BaseTool], object]
+) -> None:
+    call(AddTool())
 
     attributes = dict(_tool_span(span_exporter).attributes or {})
     assert json.loads(
         json.dumps(attributes[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS])
-    ) == {
-        "left": 2,
-        "right": 3,
-    }
-    assert attributes[GenAI.GEN_AI_TOOL_CALL_RESULT] == 5
-
-
-@pytest.mark.usefixtures("instrument_crewai_with_content")
-def test_arun_span(span_exporter: InMemorySpanExporter) -> None:
-    assert asyncio.run(AddTool().arun(left=2, right=3)) == 5
-
-    attributes = dict(_tool_span(span_exporter).attributes or {})
-    assert attributes[GenAI.GEN_AI_TOOL_NAME] == "add"
+    ) == {"left": 2, "right": 3}
     assert attributes[GenAI.GEN_AI_TOOL_CALL_RESULT] == 5
 
 
 @pytest.mark.usefixtures("instrument_crewai")
-def test_run_failure(span_exporter: InMemorySpanExporter) -> None:
-    with pytest.raises(ValueError, match="boom"):
-        FailingTool().run()
+@pytest.mark.parametrize("call", ENTRY_POINTS)
+def test_tool_failure(
+    span_exporter: InMemorySpanExporter, call: Callable[[BaseTool], object]
+) -> None:
+    with pytest.raises(ValueError) as raised:
+        call(FailingTool())
 
+    assert raised.value is TOOL_ERROR
     span = _tool_span(span_exporter)
     assert span.status.status_code is StatusCode.ERROR
     assert (span.attributes or {})[error_attributes.ERROR_TYPE] == "ValueError"
@@ -144,26 +177,3 @@ def test_structured_tool_invoke(span_exporter: InMemorySpanExporter) -> None:
         "right": 3,
     }
     assert attributes[GenAI.GEN_AI_TOOL_CALL_RESULT] == 5
-
-
-@pytest.mark.usefixtures("instrument_crewai")
-def test_structured_tool_ainvoke(span_exporter: InMemorySpanExporter) -> None:
-    structured = AddTool().to_structured_tool()
-
-    assert asyncio.run(structured.ainvoke(input={"left": 2, "right": 3})) == 5
-
-    _tool_span(span_exporter)
-
-
-@pytest.mark.usefixtures("instrument_crewai")
-def test_structured_tool_invoke_failure(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    structured = FailingTool().to_structured_tool()
-
-    with pytest.raises(ValueError, match="boom"):
-        structured.invoke(input={})
-
-    span = _tool_span(span_exporter)
-    assert span.status.status_code is StatusCode.ERROR
-    assert (span.attributes or {})[error_attributes.ERROR_TYPE] == "ValueError"

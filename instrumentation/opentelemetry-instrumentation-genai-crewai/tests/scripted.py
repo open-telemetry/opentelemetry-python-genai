@@ -120,12 +120,19 @@ class FlakyAddTool(AddTool):
         return self._run(left, right)
 
 
+TOOL_ERROR = ValueError("boom")
+
+
 class FailingTool(BaseTool):
     name: str = "explode"
     description: str = "Always fails."
+    args_schema: type[BaseModel] = AddArgs
 
-    def _run(self) -> str:
-        raise ValueError("boom")
+    def _run(self, left: int, right: int) -> int:
+        raise TOOL_ERROR
+
+    async def _arun(self, left: int, right: int) -> int:
+        raise TOOL_ERROR
 
 
 @tool("Multiply Numbers")
