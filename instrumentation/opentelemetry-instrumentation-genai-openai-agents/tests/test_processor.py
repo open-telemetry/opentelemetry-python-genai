@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import gc
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import openai
 import pytest
 from agents import RunHooks
 from agents.tracing.span_data import (
@@ -16,6 +17,7 @@ from agents.tracing.span_data import (
     HandoffSpanData,
     ResponseSpanData,
 )
+from openai.types.responses import FunctionTool, Response, WebSearchTool
 
 from opentelemetry.instrumentation.genai.openai_agents.processor import (
     GenAIRunHooks,
@@ -26,6 +28,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
@@ -34,6 +37,9 @@ from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
     ToolInvocation,
 )
+
+if TYPE_CHECKING:
+    from openai.types.responses import Tool
 
 
 class _Span:
@@ -61,6 +67,60 @@ class _Trace:
 
 def _build_handler() -> MagicMock:
     return MagicMock()
+
+
+_WEATHER_PARAMETERS = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+    "additionalProperties": False,
+}
+
+
+def _weather_tool() -> FunctionTool:
+    return FunctionTool(
+        type="function",
+        name="get_weather",
+        description="Return the forecast for a city.",
+        parameters=_WEATHER_PARAMETERS,
+        strict=True,
+    )
+
+
+def _lookup_tool() -> FunctionTool:
+    return FunctionTool(
+        type="function", name="lookup", parameters={"type": "object"}
+    )
+
+
+def _response(*tools: Tool | dict[str, object]) -> Response:
+    return Response.model_construct(tools=list(tools))
+
+
+def _billing_namespace(*members: str) -> dict[str, object]:
+    return {
+        "type": "namespace",
+        "name": "billing",
+        "tools": [{"type": "function", "name": member} for member in members],
+    }
+
+
+def _docs_mcp(**config: object) -> dict[str, object]:
+    return {"type": "mcp", "server_label": "docs", **config}
+
+
+def _run_agent(
+    processor: GenAITracingProcessor, *responses: Response | None
+) -> None:
+    agent_span = _Span(AgentSpanData(name="weather_agent"))
+    processor.on_span_start(agent_span)
+    for response in responses:
+        response_span = _Span(
+            ResponseSpanData(response=response), parent_id=agent_span.span_id
+        )
+        processor.on_span_start(response_span)
+        processor.on_span_end(response_span)
+    processor.on_span_end(agent_span)
 
 
 def test_trace_start_end_creates_and_stops_workflow() -> None:
@@ -559,3 +619,397 @@ def test_state_uses_weakref_so_dropped_spans_are_collected() -> None:
 
     assert len(processor._invocations) == 0
     assert not processor._agent_spans
+
+
+def test_response_tools_recorded_as_agent_tool_definitions(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(
+        processor,
+        _response(
+            _weather_tool(),
+            WebSearchTool(type="web_search"),
+            {"type": "custom", "name": "grammar"},
+        ),
+    )
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert agent_span.attributes["gen_ai.tool.definitions"] == (
+        {
+            "name": "get_weather",
+            "description": "Return the forecast for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ("city",),
+                "additionalProperties": False,
+            },
+            "type": "function",
+        },
+        {"name": "web_search", "type": "web_search"},
+        {"name": "grammar", "type": "custom"},
+    )
+
+
+def test_tool_definitions_recorded_when_every_turn_matches(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(
+        processor,
+        _response(_weather_tool(), _lookup_tool()),
+        _response(_weather_tool(), _lookup_tool()),
+    )
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert agent_span.attributes["gen_ai.tool.definitions"] == (
+        {
+            "name": "get_weather",
+            "description": "Return the forecast for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ("city",),
+                "additionalProperties": False,
+            },
+            "type": "function",
+        },
+        {
+            "name": "lookup",
+            "parameters": {"type": "object"},
+            "type": "function",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        pytest.param((None,), id="no-response"),
+        pytest.param((_response(),), id="no-tools"),
+        pytest.param((), id="no-response-span"),
+        pytest.param(
+            (
+                _response(_weather_tool(), _lookup_tool()),
+                _response(_weather_tool()),
+            ),
+            id="tool-removed",
+        ),
+        pytest.param(
+            (
+                _response(_weather_tool()),
+                _response(_weather_tool(), _lookup_tool()),
+            ),
+            id="tool-added",
+        ),
+        pytest.param(
+            (_response(), _response(_weather_tool())), id="first-turn-empty"
+        ),
+        pytest.param(
+            (
+                _response(_weather_tool()),
+                _response(_lookup_tool()),
+                _response(_weather_tool()),
+            ),
+            id="changes-back",
+        ),
+        pytest.param(
+            (_response(_weather_tool()), None),
+            id="later-turn-no-response",
+        ),
+        pytest.param(
+            (None, _response(_weather_tool())),
+            id="first-turn-no-response",
+        ),
+        pytest.param(
+            (_response(_weather_tool()), None, _response(_weather_tool())),
+            id="no-response-between-matching-turns",
+        ),
+        pytest.param((None, None), id="every-turn-no-response"),
+        pytest.param(
+            (
+                _response(_billing_namespace("refund", "invoice")),
+                _response(_billing_namespace("invoice")),
+            ),
+            id="namespace-member-disabled",
+            marks=pytest.mark.skipif(
+                not hasattr(openai.types.responses, "NamespaceTool"),
+                reason="This openai version has no namespace tools",
+            ),
+        ),
+        pytest.param(
+            (
+                _response(_docs_mcp(allowed_tools=["read"])),
+                _response(_docs_mcp(allowed_tools=["read", "write"])),
+            ),
+            id="mcp-allowed-tools-changed",
+        ),
+        pytest.param(
+            (
+                _response(_docs_mcp(allowed_tools={"read_only": True})),
+                _response(_docs_mcp(allowed_tools={"read_only": False})),
+            ),
+            id="mcp-tool-filter-changed",
+        ),
+    ],
+)
+def test_tool_definitions_omitted(
+    responses: tuple[Response | None, ...],
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    hook = MagicMock(spec=CompletionHook)
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider, completion_hook=hook
+    )
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(processor, *responses)
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert "gen_ai.tool.definitions" not in agent_span.attributes
+    (call,) = hook.on_completion.call_args_list
+    assert call.kwargs["tool_definitions"] is None
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        pytest.param(
+            _docs_mcp(authorization="t1"),
+            _docs_mcp(authorization="t2"),
+            id="mcp-token-refreshed",
+        ),
+        pytest.param(
+            _docs_mcp(require_approval="always"),
+            _docs_mcp(require_approval="never"),
+            id="mcp-require-approval-changed",
+        ),
+    ],
+)
+def test_tool_settings_changes_keep_tool_definitions(
+    first: dict[str, object],
+    later: dict[str, object],
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settings and credentials don't change which tools are available."""
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(processor, _response(first), _response(later))
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert agent_span.attributes["gen_ai.tool.definitions"] == (
+        {"name": "docs", "type": "mcp"},
+    )
+
+
+def test_model_call_inside_tool_is_not_an_agent_turn(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    agent = _Span(AgentSpanData(name="weather_agent"))
+    first_turn, last_turn = (
+        _Span(
+            ResponseSpanData(response=_response(_weather_tool())),
+            parent_id=agent.span_id,
+        )
+        for _ in range(2)
+    )
+    tool = _Span(
+        FunctionSpanData(name="lookup", input=None, output=None),
+        parent_id=agent.span_id,
+    )
+    tool_call = _Span(
+        ResponseSpanData(response=_response()), parent_id=tool.span_id
+    )
+
+    for event, span in [
+        ("start", agent),
+        ("start", first_turn),
+        ("end", first_turn),
+        ("start", tool),
+        ("start", tool_call),
+        ("end", tool_call),
+        ("end", tool),
+        ("start", last_turn),
+        ("end", last_turn),
+        ("end", agent),
+    ]:
+        getattr(processor, f"on_span_{event}")(span)
+
+    (agent_span,) = [
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.name.startswith("invoke_agent")
+    ]
+    assert agent_span.attributes is not None
+    assert [
+        definition["name"]
+        for definition in agent_span.attributes["gen_ai.tool.definitions"]
+    ] == ["get_weather"]
+
+
+@pytest.mark.parametrize("generation_first", [False, True])
+def test_non_responses_turn_omits_tool_definitions(
+    generation_first: bool,
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat Completions and similar turns don't expose the tools sent."""
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    turns: list[Any] = [
+        ResponseSpanData(response=_response(_weather_tool())),
+        GenerationSpanData(),
+    ]
+    if generation_first:
+        turns.reverse()
+
+    agent = _Span(AgentSpanData(name="weather_agent"))
+    processor.on_span_start(agent)
+    for span_data in turns:
+        turn = _Span(span_data, parent_id=agent.span_id)
+        processor.on_span_start(turn)
+        processor.on_span_end(turn)
+    processor.on_span_end(agent)
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert "gen_ai.tool.definitions" not in agent_span.attributes
+
+
+def test_tool_definitions_only_reach_hook_when_capture_disabled(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, raising=False
+    )
+    hook = MagicMock(spec=CompletionHook)
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider, completion_hook=hook
+    )
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    _run_agent(processor, _response(_weather_tool()))
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert "gen_ai.tool.definitions" not in agent_span.attributes
+    (call,) = hook.on_completion.call_args_list
+    assert [
+        definition.name for definition in call.kwargs["tool_definitions"]
+    ] == ["get_weather"]
+
+
+def test_handoffs_recorded_as_function_tools(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    handoff = FunctionTool(
+        type="function",
+        name="transfer_to_specialist",
+        parameters={"type": "object"},
+    )
+
+    _run_agent(processor, _response(_weather_tool(), handoff))
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert [
+        definition["name"]
+        for definition in agent_span.attributes["gen_ai.tool.definitions"]
+    ] == ["get_weather", "transfer_to_specialist"]
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        pytest.param(
+            [
+                {"type": "mcp", "server_label": "github"},
+                {"type": "mcp", "server_label": "jira"},
+            ],
+            (
+                {"name": "github", "type": "mcp"},
+                {"name": "jira", "type": "mcp"},
+            ),
+            id="mcp-server-label",
+        ),
+        pytest.param(
+            [{"type": "namespace", "name": "billing", "tools": []}],
+            ({"name": "billing", "type": "namespace"},),
+            id="namespace-name",
+        ),
+        pytest.param(
+            [{"type": "brand_new_tool"}],
+            ({"name": "brand_new_tool", "type": "brand_new_tool"},),
+            id="unknown-type",
+        ),
+    ],
+)
+def test_hosted_tools_recorded_as_generic_definitions(
+    tools: list[dict[str, object]],
+    expected: tuple[dict[str, str], ...],
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    turn = _response(*tools)
+
+    _run_agent(processor, turn, turn)
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert agent_span.attributes["gen_ai.tool.definitions"] == expected
