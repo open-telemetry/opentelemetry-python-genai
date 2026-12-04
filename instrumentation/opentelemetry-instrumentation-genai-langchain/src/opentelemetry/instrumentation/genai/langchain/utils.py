@@ -41,6 +41,7 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
 )
 from opentelemetry.util.genai.utils import decode_base64, image_from_url
+from opentelemetry.util.types import AnyValue
 
 # Mapping from LangChain ``ls_provider`` metadata values to the well-known
 # ``gen_ai.provider.name`` values defined by the GenAI semantic conventions.
@@ -630,6 +631,38 @@ def resolve_response_model_and_id(
         response_model = served_model
 
     return response_model, response_id
+
+
+def extract_token_usage(
+    usage: Mapping[str, AnyValue],
+) -> tuple[int | None, int | None]:
+    """Read input and output totals from LangChain provider usage metadata."""
+    input_tokens = usage.get(
+        "input_tokens",
+        usage.get("prompt_tokens", usage.get("prompt_token_count")),
+    )
+    output_tokens = usage.get(
+        "output_tokens",
+        usage.get("completion_tokens", usage.get("candidates_token_count")),
+    )
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+        # Anthropic reports cached input separately from uncached input.
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            cache_tokens = usage.get(key)
+            if isinstance(cache_tokens, int) and not isinstance(
+                cache_tokens, bool
+            ):
+                input_tokens += cache_tokens
+    else:
+        input_tokens = None
+
+    return (
+        input_tokens,
+        output_tokens
+        if isinstance(output_tokens, int)
+        and not isinstance(output_tokens, bool)
+        else None,
+    )
 
 
 def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
