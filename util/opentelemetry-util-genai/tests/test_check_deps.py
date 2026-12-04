@@ -14,318 +14,98 @@ try:
     from check_deps import (
         check_instruments_match,
         check_latest_requirements,
+        check_oldest_local_installs,
         check_util_genai_pin,
-        check_workspace_dependencies,
     )
 finally:
     if scripts_dir in sys.path:
         sys.path.remove(scripts_dir)
 
 
-class TestCheckWorkspaceDependencies(unittest.TestCase):
+class TestCheckOldestLocalInstalls(unittest.TestCase):
+    UTIL = "opentelemetry-util-genai"
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_root = Path(self.temp_dir.name)
 
-        # Setup workspace packages
-        self.util_dir = self.repo_root / "util" / "opentelemetry-util-genai"
-        self.util_dir.mkdir(parents=True, exist_ok=True)
-        (self.util_dir / "pyproject.toml").write_text(
-            '[project]\nname = "opentelemetry-util-genai"\n',
-            encoding="utf-8",
+        util_dir = self.repo_root / "util" / self.UTIL
+        util_dir.mkdir(parents=True)
+        (util_dir / "pyproject.toml").write_text(
+            f'[project]\nname = "{self.UTIL}"\n', encoding="utf-8"
         )
-
-        self.workspace_packages = {
-            "opentelemetry-util-genai": (self.util_dir, "1.2b0.dev"),
-        }
+        self.workspace_packages = {self.UTIL: (util_dir, "1.2b0.dev")}
 
         self.pkg_dir = (
             self.repo_root
             / "instrumentation"
             / "opentelemetry-instrumentation-test"
         )
-        self.pkg_dir.mkdir(parents=True, exist_ok=True)
-        self.tests_dir = self.pkg_dir / "tests"
-        self.tests_dir.mkdir(parents=True, exist_ok=True)
-        self.oldest_path = self.tests_dir / "requirements.oldest.txt"
+        (self.pkg_dir / "tests").mkdir(parents=True)
+        self.oldest_path = self.pkg_dir / "tests" / "requirements.oldest.txt"
+        self.pyproject = {
+            "project": {
+                "name": "opentelemetry-instrumentation-test",
+                "dependencies": [f"{self.UTIL} >= 1.2b0.dev, <1.3"],
+            }
+        }
 
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_released_floor_without_editable_passes(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0, < 2"],
-            }
-        }
-        errors = check_workspace_dependencies(
+    def check(self, oldest: str) -> list[str]:
+        self.oldest_path.write_text(oldest, encoding="utf-8")
+        return check_oldest_local_installs(
             self.pkg_dir,
-            pyproject,
-            None,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
-
-    def test_released_floor_with_editable_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "-e ../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
+            self.pyproject,
             self.oldest_path,
             self.repo_root,
             self.workspace_packages,
         )
+
+    def test_editable_util_passes(self):
+        self.assertEqual(self.check(f"-e ../../util/{self.UTIL}[wrapt]\n"), [])
+
+    def test_non_editable_local_util_passes(self):
+        self.assertEqual(self.check(f"../../util/{self.UTIL}\n"), [])
+
+    def test_missing_util_install_fails(self):
+        errors = self.check("foo==1.0\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("released version on PyPI", errors[0])
-        self.assertIn("Remove the local/editable install", errors[0])
+        self.assertIn("must install", errors[0])
 
-    def test_released_floor_with_non_editable_local_path_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
+    def test_no_oldest_file_passes(self):
+        self.assertEqual(
+            check_oldest_local_installs(
+                self.pkg_dir,
+                self.pyproject,
+                self.oldest_path,
+                self.repo_root,
+                self.workspace_packages,
+            ),
+            [],
         )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("released version on PyPI", errors[0])
-        self.assertIn("Remove the local/editable install", errors[0])
 
-    def test_matching_dev_floor_with_editable_passes(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0.dev, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "-e ../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
+    def test_test_only_workspace_package_passes(self):
+        other_dir = self.repo_root / "instrumentation" / "other-instr"
+        other_dir.mkdir(parents=True)
+        self.workspace_packages["other-instr"] = (other_dir, "1.2b0.dev")
+        self.assertEqual(
+            self.check(f"-e ../../util/{self.UTIL}\n-e ../other-instr\n"),
+            [],
         )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
 
-    def test_matching_dev_floor_with_non_editable_local_path_passes(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0.dev, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
-
-    def test_matching_dev_floor_missing_editable_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0.dev, < 2"],
-            }
-        }
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            None,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("unreleased '1.2b0.dev'", errors[0])
-        self.assertIn("missing a local/editable install", errors[0])
-
-    def test_previous_dev_floor_without_editable_passes(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0.dev, < 2"],
-            }
-        }
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            None,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
-
-    def test_exceeding_dev_floor_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.3b0.dev, < 2"],
-            }
-        }
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            None,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("exceeds current workspace version", errors[0])
-
-    def test_extraneous_editable_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0, < 2"],
-            }
-        }
-        # Another workspace package not in declared deps
+    def test_non_workspace_local_install_fails(self):
         other_dir = self.repo_root / "util" / "other-pkg"
-        other_dir.mkdir(parents=True, exist_ok=True)
+        other_dir.mkdir(parents=True)
         (other_dir / "pyproject.toml").write_text(
-            '[project]\nname = "other-pkg"\n',
-            encoding="utf-8",
+            '[project]\nname = "other-pkg"\n', encoding="utf-8"
         )
-        self.oldest_path.write_text(
-            "-e ../../util/other-pkg\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
+        errors = self.check(
+            f"-e ../../util/{self.UTIL}\n-e ../../util/other-pkg\n"
         )
         self.assertEqual(len(errors), 1)
         self.assertIn("is not permitted", errors[0])
-
-    def test_extraneous_non_editable_local_path_fails(self):
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.1b0, < 2"],
-            }
-        }
-        other_dir = self.repo_root / "util" / "other-pkg"
-        other_dir.mkdir(parents=True, exist_ok=True)
-        (other_dir / "pyproject.toml").write_text(
-            '[project]\nname = "other-pkg"\n',
-            encoding="utf-8",
-        )
-        self.oldest_path.write_text(
-            "../../util/other-pkg\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("is not permitted", errors[0])
-
-    def test_dev_floor_with_finalized_workspace_version_passes(self):
-        self.workspace_packages = {
-            "opentelemetry-util-genai": (self.util_dir, "1.2b0"),
-        }
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0.dev, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "-e ../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
-
-    def test_dev_floor_with_finalized_workspace_version_missing_editable_fails(
-        self,
-    ):
-        self.workspace_packages = {
-            "opentelemetry-util-genai": (self.util_dir, "1.2b0"),
-        }
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0.dev, < 2"],
-            }
-        }
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            None,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("unreleased '1.2b0.dev'", errors[0])
-        self.assertIn("missing a local/editable install", errors[0])
-
-    def test_finalized_floor_with_dev_workspace_version_passes(self):
-        self.workspace_packages = {
-            "opentelemetry-util-genai": (self.util_dir, "1.2b0.dev"),
-        }
-        pyproject = {
-            "project": {
-                "name": "opentelemetry-instrumentation-test",
-                "dependencies": ["opentelemetry-util-genai >= 1.2b0, < 2"],
-            }
-        }
-        self.oldest_path.write_text(
-            "-e ../../util/opentelemetry-util-genai\n",
-            encoding="utf-8",
-        )
-        errors = check_workspace_dependencies(
-            self.pkg_dir,
-            pyproject,
-            self.oldest_path,
-            self.repo_root,
-            self.workspace_packages,
-        )
-        self.assertEqual(errors, [])
 
 
 class TestCheckInstrumentsMatch(unittest.TestCase):
@@ -468,6 +248,12 @@ class TestCheckUtilGenaiPin(unittest.TestCase):
         self.assertEqual(
             self.check(f"{self.UTIL}[wrapt] >= 1.4b0.dev, <1.5"), []
         )
+
+    def test_released_floor_passes_after_release_bump(self):
+        self.workspace_packages[self.UTIL] = (
+            Path("util") / self.UTIL,
+            "1.4b0",
+        )
         self.assertEqual(self.check(f"{self.UTIL} >= 1.4b0, <1.5"), [])
 
     def test_major_upper_bound_fails(self):
@@ -478,6 +264,12 @@ class TestCheckUtilGenaiPin(unittest.TestCase):
 
     def test_missing_upper_bound_fails(self):
         self.assertEqual(len(self.check(f"{self.UTIL} >= 1.4b0.dev")), 1)
+
+    def test_floor_above_workspace_version_fails(self):
+        self.assertEqual(len(self.check(f"{self.UTIL} >= 1.4b1, <1.5")), 1)
+
+    def test_major_only_floor_fails(self):
+        self.assertEqual(len(self.check(f"{self.UTIL} >= 1, <1.5")), 1)
 
     def test_non_instrumentation_package_skipped(self):
         self.assertEqual(

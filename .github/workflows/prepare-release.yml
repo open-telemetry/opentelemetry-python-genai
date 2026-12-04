@@ -51,6 +51,9 @@ jobs:
         env:
           STEPS_PACKAGES_OUTPUTS_PACKAGES: ${{ steps.packages.outputs.packages }}
 
+      - name: Regenerate instrumentations README
+        run: python3 ./scripts/generate_instrumentation_readme.py
+
       - name: Configure CLA-approved git bot
         run: .github/scripts/use-cla-approved-github-bot.sh
 

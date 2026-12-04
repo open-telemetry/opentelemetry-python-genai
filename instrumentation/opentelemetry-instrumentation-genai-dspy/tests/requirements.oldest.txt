@@ -7,6 +7,5 @@
 numpy >= 1.26.0
 
 
-# util-genai floor is always the unreleased current minor, so it installs from the workspace.
 -e util/opentelemetry-util-genai[wrapt]
 -r requirements.e2e.txt

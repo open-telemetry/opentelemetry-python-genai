@@ -53,8 +53,9 @@ version.
 1. Run the
    [`Prepare release`](./.github/workflows/prepare-release.yml)
    workflow against `main`.
-   - Opens one combined PR on `main` that drops `.dev` suffixes and runs
-     `towncrier build` for every package in `[release_packages]`. Packages
+   - Opens one combined PR on `main` that drops `.dev` suffixes (including the
+     `opentelemetry-util-genai` pin) and runs `towncrier build` for every package
+     in `[release_packages]`. Packages
      without fragments get a "No significant changes" entry.
    - Labels the PR `release`.
 2. Review and merge the prepare PR.
@@ -103,6 +104,15 @@ comes from a branch cut from that version's tag.
    - Tags the backport branch and opens a PR copying changelog updates to
      `main`.
 6. Review and merge the post-release PR on `main`.
+
+If an instrumentation patch depends on an `opentelemetry-util-genai` patch:
+
+1. Release the util patch from its own backport branch.
+2. In the instrumentation's backport PR:
+   - cherry-pick the util fix,
+   - set util's `version.py` to the released util patch version,
+   - raise the instrumentation's `opentelemetry-util-genai` floor to that version.
+3. Continue from step 3 above.
 
 ## Pre-existing static `## Unreleased` entries
 

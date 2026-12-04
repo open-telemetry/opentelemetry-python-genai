@@ -35,8 +35,8 @@ jobs:
     steps:
       - name: Verify release target
         run: |
-          if [[ "${{ inputs.on_main }}" != "true" && "$GITHUB_REF_NAME" != "main" && "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
-            echo "Run on main or package-release/${INPUTS_PACKAGE}/v*"
+          if [[ "${{ inputs.on_main }}" != "true" && "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
+            echo "Run on package-release/${INPUTS_PACKAGE}/v* or via Release all"
             exit 1
           fi
         env:
@@ -105,10 +105,6 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-
-      - name: Install uv
-        if: inputs.sync_main
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Copy changelog updates to main
         if: inputs.sync_main

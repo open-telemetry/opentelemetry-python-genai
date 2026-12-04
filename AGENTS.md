@@ -62,7 +62,7 @@ own `pyproject.toml` and `tests/`. The util package follows the equivalent layou
 - Keep version requirements for shared OpenTelemetry packages (e.g., `opentelemetry-api`, `opentelemetry-instrumentation`, and `opentelemetry-semantic-conventions`) consistent across all packages.
 - For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`), use `>=` specifiers and pin the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) rather than using `~=`.
 - Instrumentations pin `opentelemetry-util-genai` to the current util minor (e.g., `>= 1.4b0.dev, <1.5`).
-  The post-release version bump moves the pin; `scripts/check_deps.py` enforces it.
+  Release and post-release version bumps move the pin; `scripts/check_deps.py` enforces it.
 - To use an API newer than the declared floor, import it conditionally and no-op on older
   versions. Don't keep shims for versions below the floor.
 

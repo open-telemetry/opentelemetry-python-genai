@@ -525,7 +525,7 @@ is ERROR.
 **`tests/requirements.{latest,oldest}.txt`** — OpenInference typically has its own
 pin file; keep only the third-party version pins (`openai==`,
 `anthropic==`, …). 
-Add current `util/opentelemetry-util-genai` and `instrumentation/opentelemetry-instrumentation-genai-<lib>` to the latest; for the oldest, use the oldest version of `opentelemetry-util-genai` that works (there is none released yet, but check).
+Add current `util/opentelemetry-util-genai` and `instrumentation/opentelemetry-instrumentation-genai-<lib>` to the latest; for the oldest, install `-e util/opentelemetry-util-genai` (required by `deps-check`).
 
 ### 8. Conformance scenarios
 

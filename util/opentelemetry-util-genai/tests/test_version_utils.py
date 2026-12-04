@@ -302,6 +302,17 @@ class TestBumpPinsUtilGenai(unittest.TestCase):
             0,
         )
 
+    def bump_package(self, package: str, flag: str) -> None:
+        from version_utils import main as version_utils_main
+
+        self.assertEqual(
+            version_utils_main(
+                argv=["bump", "--package", package, flag],
+                repo_root=self.repo_root,
+            ),
+            0,
+        )
+
     def test_dev_bump_moves_pin_to_next_minor(self):
         pyproject = self.setup_repo(
             "1.4b0",
@@ -330,28 +341,34 @@ class TestBumpPinsUtilGenai(unittest.TestCase):
             pyproject.read_text(encoding="utf-8"),
         )
 
-    def test_release_bump_keeps_pin(self):
-        dep = f"{self.UTIL} >= 1.4b0.dev, <1.5"
-        pyproject = self.setup_repo("1.4b0.dev", [dep])
+    def test_release_bump_drops_dev_from_pin(self):
+        pyproject = self.setup_repo(
+            "1.4b0.dev", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
+        )
         self.bump("--release")
+        self.assertIn(
+            f'"{self.UTIL} >= 1.4b0, <1.5"',
+            pyproject.read_text(encoding="utf-8"),
+        )
+
+    def test_util_package_release_drops_dev_from_pin(self):
+        pyproject = self.setup_repo(
+            "1.4b0.dev", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
+        )
+        self.bump_package(self.UTIL, "--release")
+        self.assertIn(
+            f'"{self.UTIL} >= 1.4b0, <1.5"',
+            pyproject.read_text(encoding="utf-8"),
+        )
+
+    def test_util_patch_bump_keeps_pin(self):
+        dep = f"{self.UTIL} >= 1.4b0, <1.5"
+        pyproject = self.setup_repo("1.4b0", [dep])
+        self.bump_package(self.UTIL, "--patch")
         self.assertIn(f'"{dep}"', pyproject.read_text(encoding="utf-8"))
 
-    def test_util_patch_bump_strips_local_util_installs(self):
-        pyproject = self.setup_repo(
-            "1.4b0", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]
-        )
-        oldest_path = pyproject.parent / "tests" / "requirements.oldest.txt"
-        oldest_path.parent.mkdir()
-        oldest_path.write_text(
-            "foo==1.0\n-e util/opentelemetry-util-genai\n", encoding="utf-8"
-        )
-        from version_utils import main as version_utils_main
-
-        self.assertEqual(
-            version_utils_main(
-                argv=["bump", "--package", self.UTIL, "--patch"],
-                repo_root=self.repo_root,
-            ),
-            0,
-        )
-        self.assertEqual(oldest_path.read_text(encoding="utf-8"), "foo==1.0\n")
+    def test_instrumentation_release_keeps_pin(self):
+        dep = f"{self.UTIL} >= 1.4b0.dev, <1.5"
+        pyproject = self.setup_repo("1.4b0.dev", [dep])
+        self.bump_package("opentelemetry-instrumentation-test", "--release")
+        self.assertIn(f'"{dep}"', pyproject.read_text(encoding="utf-8"))

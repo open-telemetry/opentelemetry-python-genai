@@ -15,8 +15,8 @@
 # Oldest test-only dependency pins.
 #
 # The package's own declared deps (smolagents via the instruments extra,
-# opentelemetry-api, opentelemetry-instrumentation, opentelemetry-semantic-conventions,
-# opentelemetry-util-genai) resolve to their pyproject.toml floors via
+# opentelemetry-api, opentelemetry-instrumentation, opentelemetry-semantic-conventions)
+# resolve to their pyproject.toml floors via
 # UV_RESOLUTION=lowest-direct on the oldest tox factor, so they are NOT pinned here —
 # pyproject.toml is the single source of truth. The OpenTelemetry SDK and test utilities
 # come transitively from opentelemetry-test-util-genai.
@@ -27,5 +27,4 @@
 # declares in its openai extra.
 openai>=1.58.1
 
-# util-genai floor is always the unreleased current minor, so it installs from the workspace.
 -e util/opentelemetry-util-genai[wrapt]

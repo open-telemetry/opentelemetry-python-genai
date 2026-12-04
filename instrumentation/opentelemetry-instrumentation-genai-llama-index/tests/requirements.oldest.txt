@@ -21,5 +21,4 @@
 llama-index-llms-openai==0.7.10
 
 
-# util-genai floor is always the unreleased current minor, so it installs from the workspace.
 -e util/opentelemetry-util-genai[wrapt]
