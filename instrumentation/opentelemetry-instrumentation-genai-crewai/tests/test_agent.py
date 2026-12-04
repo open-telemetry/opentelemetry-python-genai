@@ -31,6 +31,7 @@ from .scripted import (
     FINAL_ANSWER,
     REACT_ADD,
     AddTool,
+    FlakyAddTool,
     ScriptedLLM,
     native_add_call,
 )
@@ -233,6 +234,58 @@ def test_crew_tool_spans_nest_under_agent(
     assert (tool_span.attributes or {})[GenAI.GEN_AI_AGENT_NAME] == (
         "Calculator"
     )
+
+
+def _react_tool_span(
+    span_exporter: InMemorySpanExporter, tool: FlakyAddTool, *, run_async: bool
+) -> ReadableSpan:
+    agent = _agent(
+        ScriptedLLM(responses=[REACT_ADD, TASK_ANSWER]), tools=[tool]
+    )
+    if run_async:
+        _aexecute_task(agent)
+    else:
+        _execute_task(agent)
+    tool_span = _only(span_exporter, "execute_tool")
+    _assert_child_of(tool_span, _only(span_exporter, "invoke_agent"))
+    return tool_span
+
+
+@pytest.mark.usefixtures("instrument_crewai_with_content")
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+def test_react_tool_retry_is_one_span(
+    span_exporter: InMemorySpanExporter, run_async: bool
+) -> None:
+    tool = FlakyAddTool(failures=1)
+
+    span = _react_tool_span(span_exporter, tool, run_async=run_async)
+
+    # CrewAI retried the failed run itself; one logical call, one span.
+    assert tool.runs == 2
+    assert span.status.status_code is StatusCode.UNSET
+    attributes = dict(span.attributes or {})
+    assert error_attributes.ERROR_TYPE not in attributes
+    assert attributes[GenAI.GEN_AI_TOOL_CALL_RESULT] == 5
+    assert _json(span, GenAI.GEN_AI_TOOL_CALL_ARGUMENTS) == {
+        "left": 2,
+        "right": 3,
+    }
+
+
+@pytest.mark.usefixtures("instrument_crewai")
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+def test_react_tool_failure_is_one_span(
+    span_exporter: InMemorySpanExporter, run_async: bool
+) -> None:
+    tool = FlakyAddTool(failures=100)
+
+    span = _react_tool_span(span_exporter, tool, run_async=run_async)
+
+    assert tool.runs > 1
+    assert span.status.status_code is StatusCode.ERROR
+    assert (span.attributes or {})[
+        error_attributes.ERROR_TYPE
+    ] == "RuntimeError"
 
 
 @pytest.mark.usefixtures("instrument_crewai_with_content")

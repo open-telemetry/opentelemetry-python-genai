@@ -28,6 +28,7 @@ from crewai.utilities.agent_utils import (
     is_inside_event_loop,
 )
 
+from opentelemetry.context import attach, detach
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
@@ -73,6 +74,23 @@ _CURRENT_AGENT_CALL: ContextVar[_AgentCall | None] = ContextVar(
 )
 _NATIVE_TOOL_CALL_ID: ContextVar[str | None] = ContextVar(
     "opentelemetry_crewai_native_tool_call_id", default=None
+)
+
+
+@dataclass
+class _ReactCall:
+    """One ReAct tool call, covering CrewAI's internal retries of it."""
+
+    usage: object
+    tool: object
+    arguments: dict[str, Any] | None
+    invocation: ToolInvocation | None = None
+    error: BaseException | None = None
+    result: object = None
+
+
+_REACT_CALL: ContextVar[_ReactCall | None] = ContextVar(
+    "opentelemetry_crewai_react_call", default=None
 )
 
 
@@ -344,6 +362,37 @@ def _start_invoke(
     return invocation
 
 
+def _current_react_call(tool: CrewStructuredTool) -> _ReactCall | None:
+    call = _REACT_CALL.get()
+    return call if call is not None and call.tool is tool else None
+
+
+@contextmanager
+def _react_attempt(
+    handler: TelemetryHandler,
+    call: _ReactCall,
+    tool: CrewStructuredTool,
+) -> Iterator[None]:
+    """
+    The first attempt starts the span. A failed attempt is remembered, not
+    ended, since CrewAI may retry it.
+    """
+    if call.invocation is None:
+        call.invocation = _start_tool(handler, tool, None)
+        if call.invocation.should_capture_content:
+            call.invocation.arguments = tool_arguments_to_any_value(
+                call.arguments
+            )
+    token = attach(call.invocation.context)
+    try:
+        yield
+    except BaseException as error:
+        call.error = error
+        raise
+    finally:
+        detach(token)
+
+
 def structured_tool_invoke(
     handler: TelemetryHandler,
 ) -> _Wrapper[CrewStructuredTool]:
@@ -353,6 +402,12 @@ def structured_tool_invoke(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        call = _current_react_call(instance)
+        if call is not None:
+            with _react_attempt(handler, call, instance):
+                result = wrapped(*args, **kwargs)
+            call.error, call.result = None, result
+            return result
         invocation = _start_invoke(handler, instance, wrapped, args, kwargs)
         with invocation:
             result = wrapped(*args, **kwargs)
@@ -371,6 +426,12 @@ def structured_tool_ainvoke(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        call = _current_react_call(instance)
+        if call is not None:
+            with _react_attempt(handler, call, instance):
+                result = await wrapped(*args, **kwargs)
+            call.error, call.result = None, result
+            return result
         invocation = _start_invoke(handler, instance, wrapped, args, kwargs)
         with invocation:
             result = await wrapped(*args, **kwargs)
@@ -378,6 +439,85 @@ def structured_tool_ainvoke(
         return result
 
     return wrapper
+
+
+def _is_react_retry(usage: object) -> bool:
+    call = _REACT_CALL.get()
+    return call is not None and call.usage is usage
+
+
+def _calling_arguments(calling: object) -> dict[str, Any] | None:
+    arguments = getattr(calling, "arguments", None)
+    if isinstance(arguments, dict):
+        return dict(cast("dict[str, Any]", arguments))
+    return None
+
+
+@contextmanager
+def _react_call(usage: object, bound: dict[str, Any]) -> Iterator[_ReactCall]:
+    call = _ReactCall(
+        usage, bound.get("tool"), _calling_arguments(bound.get("calling"))
+    )
+    token = _REACT_CALL.set(call)
+    try:
+        yield call
+    finally:
+        _REACT_CALL.reset(token)
+
+
+def _finish_react_call(call: _ReactCall, error: BaseException | None) -> None:
+    invocation = call.invocation
+    if invocation is None:
+        return
+    error = error or call.error
+    if error is not None:
+        invocation.fail(error)
+    else:
+        _record_tool_result(invocation, call.result)
+        invocation.stop()
+
+
+def tool_usage_use(
+    wrapped: Callable[..., Any],
+    instance: object,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """
+    CrewAI swallows the final error and returns it to the agent as text, so
+    the span's outcome comes from the last ``invoke`` attempt.
+    """
+    if _is_react_retry(instance):
+        return wrapped(*args, **kwargs)
+    bound = bind_arguments(wrapped, args, kwargs)
+    with _react_call(instance, bound) as call:
+        try:
+            result = wrapped(*args, **kwargs)
+        except BaseException as error:
+            _finish_react_call(call, error)
+            raise
+        _finish_react_call(call, None)
+    return result
+
+
+async def tool_usage_ause(
+    wrapped: Callable[..., Any],
+    instance: object,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Wrap ``ToolUsage._ause``; see ``tool_usage_use``."""
+    if _is_react_retry(instance):
+        return await wrapped(*args, **kwargs)
+    bound = bind_arguments(wrapped, args, kwargs)
+    with _react_call(instance, bound) as call:
+        try:
+            result = await wrapped(*args, **kwargs)
+        except BaseException as error:
+            _finish_react_call(call, error)
+            raise
+        _finish_react_call(call, None)
+    return result
 
 
 @contextmanager

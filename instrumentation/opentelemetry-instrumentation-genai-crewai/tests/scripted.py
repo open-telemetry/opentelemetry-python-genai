@@ -104,6 +104,22 @@ class AddTool(BaseTool):
         return left + right
 
 
+class FlakyAddTool(AddTool):
+    """Fails its first ``failures`` runs, then adds."""
+
+    failures: int = 1
+    runs: int = 0
+
+    def _run(self, left: int, right: int) -> int:
+        self.runs += 1
+        if self.runs <= self.failures:
+            raise RuntimeError(f"flaky run {self.runs}")
+        return left + right
+
+    async def _arun(self, left: int, right: int) -> int:
+        return self._run(left, right)
+
+
 class FailingTool(BaseTool):
     name: str = "explode"
     description: str = "Always fails."

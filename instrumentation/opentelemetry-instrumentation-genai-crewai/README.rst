@@ -95,8 +95,6 @@ Limitations
   ``planning`` enabled.
 - Files attached through ``crewai-files`` are not captured as message content.
 - CrewAI releases before 1.15.18 reject multimodal ``Agent.kickoff`` messages.
-- When a ReAct tool call fails, CrewAI retries it once with the unfiltered
-  arguments, which records a second ``execute_tool`` span.
 
 References
 ----------

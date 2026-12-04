@@ -36,6 +36,10 @@ def _agent_executor_class() -> type | None:
     )
 
 
+def _tool_usage_class() -> type | None:
+    return _resolve("crewai.tools.tool_usage", "ToolUsage")
+
+
 class CrewAIInstrumentor(BaseInstrumentor):
     """An instrumentor for CrewAI."""
 
@@ -83,6 +87,8 @@ class CrewAIInstrumentor(BaseInstrumentor):
                 "ainvoke",
                 patch.structured_tool_ainvoke(handler),
             ),
+            (_tool_usage_class(), "_use", patch.tool_usage_use),
+            (_tool_usage_class(), "_ause", patch.tool_usage_ause),
             (
                 _agent_executor_class(),
                 "_execute_single_native_tool_call",
