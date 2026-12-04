@@ -19,6 +19,7 @@ from opentelemetry.test_util_genai.conformance import (
 )
 
 from .conformance.agent import CrewAgentScenario, KickoffScenario
+from .conformance.messages import KickoffMessagesScenario
 from .conformance.tool import ToolScenario
 
 
@@ -27,6 +28,7 @@ from .conformance.tool import ToolScenario
     [
         pytest.param(CrewAgentScenario()),
         pytest.param(KickoffScenario()),
+        pytest.param(KickoffMessagesScenario()),
         pytest.param(ToolScenario()),
     ],
     ids=lambda s: type(s).__name__,
