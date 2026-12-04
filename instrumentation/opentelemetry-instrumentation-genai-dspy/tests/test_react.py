@@ -31,6 +31,8 @@ from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
+_REACT_IS_V2 = hasattr(dspy.ReAct, "_make_submit_tool")
+
 
 def add(x: int, y: int) -> int:
     """Add two numbers."""
@@ -42,20 +44,57 @@ async def async_multiply(a: int, b: int) -> int:
     return a * b
 
 
+def _make_v2_tool_pred(
+    thought: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    call_id: str = "call_1",
+) -> object:
+    from dspy.adapters.types.tool import ToolCalls
+
+    class Pred:
+        next_thought = thought
+        tool_calls = ToolCalls(
+            tool_calls=[
+                ToolCalls.ToolCall(id=call_id, name=tool_name, args=tool_args)
+            ]
+        )
+
+    return Pred()
+
+
 class MockSyncPredict:
+    signature = dspy.Signature({})
+
     def __init__(
         self,
         tool_name: str = "add",
         tool_args: dict[str, Any] | None = None,
+        answer: str = "4",
     ) -> None:
         self.count = 0
         self.tool_name = tool_name
         self.tool_args = (
             tool_args if tool_args is not None else {"x": 2, "y": 2}
         )
+        self.answer = answer
 
     def __call__(self, **kwargs: object) -> object:
         self.count += 1
+        if _REACT_IS_V2:
+            if self.count == 1 and "config" not in kwargs:
+                return _make_v2_tool_pred(
+                    f"Need to calculate {self.tool_name}",
+                    self.tool_name,
+                    self.tool_args,
+                    call_id="call_1",
+                )
+            return _make_v2_tool_pred(
+                "Done calculation",
+                "submit",
+                {"answer": self.answer},
+                call_id="call_2",
+            )
 
         class Pred:
             next_thought = f"Need to calculate {self.tool_name}"
@@ -71,11 +110,27 @@ class MockSyncPredict:
 
 
 class MockAsyncPredict:
+    signature = dspy.Signature({})
+
     def __init__(self) -> None:
         self.count = 0
 
     async def acall(self, **kwargs: object) -> object:
         self.count += 1
+        if _REACT_IS_V2:
+            if self.count == 1 and "config" not in kwargs:
+                return _make_v2_tool_pred(
+                    "Need to multiply 3 and 5",
+                    "multiply",
+                    {"a": 3, "b": 5},
+                    call_id="call_1",
+                )
+            return _make_v2_tool_pred(
+                "Done calculation",
+                "submit",
+                {"answer": "15"},
+                call_id="call_2",
+            )
 
         class Pred:
             next_thought = "Need to multiply 3 and 5"
@@ -101,10 +156,20 @@ class MockExtract:
 class InvalidToolPredict:
     """Fails tool selection, which makes ReAct end its loop early."""
 
+    signature = dspy.Signature({})
+
     def __call__(self, **kwargs: object) -> object:
+        if _REACT_IS_V2 and "config" in kwargs:
+            return _make_v2_tool_pred(
+                "Forced submit", "submit", {"answer": "4"}, call_id="call_1"
+            )
         raise ValueError("Agent selected an unknown tool")
 
     async def acall(self, **kwargs: object) -> object:
+        if _REACT_IS_V2 and "config" in kwargs:
+            return _make_v2_tool_pred(
+                "Forced submit", "submit", {"answer": "15"}, call_id="call_1"
+            )
         raise ValueError("Agent selected an unknown tool")
 
 
@@ -293,6 +358,8 @@ def test_react_error_handling(
         react = dspy.ReAct("question -> answer", tools=[tool])
 
         class FailingPredict:
+            signature = dspy.Signature({})
+
             def __call__(self, **kwargs: object) -> object:
                 raise RuntimeError("Predict model failure")
 
@@ -330,6 +397,8 @@ async def test_react_async_error_handling(
         react = dspy.ReAct("question -> answer", tools=[tool])
 
         class FailingAsyncPredict:
+            signature = dspy.Signature({})
+
             async def acall(self, **kwargs: object) -> object:
                 raise RuntimeError("Async predict model failure")
 
@@ -501,4 +570,21 @@ def test_react_finish_reason_from_trajectory(
     trajectory: dict[str, str] | None, finish_reason: str
 ) -> None:
     result = dspy.Prediction(answer="4", trajectory=trajectory)
+    assert _react_finish_reason(result) == finish_reason
+
+
+@pytest.mark.parametrize(
+    ("termination_reason", "finish_reason"),
+    [
+        ("submit", "stop"),
+        ("forced_submit", "error"),
+        ("parse_error", "error"),
+        ("context_window_exceeded", "context_window_exceeded"),
+        (None, None),
+    ],
+)
+def test_react_finish_reason_from_termination_reason(
+    termination_reason: str | None, finish_reason: str | None
+) -> None:
+    result = dspy.Prediction(answer="4", termination_reason=termination_reason)
     assert _react_finish_reason(result) == finish_reason

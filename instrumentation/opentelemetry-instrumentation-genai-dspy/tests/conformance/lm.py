@@ -28,12 +28,12 @@ def _attr(span: dict[str, Any], name: str) -> Any:
     return None
 
 
-class AttrDict(dict):
-    """Dictionary supporting attribute access for cross-DSPy-version compatibility."""
+class _FakeEngine:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.__dict__ = self
+    def complete(self, request: Any) -> Any:
+        return self._handler(request)
 
 
 class FakeLM(dspy.LM):
@@ -46,36 +46,36 @@ class FakeLM(dspy.LM):
         model_type: str = "chat",
         **kwargs: Any,
     ) -> None:
-        super().__init__(
-            model=model,
-            api_key="fake-api-key",
-            model_type=model_type,
-            **kwargs,
-        )
         self._responses = list(responses or ["Paris"])
         self._idx = 0
+        super().__init__(
+            model=model,
+            model_type=model_type,
+            engine=_FakeEngine(self._complete),
+            cache=False,
+            **kwargs,
+        )
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
+    def _complete(self, _request: Any) -> Any:
         resp_text = self._responses[self._idx % len(self._responses)]
         self._idx += 1
-        choice = AttrDict(
-            {
-                "message": AttrDict(
-                    {
-                        "content": str(resp_text),
-                        "role": "assistant",
-                        "reasoning_content": None,
-                        "tool_calls": None,
-                    }
-                ),
-                "finish_reason": "stop",
-            }
-        )
-        return AttrDict(
-            {
-                "choices": [choice],
-                "model": "gpt-4o-2024-05-13",
-                "id": "chatcmpl-123",
+        return dspy.lm15.Response(
+            id="chatcmpl-123",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(
+                dspy.lm15.TextPart(str(resp_text))
+            ),
+            finish_reason="stop",
+            usage=dspy.lm15.Usage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_read_tokens=4,
+                cache_write_tokens=2,
+                reasoning_tokens=3,
+                input_audio_tokens=1,
+                output_audio_tokens=2,
+            ),
+            provider_data={
                 "usage": {
                     "prompt_tokens": 10,
                     "completion_tokens": 5,
@@ -98,12 +98,9 @@ class FakeLM(dspy.LM):
                         "image_tokens": 1,
                         "audio_tokens": 2,
                     },
-                },
-            }
+                }
+            },
         )
-
-    async def aforward(self, *args: Any, **kwargs: Any) -> Any:
-        return self.forward(*args, **kwargs)
 
 
 class LMScenario(Scenario):

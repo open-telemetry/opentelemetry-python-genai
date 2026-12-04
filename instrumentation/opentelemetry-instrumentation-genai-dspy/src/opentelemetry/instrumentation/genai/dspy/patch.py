@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import urllib.parse
 from collections.abc import (
@@ -17,6 +18,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from importlib import import_module
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 from wrapt import (
@@ -82,7 +84,11 @@ _EMBEDDINGS_WITH_SCORES_CLASS = "EmbeddingsWithScores"
 _EMBEDDING_MODULE = "dspy.clients.embedding"
 _COMPUTE_EMBEDDINGS = "_compute_embeddings"
 _ACOMPUTE_EMBEDDINGS = "_acompute_embeddings"
+_CACHED_COMPUTE_EMBEDDINGS = "_cached_compute_embeddings"
+_CACHED_ACOMPUTE_EMBEDDINGS = "_cached_acompute_embeddings"
+_RESPONSE_EMBEDDINGS = "_response_embeddings"
 _GET_LITELLM = "_get_litellm"
+_ORIG_EMBEDDING_ATTR = "_otel_orig_cached_embedding_fn"
 
 
 @dataclass(slots=True)
@@ -113,6 +119,7 @@ if TYPE_CHECKING:
     from dspy.retrievers.retrieve import Retrieve
 
     _RetrieverInstance = Retrieve | ColBERTv2 | Embeddings
+    _AgentNameFn = Callable[[Module], str]
     _FinishReasonFn = Callable[[Prediction], str | None]
     _BoundFunctionWrapper = BoundFunctionWrapper[Any, Any]
     _FunctionWrapper = FunctionWrapper[Any, Any]
@@ -292,67 +299,110 @@ def patch_dspy(handler: TelemetryHandler) -> None:
     except (ImportError, AttributeError):
         pass
 
+    react_v2_cls = getattr(
+        sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
+    )
+    react_v2_type = react_v2_cls if isinstance(react_v2_cls, type) else None
+
     _wrap_function(
         _REACT_MODULE,
         f"{_REACT_CLASS}.forward",
-        _react_forward(handler, "dspy.ReAct", _react_finish_reason),
+        _react_forward(
+            handler,
+            _react_agent_name(react_v2_type),
+            _react_finish_reason,
+        ),
     )
     _wrap_function(
         _REACT_MODULE,
         f"{_REACT_CLASS}.aforward",
-        _react_aforward(handler, "dspy.ReAct", _react_finish_reason),
+        _react_aforward(
+            handler,
+            _react_agent_name(react_v2_type),
+            _react_finish_reason,
+        ),
     )
 
-    react_v2_cls = getattr(
-        sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
-    )
-    if react_v2_cls is not None:
-        _wrap_function(
-            _REACT_V2_MODULE,
-            f"{_REACT_V2_CLASS}.forward",
-            _react_forward(handler, "dspy.ReActV2", _react_v2_finish_reason),
-        )
-        if hasattr(react_v2_cls, "aforward"):
+    # DSPy 3.5 makes ReActV2 a thin subclass of ReAct without its own forward;
+    # only patch ReActV2 directly when it defines its own methods to avoid double spans.
+    if react_v2_type is not None:
+        if "forward" in react_v2_type.__dict__:
+            _wrap_function(
+                _REACT_V2_MODULE,
+                f"{_REACT_V2_CLASS}.forward",
+                _react_forward(
+                    handler,
+                    lambda _instance: "dspy.ReActV2",
+                    _react_v2_finish_reason,
+                ),
+            )
+        if "aforward" in react_v2_type.__dict__:
             _wrap_function(
                 _REACT_V2_MODULE,
                 f"{_REACT_V2_CLASS}.aforward",
                 _react_aforward(
-                    handler, "dspy.ReActV2", _react_v2_finish_reason
+                    handler,
+                    lambda _instance: "dspy.ReActV2",
+                    _react_v2_finish_reason,
                 ),
             )
 
     try:
-        import_module(_EMBEDDING_MODULE)
-        _wrap_function(
-            _EMBEDDING_MODULE,
-            _COMPUTE_EMBEDDINGS,
-            _embedder_compute_embeddings(handler),
-        )
-        _wrap_function(
-            _EMBEDDING_MODULE,
-            _ACOMPUTE_EMBEDDINGS,
-            _embedder_acompute_embeddings(handler),
-        )
-        _wrap_function(
-            _EMBEDDING_MODULE,
-            _GET_LITELLM,
-            _wrap_get_litellm(),
-        )
+        embedding_mod = import_module(_EMBEDDING_MODULE)
+        if hasattr(embedding_mod, _COMPUTE_EMBEDDINGS):
+            _wrap_function(
+                _EMBEDDING_MODULE,
+                _COMPUTE_EMBEDDINGS,
+                _embedder_compute_embeddings(handler),
+            )
+            _wrap_function(
+                _EMBEDDING_MODULE,
+                _ACOMPUTE_EMBEDDINGS,
+                _embedder_acompute_embeddings(handler),
+            )
+            if hasattr(embedding_mod, _GET_LITELLM):
+                _wrap_function(
+                    _EMBEDDING_MODULE,
+                    _GET_LITELLM,
+                    _wrap_get_litellm(),
+                )
+        elif hasattr(embedding_mod, _CACHED_COMPUTE_EMBEDDINGS):
+            _wrap_cached_embedding_fn(
+                embedding_mod,
+                _CACHED_COMPUTE_EMBEDDINGS,
+                _embedder_compute_embeddings(handler),
+            )
+            _wrap_cached_embedding_fn(
+                embedding_mod,
+                _CACHED_ACOMPUTE_EMBEDDINGS,
+                _embedder_acompute_embeddings(handler),
+            )
+            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
+                _wrap_function(
+                    _EMBEDDING_MODULE,
+                    _RESPONSE_EMBEDDINGS,
+                    _wrap_response_embeddings(),
+                )
     except (ImportError, AttributeError):
         pass
 
     if hasattr(dspy, "LM"):
         lm_module = dspy.LM.__module__
         lm_name = dspy.LM.__name__
+        request_inherits_defaults = hasattr(dspy.LM, "forward")
         _wrap_function(
             lm_module,
             f"{lm_name}.__call__",
-            _lm_call(handler),
+            _lm_call(
+                handler, request_inherits_defaults=request_inherits_defaults
+            ),
         )
         _wrap_function(
             lm_module,
             f"{lm_name}.acall",
-            _lm_acall(handler),
+            _lm_acall(
+                handler, request_inherits_defaults=request_inherits_defaults
+            ),
         )
         if hasattr(dspy.LM, "update_history"):
             _wrap_function(
@@ -410,15 +460,28 @@ def unpatch_dspy() -> None:
     react_v2_cls = getattr(
         sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
     )
-    if react_v2_cls is not None:
-        unwrap(react_v2_cls, "forward")
-        unwrap(react_v2_cls, "aforward")
+    if isinstance(react_v2_cls, type):
+        if "forward" in react_v2_cls.__dict__:
+            unwrap(react_v2_cls, "forward")
+        if "aforward" in react_v2_cls.__dict__:
+            unwrap(react_v2_cls, "aforward")
 
     embedding_mod = sys.modules.get(_EMBEDDING_MODULE)
     if embedding_mod is not None:
-        unwrap(embedding_mod, _COMPUTE_EMBEDDINGS)
-        unwrap(embedding_mod, _ACOMPUTE_EMBEDDINGS)
-        unwrap(embedding_mod, _GET_LITELLM)
+        if hasattr(embedding_mod, _COMPUTE_EMBEDDINGS):
+            unwrap(embedding_mod, _COMPUTE_EMBEDDINGS)
+            unwrap(embedding_mod, _ACOMPUTE_EMBEDDINGS)
+            if hasattr(embedding_mod, _GET_LITELLM):
+                unwrap(embedding_mod, _GET_LITELLM)
+        else:
+            _unwrap_cached_embedding_fn(
+                embedding_mod, _CACHED_COMPUTE_EMBEDDINGS
+            )
+            _unwrap_cached_embedding_fn(
+                embedding_mod, _CACHED_ACOMPUTE_EMBEDDINGS
+            )
+            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
+                unwrap(embedding_mod, _RESPONSE_EMBEDDINGS)
     if hasattr(dspy, "LM"):
         unwrap(dspy.LM, "__call__")
         unwrap(dspy.LM, "acall")
@@ -437,6 +500,8 @@ def _start_lm_invocation(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     wrapped: Callable[..., Any],
+    *,
+    request_inherits_defaults: bool = True,
 ) -> InferenceInvocation:
     req_obj: LMRequestProtocol | None = None
     for candidate in (
@@ -459,11 +524,14 @@ def _start_lm_invocation(
     )
 
     req_config = extract_lm_request_config(req_obj)
-    merged_kwargs = {
-        **getattr(instance, "kwargs", {}),
-        **req_config,
-        **kwargs,
-    }
+    if req_obj is not None and not request_inherits_defaults:
+        merged_kwargs: dict[str, Any] = {**req_config, **kwargs}
+    else:
+        merged_kwargs = {
+            **getattr(instance, "kwargs", {}),
+            **req_config,
+            **kwargs,
+        }
 
     invocation.temperature = safe_float(merged_kwargs.get("temperature"))
     invocation.max_tokens = safe_int(merged_kwargs.get("max_tokens"))
@@ -564,6 +632,16 @@ def _lm_finalize() -> Callable[..., Any]:
     return traced_method
 
 
+def _extract_provider_usage(
+    response: object,
+) -> Mapping[str, object] | None:
+    provider_data = getattr(response, "provider_data", None)
+    if not is_mapping(provider_data):
+        return None
+    raw_usage = provider_data.get("usage")
+    return raw_usage if is_mapping(raw_usage) else None
+
+
 def _set_lm_invocation_response(
     handler: TelemetryHandler,
     invocation: InferenceInvocation,
@@ -584,15 +662,22 @@ def _set_lm_invocation_response(
         if resp_id:
             invocation.response_id = str(resp_id)
 
+        provider_usage = _extract_provider_usage(result)
         usage_as_dict = getattr(result, "usage_as_dict", None)
         if callable(usage_as_dict):
             usage_dict = usage_as_dict()
             if isinstance(usage_dict, Mapping):
                 apply_usage_to_invocation(
-                    invocation, cast(Mapping[str, Any], usage_dict)
+                    invocation,
+                    cast(Mapping[str, Any], usage_dict),
+                    provider_usage=provider_usage,
                 )
         elif hasattr(result, "usage"):
-            apply_usage_to_invocation(invocation, getattr(result, "usage"))
+            apply_usage_to_invocation(
+                invocation,
+                getattr(result, "usage"),
+                provider_usage=provider_usage,
+            )
 
         outputs = getattr(result, "outputs", None)
         if isinstance(outputs, Sequence):
@@ -617,50 +702,60 @@ def _set_lm_invocation_response(
         if resp_model:
             invocation.response_model_name = str(resp_model)
 
-        if entry.usage is not None:
-            apply_usage_to_invocation(invocation, entry.usage)
+        resp_obj: object = entry.response
+        resp_seq: Sequence[object] | None = (
+            resp_obj
+            if is_sequence(resp_obj) and not is_mapping(resp_obj)
+            else None
+        )
+        provider_usage = None
+        if resp_seq is not None:
+            if len(resp_seq) == 1:
+                provider_usage = _extract_provider_usage(resp_seq[0])
+        elif resp_obj is not None:
+            provider_usage = _extract_provider_usage(resp_obj)
 
-        resp_obj: Any = entry.response
-        if resp_obj is not None:
-            if isinstance(resp_obj, Sequence) and not isinstance(
-                resp_obj, (str, bytes, Mapping)
-            ):
-                resp_seq = cast(Sequence[Any], resp_obj)
-                if resp_seq:
-                    resp_id = _get_field(resp_seq[0], "id")
-                    if resp_id:
-                        invocation.response_id = str(resp_id)
-                for r in resp_seq:
-                    fr = _get_field(r, "finish_reason")
-                    if fr is None:
-                        choices = _get_field(r, "choices")
-                        if isinstance(choices, Sequence) and choices:
-                            fr = _get_field(
-                                cast(Sequence[object], choices)[0],
-                                "finish_reason",
-                            )
-                    if fr is not None:
-                        finish_reasons.append(str(fr))
-            else:
-                resp_id = _get_field(resp_obj, "id")
+        if entry.usage is not None:
+            apply_usage_to_invocation(
+                invocation, entry.usage, provider_usage=provider_usage
+            )
+
+        if resp_seq is not None:
+            if resp_seq:
+                resp_id = _get_field(resp_seq[0], "id")
                 if resp_id:
                     invocation.response_id = str(resp_id)
+            for r in resp_seq:
+                fr = _get_field(r, "finish_reason")
+                if fr is None:
+                    choices = _get_field(r, "choices")
+                    if isinstance(choices, Sequence) and choices:
+                        fr = _get_field(
+                            cast(Sequence[object], choices)[0],
+                            "finish_reason",
+                        )
+                if fr is not None:
+                    finish_reasons.append(str(fr))
+        elif resp_obj is not None:
+            resp_id = _get_field(resp_obj, "id")
+            if resp_id:
+                invocation.response_id = str(resp_id)
 
-                choices = _get_field(resp_obj, "choices")
-                if isinstance(choices, Sequence) and choices:
-                    for choice in cast(Sequence[object], choices):
-                        fr = _get_field(choice, "finish_reason")
+            choices = _get_field(resp_obj, "choices")
+            if isinstance(choices, Sequence) and choices:
+                for choice in cast(Sequence[object], choices):
+                    fr = _get_field(choice, "finish_reason")
+                    if fr is not None:
+                        finish_reasons.append(str(fr))
+            elif (fr := _get_field(resp_obj, "finish_reason")) is not None:
+                finish_reasons.append(str(fr))
+            else:
+                outputs = _get_field(resp_obj, "outputs")
+                if isinstance(outputs, Sequence) and outputs:
+                    for out in cast(Sequence[object], outputs):
+                        fr = _get_field(out, "finish_reason")
                         if fr is not None:
                             finish_reasons.append(str(fr))
-                elif (fr := _get_field(resp_obj, "finish_reason")) is not None:
-                    finish_reasons.append(str(fr))
-                else:
-                    outputs = _get_field(resp_obj, "outputs")
-                    if isinstance(outputs, Sequence) and outputs:
-                        for out in cast(Sequence[object], outputs):
-                            fr = _get_field(out, "finish_reason")
-                            if fr is not None:
-                                finish_reasons.append(str(fr))
 
     if handler.should_capture_content():
         invocation.output_messages = extract_lm_output_messages(
@@ -669,7 +764,11 @@ def _set_lm_invocation_response(
         )
 
 
-def _lm_call(handler: TelemetryHandler) -> Callable[..., Any]:
+def _lm_call(
+    handler: TelemetryHandler,
+    *,
+    request_inherits_defaults: bool = True,
+) -> Callable[..., Any]:
     def traced_method(
         wrapped: Callable[..., Any],
         instance: LM,
@@ -677,7 +776,12 @@ def _lm_call(handler: TelemetryHandler) -> Callable[..., Any]:
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_lm_invocation(
-            handler, instance, args, kwargs, wrapped
+            handler,
+            instance,
+            args,
+            kwargs,
+            wrapped,
+            request_inherits_defaults=request_inherits_defaults,
         )
         # Isolate per-call history metadata from concurrent calls on the shared LM instance.
         token = _current_lm_history_entry.set(None)
@@ -698,7 +802,11 @@ def _lm_call(handler: TelemetryHandler) -> Callable[..., Any]:
     return traced_method
 
 
-def _lm_acall(handler: TelemetryHandler) -> Callable[..., Any]:
+def _lm_acall(
+    handler: TelemetryHandler,
+    *,
+    request_inherits_defaults: bool = True,
+) -> Callable[..., Any]:
     async def traced_method(
         wrapped: Callable[..., Awaitable[Any]],
         instance: LM,
@@ -706,7 +814,12 @@ def _lm_acall(handler: TelemetryHandler) -> Callable[..., Any]:
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_lm_invocation(
-            handler, instance, args, kwargs, wrapped
+            handler,
+            instance,
+            args,
+            kwargs,
+            wrapped,
+            request_inherits_defaults=request_inherits_defaults,
         )
         # Isolate per-call history metadata from concurrent calls on the shared LM instance.
         token = _current_lm_history_entry.set(None)
@@ -859,7 +972,18 @@ def _start_agent_invocation(
     return invocation
 
 
-def _react_finish_reason(result: Prediction) -> str:
+def _react_agent_name(react_v2_cls: type | None) -> _AgentNameFn:
+    def resolve(instance: Module) -> str:
+        if react_v2_cls is not None and isinstance(instance, react_v2_cls):
+            return "dspy.ReActV2"
+        return "dspy.ReAct"
+
+    return resolve
+
+
+def _react_finish_reason(result: Prediction) -> str | None:
+    if hasattr(result, "termination_reason"):
+        return _react_v2_finish_reason(result)
     trajectory: Mapping[str, object] | None = getattr(
         result, "trajectory", None
     )
@@ -906,7 +1030,7 @@ def _set_agent_invocation_output(
 
 def _react_forward(
     handler: TelemetryHandler,
-    agent_name: str,
+    agent_name: _AgentNameFn,
     finish_reason: _FinishReasonFn,
 ) -> Callable[..., Any]:
     def traced_method(
@@ -916,7 +1040,7 @@ def _react_forward(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name, wrapped
+            handler, instance, args, kwargs, agent_name(instance), wrapped
         )
         with invocation:
             result = wrapped(*args, **kwargs)
@@ -930,7 +1054,7 @@ def _react_forward(
 
 def _react_aforward(
     handler: TelemetryHandler,
-    agent_name: str,
+    agent_name: _AgentNameFn,
     finish_reason: _FinishReasonFn,
 ) -> Callable[..., Any]:
     async def traced_method(
@@ -940,7 +1064,7 @@ def _react_aforward(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name, wrapped
+            handler, instance, args, kwargs, agent_name(instance), wrapped
         )
         with invocation:
             result = await wrapped(*args, **kwargs)
@@ -1212,7 +1336,7 @@ def _extract_encoding_formats(
     return None
 
 
-def _record_litellm_response(
+def _record_embedding_response(
     invocation: EmbeddingInvocation, response: Any
 ) -> None:
     if response is None:
@@ -1255,12 +1379,12 @@ class _LiteLLMProxy(_ObjectProxy):
 
     def embedding(self, *args: Any, **kwargs: Any) -> Any:
         response = self.__wrapped__.embedding(*args, **kwargs)
-        _record_litellm_response(self._self_invocation, response)
+        _record_embedding_response(self._self_invocation, response)
         return response
 
     async def aembedding(self, *args: Any, **kwargs: Any) -> Any:
         response = await self.__wrapped__.aembedding(*args, **kwargs)
-        _record_litellm_response(self._self_invocation, response)
+        _record_embedding_response(self._self_invocation, response)
         return response
 
 
@@ -1280,6 +1404,63 @@ def _wrap_get_litellm() -> Callable[..., Any]:
     return traced_method
 
 
+def _wrap_response_embeddings() -> Callable[..., Any]:
+    def traced_method(
+        wrapped: Callable[..., Any],
+        instance: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        inv = _active_embedding_invocation.get()
+        if inv is not None:
+            response = get_argument("response", wrapped, args, kwargs)
+            _record_embedding_response(inv, response)
+        return wrapped(*args, **kwargs)
+
+    return traced_method
+
+
+def _wrap_cached_embedding_fn(
+    embedding_mod: ModuleType,
+    attr_name: str,
+    wrapper: Callable[..., Any],
+) -> None:
+    """Wrap the uncached embedding function inside DSPy 3.5's @request_cache decorator."""
+    from dspy.clients.cache import request_cache
+
+    orig_cached = getattr(embedding_mod, attr_name, None)
+    if orig_cached is None or hasattr(orig_cached, _ORIG_EMBEDDING_ATTR):
+        return
+    orig_fn = getattr(orig_cached, "__wrapped__", None)
+    if orig_fn is None:
+        return
+    nonlocals = inspect.getclosurevars(orig_cached).nonlocals
+    ignored_args = nonlocals.get("ignored_args_for_cache_key")
+    enable_memory_cache = nonlocals.get("enable_memory_cache", True)
+    wrapped_fn = _CopyableFunctionWrapper(orig_fn, wrapper)
+    request_cache_fn = cast(
+        Callable[..., Callable[[object], object]], request_cache
+    )
+    new_cached = request_cache_fn(
+        ignored_args_for_cache_key=list(ignored_args)
+        if ignored_args is not None
+        else None,
+        enable_memory_cache=bool(enable_memory_cache),
+    )(wrapped_fn)
+    setattr(new_cached, _ORIG_EMBEDDING_ATTR, orig_cached)
+    setattr(embedding_mod, attr_name, new_cached)
+
+
+def _unwrap_cached_embedding_fn(
+    embedding_mod: ModuleType,
+    attr_name: str,
+) -> None:
+    current = getattr(embedding_mod, attr_name, None)
+    orig = getattr(current, _ORIG_EMBEDDING_ATTR, None)
+    if orig is not None:
+        setattr(embedding_mod, attr_name, orig)
+
+
 def _extract_model(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
@@ -1294,9 +1475,14 @@ def _start_embedding_invocation(
 ) -> EmbeddingInvocation:
     provider, request_model = resolve_embedder_provider_and_model(model)
 
-    api_base = kwargs.get("api_base")
-    if api_base is None:
-        api_base = kwargs.get("base_url")
+    api_base = next(
+        (
+            val
+            for key in ("api_base", "base_url", "azure_endpoint")
+            if isinstance(val := kwargs.get(key), str) and val.strip()
+        ),
+        None,
+    )
     server_address, server_port = extract_server_address_and_port(api_base)
 
     invocation = handler.embedding(
@@ -1322,6 +1508,8 @@ def _embedder_compute_embeddings(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        if _active_embedding_invocation.get() is not None:
+            return wrapped(*args, **kwargs)
         model = _extract_model(args, kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
@@ -1347,6 +1535,8 @@ def _embedder_acompute_embeddings(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        if _active_embedding_invocation.get() is not None:
+            return await wrapped(*args, **kwargs)
         model = _extract_model(args, kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
