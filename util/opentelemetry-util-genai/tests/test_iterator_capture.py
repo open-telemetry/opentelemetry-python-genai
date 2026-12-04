@@ -432,3 +432,77 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.iterator_capture requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_async_iterator_capture(enabled: bool) -> None:
+    async def source():
+        yield "first"
+        yield "second"
+
+    async def run() -> None:
+        iterator = source()
+        capture = IteratorCapture(iterator, enabled=enabled)
+        if not enabled:
+            assert capture.wrapped is iterator
+        assert capture.snapshot() is (UNCONSUMED if enabled else None)
+        assert await anext(capture.wrapped) == "first"
+        assert capture.snapshot() == (["first"] if enabled else None)
+        assert await anext(capture.wrapped) == "second"
+        with pytest.raises(StopAsyncIteration):
+            await anext(capture.wrapped)
+        assert capture.complete is enabled
+
+    asyncio.run(run())
+
+
+def test_async_iterator_errors_propagate_after_partial_read() -> None:
+    error = ValueError("request failed")
+
+    async def generate():
+        yield {"content": ["first"]}
+        raise error
+
+    async def run() -> None:
+        kwargs = {"messages": generate()}
+        capture = IteratorCapture.from_property(kwargs, "messages")
+        assert await anext(kwargs["messages"]) == {"content": ["first"]}
+        with pytest.raises(ValueError) as caught:
+            await anext(kwargs["messages"])
+        assert caught.value is error
+        assert capture.extract(lambda values: values) == [
+            {"content": ["first"]}
+        ]
+        assert not capture.complete
+
+    asyncio.run(run())
+
+
+def test_async_iterator_nested_in_a_property() -> None:
+    async def source():
+        yield "Hello"
+        yield "Goodbye"
+
+    async def run() -> None:
+        kwargs = {"messages": [{"content": source()}]}
+        capture = IteratorCapture.from_property(kwargs, "messages")
+        collected = [text async for text in kwargs["messages"][0]["content"]]
+        assert collected == ["Hello", "Goodbye"]
+        assert capture.snapshot() == [{"content": ["Hello", "Goodbye"]}]
+        assert capture.complete
+
+    asyncio.run(run())
+
+
+def test_async_generator_send_is_recorded() -> None:
+    async def generate():
+        received = yield "start"
+        yield f"got {received}"
+
+    async def run() -> None:
+        capture = IteratorCapture(generate())
+        assert await anext(capture.wrapped) == "start"
+        assert await capture.wrapped.asend("value") == "got value"
+        assert capture.snapshot() == ["start", "got value"]
+
+    asyncio.run(run())

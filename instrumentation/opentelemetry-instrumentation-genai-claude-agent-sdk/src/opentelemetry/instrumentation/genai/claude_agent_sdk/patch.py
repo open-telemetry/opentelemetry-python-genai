@@ -29,6 +29,7 @@ from opentelemetry.instrumentation.utils import (
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import LocalAgentInvocation
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.stream import AsyncStreamWrapper
 from opentelemetry.util.genai.types import (
     Error,
@@ -208,22 +209,27 @@ def _prompt_message(item: object) -> InputMessage | None:
     return InputMessage(role="user", parts=parts)
 
 
-async def _capture_streamed_prompts(
-    prompts: Any,
-    invocation: LocalAgentInvocation,
-) -> Any:
-    """Pass prompts through and record each as the SDK consumes it.
-
-    Nothing is read ahead of the SDK: the caller's iterable is only pulled when
-    the SDK asks for the next prompt.
-    """
-    async for item in prompts:
+def _input_messages(snapshot: object) -> list[InputMessage]:
+    """Input messages for a prompt, which is either text or a stream of them."""
+    if isinstance(snapshot, str):
+        return [InputMessage(role="user", parts=[TextPart(content=snapshot)])]
+    if not isinstance(snapshot, list):
+        return []
+    messages: list[InputMessage] = []
+    for item in cast("list[object]", snapshot):
         message = _prompt_message(item)
         if message is not None:
-            # Append in place: rebuilding the list per prompt would copy the
-            # whole run for every message, which is quadratic on long streams.
-            invocation.input_messages.append(message)
-        yield item
+            messages.append(message)
+    return messages
+
+
+def _record_prompts(
+    invocation: LocalAgentInvocation, capture: IteratorCapture
+) -> None:
+    """Record the prompts the SDK consumed, if any."""
+    messages = capture.extract(_input_messages)
+    if messages:
+        invocation.input_messages = messages
 
 
 def _seeded_with_prior_totals(options: ClaudeAgentOptions | None) -> bool:
@@ -266,10 +272,12 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         stream: AsyncIterator[Message],
         invocation: LocalAgentInvocation,
         *,
+        prompts_capture: IteratorCapture,
         carries_prior_totals: bool = False,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_invocation = invocation
+        self._self_prompts_capture = prompts_capture
         self._self_outputs: list[OutputMessage] = []
         self._self_turn_usages: list[dict[str, Any]] = []
         self._self_model_usage: dict[str, Any] | None = None
@@ -413,7 +421,11 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._self_invocation.output_messages = self._self_outputs
             self._self_outputs = []
 
+    def _apply_input(self) -> None:
+        _record_prompts(self._self_invocation, self._self_prompts_capture)
+
     def _on_stream_end(self) -> None:
+        self._apply_input()
         self._apply_usage()
         self._apply_output()
         if self._self_result_error is not None:
@@ -422,6 +434,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._apply_input()
         self._apply_usage()
         self._apply_output()
         self._self_invocation.fail(error)
@@ -445,26 +458,20 @@ def _wrap_query(handler: TelemetryHandler) -> Any:
             _attach_to_context=False,
             conversation_id=_resumed_session_id(options),
         )
-        prompt = kwargs.get("prompt")
-        if invocation.should_capture_content:
-            if isinstance(prompt, str):
-                invocation.input_messages = [
-                    InputMessage(role="user", parts=[TextPart(content=prompt)])
-                ]
-            elif hasattr(prompt, "__aiter__"):
-                # Recorded as the SDK pulls each prompt; nothing is read ahead.
-                kwargs["prompt"] = _capture_streamed_prompts(
-                    prompt, invocation
-                )
+        prompts_capture = IteratorCapture.from_property(
+            kwargs, "prompt", enabled=invocation.should_capture_content
+        )
         try:
             stream = wrapped(*args, **kwargs)
         except BaseException as exc:
             # Argument binding happens here, so a bad call still owns the span.
+            _record_prompts(invocation, prompts_capture)
             invocation.fail(exc)
             raise
         return ClaudeAgentStreamWrapper(
             stream,
             invocation,
+            prompts_capture=prompts_capture,
             carries_prior_totals=_seeded_with_prior_totals(options),
         )
 

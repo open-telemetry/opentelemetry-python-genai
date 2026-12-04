@@ -1,0 +1,1 @@
+Support asynchronous iterators in `IteratorCapture`, recording each value as the SDK reads it.
