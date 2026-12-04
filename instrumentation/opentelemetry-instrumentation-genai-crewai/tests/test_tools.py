@@ -37,7 +37,6 @@ def _tool_span(exporter: InMemorySpanExporter) -> ReadableSpan:
     return spans[0]
 
 
-# Each tool entry point, called with the add arguments.
 def _run(tool: BaseTool) -> object:
     return tool.run(left=2, right=3)
 
