@@ -12,6 +12,7 @@ cumulative across the run, subagents included.
 from __future__ import annotations
 
 import inspect
+from collections.abc import AsyncIterator
 from typing import Any
 
 import anyio
@@ -101,6 +102,43 @@ def _query(
         options=options or ClaudeAgentOptions(),
         transport=ReplayTransport(messages),
     )
+
+
+class _PromptStream:
+    """Provides ``__aiter__`` only, the other shape ``query()`` accepts."""
+
+    def __init__(self, prompts: list[dict[str, Any]]) -> None:
+        self._prompts = prompts
+
+    def __aiter__(self):
+        async def gen():
+            for item in self._prompts:
+                yield item
+
+        return gen()
+
+
+def test_a_prompt_iterable_without_anext_is_recorded(
+    span_exporter, capture
+) -> None:
+    two = [prompt("Read /tmp/a.txt"), prompt("Now summarize it")]
+    stream = _PromptStream(two)
+    assert not isinstance(stream, AsyncIterator)
+
+    async def _run() -> None:
+        async for _ in _query(two_turns(with_model_usage=False), stream):
+            pass
+
+    anyio.run(_run)
+
+    span = agent_spans(span_exporter)[0]
+    if not capture:
+        assert "gen_ai.input.messages" not in span.attributes
+        return
+    inputs = get_content_attribute(span.attributes, "gen_ai.input.messages")
+    assert [
+        part["content"] for message in inputs for part in message["parts"]
+    ] == ["Read /tmp/a.txt", "Now summarize it"]
 
 
 def test_every_streamed_prompt_is_an_input_message(

@@ -1,1 +1,1 @@
-Support asynchronous iterators in `IteratorCapture`, recording each value as the SDK reads it.
+Support asynchronous iterators and async iterables in `IteratorCapture`, recording each value as the SDK reads it.

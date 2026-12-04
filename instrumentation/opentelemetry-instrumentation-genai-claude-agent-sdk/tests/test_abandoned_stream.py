@@ -151,6 +151,7 @@ def test_a_stream_left_open_is_reported_as_abandoned(span_exporter, capture):
     # stream abandoned and finalizes the span as a failure.
     assert span.status.status_code.name == "ERROR"
     assert span.status.description == EVENT
+    assert span.attributes["error.type"] == "_OTHER"
     assert producer.pulled == 1
     assert transport.user_messages == 1
     if capture:

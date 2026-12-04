@@ -138,7 +138,8 @@ def _model_usage_input_tokens(usage: dict[str, Any]) -> int:
 
 def _token_totals(
     model_usage: dict[str, Any] | None,
-    turn_usages: list[dict[str, Any]],
+    turn_input_tokens: int | None,
+    turn_output_tokens: int | None,
     carries_prior_totals: bool,
 ) -> tuple[int | None, int | None]:
     """Token totals for the whole run.
@@ -166,16 +167,7 @@ def _token_totals(
                 for entry in model_usage.values()
             ),
         )
-    input_total: int | None = None
-    output_total: int | None = None
-    for usage in turn_usages:
-        tokens = _input_tokens(usage)
-        if tokens is not None:
-            input_total = (input_total or 0) + tokens
-        output = usage.get("output_tokens")
-        if output is not None:
-            output_total = (output_total or 0) + output
-    return input_total, output_total
+    return turn_input_tokens, turn_output_tokens
 
 
 def _as_mapping(value: object) -> Mapping[str, object]:
@@ -279,7 +271,8 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self._self_invocation = invocation
         self._self_prompts_capture = prompts_capture
         self._self_outputs: list[OutputMessage] = []
-        self._self_turn_usages: list[dict[str, Any]] = []
+        self._self_turn_input_tokens: int | None = None
+        self._self_turn_output_tokens: int | None = None
         self._self_model_usage: dict[str, Any] | None = None
         self._self_carries_prior_totals = carries_prior_totals
         self._self_result_error: Error | None = None
@@ -381,7 +374,18 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         if chunk.session_id:
             self._set_conversation_id(chunk.session_id)
         if chunk.usage:
-            self._self_turn_usages.append(dict(chunk.usage))
+            # Summed on arrival: keeping every turn's usage would grow with the
+            # session just to compute these two numbers at the end.
+            tokens = _input_tokens(chunk.usage)
+            if tokens is not None:
+                self._self_turn_input_tokens = (
+                    self._self_turn_input_tokens or 0
+                ) + tokens
+            output = chunk.usage.get("output_tokens")
+            if output is not None:
+                self._self_turn_output_tokens = (
+                    self._self_turn_output_tokens or 0
+                ) + output
         # ``model_usage`` only exists in newer SDK releases.
         model_usage = getattr(chunk, "model_usage", None)
         if model_usage:
@@ -408,7 +412,8 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
     def _apply_usage(self) -> None:
         input_tokens, output_tokens = _token_totals(
             self._self_model_usage,
-            self._self_turn_usages,
+            self._self_turn_input_tokens,
+            self._self_turn_output_tokens,
             self._self_carries_prior_totals,
         )
         if input_tokens is not None:
