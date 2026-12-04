@@ -656,13 +656,40 @@ def extract_token_usage(
     else:
         input_tokens = None
 
-    return (
-        input_tokens,
-        output_tokens
-        if isinstance(output_tokens, int)
-        and not isinstance(output_tokens, bool)
-        else None,
-    )
+    if isinstance(output_tokens, int) and not isinstance(output_tokens, bool):
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            # Raw Gemini/Vertex payloads report thoughts_token_count separately from candidates_token_count.
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if (
+                isinstance(thoughts_tokens, int)
+                and not isinstance(thoughts_tokens, bool)
+                and thoughts_tokens > 0
+            ):
+                output_tokens += thoughts_tokens
+        else:
+            # langchain-google-vertexai excludes reasoning tokens from output_tokens,
+            # whereas total_tokens includes input_tokens + output_tokens + reasoning.
+            output_details = usage.get("output_token_details")
+            reasoning_tokens = (
+                output_details.get("reasoning")
+                if isinstance(output_details, Mapping)
+                else None
+            )
+            total_tokens = usage.get("total_tokens")
+            if (
+                input_tokens is not None
+                and isinstance(reasoning_tokens, int)
+                and not isinstance(reasoning_tokens, bool)
+                and reasoning_tokens > 0
+                and isinstance(total_tokens, int)
+                and not isinstance(total_tokens, bool)
+                and input_tokens + output_tokens + reasoning_tokens == total_tokens
+            ):
+                output_tokens += reasoning_tokens
+    else:
+        output_tokens = None
+
+    return (input_tokens, output_tokens)
 
 
 def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:

@@ -3230,3 +3230,36 @@ def test_instrumentor_shares_handler_across_callback_managers(
         assert len(async_handlers) == 1
         assert sync_handlers[0] is async_handlers[0]
         assert async_handlers[0].run_inline is False
+
+
+def test_extract_token_usage_vertex_thinking_tokens():
+    """Regression test for #1171: include excluded reasoning/thoughts tokens without double-counting."""
+    from opentelemetry.instrumentation.genai.langchain.utils import extract_token_usage
+
+    # Vertex AI: output_tokens excludes reasoning, total_tokens = 10 + 5 + 30
+    assert extract_token_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 45,
+            "output_token_details": {"reasoning": 30},
+        }
+    ) == (10, 35)
+
+    # OpenAI / google-genai: output_tokens already includes reasoning
+    assert extract_token_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 35,
+            "total_tokens": 45,
+            "output_token_details": {"reasoning": 30},
+        }
+    ) == (10, 35)
+
+    # Raw Gemini/Vertex fallback: candidates_token_count + thoughts_token_count
+    assert extract_token_usage(
+        {
+            "candidates_token_count": 5,
+            "thoughts_token_count": 30,
+        }
+    ) == (None, 35)
