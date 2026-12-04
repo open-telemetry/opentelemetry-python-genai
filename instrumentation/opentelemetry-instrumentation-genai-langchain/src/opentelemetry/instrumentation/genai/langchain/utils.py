@@ -657,7 +657,7 @@ def normalize_output_tokens(
         and _is_int(reasoning_tokens)
         and reasoning_tokens > 0
         and _is_int(total_tokens)
-        and input_tokens + output_tokens + reasoning_tokens == total_tokens
+        and input_tokens + output_tokens + reasoning_tokens <= total_tokens
     ):
         return output_tokens + reasoning_tokens
 

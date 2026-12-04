@@ -767,26 +767,15 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         token_details = extract_token_details(
                             cast(dict[str, Any], usage_metadata)
                         )
-                        if (
-                            cache_write := token_details.get(
-                                "cache_write_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_write_input_tokens = (
-                                cache_write
-                            )
-                        if (
-                            cache_read := token_details.get(
-                                "cache_read_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_read_input_tokens = cache_read
-                        if (
-                            reasoning_tokens := token_details.get(
-                                "reasoning_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.thinking_tokens = reasoning_tokens
+                        llm_invocation.cache_write_input_tokens = (
+                            token_details.get("cache_write_input_tokens")
+                        )
+                        llm_invocation.cache_read_input_tokens = (
+                            token_details.get("cache_read_input_tokens")
+                        )
+                        llm_invocation.thinking_tokens = token_details.get(
+                            "reasoning_tokens"
+                        )
 
                         llm_invocation.set_input_tokens(
                             modality_tokens(
@@ -839,30 +828,19 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 token_details = extract_token_details(
                                     cast(dict[str, Any], usage)
                                 )
-                                if (
-                                    cache_write := token_details.get(
+                                llm_invocation.cache_write_input_tokens = (
+                                    token_details.get(
                                         "cache_write_input_tokens"
                                     )
-                                ) is not None:
-                                    llm_invocation.cache_write_input_tokens = (
-                                        cache_write
-                                    )
-                                if (
-                                    cache_read := token_details.get(
+                                )
+                                llm_invocation.cache_read_input_tokens = (
+                                    token_details.get(
                                         "cache_read_input_tokens"
                                     )
-                                ) is not None:
-                                    llm_invocation.cache_read_input_tokens = (
-                                        cache_read
-                                    )
-                                if (
-                                    reasoning_tokens := token_details.get(
-                                        "reasoning_tokens"
-                                    )
-                                ) is not None:
-                                    llm_invocation.thinking_tokens = (
-                                        reasoning_tokens
-                                    )
+                                )
+                                llm_invocation.thinking_tokens = (
+                                    token_details.get("reasoning_tokens")
+                                )
                                 break
 
         llm_invocation.output_messages = output_messages

@@ -1170,13 +1170,18 @@ async def test_chat_message_usage_precedes_fallbacks(
         responses=[AIMessage(content="unused")],
         generations=generations,
         llm_output={
-            "token_usage": {"prompt_tokens": 11, "completion_tokens": 7}
+            "token_usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            }
         },
     )
     assert (await invoke(model, "Hello", asynchronous)).content == "hi"
     attrs = finished_chat(span_exporter).attributes
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 0
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+    assert GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS not in attrs
 
 
 @pytest.mark.asyncio
@@ -3250,6 +3255,16 @@ def test_extract_token_usage_vertex_thinking_tokens():
         }
     ) == (10, 35)
 
+    # Vertex AI streaming with tool_use_prompt_token_count (total > input + output + reasoning)
+    assert extract_token_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 52,
+            "output_token_details": {"reasoning": 30},
+        }
+    ) == (10, 35)
+
     # OpenAI / google-genai: output_tokens already includes reasoning
     assert extract_token_usage(
         {
@@ -3332,6 +3347,43 @@ async def test_fake_chat_model_vertex_thinking_tokens_with_tool_use_prompt(
         await model.ainvoke("Hello")
     else:
         model.invoke("Hello")
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 35
+    assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_fake_chat_model_vertex_streaming_empty_raw_usage_with_tool_use_prompt(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(message=AIMessageChunk(content="hi")),
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    usage_metadata={
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 52,
+                        "output_token_details": {"reasoning": 30},
+                    },
+                ),
+                generation_info={"usage_metadata": {}},
+            ),
+        ],
+    )
+    if asynchronous:
+        async for _ in model.astream("Hello"):
+            pass
+    else:
+        for _ in model.stream("Hello"):
+            pass
     attrs = finished_chat(span_exporter).attributes
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 35
