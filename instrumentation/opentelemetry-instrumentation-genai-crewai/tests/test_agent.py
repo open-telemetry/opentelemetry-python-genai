@@ -172,25 +172,55 @@ def test_execute_task_retry_is_one_span(
     assert span.status.status_code is StatusCode.UNSET
 
 
+ASYNC_ENTRY_POINTS = [
+    pytest.param(_aexecute_task, TASK_ANSWER, id="aexecute_task"),
+    pytest.param(_kickoff_async, "5", id="kickoff_async"),
+    pytest.param(_akickoff, "5", id="akickoff"),
+]
+
+
 @pytest.mark.usefixtures("instrument_crewai")
-@pytest.mark.parametrize(
-    ("run", "response"),
-    [
-        pytest.param(_aexecute_task, TASK_ANSWER, id="aexecute_task"),
-        pytest.param(_kickoff_async, "5", id="kickoff_async"),
-        pytest.param(_akickoff, "5", id="akickoff"),
-    ],
-)
+@pytest.mark.parametrize(("run", "response"), ASYNC_ENTRY_POINTS)
 def test_async_span(
     span_exporter: InMemorySpanExporter, run: Run, response: str
 ) -> None:
-    agent = _agent(ScriptedLLM(responses=[response]))
+    agent = _agent(ScriptedLLM(responses=[response]), tools=[AddTool()])
 
     assert run(agent) == "5"
 
     span = _only(span_exporter, "invoke_agent")
     assert span.name == "invoke_agent Calculator"
     assert span.status.status_code is StatusCode.UNSET
+    attributes = dict(span.attributes or {})
+    assert GenAI.GEN_AI_INPUT_MESSAGES not in attributes
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attributes
+    assert GenAI.GEN_AI_TOOL_DEFINITIONS not in attributes
+
+
+@pytest.mark.usefixtures("instrument_crewai_with_content")
+@pytest.mark.parametrize(("run", "response"), ASYNC_ENTRY_POINTS)
+def test_async_content(
+    span_exporter: InMemorySpanExporter, run: Run, response: str
+) -> None:
+    agent = _agent(ScriptedLLM(responses=[response]), tools=[AddTool()])
+
+    run(agent)
+
+    span = _only(span_exporter, "invoke_agent")
+    texts = [PROMPT, "The sum."] if run is _aexecute_task else [PROMPT]
+    assert _json(span, GenAI.GEN_AI_INPUT_MESSAGES) == [
+        {
+            "role": "user",
+            "parts": [{"type": "text", "content": text} for text in texts],
+        }
+    ]
+    assert _json(span, GenAI.GEN_AI_OUTPUT_MESSAGES) == [
+        {"role": "assistant", "parts": [{"type": "text", "content": "5"}]}
+    ]
+    definitions = cast(
+        "list[dict[str, Any]]", _json(span, GenAI.GEN_AI_TOOL_DEFINITIONS)
+    )
+    assert [d["name"] for d in definitions] == ["add"]
 
 
 @pytest.mark.usefixtures("instrument_crewai")
@@ -201,6 +231,7 @@ def test_async_span(
         pytest.param(_aexecute_task, id="aexecute_task"),
         pytest.param(_kickoff, id="kickoff"),
         pytest.param(_kickoff_async, id="kickoff_async"),
+        pytest.param(_akickoff, id="akickoff"),
     ],
 )
 def test_failure(span_exporter: InMemorySpanExporter, run: Run) -> None:
