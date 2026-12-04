@@ -6,8 +6,8 @@ from __future__ import annotations
 import timeit
 from dataclasses import dataclass, field
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context
+from opentelemetry.logs import Logger
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )

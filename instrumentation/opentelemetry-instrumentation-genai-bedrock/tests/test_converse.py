@@ -722,6 +722,46 @@ def test_converse_prompt_variables_capture_modes(
         assert "gen_ai.prompt.variables" not in event_attrs
 
 
+def test_converse_records_whole_number_sampling_params_as_doubles(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    # Integer temperature/topP must still export as doubles (semconv type).
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "inferenceConfig": {"temperature": 0, "topP": 1},
+    }
+    response = {
+        "output": {
+            "message": {"role": "assistant", "content": [{"text": "Hi"}]}
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response("converse", response, params)
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            bedrock_client.converse(**params)
+
+    (span,) = span_exporter.get_finished_spans()
+    temperature = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE]
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert temperature == 0.0
+    assert isinstance(temperature, float)
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
+
+
 def test_extract_converse_request_system_instruction(tracer_provider) -> None:
     handler = TelemetryHandler(tracer_provider=tracer_provider)
     with handler.inference(provider="aws.bedrock") as invocation:

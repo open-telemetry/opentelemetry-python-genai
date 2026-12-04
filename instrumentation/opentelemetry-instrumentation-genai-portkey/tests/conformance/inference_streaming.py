@@ -11,7 +11,7 @@ from typing import Any
 from portkey_ai import Portkey
 
 from opentelemetry.instrumentation.genai.portkey import PortkeyInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario

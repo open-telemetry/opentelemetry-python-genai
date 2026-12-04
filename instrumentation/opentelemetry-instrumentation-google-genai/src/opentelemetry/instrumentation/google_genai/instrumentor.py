@@ -4,9 +4,9 @@
 from collections.abc import Collection
 from typing import Any
 
-from opentelemetry._logs import get_logger_provider
 from opentelemetry.instrumentation.google_genai.version import __version__
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
+from opentelemetry.logs import get_logger_provider
 from opentelemetry.metrics import get_meter_provider
 from opentelemetry.trace import get_tracer_provider
 from opentelemetry.util.genai.completion_hook import load_completion_hook

@@ -34,6 +34,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _message_name,
     _normalize_role,
     extract_token_details,
+    extract_token_usage,
     is_stream_end_marker,
     make_input_message,
     make_last_output_message,
@@ -62,6 +63,7 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
 )
+from opentelemetry.util.types import AnyValue
 
 SUPPORTED_RAPI_RESPONSE_HEADERS = ("x-ms-served-model",)
 
@@ -797,6 +799,30 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         )
 
                         llm_invocation.output_tokens = output_tokens
+                    elif (
+                        llm_invocation.input_tokens is None
+                        and llm_invocation.output_tokens is None
+                    ):
+                        llm_output = response.llm_output or {}
+                        for usage in (
+                            llm_output.get("token_usage"),
+                            llm_output.get("usage"),
+                            generation_info.get("usage_metadata")
+                            if generation_info is not None
+                            else None,
+                        ):
+                            if not isinstance(usage, Mapping):
+                                continue
+                            input_tokens, output_tokens = extract_token_usage(
+                                cast(Mapping[str, AnyValue], usage)
+                            )
+                            if (
+                                input_tokens is not None
+                                or output_tokens is not None
+                            ):
+                                llm_invocation.input_tokens = input_tokens
+                                llm_invocation.output_tokens = output_tokens
+                                break
 
         llm_invocation.output_messages = output_messages
         if finish_reasons:

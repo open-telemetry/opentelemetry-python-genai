@@ -7,5 +7,5 @@
 numpy >= 1.26.0
 
 
--e util/opentelemetry-util-genai[wrapt]
+-e util/opentelemetry-util-genai
 -r requirements.e2e.txt
