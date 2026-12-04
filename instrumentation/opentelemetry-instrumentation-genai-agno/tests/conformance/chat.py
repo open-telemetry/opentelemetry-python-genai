@@ -23,7 +23,7 @@ from google import genai
 from google.genai.types import HttpOptions
 
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport

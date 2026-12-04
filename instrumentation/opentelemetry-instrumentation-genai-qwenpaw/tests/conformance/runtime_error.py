@@ -20,7 +20,7 @@ from tests.harness import (
 )
 
 from opentelemetry.instrumentation.genai.qwenpaw import QwenPawInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
