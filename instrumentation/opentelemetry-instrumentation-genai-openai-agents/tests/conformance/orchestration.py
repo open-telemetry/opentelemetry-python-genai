@@ -32,9 +32,9 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
+    ExpectedMetricPoint,
     ExpectedViolation,
     Scenario,
-    metric_data_points,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -82,6 +82,13 @@ class OrchestrationScenario(Scenario):
         "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
     )
+    expected_metric_points = (
+        ExpectedMetricPoint(
+            "gen_ai.invoke_agent.duration",
+            {"gen_ai.operation.name": "invoke_workflow"},
+            count=1,
+        ),
+    )
     expected_violations = (
         # `FunctionSpanData` in the openai-agents library doesn't expose
         # `tool_call_id`, so our `execute_tool` spans can't set
@@ -126,12 +133,6 @@ class OrchestrationScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        (workflow_duration,) = metric_data_points(
-            report,
-            "gen_ai.invoke_agent.duration",
-            {"gen_ai.operation.name": "invoke_workflow"},
-        )
-        assert workflow_duration["count"] == 1
         agent_names = {
             attr["value"]
             for entry in report["samples"]

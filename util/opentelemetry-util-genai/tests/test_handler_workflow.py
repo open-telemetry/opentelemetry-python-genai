@@ -478,3 +478,40 @@ class TestWorkflowInvocationMetrics(TestBase):
                 86400,
             ),
         )
+
+    def test_failed_workflow_records_duration_with_error_type(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.workflow(name="test-workflow")
+        invocation.fail(Error(message="bad", type="ValueError"))
+
+        metrics = self._harvest_metrics()
+        self.assertNotIn("gen_ai.invoke_workflow.duration", metrics)
+        (duration_point,) = metrics["gen_ai.invoke_agent.duration"]
+        self.assertEqual(
+            dict(duration_point.attributes),
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+                GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+                "error.type": "ValueError",
+            },
+        )
+        self.assertEqual(duration_point.count, 1)
+
+    def test_unnamed_workflow_omits_agent_name_from_duration(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        handler.workflow().stop()
+
+        metrics = self._harvest_metrics()
+        self.assertNotIn("gen_ai.invoke_workflow.duration", metrics)
+        (duration_point,) = metrics["gen_ai.invoke_agent.duration"]
+        self.assertEqual(
+            dict(duration_point.attributes),
+            {GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow"},
+        )
+        self.assertEqual(duration_point.count, 1)
