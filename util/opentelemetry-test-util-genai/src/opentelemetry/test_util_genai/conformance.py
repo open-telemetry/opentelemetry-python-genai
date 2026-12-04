@@ -23,6 +23,8 @@ Each ``tests/conformance/<op>.py`` defines a :class:`Scenario` subclass with:
   of spans the report must carry it on, with no undeclared operations present.
 - ``expected_metrics`` — metric names that must appear in
   ``statistics.seen_registry_metrics``.
+- ``expected_metric_points`` — :class:`ExpectedMetricPoint` entries: the
+  number of measurements a metric must carry under a given attribute set.
 - ``expected_violations`` — :class:`ExpectedViolation` entries for known
   gaps. ``run_conformance`` fails on undeclared violations and on declared
   entries weaver no longer reports.
@@ -31,7 +33,7 @@ Each ``tests/conformance/<op>.py`` defines a :class:`Scenario` subclass with:
   type's happy path inside ``vcr.use_cassette(...)``.
 - ``validate(report)`` — asserts the emitted telemetry matches the scenario.
   The base implementation enforces the exact ``expected_spans`` operation
-  counts and ``expected_metrics`` presence; per-scenario overrides call
+  counts, ``expected_metrics`` presence and ``expected_metric_points``; per-scenario overrides call
   ``super().validate(report)`` and layer on additional checks against the
   weaver report.
 """
@@ -84,11 +86,25 @@ class ExpectedViolation:
         )
 
 
+@dataclass(frozen=True)
+class ExpectedMetricPoint:
+    """Measurements of metric ``name`` recorded with ``attributes``.
+
+    Matches every data point whose attributes include all of ``attributes``;
+    their summed ``count`` must equal ``count``.
+    """
+
+    name: str
+    attributes: Mapping[str, str]
+    count: int
+
+
 class Scenario(ABC):
     """Base class every ``tests/conformance/<op>.py`` scenario must subclass."""
 
     expected_spans: ClassVar[dict[str, int]] = {}
     expected_metrics: ClassVar[tuple[str, ...]] = ()
+    expected_metric_points: ClassVar[tuple[ExpectedMetricPoint, ...]] = ()
     expected_violations: ClassVar[tuple[ExpectedViolation, ...]] = ()
 
     @abstractmethod
@@ -125,6 +141,16 @@ class Scenario(ABC):
             f"Expected metrics {sorted(expected_metrics)} but weaver only "
             f"saw {sorted(seen_metrics)} — missing {sorted(missing_metrics)}"
         )
+
+        for expected in self.expected_metric_points:
+            points = _metric_data_points(
+                report, expected.name, expected.attributes
+            )
+            seen_count = sum(point["count"] for point in points)
+            assert seen_count == expected.count, (
+                f"Expected {expected.count} {expected.name} measurements with "
+                f"{dict(expected.attributes)} but weaver saw {seen_count}"
+            )
 
 
 def _build_providers(
@@ -188,6 +214,22 @@ def _seen_metric_names(report: LiveCheckReport) -> set[str]:
     """Names of metrics weaver observed at least one data point for."""
     seen = report["statistics"]["seen_registry_metrics"]
     return {name for name, count in seen.items() if count}
+
+
+def _metric_data_points(
+    report: LiveCheckReport, name: str, attributes: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Data points of metric ``name`` carrying every attribute in ``attributes``."""
+    return [
+        point
+        for entry in report["samples"]
+        if "metric" in entry and entry["metric"]["name"] == name
+        for point in entry["metric"]["data_points"]
+        if attributes.items()
+        <= {
+            attr["name"]: attr["value"] for attr in point["attributes"]
+        }.items()
+    ]
 
 
 def _seen_span_operations(report: LiveCheckReport) -> dict[str, int]:

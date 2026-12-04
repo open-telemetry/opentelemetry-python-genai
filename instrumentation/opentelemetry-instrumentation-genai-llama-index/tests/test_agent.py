@@ -886,9 +886,7 @@ async def test_agent_workflow_emits_span_hierarchy(
         workflow_attrs[GenAIAttributes.GEN_AI_OPERATION_NAME]
         == "invoke_workflow"
     )
-    assert (
-        workflow_attrs[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == "AgentWorkflow"
-    )
+    assert workflow_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "AgentWorkflow"
 
     agent_spans = _spans_named(span_exporter, "invoke_agent workflow-agent")
     assert len(agent_spans) == 1
@@ -1115,7 +1113,7 @@ async def test_agent_workflow_uses_configured_workflow_name(
     workflow_span = _spans_named(
         span_exporter, "invoke_workflow customer-support-workflow"
     )[0]
-    assert workflow_span.attributes[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == (
+    assert workflow_span.attributes[GenAIAttributes.GEN_AI_AGENT_NAME] == (
         "customer-support-workflow"
     )
 

@@ -19,6 +19,7 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
+    ExpectedMetricPoint,
     ExpectedViolation,
     Scenario,
 )
@@ -35,7 +36,14 @@ class WorkflowScenario(Scenario):
     expected_metrics = (
         "gen_ai.client.operation.duration",
         "gen_ai.client.token.usage",
-        "gen_ai.invoke_workflow.duration",
+        "gen_ai.invoke_agent.duration",
+    )
+    expected_metric_points = (
+        ExpectedMetricPoint(
+            "gen_ai.invoke_agent.duration",
+            {"gen_ai.operation.name": "invoke_workflow"},
+            count=1,
+        ),
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
