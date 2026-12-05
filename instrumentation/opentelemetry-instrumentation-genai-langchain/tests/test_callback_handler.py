@@ -1173,7 +1173,7 @@ async def test_chat_message_usage_precedes_fallbacks(
             "token_usage": {
                 "prompt_tokens": 11,
                 "completion_tokens": 7,
-                "completion_tokens_details": {"reasoning_tokens": 3},
+                "output_token_details": {"reasoning": 3},
             }
         },
     )
