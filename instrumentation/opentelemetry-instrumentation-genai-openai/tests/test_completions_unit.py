@@ -289,6 +289,20 @@ def test_completion_token_prompt_records_no_input_messages(
     )
 
 
+def test_completion_tuple_prompt_records_input_messages(
+    span_exporter, instrument_with_content
+):
+    _client(_json_handler(_ANSWER)).completions.create(
+        model=COMPLETION_MODEL, prompt=tuple(_PROMPTS)
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_messages_attribute(
+        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+        _expected_input_messages(_PROMPTS),
+    )
+
+
 def _assert_streamed_span(span_exporter):
     (span,) = span_exporter.get_finished_spans()
     assert span.name == f"{TEXT_COMPLETION_OPERATION_NAME} {COMPLETION_MODEL}"
