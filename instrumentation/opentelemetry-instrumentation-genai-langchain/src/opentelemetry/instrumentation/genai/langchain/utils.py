@@ -592,9 +592,15 @@ def response_fields_from_generation(
         generation_info.get("model_name"),
         generation_info.get("model"),
     )
+    raw_message_id = getattr(message, "id", None)
+    if isinstance(raw_message_id, str) and raw_message_id.startswith("lc_run--"):
+        raw_message_id = None
     response_id = _first_string(
         response_metadata.get("id"),
+        response_metadata.get("response_id"),
         generation_info.get("id"),
+        generation_info.get("response_id"),
+        raw_message_id,
     )
     return response_model, response_id
 
