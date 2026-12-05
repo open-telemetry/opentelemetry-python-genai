@@ -28,13 +28,11 @@ def get_openai_agents_disable_trace_export() -> bool:
         .strip()
         .lower()
     )
-    if not envvar:
-        return False
-    if envvar in ("true", "1"):
+    if envvar == "true":
         return True
-    if envvar not in ("false", "0"):
+    if envvar and envvar != "false":
         logger.warning(
-            "%s is not a valid option for `%s` environment variable. Must be one of true, false, 1, 0. Defaulting to `false`.",
+            "%s is not a valid option for `%s` environment variable. Must be one of true, false. Defaulting to `false`.",
             envvar,
             OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT,
         )
