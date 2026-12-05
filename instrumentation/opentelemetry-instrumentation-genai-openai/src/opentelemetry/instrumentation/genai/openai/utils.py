@@ -279,13 +279,17 @@ def create_completion_invocation(
 
 
 def _prompt_to_input_messages(
-    prompt: str | list[str] | Iterable[int] | Iterable[Iterable[int]] | None,
+    prompt: str
+    | Sequence[str]
+    | Iterable[int]
+    | Iterable[Iterable[int]]
+    | None,
 ) -> list[InputMessage]:
-    # Token-id prompts carry no text. Only a list is walked: the SDK accepts
-    # any iterable and consumes it itself, after this runs.
+    # Token-id prompts carry no text. Only a sequence is walked: the SDK
+    # accepts any iterable and consumes it itself, after this runs.
     if isinstance(prompt, str):
         prompts = [prompt]
-    elif isinstance(prompt, list):
+    elif isinstance(prompt, Sequence):
         prompts = [item for item in prompt if isinstance(item, str)]
     else:
         return []
