@@ -363,6 +363,23 @@ class TestBumpPinsUtilGenai(unittest.TestCase):
         content = pyproject.read_text(encoding="utf-8")
         self.assertEqual(content.count(f'"{self.UTIL} >= 1.5b0.dev, <1.6"'), 2)
 
+    def test_dev_bump_rewrites_escaped_marker(self):
+        pyproject = self.setup_repo("1.4b0", [])
+        pyproject.write_text(
+            "[project]\n"
+            'name = "opentelemetry-instrumentation-test"\n'
+            'dependencies = ["opentelemetry-util-genai >= 1.4b0.dev, <1.5; '
+            'python_version >= \\"3.10\\""]\n'
+            "[tool.hatch.version]\n"
+            'path = "src/version.py"\n',
+            encoding="utf-8",
+        )
+        self.bump("--dev")
+        self.assertIn(
+            f'"{self.UTIL} >= 1.5b0.dev, <1.6; python_version >= \\"3.10\\""',
+            pyproject.read_text(encoding="utf-8"),
+        )
+
     def test_major_bump_moves_pin_to_next_major(self):
         pyproject = self.setup_repo(
             "1.4b0", [f"{self.UTIL} >= 1.4b0.dev, <1.5"]

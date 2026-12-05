@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tomllib
@@ -133,7 +134,14 @@ def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
         new_content = content
         for dep in dict.fromkeys(_util_genai_deps(tomllib.loads(content))):
             pinned = _pin_requirement(dep, spec)
-            quoted = [(f"{q}{dep}{q}", f"{q}{pinned}{q}") for q in "\"'"]
+            quoted = [
+                (f"'{dep}'", f"'{pinned}'"),
+                # Basic strings may escape quotes in markers; JSON escaping matches TOML here.
+                (
+                    json.dumps(dep, ensure_ascii=False),
+                    json.dumps(pinned, ensure_ascii=False),
+                ),
+            ]
             if not any(old in new_content for old, _ in quoted):
                 raise ValueError(
                     f"{pyproject_path}: can't locate '{dep}' to rewrite"
