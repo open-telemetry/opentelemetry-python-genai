@@ -61,6 +61,9 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+from .environment_variables import (
+    get_openai_agents_disable_trace_export,
+)
 from .package import _instruments
 from .processor import GenAIRunHooks, GenAITracingProcessor
 
@@ -84,6 +87,9 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         ``agents.tracing.set_trace_processors`` so traces flow only through
         OpenTelemetry while this instrumentor is active. Previously registered
         processors are restored on ``uninstrument()``.
+
+        When omitted, this option follows
+        ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT``.
     """
 
     # BaseInstrumentor is a singleton: __init__ re-runs on the existing
@@ -117,7 +123,13 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         provider = GenAI.GenAiProviderNameValues.OPENAI.value
         self._processor = GenAITracingProcessor(handler, provider)
 
-        if kwargs.get("disable_openai_trace_export"):
+        disable_openai_trace_export = kwargs.get("disable_openai_trace_export")
+        if disable_openai_trace_export is None:
+            disable_openai_trace_export = (
+                get_openai_agents_disable_trace_export()
+            )
+
+        if disable_openai_trace_export:
             trace_provider = get_trace_provider()
             current = getattr(
                 getattr(trace_provider, "_multi_processor", None),
