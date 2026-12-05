@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk.types import (
     AssistantMessage,
@@ -29,6 +29,7 @@ from opentelemetry.instrumentation.utils import (
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import LocalAgentInvocation
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.stream import AsyncStreamWrapper
 from opentelemetry.util.genai.types import (
     Error,
@@ -124,6 +125,120 @@ def _input_tokens(usage: dict[str, Any]) -> int | None:
     return sum(component or 0 for component in components)
 
 
+def _model_usage_input_tokens(usage: dict[str, Any]) -> int:
+    return sum(
+        usage.get(key) or 0
+        for key in (
+            "inputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+        )
+    )
+
+
+def _token_totals(
+    model_usage: dict[str, Any] | None,
+    turn_input_tokens: int | None,
+    turn_output_tokens: int | None,
+    carries_prior_totals: bool,
+) -> tuple[int | None, int | None]:
+    """Token totals for the whole run.
+
+    A streaming prompt runs several turns inside one span. ``usage`` on a
+    result covers only its own turn, while ``modelUsage`` is a running total
+    for the run and the field the SDK recommends for accounting, subagents
+    included.
+
+    ``modelUsage`` is not always this run's own total: a resumed or forked
+    session "continues from the totals its transcript saved, when they have
+    them (so the first result already carries the earlier turns)", per the SDK
+    types. An earlier run's baseline is never visible here, so the difference
+    cannot be taken; such a run sums per-turn usage instead, which is this
+    run's own spend but excludes subagent calls.
+    """
+    if model_usage and not carries_prior_totals:
+        return (
+            sum(
+                _model_usage_input_tokens(entry)
+                for entry in model_usage.values()
+            ),
+            sum(
+                entry.get("outputTokens") or 0
+                for entry in model_usage.values()
+            ),
+        )
+    return turn_input_tokens, turn_output_tokens
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    """Read a JSON object as a mapping; anything else reads as empty."""
+    return (
+        cast("Mapping[str, object]", value)
+        if isinstance(value, Mapping)
+        else {}
+    )
+
+
+def _prompt_message(item: object) -> InputMessage | None:
+    """Input message for one streamed prompt, if it carries user text."""
+    message = _as_mapping(item)
+    if message.get("type", "user") != "user":
+        return None
+    content = _as_mapping(message.get("message")).get("content")
+    parts: list[MessagePart] = []
+    if isinstance(content, str):
+        parts.append(TextPart(content=content))
+    elif isinstance(content, list):
+        for block in cast("list[object]", content):
+            block_map = _as_mapping(block)
+            text = block_map.get("text", "")
+            if block_map.get("type") == "text" and isinstance(text, str):
+                parts.append(TextPart(content=text))
+    else:
+        return None
+    if not parts:
+        return None
+    return InputMessage(role="user", parts=parts)
+
+
+def _input_messages(snapshot: object) -> list[InputMessage]:
+    """Input messages for a prompt, which is either text or a stream of them."""
+    if isinstance(snapshot, str):
+        return [InputMessage(role="user", parts=[TextPart(content=snapshot)])]
+    if not isinstance(snapshot, list):
+        return []
+    messages: list[InputMessage] = []
+    for item in cast("list[object]", snapshot):
+        message = _prompt_message(item)
+        if message is not None:
+            messages.append(message)
+    return messages
+
+
+def _record_prompts(
+    invocation: LocalAgentInvocation, capture: IteratorCapture
+) -> None:
+    """Record the prompts the SDK consumed, if any."""
+    messages = capture.extract(_input_messages)
+    if messages:
+        invocation.input_messages = messages
+
+
+def _seeded_with_prior_totals(options: ClaudeAgentOptions | None) -> bool:
+    """Whether ``modelUsage`` starts from totals an earlier run already spent.
+
+    Every entry point that continues an existing transcript does: an explicit
+    ``resume``, a fork of one, and ``continue_conversation``, which picks up the
+    most recent conversation in the directory. ``resume_session_at`` and
+    ``resume_drops_turn`` only narrow a ``resume``, so they add nothing here.
+    """
+    if options is None:
+        return False
+    return bool(
+        options.resume or options.fork_session or options.continue_conversation
+    )
+
+
 def _resumed_session_id(options: ClaudeAgentOptions | None) -> str | None:
     """Id of the session this run resumes; a forked run starts a new one.
 
@@ -148,11 +263,18 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self,
         stream: AsyncIterator[Message],
         invocation: LocalAgentInvocation,
+        *,
+        prompts_capture: IteratorCapture,
+        carries_prior_totals: bool = False,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_invocation = invocation
+        self._self_prompts_capture = prompts_capture
         self._self_outputs: list[OutputMessage] = []
-        self._self_result_usage: dict[str, Any] | None = None
+        self._self_turn_input_tokens: int | None = None
+        self._self_turn_output_tokens: int | None = None
+        self._self_model_usage: dict[str, Any] | None = None
+        self._self_carries_prior_totals = carries_prior_totals
         self._self_result_error: Error | None = None
         self._self_sdk_session_seen = False
 
@@ -252,7 +374,22 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         if chunk.session_id:
             self._set_conversation_id(chunk.session_id)
         if chunk.usage:
-            self._self_result_usage = dict(chunk.usage)
+            # Summed on arrival: keeping every turn's usage would grow with the
+            # session just to compute these two numbers at the end.
+            tokens = _input_tokens(chunk.usage)
+            if tokens is not None:
+                self._self_turn_input_tokens = (
+                    self._self_turn_input_tokens or 0
+                ) + tokens
+            output = chunk.usage.get("output_tokens")
+            if output is not None:
+                self._self_turn_output_tokens = (
+                    self._self_turn_output_tokens or 0
+                ) + output
+        # ``model_usage`` only exists in newer SDK releases.
+        model_usage = getattr(chunk, "model_usage", None)
+        if model_usage:
+            self._self_model_usage = dict(model_usage)
         # ``stop_reason`` only exists in newer SDK releases.
         stop_reason = getattr(chunk, "stop_reason", None)
         if stop_reason:
@@ -273,17 +410,27 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             )
 
     def _apply_usage(self) -> None:
-        usage = self._self_result_usage
-        if usage is not None:
-            self._self_invocation.input_tokens = _input_tokens(usage)
-            self._self_invocation.output_tokens = usage.get("output_tokens")
+        input_tokens, output_tokens = _token_totals(
+            self._self_model_usage,
+            self._self_turn_input_tokens,
+            self._self_turn_output_tokens,
+            self._self_carries_prior_totals,
+        )
+        if input_tokens is not None:
+            self._self_invocation.input_tokens = input_tokens
+        if output_tokens is not None:
+            self._self_invocation.output_tokens = output_tokens
 
     def _apply_output(self) -> None:
         if self._self_outputs:
             self._self_invocation.output_messages = self._self_outputs
             self._self_outputs = []
 
+    def _apply_input(self) -> None:
+        _record_prompts(self._self_invocation, self._self_prompts_capture)
+
     def _on_stream_end(self) -> None:
+        self._apply_input()
         self._apply_usage()
         self._apply_output()
         if self._self_result_error is not None:
@@ -292,6 +439,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._apply_input()
         self._apply_usage()
         self._apply_output()
         self._self_invocation.fail(error)
@@ -315,18 +463,22 @@ def _wrap_query(handler: TelemetryHandler) -> Any:
             _attach_to_context=False,
             conversation_id=_resumed_session_id(options),
         )
-        prompt = kwargs.get("prompt")
-        if isinstance(prompt, str) and invocation.should_capture_content:
-            invocation.input_messages = [
-                InputMessage(role="user", parts=[TextPart(content=prompt)])
-            ]
+        prompts_capture = IteratorCapture.from_property(
+            kwargs, "prompt", enabled=invocation.should_capture_content
+        )
         try:
             stream = wrapped(*args, **kwargs)
         except BaseException as exc:
             # Argument binding happens here, so a bad call still owns the span.
+            _record_prompts(invocation, prompts_capture)
             invocation.fail(exc)
             raise
-        return ClaudeAgentStreamWrapper(stream, invocation)
+        return ClaudeAgentStreamWrapper(
+            stream,
+            invocation,
+            prompts_capture=prompts_capture,
+            carries_prior_totals=_seeded_with_prior_totals(options),
+        )
 
     return wrapper
 
