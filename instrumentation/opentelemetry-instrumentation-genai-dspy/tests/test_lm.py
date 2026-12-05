@@ -36,7 +36,7 @@ from opentelemetry.instrumentation.genai.dspy.utils import (
     resolve_provider,
     resolve_request_model,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.semconv._incubating.attributes import (

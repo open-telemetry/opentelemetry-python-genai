@@ -224,10 +224,8 @@ When content capture is enabled, ``BlobPart.content`` carries raw ``bytes`` insi
 ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``SpanLimits(max_span_attribute_length=...)``, or
 ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
-``LogRecordLimits(max_log_record_attribute_length=...)``. Note that truncating ``bytes`` /
-``bytearray`` attribute values requires `open-telemetry/opentelemetry-python#5855
-<https://github.com/open-telemetry/opentelemetry-python/pull/5855>`_ (currently in an unreleased
-version of ``opentelemetry-api``).
+``LogRecordLimits(max_log_record_attribute_length=...)``. Truncating ``bytes`` /
+``bytearray`` attribute values requires ``opentelemetry-api >= 1.46.0``.
 
 For realtime APIs, ``TelemetryHandler.realtime_inference()`` tracks one model generation turn
 and ``TelemetryHandler.user_speech()`` tracks one user utterance.

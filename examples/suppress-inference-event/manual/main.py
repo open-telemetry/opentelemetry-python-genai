@@ -9,21 +9,20 @@ from typing import Any
 
 from openai import OpenAI
 
-# NOTE: OpenTelemetry Python Logs API is in beta
-from opentelemetry import _logs, trace
-from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+from opentelemetry import logs, trace
+from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
     OTLPLogExporter,
 )
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
-from opentelemetry.sdk._logs import (
+from opentelemetry.sdk.logs import (
     LoggerProvider,
     LogRecordProcessor,
     ReadWriteLogRecord,
 )
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
@@ -50,8 +49,8 @@ class DropGenAiEventsProcessor(LogRecordProcessor):
             return
         self._processor.on_emit(log_record)
 
-    def shutdown(self) -> None:
-        self._processor.shutdown()
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+        self._processor.shutdown(timeout_millis=timeout_millis, **kwargs)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._processor.force_flush(timeout_millis)
@@ -69,7 +68,7 @@ base_log_processor = BatchLogRecordProcessor(OTLPLogExporter())
 logger_provider.add_log_record_processor(
     DropGenAiEventsProcessor(base_log_processor)
 )
-_logs.set_logger_provider(logger_provider)
+logs.set_logger_provider(logger_provider)
 
 # Instrument OpenAI
 OpenAIInstrumentor().instrument()

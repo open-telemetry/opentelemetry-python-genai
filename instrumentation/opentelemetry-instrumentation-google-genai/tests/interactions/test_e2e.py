@@ -15,13 +15,13 @@ import yaml
 from google.genai import Client
 from google.genai.types import HttpOptions
 
-from opentelemetry._logs import get_logger_provider
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
 )
+from opentelemetry.logs import get_logger_provider
 from opentelemetry.metrics import get_meter_provider
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
