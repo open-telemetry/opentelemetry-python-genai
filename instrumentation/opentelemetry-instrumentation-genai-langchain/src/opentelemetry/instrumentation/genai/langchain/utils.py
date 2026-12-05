@@ -633,6 +633,37 @@ def resolve_response_model_and_id(
     return response_model, response_id
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_output_tokens(
+    usage_metadata: Mapping[str, Any],
+    raw_usage: Mapping[str, Any] | None,
+    input_tokens: int | None,
+    output_tokens: int,
+    reasoning_tokens: int | None,
+) -> int:
+    """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
+    if isinstance(raw_usage, Mapping):
+        candidates = raw_usage.get("candidates_token_count")
+        thoughts = raw_usage.get("thoughts_token_count")
+        if _is_int(candidates) and _is_int(thoughts) and thoughts > 0:
+            return int(candidates) + int(thoughts)
+
+    total_tokens = usage_metadata.get("total_tokens")
+    if (
+        input_tokens is not None
+        and _is_int(reasoning_tokens)
+        and reasoning_tokens > 0
+        and _is_int(total_tokens)
+        and input_tokens + output_tokens + reasoning_tokens <= total_tokens
+    ):
+        return output_tokens + reasoning_tokens
+
+    return output_tokens
+
+
 def extract_token_usage(
     usage: Mapping[str, AnyValue],
 ) -> tuple[int | None, int | None]:
@@ -645,24 +676,39 @@ def extract_token_usage(
         "output_tokens",
         usage.get("completion_tokens", usage.get("candidates_token_count")),
     )
-    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+    if _is_int(input_tokens):
         # Anthropic reports cached input separately from uncached input.
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             cache_tokens = usage.get(key)
-            if isinstance(cache_tokens, int) and not isinstance(
-                cache_tokens, bool
-            ):
+            if _is_int(cache_tokens):
                 input_tokens += cache_tokens
     else:
         input_tokens = None
 
-    return (
-        input_tokens,
-        output_tokens
-        if isinstance(output_tokens, int)
-        and not isinstance(output_tokens, bool)
-        else None,
-    )
+    if _is_int(output_tokens):
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            # Raw Gemini/Vertex payloads report thoughts_token_count separately from candidates_token_count.
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if _is_int(thoughts_tokens) and thoughts_tokens > 0:
+                output_tokens += thoughts_tokens
+        else:
+            output_details = usage.get("output_token_details")
+            reasoning_tokens = (
+                output_details.get("reasoning")
+                if isinstance(output_details, Mapping)
+                else None
+            )
+            output_tokens = normalize_output_tokens(
+                usage,
+                None,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens if _is_int(reasoning_tokens) else None,
+            )
+    else:
+        output_tokens = None
+
+    return (input_tokens, output_tokens)
 
 
 def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
@@ -720,6 +766,10 @@ def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
 
     if (reasoning := _get_detail(output_details, "reasoning")) is not None:
         token_details["reasoning_tokens"] = reasoning
+    elif (
+        thoughts := _get_positive_int(usage_metadata, "thoughts_token_count")
+    ) is not None:
+        token_details["reasoning_tokens"] = thoughts
 
     return token_details
 

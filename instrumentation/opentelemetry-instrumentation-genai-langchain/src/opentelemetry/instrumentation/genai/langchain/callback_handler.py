@@ -39,6 +39,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     make_input_message,
     make_last_output_message,
     modality_tokens,
+    normalize_output_tokens,
     normalize_provider,
     prepare_tool_definitions,
     resolve_response_model_and_id,
@@ -766,26 +767,15 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         token_details = extract_token_details(
                             cast(dict[str, Any], usage_metadata)
                         )
-                        if (
-                            cache_write := token_details.get(
-                                "cache_write_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_write_input_tokens = (
-                                cache_write
-                            )
-                        if (
-                            cache_read := token_details.get(
-                                "cache_read_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_read_input_tokens = cache_read
-                        if (
-                            reasoning_tokens := token_details.get(
-                                "reasoning_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.thinking_tokens = reasoning_tokens
+                        llm_invocation.cache_write_input_tokens = (
+                            token_details.get("cache_write_input_tokens")
+                        )
+                        llm_invocation.cache_read_input_tokens = (
+                            token_details.get("cache_read_input_tokens")
+                        )
+                        llm_invocation.thinking_tokens = token_details.get(
+                            "reasoning_tokens"
+                        )
 
                         llm_invocation.set_input_tokens(
                             modality_tokens(
@@ -798,7 +788,20 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             )
                         )
 
-                        llm_invocation.output_tokens = output_tokens
+                        raw_usage = (
+                            generation_info.get("usage_metadata")
+                            if generation_info is not None
+                            else None
+                        )
+                        llm_invocation.output_tokens = normalize_output_tokens(
+                            usage_metadata,
+                            raw_usage
+                            if isinstance(raw_usage, Mapping)
+                            else None,
+                            input_tokens,
+                            output_tokens,
+                            token_details.get("reasoning_tokens"),
+                        )
                     elif (
                         llm_invocation.input_tokens is None
                         and llm_invocation.output_tokens is None
@@ -822,6 +825,22 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             ):
                                 llm_invocation.input_tokens = input_tokens
                                 llm_invocation.output_tokens = output_tokens
+                                token_details = extract_token_details(
+                                    cast(dict[str, Any], usage)
+                                )
+                                llm_invocation.cache_write_input_tokens = (
+                                    token_details.get(
+                                        "cache_write_input_tokens"
+                                    )
+                                )
+                                llm_invocation.cache_read_input_tokens = (
+                                    token_details.get(
+                                        "cache_read_input_tokens"
+                                    )
+                                )
+                                llm_invocation.thinking_tokens = (
+                                    token_details.get("reasoning_tokens")
+                                )
                                 break
 
         llm_invocation.output_messages = output_messages
