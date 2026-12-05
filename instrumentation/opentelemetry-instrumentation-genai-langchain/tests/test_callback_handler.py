@@ -3230,3 +3230,58 @@ def test_instrumentor_shares_handler_across_callback_managers(
         assert len(async_handlers) == 1
         assert sync_handlers[0] is async_handlers[0]
         assert async_handlers[0].run_inline is False
+
+
+def test_response_fields_from_generation_falls_back_to_message_id() -> None:
+    from langchain_core.outputs import ChatGeneration
+
+    from opentelemetry.instrumentation.genai.langchain.utils import (
+        response_fields_from_generation,
+    )
+
+    openai_gen = ChatGeneration(
+        message=AIMessage(
+            content="ok",
+            id="chatcmpl-abc123",
+            response_metadata={"model_name": "gpt-4o"},
+        )
+    )
+    assert response_fields_from_generation(openai_gen) == (
+        "gpt-4o",
+        "chatcmpl-abc123",
+    )
+
+    anthropic_gen = ChatGeneration(
+        message=AIMessage(
+            content="ok",
+            id="msg_01XYZ",
+            response_metadata={"model": "claude-3-5-sonnet-20241022"},
+        )
+    )
+    assert response_fields_from_generation(anthropic_gen) == (
+        "claude-3-5-sonnet-20241022",
+        "msg_01XYZ",
+    )
+
+    metadata_response_id_gen = ChatGeneration(
+        message=AIMessage(
+            content="ok",
+            response_metadata={"model": "gpt-4o", "response_id": "resp_999"},
+        )
+    )
+    assert response_fields_from_generation(metadata_response_id_gen) == (
+        "gpt-4o",
+        "resp_999",
+    )
+
+    synthetic_lc_id_gen = ChatGeneration(
+        message=AIMessage(
+            content="ok",
+            id="lc_run--00000000-0000-0000-0000-000000000000",
+            response_metadata={"model_name": "gpt-4o"},
+        )
+    )
+    assert response_fields_from_generation(synthetic_lc_id_gen) == (
+        "gpt-4o",
+        None,
+    )
