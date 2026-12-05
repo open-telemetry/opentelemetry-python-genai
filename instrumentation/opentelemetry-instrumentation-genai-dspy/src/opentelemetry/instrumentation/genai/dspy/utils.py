@@ -900,9 +900,97 @@ def _modality_tokens(
     )
 
 
+_MODALITY_KEYS = ("text_tokens", "image_tokens", "audio_tokens")
+
+
+def _get_prompt_details(usage: object) -> object:
+    details = _get_field(usage, "prompt_tokens_details")
+    if details is None:
+        details = _get_field(usage, "input_tokens_details")
+    return details
+
+
+def _get_completion_details(usage: object) -> object:
+    details = _get_field(usage, "completion_tokens_details")
+    if details is None:
+        details = _get_field(usage, "output_tokens_details")
+    return details
+
+
+def _sum_usage_details(
+    items: Sequence[object],
+    *,
+    include_cached: bool = False,
+) -> dict[str, object] | None:
+    totals: dict[str, int] = {}
+    cached_items: list[object] = []
+    for details in items:
+        if details is None:
+            continue
+        for key in _MODALITY_KEYS:
+            val = safe_int(_get_field(details, key))
+            if val is not None:
+                totals[key] = totals.get(key, 0) + val
+        if include_cached:
+            cached = _get_field(details, "cached_tokens_details")
+            if cached is not None:
+                cached_items.append(cached)
+    result: dict[str, object] = dict(totals)
+    if include_cached and cached_items:
+        cached_totals = _sum_usage_details(cached_items)
+        if cached_totals:
+            result["cached_tokens_details"] = cached_totals
+    return result or None
+
+
+def aggregate_provider_usage(
+    usages: Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | None:
+    """Aggregate raw provider usage modality breakdowns across candidates."""
+    if not usages:
+        return None
+    if len(usages) == 1:
+        return usages[0]
+    prompt_details = _sum_usage_details(
+        [_get_prompt_details(u) for u in usages],
+        include_cached=True,
+    )
+    completion_details = _sum_usage_details(
+        [_get_completion_details(u) for u in usages],
+    )
+    result: dict[str, object] = {}
+    if prompt_details is not None:
+        result["prompt_tokens_details"] = prompt_details
+    if completion_details is not None:
+        result["completion_tokens_details"] = completion_details
+    return result or None
+
+
+def _merge_usage_details(
+    primary: object,
+    fallback: object,
+    *,
+    audio_override: object = None,
+) -> object:
+    merged: object
+    if primary is None:
+        merged = fallback
+    elif fallback is None:
+        merged = primary
+    elif _is_mapping(primary) and _is_mapping(fallback):
+        merged = {**fallback, **primary}
+    else:
+        merged = primary
+    if audio_override is not None and _is_mapping(merged):
+        return {**merged, "audio_tokens": audio_override}
+    return merged
+
+
 def apply_usage_to_invocation(
     invocation: InferenceInvocation,
     usage: Mapping[str, object] | object,
+    *,
+    provider_usage: Mapping[str, object] | None = None,
 ) -> None:
     """Apply token usage dictionary or object to an InferenceInvocation."""
     in_tokens = _get_field(usage, "prompt_tokens")
@@ -915,12 +1003,8 @@ def apply_usage_to_invocation(
         out_tokens = _get_field(usage, "output_tokens")
     invocation.output_tokens = safe_int(out_tokens)
 
-    prompt_details = _get_field(usage, "prompt_tokens_details")
-    if prompt_details is None:
-        prompt_details = _get_field(usage, "input_tokens_details")
-    completion_details = _get_field(usage, "completion_tokens_details")
-    if completion_details is None:
-        completion_details = _get_field(usage, "output_tokens_details")
+    prompt_details = _get_prompt_details(usage)
+    completion_details = _get_completion_details(usage)
 
     thinking = _get_field(usage, "reasoning_tokens")
     if thinking is None and completion_details is not None:
@@ -941,10 +1025,31 @@ def apply_usage_to_invocation(
             cache_write = _get_field(prompt_details, "cache_creation_tokens")
     invocation.cache_write_input_tokens = safe_int(cache_write)
 
+    input_audio = _get_field(usage, "input_audio_tokens")
+    output_audio = _get_field(usage, "output_audio_tokens")
+
+    # lm15.Usage omits per-modality breakdowns (text, image, cached modality
+    # details), leaving the raw provider usage in Response.provider_data.
+    if provider_usage is not None and (
+        in_tokens is not None or out_tokens is not None
+    ):
+        prompt_details = _merge_usage_details(
+            prompt_details,
+            _get_prompt_details(provider_usage),
+            audio_override=input_audio if prompt_details is None else None,
+        )
+        completion_details = _merge_usage_details(
+            completion_details,
+            _get_completion_details(provider_usage),
+            audio_override=output_audio
+            if completion_details is None
+            else None,
+        )
+
     invocation.set_input_tokens(
         _modality_tokens(
             prompt_details,
-            audio_fallback=_get_field(usage, "input_audio_tokens"),
+            audio_fallback=input_audio,
         )
     )
     if prompt_details is not None:
@@ -956,7 +1061,7 @@ def apply_usage_to_invocation(
     invocation.set_output_tokens(
         _modality_tokens(
             completion_details,
-            audio_fallback=_get_field(usage, "output_audio_tokens"),
+            audio_fallback=output_audio,
         )
     )
 

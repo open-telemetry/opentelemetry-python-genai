@@ -46,6 +46,8 @@ def add(x: int, y: int) -> int:
 
 
 class MockSyncPredictV2:
+    signature = dspy.Signature({})
+
     def __init__(self) -> None:
         self.count = 0
 
@@ -81,6 +83,8 @@ class MockSyncPredictV2:
 class MockNoToolCallsPredictV2:
     """Answers without tool calls, submitting only when DSPy forces it."""
 
+    signature = dspy.Signature({})
+
     def __init__(self, submit_when_forced: bool = True) -> None:
         self.submit_when_forced = submit_when_forced
 
@@ -110,6 +114,8 @@ class MockNoToolCallsPredictV2:
 class MockNeverSubmitPredictV2:
     """Keeps calling `add`, even when DSPy forces a final submit."""
 
+    signature = dspy.Signature({})
+
     def __call__(self, **kwargs: object) -> object:
         class CallPred:
             next_thought = "Add 2 and 2"
@@ -126,6 +132,8 @@ class MockNeverSubmitPredictV2:
 
 class MockParseErrorPredictV2:
     """Fails to parse its first reply, then answers without `submit`."""
+
+    signature = dspy.Signature({})
 
     def __call__(self, **kwargs: object) -> object:
         if "config" not in kwargs:
@@ -241,6 +249,8 @@ def test_react_v2_error_handling(
         react_v2 = dspy.ReActV2("question -> answer", tools=[add])
 
         class FailingPredictV2:
+            signature = dspy.Signature({})
+
             def __call__(self, **kwargs: object) -> object:
                 raise RuntimeError("ReActV2 model error")
 
