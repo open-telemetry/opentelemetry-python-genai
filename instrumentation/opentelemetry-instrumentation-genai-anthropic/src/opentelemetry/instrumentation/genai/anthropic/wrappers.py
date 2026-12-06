@@ -127,6 +127,8 @@ _accumulation_disabled = False
 class _ReadScope(Protocol):
     def _execution_context(self) -> AbstractContextManager[None]: ...
 
+    def _finalize_success(self) -> None: ...
+
     def _finalize_failure(self, error: BaseException) -> None: ...
 
 
@@ -149,7 +151,8 @@ def _scope_sdk_events(
     """Read ``MessageStream``'s own event iterator under the invocation.
 
     ``text_stream``, ``until_done()`` and ``get_final_*()`` drain that iterator
-    on the SDK object directly, bypassing the wrapper's scoped reads.
+    on the SDK object directly, bypassing the wrapper's scoped reads, so the
+    invocation also ends here once the iterator is exhausted.
     """
     try:
         events = stream._iterator
@@ -163,6 +166,7 @@ def _scope_sdk_events(
                 try:
                     event = next(events)
                 except StopIteration:
+                    wrapper._finalize_success()
                     return
                 except BaseException as error:
                     # Before ``activate()`` fails it, so partial output is kept.
@@ -188,6 +192,7 @@ def _ascope_sdk_events(
                 try:
                     event = await anext(events)
                 except StopAsyncIteration:
+                    wrapper._finalize_success()
                     return
                 except BaseException as error:
                     wrapper._finalize_failure(error)
