@@ -456,7 +456,9 @@ class LocalAgentInvocation(AgentInvocation):
         self.tool_calls: int | None = None
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
-        attrs: dict[str, AttributeValue] = {}
+        attrs: dict[str, AttributeValue] = {
+            GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
+        }
         if self._data.agent_name is not None:
             attrs[GenAI.GEN_AI_AGENT_NAME] = self._data.agent_name
         if self._data.request_model is not None:

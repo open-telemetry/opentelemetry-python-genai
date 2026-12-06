@@ -870,6 +870,10 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
         self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
+            "invoke_agent",
+        )
+        self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "LocalAgent"
         )
         self.assertEqual(
