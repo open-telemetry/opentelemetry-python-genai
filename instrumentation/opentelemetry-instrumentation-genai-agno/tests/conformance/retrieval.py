@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 from agno.knowledge.knowledge import Document, Knowledge
 
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (

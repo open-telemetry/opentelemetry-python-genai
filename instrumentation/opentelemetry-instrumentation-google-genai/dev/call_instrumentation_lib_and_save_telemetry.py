@@ -7,17 +7,16 @@ from google import genai
 from google.genai import types
 from google.protobuf import text_format
 
-from opentelemetry import _logs as logs
-from opentelemetry import trace
-from opentelemetry.exporter.otlp.proto.common._internal import (
-    _log_encoder,
+from opentelemetry import logs, trace
+from opentelemetry.exporter.otlp.proto.common import (
+    log_encoder,
     trace_encoder,
 )
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -44,7 +43,7 @@ logs.set_logger_provider(logger_provider)
 
 def write_logs_to_file(file_name: str):
     logs = in_memory_log_exporter.get_finished_logs()
-    log_proto = _log_encoder.encode_logs(logs)
+    log_proto = log_encoder.encode_logs(logs)
     with open(os.path.join(os.getcwd(), file_name + ".textproto"), "w") as f:
         f.write(text_format.MessageToString(log_proto))
 

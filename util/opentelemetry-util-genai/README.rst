@@ -128,8 +128,8 @@ returning a chunk to the consumer. Generator ``send``/``throw`` and
 For invocation-backed streams, create the invocation with
 ``_attach_to_context=False`` and pass it to the base constructor
 (``super().__init__(stream, invocation)``). The base wrapper then makes the
-invocation current during reads, cleanup and finalization of an abandoned
-stream, so no ``_execution_context()`` override is needed.
+invocation current during reads and cleanup, so no ``_execution_context()``
+override is needed.
 Keep finalization in the existing ``_on_stream_end`` and ``_on_stream_error`` hooks.
 
 
@@ -217,6 +217,21 @@ included as structured dictionaries in ``EVENT_ONLY`` or ``SPAN_AND_EVENT`` mode
 To suppress these events while keeping a ``LoggerProvider`` active, configure your logger or
 ``LogRecordProcessor`` to filter them out (see `examples/suppress-inference-event
 <https://github.com/open-telemetry/opentelemetry-python-genai/tree/main/examples/suppress-inference-event>`_).
+
+When content capture is enabled, ``BlobPart.content`` carries raw ``bytes`` inside structured
+``AnyValue`` message dictionaries on both spans and log events. To truncate large ``bytes`` (and
+``str``) values without corrupting the surrounding message structure, set
+``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
+``SpanLimits(max_span_attribute_length=...)``, or
+``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
+``LogRecordLimits(max_log_record_attribute_length=...)``. Truncating ``bytes`` /
+``bytearray`` attribute values requires ``opentelemetry-api >= 1.46.0``.
+
+For realtime APIs, ``TelemetryHandler.realtime_inference()`` tracks one model generation turn
+and ``TelemetryHandler.user_speech()`` tracks one user utterance.
+``emit_realtime_session_started()`` and ``emit_realtime_session_ended()`` emit events when a
+session opens and closes. Pass the same ``realtime_session_id`` to all of them to tie one
+session together. Use ``TranscriptionPart`` for text transcripts of spoken audio.
 
 When an inference, embeddings, retrieval, fetch response, agent invocation, or tool execution
 operation fails with an exception, the package also emits the operation's exception event (for

@@ -23,10 +23,20 @@ from opentelemetry.test_util_genai.conformance import (
     run_conformance,
 )
 
+from .conformance.continuation import (
+    ContinuationScenario,
+    ContinuationStreamingScenario,
+)
 from .conformance.embedding import EmbeddingScenario
 from .conformance.fetch_response import FetchResponseScenario
 from .conformance.generate_content import GenerateContentScenario
 from .conformance.inference import InferenceScenario
+from .conformance.interactions_media_input import (
+    InteractionsMediaInputScenario,
+)
+from .conformance.interactions_tool_calling import (
+    InteractionsToolCallingScenario,
+)
 from .conformance.server_tool_calling import (
     GenerateContentServerToolCallingScenario,
     InteractionsServerToolCallingScenario,
@@ -38,12 +48,16 @@ from .conformance.tool_calling import ToolCallingScenario
     "scenario",
     [
         InferenceScenario(),
+        InteractionsMediaInputScenario(),
+        InteractionsToolCallingScenario(),
         EmbeddingScenario(),
         GenerateContentScenario(),
         ToolCallingScenario(),
         FetchResponseScenario(),
         GenerateContentServerToolCallingScenario(),
         InteractionsServerToolCallingScenario(),
+        ContinuationScenario(),
+        ContinuationStreamingScenario(),
     ],
     ids=lambda s: type(s).__name__,
 )

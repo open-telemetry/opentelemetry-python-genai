@@ -48,11 +48,11 @@ Usage:
 
 from __future__ import annotations
 
-from opentelemetry._logs import (
+from opentelemetry.context import Context, get_value
+from opentelemetry.logs import (
     LoggerProvider,
     get_logger,
 )
-from opentelemetry.context import Context, get_value
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace import (
@@ -69,6 +69,10 @@ from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._realtime_invocation import (
+    emit_realtime_session_ended_event,
+    emit_realtime_session_started_event,
+)
 from opentelemetry.util.genai._retrieval_invocation import (
     SuppressedRetrievalInvocation,
 )
@@ -84,15 +88,18 @@ from opentelemetry.util.genai.invocation import (
     CLIENT_RETRIEVAL_CONTEXT_KEY,
     EmbeddingData,
     EmbeddingInvocation,
+    Error,
     FetchResponseData,
     FetchResponseInvocation,
     InferenceData,
     InferenceInvocation,
     LocalAgentInvocation,
+    RealtimeInferenceInvocation,
     RemoteAgentInvocation,
     RetrievalData,
     RetrievalInvocation,
     ToolInvocation,
+    UserSpeechInvocation,
     WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import (
@@ -156,8 +163,8 @@ class TelemetryHandler:
         self._instruments = _Instruments(meter)
         self._logger = get_logger(
             instrumentation_scope_name,
-            version,
-            logger_provider,
+            version=version,
+            logger_provider=logger_provider,
             schema_url=schema_url,
         )
         self._content_capturing_mode = (
@@ -234,7 +241,6 @@ class TelemetryHandler:
             self._tracer,
             self._instruments,
             self._logger,
-            self._completion_hook,
             data_source_id=data_source_id,
             provider=provider,
             request_model=request_model,
@@ -297,6 +303,113 @@ class TelemetryHandler:
             conversation_id=conversation_id,
         )
 
+    def realtime_inference(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        realtime_session_id: str | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+        _attach_to_context: bool = False,
+        conversation_id: str | None = None,
+    ) -> RealtimeInferenceInvocation:
+        """Returns a ``realtime_inference`` invocation. Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
+        return RealtimeInferenceInvocation(
+            self._tracer,
+            self._instruments,
+            self._logger,
+            self._completion_hook,
+            provider=provider,
+            request_model=request_model,
+            server_address=server_address,
+            server_port=server_port,
+            realtime_session_id=realtime_session_id,
+            error_type_resolver=error_type_resolver,
+            content_capturing_mode=self._content_capturing_mode,
+            context=context,
+            _attach_to_context=_attach_to_context,
+            conversation_id=conversation_id,
+        )
+
+    def user_speech(
+        self,
+        *,
+        provider: str | None = None,
+        realtime_session_id: str | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+        _attach_to_context: bool = False,
+    ) -> UserSpeechInvocation:
+        """Returns a ``user_speech`` invocation (INTERNAL span kind). Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
+        return UserSpeechInvocation(
+            self._tracer,
+            self._instruments,
+            self._logger,
+            provider=provider,
+            realtime_session_id=realtime_session_id,
+            error_type_resolver=error_type_resolver,
+            content_capturing_mode=self._content_capturing_mode,
+            context=context,
+            _attach_to_context=_attach_to_context,
+        )
+
+    def emit_realtime_session_started(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        realtime_session_id: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        context: Context | None = None,
+    ) -> None:
+        """Emit a ``gen_ai.client.realtime_session.started`` event."""
+        emit_realtime_session_started_event(
+            self._logger,
+            provider,
+            request_model=request_model,
+            realtime_session_id=realtime_session_id,
+            server_address=server_address,
+            server_port=server_port,
+            context=context,
+        )
+
+    def emit_realtime_session_ended(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        realtime_session_id: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        error: Error | BaseException | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+    ) -> None:
+        """Emit a ``gen_ai.client.realtime_session.ended`` event."""
+        emit_realtime_session_ended_event(
+            self._logger,
+            provider,
+            request_model=request_model,
+            realtime_session_id=realtime_session_id,
+            server_address=server_address,
+            server_port=server_port,
+            error=error,
+            error_type_resolver=error_type_resolver,
+            context=context,
+        )
+
     def embedding(
         self,
         provider: str,
@@ -330,7 +443,6 @@ class TelemetryHandler:
             self._tracer,
             self._instruments,
             self._logger,
-            self._completion_hook,
             provider=provider,
             request_model=request_model,
             server_address=server_address,
@@ -424,7 +536,6 @@ class TelemetryHandler:
             self._tracer,
             self._instruments,
             self._logger,
-            self._completion_hook,
             name,
             tool_type=tool_type,
             agent_name=agent_name,
