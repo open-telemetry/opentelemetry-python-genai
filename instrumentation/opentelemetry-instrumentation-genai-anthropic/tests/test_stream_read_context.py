@@ -241,10 +241,11 @@ def test_sync_caller_error_after_drain_keeps_chat_span_status(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
                 _CONSUMERS[consumer](stream, caller)
+                (chat,) = span_exporter.get_finished_spans()
+                _assert_caller_error_after_drain(chat)
                 raise ValueError("caller failed")
 
-    chat = _assert_chat(span_exporter, caller, seen, caplog)
-    _assert_caller_error_after_drain(chat)
+    _assert_chat(span_exporter, caller, seen, caplog)
 
 
 @pytest.mark.asyncio
@@ -267,7 +268,8 @@ async def test_async_caller_error_after_drain_keeps_chat_span_status(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
                 await _ASYNC_CONSUMERS[consumer](stream, caller)
+                (chat,) = span_exporter.get_finished_spans()
+                _assert_caller_error_after_drain(chat)
                 raise ValueError("caller failed")
 
-    chat = _assert_chat(span_exporter, caller, seen, caplog)
-    _assert_caller_error_after_drain(chat)
+    _assert_chat(span_exporter, caller, seen, caplog)
