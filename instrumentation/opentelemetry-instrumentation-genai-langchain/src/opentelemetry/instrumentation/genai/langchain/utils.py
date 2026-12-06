@@ -597,8 +597,8 @@ def response_fields_from_generation(
         raw_message_id = None
     response_id = _first_string(
         response_metadata.get("id"),
-        response_metadata.get("response_id"),
         generation_info.get("id"),
+        response_metadata.get("response_id"),
         generation_info.get("response_id"),
         raw_message_id,
     )

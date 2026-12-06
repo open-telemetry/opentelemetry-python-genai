@@ -3285,3 +3285,75 @@ def test_response_fields_from_generation_falls_back_to_message_id() -> None:
         "gpt-4o",
         None,
     )
+
+    gen_info_response_id_gen = ChatGeneration(
+        message=AIMessage(content="ok", response_metadata={"model": "gpt-4o"}),
+        generation_info={"response_id": "resp_gen_info"},
+    )
+    assert response_fields_from_generation(gen_info_response_id_gen) == (
+        "gpt-4o",
+        "resp_gen_info",
+    )
+
+    primary_id_priority_gen = ChatGeneration(
+        message=AIMessage(
+            content="ok",
+            response_metadata={"model": "gpt-4o", "response_id": "resp_meta"},
+        ),
+        generation_info={"id": "gen_primary_id"},
+    )
+    assert response_fields_from_generation(primary_id_priority_gen) == (
+        "gpt-4o",
+        "gen_primary_id",
+    )
+
+
+def test_chat_span_exports_message_id_when_metadata_id_missing(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    from uuid import uuid4
+
+    from langchain_core.callbacks.manager import CallbackManager
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        handler = next(
+            h
+            for h in CallbackManager([]).handlers
+            if isinstance(h, OpenTelemetryLangChainCallbackHandler)
+        )
+        run_id = uuid4()
+        handler.on_chat_model_start(
+            serialized={"id": ["langchain_openai", "chat_models", "ChatOpenAI"]},
+            messages=[[HumanMessage(content="hi")]],
+            run_id=run_id,
+            invocation_params={"model": "gpt-4o"},
+        )
+        handler.on_llm_end(
+            response=LLMResult(
+                generations=[
+                    [
+                        ChatGeneration(
+                            message=AIMessage(
+                                content="hello",
+                                id="chatcmpl-span-fallback",
+                                response_metadata={"model_name": "gpt-4o"},
+                            )
+                        )
+                    ]
+                ]
+            ),
+            run_id=run_id,
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-span-fallback"
