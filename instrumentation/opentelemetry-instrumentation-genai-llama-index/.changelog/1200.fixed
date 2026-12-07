@@ -1,0 +1,1 @@
+Record `error.type = "_OTHER"` and preserve `gen_ai.tool.call.result` on `execute_tool` when a tool returns `ToolOutput(is_error=True)` without an exception, instead of fabricating a `RuntimeError` exception event.
