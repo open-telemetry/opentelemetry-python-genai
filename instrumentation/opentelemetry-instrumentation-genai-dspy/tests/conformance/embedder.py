@@ -60,3 +60,40 @@ class EmbedderScenario(Scenario):
                 api_base="https://api.openai.com:443/v1",
             )
             embedder(["hello", "world"])
+
+
+class HostedEmbedderScenario(Scenario):
+    expected_spans = {"embeddings": 1}
+    expected_metrics = (
+        "gen_ai.client.operation.duration",
+        "gen_ai.client.token.usage",
+    )
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from ..conftest import run_mock_server
+
+        with (
+            run_mock_server() as server,
+            instrument(
+                DSPyInstrumentor(),
+                tracer_provider=tracer_provider,
+                logger_provider=logger_provider,
+                meter_provider=meter_provider,
+                content_capture="SPAN_ONLY",
+            ),
+        ):
+            embedder = dspy.Embedder(
+                "openai/text-embedding-3-small",
+                caching=False,
+                encoding_format="float",
+                api_base=server.url,
+                api_key="local-test-key",
+            )
+            embedder(["hello", "world"])
