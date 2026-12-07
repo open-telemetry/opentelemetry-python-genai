@@ -72,6 +72,8 @@ def test_call_tool_span_attributes(span_exporter, instrument_with_content):
     assert attrs[GenAIAttributes.GEN_AI_OPERATION_NAME] == "execute_tool"
     assert attrs[GenAIAttributes.GEN_AI_TOOL_NAME] == "get_weather"
     assert attrs[GenAIAttributes.GEN_AI_TOOL_TYPE] == "function"
+    assert attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "ToolAgent"
+    assert isinstance(attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
     assert (
         attrs[GenAIAttributes.GEN_AI_TOOL_DESCRIPTION]
         == "Get weather information"
@@ -185,3 +187,29 @@ def test_call_unknown_tool_records_span(span_exporter, instrument_no_content):
     tool_spans = _get_tool_spans(span_exporter)
     assert len(tool_spans) == 1
     assert tool_spans[0].name == "execute_tool nonexistent"
+
+
+def test_call_tool_omits_agent_name_when_unnamed(
+    span_exporter, instrument_no_content
+):
+    """Unnamed agents omit gen_ai.agent.name on execute_tool spans, standalone and inside run()."""
+    agent = _StubAgent.create(name=None)
+    tool = MagicMock()
+    tool.description = "Get weather information"
+    tool.call = MagicMock(return_value="Sunny")
+    agent.function_map = {"get_weather": tool}
+
+    agent._call_tool("get_weather", '{"city": "Beijing"}')
+
+    def _run_with_tool(messages, **kwargs):
+        agent._call_tool("get_weather", '{"city": "Beijing"}')
+        yield [Message(role="assistant", content="Sunny")]
+
+    agent._run = _run_with_tool
+    list(agent.run([Message(role="user", content="Weather?")]))
+
+    tool_spans = _get_tool_spans(span_exporter)
+    assert len(tool_spans) == 2
+    for span in tool_spans:
+        attrs = dict(span.attributes or {})
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in attrs

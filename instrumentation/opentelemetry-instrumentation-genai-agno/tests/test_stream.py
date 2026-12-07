@@ -1200,7 +1200,13 @@ def _tool_call() -> FunctionCall:
     )
 
 
-def _assert_scoped(span_exporter, seen: list[int], parent_name: str) -> None:
+def _assert_scoped(
+    span_exporter,
+    seen: list[int],
+    parent_name: str,
+    *,
+    expected_agent_name: str | None = None,
+) -> None:
     spans = span_exporter.get_finished_spans()
     (parent,) = [s for s in spans if s.name == parent_name]
     tools = [s for s in spans if s.name == "execute_tool sample_tool"]
@@ -1208,6 +1214,16 @@ def _assert_scoped(span_exporter, seen: list[int], parent_name: str) -> None:
     assert seen == [parent.context.span_id] * 2
     for tool in tools:
         assert tool.parent.span_id == parent.context.span_id
+        if expected_agent_name is None:
+            assert GenAIAttributes.GEN_AI_AGENT_NAME not in tool.attributes
+        else:
+            assert (
+                tool.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
+                == expected_agent_name
+            )
+            assert isinstance(
+                tool.attributes[GenAIAttributes.GEN_AI_AGENT_NAME], str
+            )
 
 
 def test_agent_run_stream_is_current_only_while_read(
@@ -1231,7 +1247,12 @@ def test_agent_run_stream_is_current_only_while_read(
         for _ in stream:
             assert get_current_span() is INVALID_SPAN
 
-    _assert_scoped(span_exporter, seen, "invoke_agent scoped-agent")
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_agent scoped-agent",
+        expected_agent_name="scoped-agent",
+    )
 
 
 def test_agent_arun_stream_is_current_only_while_read(
@@ -1257,7 +1278,36 @@ def test_agent_arun_stream_is_current_only_while_read(
 
     asyncio.run(_run())
 
-    _assert_scoped(span_exporter, seen, "invoke_agent scoped-async-agent")
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_agent scoped-async-agent",
+        expected_agent_name="scoped-async-agent",
+    )
+
+
+def test_unnamed_agent_run_stream_omits_tool_agent_name(
+    instrument_agno, span_exporter
+) -> None:
+    """Unnamed Agent omits gen_ai.agent.name on nested execute_tool spans."""
+    agent = Agent(name=None, model=MockModel(id="mock-model"))
+    seen: list[int] = []
+
+    def fake_stream(*args, **kwargs):
+        for text in ("chunk 1", "chunk 2"):
+            seen.append(get_current_span().get_span_context().span_id)
+            _tool_call().execute()
+            yield ModelResponse(content=text)
+
+    with patch(
+        "agno.models.base.Model.response_stream", side_effect=fake_stream
+    ):
+        for _ in agent.run("hello", stream=True):
+            pass
+
+    _assert_scoped(
+        span_exporter, seen, "invoke_agent", expected_agent_name=None
+    )
 
 
 def test_workflow_run_stream_is_current_only_while_read(

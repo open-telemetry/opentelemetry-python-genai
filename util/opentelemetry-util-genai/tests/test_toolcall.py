@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -210,8 +211,10 @@ def test_tool_span_is_internal_kind():
     assert span_exporter.get_finished_spans()[0].kind == SpanKind.INTERNAL
 
 
-def _make_sampling_handler():
-    captured_attributes: dict[str, AttributeValue] = {}
+def _make_sampling_handler(
+    meter_provider=None, decision: Decision = Decision.RECORD_AND_SAMPLE
+):
+    captured_spans: list[tuple[str, dict[str, AttributeValue]]] = []
 
     class AttributeCapturingSampler:  # pylint: disable=no-self-use
         def should_sample(
@@ -223,8 +226,8 @@ def _make_sampling_handler():
             attributes=None,
             links=None,
         ):
-            captured_attributes.update(attributes or {})
-            return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
+            captured_spans.append((name, dict(attributes or {})))
+            return SamplingResult(decision, attributes)
 
         def get_description(self):
             return "AttributeCapturingSampler"
@@ -232,13 +235,15 @@ def _make_sampling_handler():
     span_exporter = InMemorySpanExporter()
     sampler_provider = TracerProvider(sampler=AttributeCapturingSampler())
     sampler_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
-    handler = TelemetryHandler(tracer_provider=sampler_provider)
-    return captured_attributes, span_exporter, handler
+    handler = TelemetryHandler(
+        tracer_provider=sampler_provider, meter_provider=meter_provider
+    )
+    return captured_spans, span_exporter, handler
 
 
 def test_tool_passes_sampling_attributes_at_span_creation():
     """Verify that only sampling-relevant attributes are available at start_span() time for tools."""
-    captured_attributes, span_exporter, handler = _make_sampling_handler()
+    captured_spans, span_exporter, handler = _make_sampling_handler()
 
     invocation = handler.tool(
         "get_weather",
@@ -249,6 +254,8 @@ def test_tool_passes_sampling_attributes_at_span_creation():
     )
     invocation.stop()
 
+    assert len(captured_spans) == 1
+    _, captured_attributes = captured_spans[0]
     assert captured_attributes[GenAI.GEN_AI_OPERATION_NAME] == "execute_tool"
     assert captured_attributes[GenAI.GEN_AI_TOOL_NAME] == "get_weather"
     assert captured_attributes[GenAI.GEN_AI_TOOL_TYPE] == "function"
@@ -420,11 +427,12 @@ def test_tool_span_carries_agent_name_when_set():
 
 def test_tool_span_carries_agent_name_on_failure():
     """`gen_ai.agent.name` is present at span start and on finished spans when a tool fails."""
-    captured_attributes, span_exporter, handler = _make_sampling_handler()
+    captured_spans, span_exporter, handler = _make_sampling_handler()
     handler.tool("get_weather", agent_name="weather_agent").fail(
         RuntimeError("boom")
     )
 
+    _, captured_attributes = captured_spans[0]
     assert captured_attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
     assert isinstance(captured_attributes[GenAI.GEN_AI_AGENT_NAME], str)
     attrs = span_exporter.get_finished_spans()[0].attributes
@@ -434,12 +442,252 @@ def test_tool_span_carries_agent_name_on_failure():
 
 def test_tool_span_omits_agent_name_when_absent():
     """`gen_ai.agent.name` must not appear on the span at start or finish when unset."""
-    captured_attributes, span_exporter, handler = _make_sampling_handler()
+    captured_spans, span_exporter, handler = _make_sampling_handler()
     handler.tool("get_weather").stop()
 
+    _, captured_attributes = captured_spans[0]
     assert GenAI.GEN_AI_AGENT_NAME not in captured_attributes
     attrs = span_exporter.get_finished_spans()[0].attributes
     assert GenAI.GEN_AI_AGENT_NAME not in attrs
+
+
+def test_tool_inherits_agent_name_from_enclosing_agent_at_span_start():
+    """Nested execute_tool spans inherit gen_ai.agent.name from invoke_agent at sampling time and on metrics."""
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    captured_spans, span_exporter, handler = _make_sampling_handler(
+        meter_provider=meter_provider
+    )
+
+    with handler.invoke_local_agent(agent_name="weather_agent"):
+        with handler.tool("get_weather", tool_type="function") as tool:
+            assert tool.agent_name == "weather_agent"
+
+    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+    assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        tool_metric.data.data_points[0].attributes[GenAI.GEN_AI_AGENT_NAME]
+        == "weather_agent"
+    )
+
+
+def test_tool_inherits_agent_name_with_activate_and_explicit_context():
+    """Ambient agent_name works with _attach_to_context=False + activate() and explicit context=."""
+    captured_spans, span_exporter, handler = _make_sampling_handler()
+
+    agent = handler.invoke_local_agent(
+        agent_name="activated_agent", _attach_to_context=False
+    )
+    with agent.activate():
+        handler.tool("via_activate").stop()
+    handler.tool("via_context", context=agent.context).stop()
+    agent.stop()
+    handler.tool("outside_agent").stop()
+
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name["execute_tool via_activate"][GenAI.GEN_AI_AGENT_NAME]
+        == "activated_agent"
+    )
+    assert (
+        start_by_name["execute_tool via_context"][GenAI.GEN_AI_AGENT_NAME]
+        == "activated_agent"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in start_by_name["execute_tool outside_agent"]
+    )
+
+    finished_by_name = {
+        s.name: s.attributes for s in span_exporter.get_finished_spans()
+    }
+    assert (
+        finished_by_name["execute_tool via_activate"][GenAI.GEN_AI_AGENT_NAME]
+        == "activated_agent"
+    )
+    assert (
+        finished_by_name["execute_tool via_context"][GenAI.GEN_AI_AGENT_NAME]
+        == "activated_agent"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in finished_by_name["execute_tool outside_agent"]
+    )
+
+
+def test_tool_explicit_agent_name_overrides_ambient_and_nested_agents():
+    """Explicit agent_name wins, nested agents override and restore, and unnamed inner agents clear it."""
+    captured_spans, span_exporter, handler = _make_sampling_handler()
+
+    with handler.invoke_local_agent(agent_name="outer_agent"):
+        handler.tool("override_tool", agent_name="explicit_agent").stop()
+        with handler.invoke_local_agent(agent_name="inner_agent"):
+            handler.tool("inner_tool").stop()
+        with handler.invoke_local_agent():
+            handler.tool("unnamed_inner_tool").stop()
+        handler.tool("outer_after_tool").stop()
+
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name["execute_tool override_tool"][GenAI.GEN_AI_AGENT_NAME]
+        == "explicit_agent"
+    )
+    assert (
+        start_by_name["execute_tool inner_tool"][GenAI.GEN_AI_AGENT_NAME]
+        == "inner_agent"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in start_by_name["execute_tool unnamed_inner_tool"]
+    )
+    assert (
+        start_by_name["execute_tool outer_after_tool"][GenAI.GEN_AI_AGENT_NAME]
+        == "outer_agent"
+    )
+
+    finished_by_name = {
+        s.name: s.attributes for s in span_exporter.get_finished_spans()
+    }
+    assert (
+        finished_by_name["execute_tool override_tool"][GenAI.GEN_AI_AGENT_NAME]
+        == "explicit_agent"
+    )
+    assert (
+        finished_by_name["execute_tool inner_tool"][GenAI.GEN_AI_AGENT_NAME]
+        == "inner_agent"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in finished_by_name["execute_tool unnamed_inner_tool"]
+    )
+    assert (
+        finished_by_name["execute_tool outer_after_tool"][
+            GenAI.GEN_AI_AGENT_NAME
+        ]
+        == "outer_agent"
+    )
+
+
+def test_tool_explicit_empty_agent_name_omits_attribute_and_suppresses_ambient():
+    """Explicit agent_name='' omits gen_ai.agent.name on spans/metrics and blocks inheritance."""
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    captured_spans, span_exporter, handler = _make_sampling_handler(
+        meter_provider=meter_provider
+    )
+
+    with handler.invoke_local_agent(agent_name="outer_agent"):
+        with handler.tool("unnamed_tool", agent_name="") as tool:
+            assert tool.agent_name is None
+
+    tool_start_attrs = dict(captured_spans)["execute_tool unnamed_tool"]
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool unnamed_tool"
+    )
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in tool_metric.data.data_points[0].attributes
+    )
+
+
+def test_tool_records_ambient_agent_name_on_metrics_when_span_dropped():
+    """Dropped tool spans still record inherited gen_ai.agent.name on metrics."""
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    captured_spans, span_exporter, handler = _make_sampling_handler(
+        meter_provider=meter_provider, decision=Decision.DROP
+    )
+
+    with handler.invoke_local_agent(agent_name="dropped_agent"):
+        with handler.tool("get_weather", tool_type="function"):
+            pass
+
+    assert span_exporter.get_finished_spans() == ()
+    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "dropped_agent"
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        tool_metric.data.data_points[0].attributes[GenAI.GEN_AI_AGENT_NAME]
+        == "dropped_agent"
+    )
+
+
+def test_tool_agent_name_propagation_with_remote_agent():
+    """Remote agent invocations propagate their agent_name and unnamed ones clear outer names."""
+    captured_spans, span_exporter, handler = _make_sampling_handler()
+
+    with handler.invoke_local_agent(agent_name="local_outer"):
+        with handler.invoke_remote_agent(
+            provider="openai", agent_name="remote_named"
+        ):
+            handler.tool("tool_in_named_remote").stop()
+        with handler.invoke_remote_agent(provider="openai"):
+            handler.tool("tool_in_unnamed_remote").stop()
+
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name["execute_tool tool_in_named_remote"][
+            GenAI.GEN_AI_AGENT_NAME
+        ]
+        == "remote_named"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in start_by_name["execute_tool tool_in_unnamed_remote"]
+    )
+
+    finished_by_name = {
+        s.name: s.attributes for s in span_exporter.get_finished_spans()
+    }
+    assert (
+        finished_by_name["execute_tool tool_in_named_remote"][
+            GenAI.GEN_AI_AGENT_NAME
+        ]
+        == "remote_named"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in finished_by_name["execute_tool tool_in_unnamed_remote"]
+    )
 
 
 def test_tool_should_capture_content_defaults_to_false():

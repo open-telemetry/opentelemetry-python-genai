@@ -75,6 +75,7 @@ def test_sync_tool_execution(
     assert attrs.get(GenAI.GEN_AI_TOOL_NAME) == "add"
     assert attrs.get(GenAI.GEN_AI_TOOL_TYPE) == "function"
     assert attrs.get(GenAI.GEN_AI_TOOL_DESCRIPTION) == "Add two numbers."
+    assert GenAI.GEN_AI_AGENT_NAME not in attrs
 
     args_attr = attrs.get(GenAI.GEN_AI_TOOL_CALL_ARGUMENTS)
     assert args_attr == {"x": 3, "y": 4}

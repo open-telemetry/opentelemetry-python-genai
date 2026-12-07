@@ -190,6 +190,9 @@ def test_react_sync_execution(
     assert not any(s.name == "execute_tool finish" for s in spans)
     assert tool_spans[0].parent is not None
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
+    tool_attrs = tool_spans[0].attributes or {}
+    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
+    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
 
 
 @pytest.mark.anyio
@@ -228,6 +231,9 @@ async def test_react_async_execution(
     assert len(tool_spans) == 1
     assert tool_spans[0].name == "execute_tool multiply"
     assert not any(s.name == "execute_tool finish" for s in spans)
+    tool_attrs = tool_spans[0].attributes or {}
+    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
+    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
 
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"

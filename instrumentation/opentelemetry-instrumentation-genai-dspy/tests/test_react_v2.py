@@ -193,6 +193,9 @@ def test_react_v2_sync_execution(
     assert not any(s.name == "execute_tool submit" for s in spans)
     assert tool_spans[0].parent is not None
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
+    tool_attrs = tool_spans[0].attributes or {}
+    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReActV2"
+    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
 
 
 def test_react_v2_no_content_capture(

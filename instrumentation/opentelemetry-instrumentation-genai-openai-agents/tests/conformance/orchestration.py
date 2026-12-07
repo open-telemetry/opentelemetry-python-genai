@@ -137,6 +137,26 @@ class OrchestrationScenario(Scenario):
             "Triage and specialist must each surface their own gen_ai.agent.name; "
             f"saw {sorted(agent_names)}"
         )
+        tool_spans = [
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and any(
+                attr["name"] == "gen_ai.operation.name"
+                and attr["value"] == "execute_tool"
+                for attr in entry["span"]["attributes"]
+            )
+        ]
+        assert len(tool_spans) == 1
+        tool_agent_name = next(
+            (
+                attr["value"]
+                for attr in tool_spans[0]["attributes"]
+                if attr["name"] == "gen_ai.agent.name"
+            ),
+            None,
+        )
+        assert tool_agent_name == "weather_specialist"
         metrics = {
             entry["metric"]["name"]: entry["metric"]
             for entry in report["samples"]

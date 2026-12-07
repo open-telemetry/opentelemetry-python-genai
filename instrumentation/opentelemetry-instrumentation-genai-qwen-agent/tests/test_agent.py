@@ -211,6 +211,8 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
         == "get_current_weather_test"
     )
     assert tool_attrs[GenAIAttributes.GEN_AI_TOOL_TYPE] == "function"
+    assert tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "WeatherAgent"
+    assert isinstance(tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
     assert (
         tool_attrs[GenAIAttributes.GEN_AI_TOOL_DESCRIPTION]
         == "Get the current weather for a given city."

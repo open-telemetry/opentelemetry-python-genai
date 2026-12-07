@@ -313,6 +313,7 @@ def test_tool_call_execute_sync(
     )
     assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_NAME) == "multiply"
     assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_TYPE) == "function"
+    assert GenAIAttributes.GEN_AI_AGENT_NAME not in span.attributes
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_ID)
         == "call_sync_1"
@@ -357,6 +358,7 @@ def test_tool_call_aexecute_async(
     )
     assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_NAME) == "multiply"
     assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_TYPE) == "function"
+    assert GenAIAttributes.GEN_AI_AGENT_NAME not in span.attributes
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_ID)
         == "call_async_1"
