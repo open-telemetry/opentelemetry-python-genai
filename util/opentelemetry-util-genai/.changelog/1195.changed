@@ -1,0 +1,1 @@
+Set `gen_ai.agent.name` at span creation time on `execute_tool` spans so it is available to samplers.
