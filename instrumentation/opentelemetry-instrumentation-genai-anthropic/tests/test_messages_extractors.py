@@ -444,7 +444,7 @@ def test_iterator_document_source_is_dropped_without_consuming():
         ("document", "application/pdf", BytesIO(b"document")),
     ],
 )
-def test_file_backed_base64_source_is_dropped_without_reading(
+def test_file_backed_base64_source_records_blob_without_reading(
     block_type, media_type, data
 ):
     initial_position = data.tell() if isinstance(data, BytesIO) else None
@@ -459,7 +459,11 @@ def test_file_backed_base64_source_is_dropped_without_reading(
         }
     )
 
-    assert part is None
+    assert part == BlobPart(
+        mime_type=media_type,
+        modality=block_type,
+        content=None,
+    )
     if initial_position is not None:
         assert data.tell() == initial_position
 

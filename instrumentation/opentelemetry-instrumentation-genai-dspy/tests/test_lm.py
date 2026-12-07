@@ -1056,7 +1056,7 @@ def test_extract_multimodal_and_generic_parts() -> None:
         mime_type="text/html", modality="document", content=b"hello"
     )
 
-    # 3. Inline audio / video omitted as GenericPart
+    # 3. Inline audio / video recorded as BlobPart without content
     if hasattr(dspy, "lm15"):
         av_msg = dspy.lm15.Message(
             role="user",
@@ -1078,8 +1078,37 @@ def test_extract_multimodal_and_generic_parts() -> None:
     extracted_av = _extract_single_message(av_msg)
     assert extracted_av is not None
     assert len(extracted_av.parts) == 2
-    assert extracted_av.parts[0] == GenericPart(type="audio")
-    assert extracted_av.parts[1] == GenericPart(type="video")
+    assert extracted_av.parts[0] == BlobPart(
+        mime_type="audio/wav", modality="audio"
+    )
+    assert extracted_av.parts[1] == BlobPart(
+        mime_type="video/mp4", modality="video"
+    )
+    assert extracted_av.parts[0].content is None
+    assert extracted_av.parts[1].content is None
+
+    av_dict_msg = _extract_single_message(
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "audio",
+                    "data": "aGVsbG8=",
+                    "media_type": "audio/wav",
+                },
+                {
+                    "type": "video",
+                    "data": "aGVsbG8=",
+                    "media_type": "video/mp4",
+                },
+            ],
+        }
+    )
+    assert av_dict_msg is not None
+    assert av_dict_msg.parts == [
+        BlobPart(mime_type="audio/wav", modality="audio"),
+        BlobPart(mime_type="video/mp4", modality="video"),
+    ]
 
     # 4. GenericPart fallback for other parts (refusal, citation, custom dict, invalid b64)
     if hasattr(dspy, "lm15"):

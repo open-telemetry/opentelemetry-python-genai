@@ -219,9 +219,10 @@ To suppress these events while keeping a ``LoggerProvider`` active, configure yo
 <https://github.com/open-telemetry/opentelemetry-python-genai/tree/main/examples/suppress-inference-event>`_).
 
 When content capture is enabled, ``BlobPart.content`` carries raw ``bytes`` inside structured
-``AnyValue`` message dictionaries on both spans and log events. To truncate large ``bytes`` (and
-``str``) values without corrupting the surrounding message structure, set
-``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
+``AnyValue`` message dictionaries on both spans and log events, or may be ``None`` (omitted when
+serialized) if an instrumentation observes an inline blob without capturing its payload bytes. To
+truncate large ``bytes`` (and ``str``) values without corrupting the surrounding message structure,
+set ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``SpanLimits(max_span_attribute_length=...)``, or
 ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``LogRecordLimits(max_log_record_attribute_length=...)``. Truncating ``bytes`` /
