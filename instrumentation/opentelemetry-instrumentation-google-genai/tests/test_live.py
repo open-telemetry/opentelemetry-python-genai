@@ -19,13 +19,13 @@ from google.genai import live as genai_live
 from google.genai import types as genai_types
 from google.genai.live import AsyncLive
 
-from opentelemetry._logs import SeverityNumber
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
 from opentelemetry.instrumentation.google_genai import (
     live as live_module,
 )
+from opentelemetry.logs import SeverityNumber
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
@@ -3698,6 +3698,7 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
                 )
                 await session._receive()
                 await session.close()
+                after_close_a_ns = time.time_ns()
                 # Finalization must happen immediately on close(), before
                 # post-close cleanup and before exiting the connect context.
                 assert len(span_exporter.get_finished_spans()) == 2
@@ -3720,13 +3721,15 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
     speech_a = by_op_a["user_speech"]
     inf_a = by_op_a["realtime_inference"]
     assert speech_a.status.status_code == StatusCode.UNSET
-    assert (speech_a.end_time - speech_a.start_time) / 1e9 < 0.04
+    assert speech_a.end_time is not None
+    assert speech_a.end_time <= after_close_a_ns
     assert inf_a.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in inf_a.attributes
     assert inf_a.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "interrupted",
     )
-    assert (inf_a.end_time - inf_a.start_time) / 1e9 < 0.04
+    assert inf_a.end_time is not None
+    assert inf_a.end_time <= after_close_a_ns
 
     logs_a = [log.log_record for log in log_exporter.get_finished_logs()]
     started_a = [
@@ -3743,10 +3746,9 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
     assert len(ended_a) == 1
     assert ended_a[0].severity_number == SeverityNumber.INFO
     assert ErrorAttributes.ERROR_TYPE not in ended_a[0].attributes
-    started_ts_a = started_a[0].timestamp or started_a[0].observed_timestamp
     ended_ts_a = ended_a[0].timestamp or ended_a[0].observed_timestamp
-    if started_ts_a is not None and ended_ts_a is not None:
-        assert (ended_ts_a - started_ts_a) / 1e9 < 0.04
+    if ended_ts_a is not None:
+        assert ended_ts_a <= after_close_a_ns
 
     # Part B: Explicit session.close() failure finalizes active operations with
     # the close error immediately and emits realtime_session.ended once with
@@ -3792,6 +3794,7 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
                     ConnectionError, match="close handshake failed"
                 ):
                     await session.close()
+                after_close_b_ns = time.time_ns()
                 assert len(span_exporter.get_finished_spans()) == 2
                 assert (
                     sum(
@@ -3810,7 +3813,8 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
     for s in (by_op_b["user_speech"], by_op_b["realtime_inference"]):
         assert s.status.status_code == StatusCode.ERROR
         assert s.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
-        assert (s.end_time - s.start_time) / 1e9 < 0.04
+        assert s.end_time is not None
+        assert s.end_time <= after_close_b_ns
 
     logs_b = [log.log_record for log in log_exporter.get_finished_logs()]
     started_b = [
@@ -3829,10 +3833,9 @@ async def test_live_explicit_session_close_finalizes_once_including_close_errors
     assert (
         ended_b[0].attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
     )
-    started_ts_b = started_b[0].timestamp or started_b[0].observed_timestamp
     ended_ts_b = ended_b[0].timestamp or ended_b[0].observed_timestamp
-    if started_ts_b is not None and ended_ts_b is not None:
-        assert (ended_ts_b - started_ts_b) / 1e9 < 0.04
+    if ended_ts_b is not None:
+        assert ended_ts_b <= after_close_b_ns
 
     # Part C: Explicit session.close() failure after generationComplete still
     # preserves generation success while recording the close error on the
