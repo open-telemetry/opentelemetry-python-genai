@@ -1,1 +1,1 @@
-Record `error.type = "_OTHER"` and error span status on `execute_tool` when a tool completes with an error `ToolMessage` (including inside LangGraph `Command` or `list[ToolMessage]` outputs) without emitting a synthetic exception event.
+Record `error.type = "_OTHER"` and error span status on `execute_tool` when a tool completes with an error `ToolMessage` without emitting a synthetic exception event.

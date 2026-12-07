@@ -11,7 +11,6 @@ from uuid import UUID
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
 from langchain_core.messages import BaseMessage, ToolMessage
-from langchain_core.messages.tool import ToolOutputMixin
 from langchain_core.outputs import (
     ChatGenerationChunk,
     GenerationChunk,
@@ -97,75 +96,6 @@ def _string_sequence(value: object) -> list[str]:
     return [
         item for item in cast(Sequence[object], value) if isinstance(item, str)
     ]
-
-
-def _tool_messages_from_value(value: Any) -> list[ToolMessage]:
-    if isinstance(value, ToolMessage):
-        return [value]
-    if isinstance(value, Sequence) and not isinstance(
-        value, (str, bytes, bytearray)
-    ):
-        return [
-            item
-            for item in cast(Sequence[Any], value)
-            if isinstance(item, ToolMessage)
-        ]
-    return []
-
-
-def _extract_tool_messages(output: Any) -> list[ToolMessage]:
-    """Return ``ToolMessage`` objects embedded in a tool callback output."""
-    if isinstance(output, ToolMessage):
-        return [output]
-    if isinstance(output, ToolOutputMixin):
-        update = getattr(output, "update", None)
-        if isinstance(update, ToolMessage):
-            return [update]
-        if isinstance(update, Mapping):
-            messages: list[ToolMessage] = []
-            for value in cast(Mapping[Any, Any], update).values():
-                messages.extend(_tool_messages_from_value(value))
-            return messages
-        if isinstance(update, Sequence) and not isinstance(
-            update, (str, bytes, bytearray)
-        ):
-            messages = []
-            for item in cast(Sequence[Any], update):
-                if isinstance(item, ToolMessage):
-                    messages.append(item)
-                elif isinstance(item, tuple):
-                    pair = cast(tuple[Any, ...], item)
-                    if len(pair) == 2 and isinstance(pair[0], str):
-                        messages.extend(_tool_messages_from_value(pair[1]))
-            return messages
-        return []
-    if isinstance(output, Sequence) and not isinstance(
-        output, (str, bytes, bytearray)
-    ):
-        messages = []
-        for item in cast(Sequence[Any], output):
-            if isinstance(item, (ToolMessage, ToolOutputMixin)):
-                messages.extend(_extract_tool_messages(item))
-        return messages
-    return []
-
-
-def _tool_output_is_error(output: Any, tool_call_id: str | None) -> bool:
-    """Return whether a tool callback output reports a tool-level error."""
-    if isinstance(output, ToolMessage):
-        return output.status == "error"
-    messages = _extract_tool_messages(output)
-    if not messages:
-        return False
-    if tool_call_id:
-        matching = [
-            msg for msg in messages if msg.tool_call_id == tool_call_id
-        ]
-        if matching:
-            return any(msg.status == "error" for msg in matching)
-        if any(msg.tool_call_id for msg in messages):
-            return False
-    return any(msg.status == "error" for msg in messages)
 
 
 def _extract_prompt_context(
@@ -998,7 +928,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             tool_invocation.tool_result = object_to_any_value(
                 getattr(output, "content", output)
             )
-        if _tool_output_is_error(output, tool_invocation.tool_call_id):
+        if isinstance(output, ToolMessage) and output.status == "error":
             # ToolMessage carries no structured error code; keep message=None
             # so tool result content is not leaked when content capture is off.
             tool_invocation.fail(
