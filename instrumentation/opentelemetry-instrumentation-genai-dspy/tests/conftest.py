@@ -42,9 +42,9 @@ class MockServer:
         if environ["REQUEST_METHOD"] == "POST":
             body = json.loads(raw)
             self.requests.append({"path": path, "body": body})
-            if path == "/v1/responses" and "[MOCK_BAD_REQUEST]" in raw.decode(
-                "utf-8", errors="ignore"
-            ):
+            if (
+                path == "/v1/responses" or path.endswith("/embeddings")
+            ) and "[MOCK_BAD_REQUEST]" in raw.decode("utf-8", errors="ignore"):
                 payload = json.dumps(CHAT_BAD_REQUEST_ERROR).encode("utf-8")
                 start_response(
                     "400 Bad Request",

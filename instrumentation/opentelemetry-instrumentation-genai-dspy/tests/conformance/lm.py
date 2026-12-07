@@ -243,3 +243,103 @@ class LMResponsesScenario(Scenario):
                 "finish_reason": "stop",
             }
         ]
+
+
+class _StreamProgram(dspy.Module):
+    def __init__(self, lm: dspy.LM) -> None:
+        super().__init__()
+        self.lm = lm
+
+    def forward(self, question: str) -> dspy.Prediction:
+        return dspy.Prediction(answer=self.lm(question)[0])
+
+
+class LMStreamingScenario(Scenario):
+    expected_spans = {"chat": 1}
+    expected_metrics = (
+        "gen_ai.client.operation.duration",
+        "gen_ai.client.token.usage",
+    )
+    expected_violations = (
+        ExpectedViolation(
+            advice_id="genai_expected_attribute_missing",
+            message_substring="server.address",
+        ),
+    )
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from ..conftest import run_mock_server
+
+        with (
+            run_mock_server() as server,
+            instrument(
+                DSPyInstrumentor(),
+                tracer_provider=tracer_provider,
+                logger_provider=logger_provider,
+                meter_provider=meter_provider,
+                content_capture="SPAN_ONLY",
+            ),
+        ):
+            lm = dspy.LM(
+                "openai/gpt-4o-mini",
+                model_type="chat",
+                api_base=server.url,
+                api_key="local-test-key",
+                cache=False,
+                num_retries=0,
+                timeout=5,
+                temperature=0.2,
+                max_tokens=40,
+            )
+            stream_fn = dspy.streamify(
+                _StreamProgram(lm),
+                is_async_program=False,
+                async_streaming=False,
+            )
+            items = list(stream_fn(question="Describe the weather."))
+            assert len(items) > 1
+            assert isinstance(items[-1], dspy.Prediction)
+            assert items[-1].answer == "This is a mock streamed response."
+            assert len(server.requests) == 1
+            assert server.requests[0]["path"] == "/v1/chat/completions"
+            assert server.requests[0]["body"].get("stream") is True
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        span = next(
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
+        )
+        assert _attr(span, "gen_ai.response.id") == "chatcmpl-mock-stream-001"
+        assert _attr(span, "gen_ai.response.finish_reasons") == ["stop"]
+        assert _attr(span, "gen_ai.usage.input_tokens") == 25
+        assert _attr(span, "gen_ai.usage.output_tokens") == 6
+        assert _attr(span, "gen_ai.input.messages") == [
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": "Describe the weather."}
+                ],
+            }
+        ]
+        assert _attr(span, "gen_ai.output.messages") == [
+            {
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "text",
+                        "content": "This is a mock streamed response.",
+                    }
+                ],
+                "finish_reason": "stop",
+            }
+        ]

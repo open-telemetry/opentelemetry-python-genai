@@ -657,6 +657,18 @@ def _extract_provider_usage(
     return raw_usage if is_mapping(raw_usage) else None
 
 
+def _extract_response_id(response: object) -> str | None:
+    resp_id = _get_field(response, "response_id") or _get_field(response, "id")
+    if resp_id:
+        return str(resp_id)
+    provider_data = _get_field(response, "provider_data")
+    if is_mapping(provider_data):
+        raw_id = provider_data.get("id")
+        if raw_id:
+            return str(raw_id)
+    return None
+
+
 def _has_usage_tokens(usage: object) -> bool:
     return (
         _get_field(usage, "input_tokens") is not None
@@ -694,11 +706,9 @@ def _set_lm_invocation_response(
         model = getattr(result, "model", None)
         if model:
             invocation.response_model_name = str(model)
-        resp_id = getattr(result, "response_id", None) or getattr(
-            result, "id", None
-        )
+        resp_id = _extract_response_id(result)
         if resp_id:
-            invocation.response_id = str(resp_id)
+            invocation.response_id = resp_id
 
         provider_usage = _extract_provider_usage(result)
         if history_entry is not None and history_entry.usage is not None:
@@ -766,9 +776,9 @@ def _set_lm_invocation_response(
 
         if resp_seq is not None:
             if resp_seq:
-                resp_id = _get_field(resp_seq[0], "id")
+                resp_id = _extract_response_id(resp_seq[0])
                 if resp_id:
-                    invocation.response_id = str(resp_id)
+                    invocation.response_id = resp_id
             for r in resp_seq:
                 fr = _get_field(r, "finish_reason")
                 if fr is None:
@@ -781,9 +791,9 @@ def _set_lm_invocation_response(
                 if fr is not None:
                     finish_reasons.append(str(fr))
         elif resp_obj is not None:
-            resp_id = _get_field(resp_obj, "id")
+            resp_id = _extract_response_id(resp_obj)
             if resp_id:
-                invocation.response_id = str(resp_id)
+                invocation.response_id = resp_id
 
             choices = _get_field(resp_obj, "choices")
             if isinstance(choices, Sequence) and choices:

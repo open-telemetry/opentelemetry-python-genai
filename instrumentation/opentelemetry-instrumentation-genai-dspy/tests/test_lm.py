@@ -2741,3 +2741,52 @@ async def test_lm_streamify_early_closure(
         )
         assert span.attributes[error_attributes.ERROR_TYPE] == expected_error
         assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+async def test_lm_response_id_falls_back_to_provider_data(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    use_async: bool,
+    explicit: bool,
+) -> None:
+    def _complete(_request: Any) -> Any:
+        return dspy.lm15.Response(
+            id=None,
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Paris")),
+            finish_reason="stop",
+            usage=dspy.lm15.Usage(input_tokens=4, output_tokens=2),
+            provider_data={"id": "chatcmpl-from-provider-data"},
+        )
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        cache=False,
+        num_retries=0,
+        engine=_ScriptedEngine(_complete),
+        async_engine=_ScriptedAsyncEngine(_complete),
+    )
+    arg: Any = (
+        dspy.lm15.Request(
+            model=lm.model,
+            messages=[dspy.lm15.Message.user("Capital of France?")],
+        )
+        if explicit
+        else "Capital of France?"
+    )
+    if use_async:
+        await lm.acall(arg)
+    else:
+        lm(arg)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAI.GEN_AI_RESPONSE_ID]
+        == "chatcmpl-from-provider-data"
+    )

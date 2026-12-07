@@ -872,3 +872,70 @@ async def test_hosted_embedder_suppresses_inner_sdk_embedding(
     attrs = span.attributes or {}
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == "text-embedding-3-small"
     assert attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 8
+
+
+@pytest.mark.skipif(
+    _USES_LITELLM_EMBEDDER, reason="requires DSPy 3.5+ OpenAI SDK embedder"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+async def test_hosted_embedder_http_error(
+    mock_server: MockServer,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    use_async: bool,
+    provider: str,
+) -> None:
+    import openai
+
+    if provider == "openai":
+        model_id = "openai/text-embedding-3-small"
+        expected_provider = "openai"
+        expected_model = "text-embedding-3-small"
+        embedder_kwargs: dict[str, Any] = {
+            "api_base": mock_server.url,
+            "api_key": "local-test-key",
+        }
+    else:
+        model_id = "azure/my-embed-deployment"
+        expected_provider = "azure.ai.openai"
+        expected_model = "my-embed-deployment"
+        embedder_kwargs = {
+            "azure_endpoint": mock_server.base_url,
+            "api_version": "2024-02-01",
+            "api_key": "local-test-key",
+        }
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        embedder = dspy.Embedder(
+            model_id,
+            caching=False,
+            **embedder_kwargs,
+        )
+        with pytest.raises(
+            openai.BadRequestError, match="mock server rejected"
+        ):
+            if use_async:
+                await embedder.acall(["[MOCK_BAD_REQUEST]"])
+            else:
+                embedder(["[MOCK_BAD_REQUEST]"])
+
+    assert len(mock_server.requests) == 1
+    assert mock_server.requests[0]["path"].endswith("/embeddings")
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == f"embeddings {expected_model}"
+    assert span.status.status_code == StatusCode.ERROR
+    attrs = span.attributes or {}
+    assert attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "embeddings"
+    assert attrs.get(GenAI.GEN_AI_PROVIDER_NAME) == expected_provider
+    assert attrs.get(GenAI.GEN_AI_REQUEST_MODEL) == expected_model
+    assert attrs.get(error_attributes.ERROR_TYPE) == "openai.BadRequestError"
+    assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in attrs

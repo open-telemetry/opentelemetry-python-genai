@@ -21,7 +21,11 @@ from opentelemetry.test_util_genai.conformance import (
 )
 
 from .conformance.embedder import EmbedderScenario, HostedEmbedderScenario
-from .conformance.lm import LMResponsesScenario, LMScenario
+from .conformance.lm import (
+    LMResponsesScenario,
+    LMScenario,
+    LMStreamingScenario,
+)
 from .conformance.react import ReActScenario
 from .conformance.react_v2 import ReActV2Scenario
 from .conformance.retrieve import (
@@ -39,6 +43,7 @@ from .conformance.tool import ToolScenario
         pytest.param(HostedEmbedderScenario()),
         pytest.param(LMScenario()),
         pytest.param(LMResponsesScenario()),
+        pytest.param(LMStreamingScenario()),
         pytest.param(ReActScenario()),
         pytest.param(ReActV2Scenario()),
         pytest.param(RetrieveScenario()),
