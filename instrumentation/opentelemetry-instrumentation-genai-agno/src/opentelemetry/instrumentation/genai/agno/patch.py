@@ -688,9 +688,22 @@ _EMBEDDER_METHOD_FACTORIES: tuple[
 )
 
 
-def _extract_input_content(input_val: Any) -> str:
+def _extract_input_content(
+    input_val: Any,
+    *,
+    treat_message_dict: bool = True,
+) -> str:
     if input_val is None:
         return ""
+    if isinstance(input_val, Mapping):
+        typed_mapping = cast(Mapping[str, Any], input_val)
+        if treat_message_dict and isinstance(typed_mapping.get("role"), str):
+            content = typed_mapping.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return format_content(cast(list[Any], content))
+        return format_content(typed_mapping)
     content = _get_property_value(input_val, "content")
     if content is not None:
         return format_content(content)
@@ -757,7 +770,12 @@ def _set_invocation_input(
     if capture_content:
         input_val = get_argument("input", wrapped, args, kwargs)
         if input_val is not None:
-            content_str = _extract_input_content(input_val)
+            content_str = _extract_input_content(
+                input_val,
+                treat_message_dict=not isinstance(
+                    invocation, WorkflowInvocation
+                ),
+            )
             invocation.input_messages = [
                 InputMessage(
                     role=Role.USER.value, parts=[TextPart(content=content_str)]
@@ -1494,7 +1512,9 @@ def _start_background_workflow_invocation(
     )
 
     if capture_content and input_val is not None:
-        content_str = _extract_input_content(input_val)
+        content_str = _extract_input_content(
+            input_val, treat_message_dict=False
+        )
         if content_str:
             invocation.input_messages = [
                 InputMessage(
@@ -1610,7 +1630,9 @@ def _workflow_aexecute_workflow_agent(
         )
 
         if capture_content and user_input is not None:
-            content_str = _extract_input_content(user_input)
+            content_str = _extract_input_content(
+                user_input, treat_message_dict=False
+            )
             if content_str:
                 invocation.input_messages = [
                     InputMessage(

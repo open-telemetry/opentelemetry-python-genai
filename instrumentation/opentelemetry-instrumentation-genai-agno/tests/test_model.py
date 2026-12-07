@@ -6659,6 +6659,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         ),
         ({"id": "vertex_ai/gemini-2.5-flash"}, "gcp.vertex_ai"),
         ({"id": "litellm_proxy/groq/llama-3.3-70b-versatile"}, "groq"),
+        ({"id": "sarvam/sarvam-105b"}, "sarvam"),
         ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral_ai"),
         # Unresolvable alias or non-provider org/model slug falls back to "unknown"
         ({"id": "my-custom-alias"}, "unknown"),
@@ -7160,3 +7161,219 @@ def test_model_none_token_usage_fields_do_not_raise(
         )
         == 4
     )
+
+
+_SARVAM_CHAT_PAYLOAD: dict[str, Any] = {
+    "id": "chatcmpl-sarvam-1",
+    "object": "chat.completion",
+    "created": 1700000000,
+    "model": "sarvam-105b",
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Namaste!",
+                "reasoning_content": "Greet politely.",
+            },
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": 11,
+        "completion_tokens": 6,
+        "total_tokens": 17,
+    },
+}
+
+_SARVAM_SSE_BODY = (
+    "\n\n".join(
+        [
+            'data: {"id":"chatcmpl-sarvam-s1","object":"chat.completion.chunk","created":1700000000,"model":"sarvam-105b","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Think."},"finish_reason":null}]}',
+            'data: {"id":"chatcmpl-sarvam-s1","object":"chat.completion.chunk","created":1700000000,"model":"sarvam-105b","choices":[{"index":0,"delta":{"content":"Namaste!"},"finish_reason":"stop"}]}',
+            'data: {"id":"chatcmpl-sarvam-s1","object":"chat.completion.chunk","created":1700000000,"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":6,"total_tokens":17}}',
+            "data: [DONE]",
+        ]
+    )
+    + "\n\n"
+).encode("utf-8")
+
+
+def _make_sarvam_model(
+    handler: Callable[[Any], Any],
+    *,
+    use_async: bool = False,
+    **kwargs: Any,
+) -> Any:
+    import httpx
+
+    sarvam_mod = pytest.importorskip("agno.models.sarvam")
+    client_cls = httpx.AsyncClient if use_async else httpx.Client
+    return sarvam_mod.Sarvam(
+        id="sarvam-105b",
+        api_key="test-key",
+        http_client=client_cls(transport=httpx.MockTransport(handler)),
+        **kwargs,
+    )
+
+
+def _assert_sarvam_span(
+    span: Any,
+    *,
+    expected_reasoning: str,
+) -> None:
+    from opentelemetry.semconv.attributes import (
+        server_attributes as ServerAttributes,
+    )
+
+    assert span.name == "chat sarvam-105b"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "sarvam"
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
+        == "sarvam-105b"
+    )
+    assert (
+        span.attributes.get(ServerAttributes.SERVER_ADDRESS) == "api.sarvam.ai"
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 6
+    assert [
+        m["role"]
+        for m in span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    ] == ["developer", "user"]
+    assert list(
+        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES][0]["parts"]
+    ) == [
+        {"type": "reasoning", "content": expected_reasoning},
+        {"type": "text", "content": "Namaste!"},
+    ]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_sarvam_model_response_and_streaming(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test Sarvam (Agno 3.3+) sync/async non-streaming and streaming calls."""
+    import httpx
+
+    messages = [
+        Message(role="developer", content="Be concise."),
+        Message(role="user", content="Hello"),
+    ]
+    # Also verifies class-based mapping beats an explicit provider override.
+    model = _make_sarvam_model(
+        lambda _req: httpx.Response(200, json=_SARVAM_CHAT_PAYLOAD),
+        use_async=use_async,
+        provider="OpenAI",
+    )
+    stream_model = _make_sarvam_model(
+        lambda _req: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_SARVAM_SSE_BODY,
+        ),
+        use_async=use_async,
+    )
+
+    if use_async:
+
+        async def _run_async() -> None:
+            await model.aresponse(messages=list(messages))
+            async for _ in stream_model.aresponse_stream(
+                messages=list(messages)
+            ):
+                pass
+
+        asyncio.run(_run_async())
+    else:
+        model.response(messages=list(messages))
+        list(stream_model.response_stream(messages=list(messages)))
+
+    non_stream_span, stream_span = span_exporter.get_finished_spans()
+    _assert_sarvam_span(non_stream_span, expected_reasoning="Greet politely.")
+    _assert_sarvam_span(stream_span, expected_reasoning="Think.")
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_sarvam_model_no_content_capture_error_and_early_close(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test Sarvam content capture off, provider errors, and early stream close."""
+    import httpx
+    from agno.exceptions import ModelProviderError
+
+    messages = [Message(role="user", content="Secret prompt")]
+    model = _make_sarvam_model(
+        lambda _req: httpx.Response(200, json=_SARVAM_CHAT_PAYLOAD),
+        use_async=use_async,
+    )
+    stream_model = _make_sarvam_model(
+        lambda _req: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_SARVAM_SSE_BODY,
+        ),
+        use_async=use_async,
+    )
+    failing_model = _make_sarvam_model(
+        lambda _req: httpx.Response(
+            500, json={"error": {"message": "server error"}}
+        ),
+        use_async=use_async,
+    )
+    early_model = _make_sarvam_model(
+        lambda _req: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_SARVAM_SSE_BODY,
+        ),
+        use_async=use_async,
+    )
+
+    if use_async:
+
+        async def _run_async() -> None:
+            await model.aresponse(messages=messages)
+            async for _ in stream_model.aresponse_stream(messages=messages):
+                pass
+            with pytest.raises(ModelProviderError):
+                await failing_model.aresponse(messages=messages)
+            stream = early_model.aresponse_stream(messages=messages)
+            async for chunk in stream:
+                if chunk.reasoning_content or chunk.content:
+                    break
+            await stream.aclose()
+
+        asyncio.run(_run_async())
+    else:
+        model.response(messages=messages)
+        list(stream_model.response_stream(messages=messages))
+        with pytest.raises(ModelProviderError):
+            failing_model.response(messages=messages)
+        stream = early_model.response_stream(messages=messages)
+        next(c for c in stream if c.reasoning_content or c.content)
+        stream.close()
+
+    non_stream_span, stream_span, err_span, early_span = (
+        span_exporter.get_finished_spans()
+    )
+    for span in (non_stream_span, stream_span, err_span, early_span):
+        assert (
+            span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
+            == "sarvam"
+        )
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+    assert err_span.status.status_code == StatusCode.ERROR
+    assert (
+        err_span.attributes.get(ERROR_TYPE)
+        == "agno.exceptions.ModelProviderError"
+    )
+    assert early_span.status.status_code != StatusCode.ERROR

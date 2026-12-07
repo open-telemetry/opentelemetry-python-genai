@@ -2483,3 +2483,133 @@ def test_agent_continue_run_unresolved_tool_has_none_response(
     messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] is None
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_with_content_key_preserves_full_payload(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test non-Message dict inputs serialize in full while Agent/Team message dicts extract content."""
+    from agno.workflow.workflow import Workflow
+
+    data_dict = {"order_id": 42, "content": "urgent"}
+    non_str_role_dict = {"role": 123, "content": "urgent", "order_id": 42}
+    nested_content_dict = {"role": "user", "content": {"body": "urgent"}}
+    workflow_role_dict = {"role": "admin", "content": "urgent", "order_id": 42}
+    message_dict = {"role": "user", "content": "hello message"}
+    mock_output = ModelResponse(content="ack")
+    patch_target = (
+        "agno.models.base.Model.aresponse"
+        if use_async
+        else "agno.models.base.Model.response"
+    )
+
+    agent = Agent(name="dict-agent", model=MockModel(id="mock-model"))
+    team = Team(
+        name="dict-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    workflow = Workflow(
+        name="dict-workflow",
+        steps=[lambda step_input: "done"],
+    )
+
+    with patch(patch_target, return_value=mock_output):
+        if use_async:
+
+            async def _run_async() -> None:
+                await agent.arun(data_dict)
+                await agent.arun(non_str_role_dict)
+                await agent.arun(nested_content_dict)
+                await agent.arun(message_dict)
+                await team.arun(data_dict)
+                await workflow.arun(data_dict)
+                await workflow.arun(workflow_role_dict)
+
+            asyncio.run(_run_async())
+        else:
+            agent.run(data_dict)
+            agent.run(non_str_role_dict)
+            agent.run(nested_content_dict)
+            agent.run(message_dict)
+            team.run(data_dict)
+            workflow.run(data_dict)
+            workflow.run(workflow_role_dict)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 7
+
+    (
+        agent_data_span,
+        agent_non_str_role_span,
+        agent_nested_content_span,
+        agent_msg_span,
+        team_span,
+        wf_data_span,
+        wf_role_span,
+    ) = spans
+    for span, expected in (
+        (agent_data_span, data_dict),
+        (agent_non_str_role_span, non_str_role_dict),
+        (agent_nested_content_span, nested_content_dict),
+        (team_span, data_dict),
+        (wf_data_span, data_dict),
+        (wf_role_span, workflow_role_dict),
+    ):
+        input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert len(input_messages) == 1
+        assert json.loads(input_messages[0]["parts"][0]["content"]) == expected
+
+    msg_input = agent_msg_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
+    assert msg_input[0]["parts"][0]["content"] == "hello message"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test dict input content is omitted when content capture is disabled."""
+    from agno.workflow.workflow import Workflow
+
+    payload = {"order_id": 42, "content": "secret"}
+    patch_target = (
+        "agno.models.base.Model.aresponse"
+        if use_async
+        else "agno.models.base.Model.response"
+    )
+    agent = Agent(name="dict-agent-nc", model=MockModel(id="mock-model"))
+    team = Team(
+        name="dict-team-nc",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    workflow = Workflow(
+        name="dict-workflow-nc",
+        steps=[lambda step_input: "done"],
+    )
+
+    with patch(patch_target, return_value=ModelResponse(content="ack")):
+        if use_async:
+
+            async def _run_async() -> None:
+                await agent.arun(payload)
+                await team.arun(payload)
+                await workflow.arun(payload)
+
+            asyncio.run(_run_async())
+        else:
+            agent.run(payload)
+            team.run(payload)
+            workflow.run(payload)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
