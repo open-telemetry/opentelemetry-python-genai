@@ -963,6 +963,65 @@ def test_non_responses_turn_omits_tool_definitions(
     assert "gen_ai.tool.definitions" not in agent_span.attributes
 
 
+class _TurnSpanData:
+    """Stand-in for ``TurnSpanData``, which older SDKs don't have."""
+
+    type = "turn"
+
+
+_FAILED = None  # an attempt that errors before returning a response
+
+
+@pytest.mark.parametrize(
+    ("turns", "recorded"),
+    [
+        pytest.param([[_FAILED, "ok"]], True, id="retry-succeeds"),
+        pytest.param(
+            [["ok"], [_FAILED, "ok"]], True, id="later-retry-succeeds"
+        ),
+        pytest.param(
+            [["ok"], [_FAILED, _FAILED]], False, id="every-retry-fails"
+        ),
+    ],
+)
+def test_retried_attempts_are_one_turn(
+    turns: list[list[str | None]],
+    recorded: bool,
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attempts under one turn span (newer SDKs) are compared as one turn."""
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+
+    agent = _Span(AgentSpanData(name="weather_agent"))
+    processor.on_span_start(agent)
+    for attempts in turns:
+        turn = _Span(_TurnSpanData(), parent_id=agent.span_id)
+        processor.on_span_start(turn)
+        for attempt in attempts:
+            response = (
+                None if attempt is _FAILED else _response(_weather_tool())
+            )
+            call = _Span(
+                ResponseSpanData(response=response), parent_id=turn.span_id
+            )
+            if attempt is _FAILED:
+                call.error = {"message": "model failed", "data": None}
+            processor.on_span_start(call)
+            processor.on_span_end(call)
+        processor.on_span_end(turn)
+    processor.on_span_end(agent)
+
+    (agent_span,) = span_exporter.get_finished_spans()
+    assert agent_span.attributes is not None
+    assert ("gen_ai.tool.definitions" in agent_span.attributes) is recorded
+
+
 def test_tool_definitions_only_reach_hook_when_capture_disabled(
     tracer_provider: TracerProvider,
     span_exporter: InMemorySpanExporter,

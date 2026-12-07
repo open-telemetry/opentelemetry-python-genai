@@ -88,6 +88,9 @@ class GenAITracingProcessor(TracingProcessor):
         self._first_turn_tools: weakref.WeakKeyDictionary[
             LocalAgentInvocation, TurnTools | None
         ] = weakref.WeakKeyDictionary()
+        self._turn_results: weakref.WeakKeyDictionary[
+            Span[Any], TurnTools | None
+        ] = weakref.WeakKeyDictionary()
 
     def on_trace_start(self, trace: Trace) -> None:
         # ``trace.name`` comes from ``RunConfig.workflow_name`` (default
@@ -143,7 +146,10 @@ class GenAITracingProcessor(TracingProcessor):
         if isinstance(
             span.span_data, (ResponseSpanData, GenerationSpanData)
         ) and self._is_agent_turn(span):
-            self._record_tool_definitions(span.span_id, span.span_data)
+            self._record_attempt(span, span.span_data)
+        elif (turn := self._turn_spans.get(span.span_id)) is not None:
+            if turn in self._turn_results:
+                self._record_turn(span.span_id, self._turn_results.pop(turn))
         self._agent_spans.pop(span.span_id, None)
         self._turn_spans.pop(span.span_id, None)
         invocation = self._invocations.pop(span, None)
@@ -179,12 +185,13 @@ class GenAITracingProcessor(TracingProcessor):
             or span.parent_id in self._turn_spans
         )
 
-    def _record_tool_definitions(
+    def _record_attempt(
         self,
-        span_id: str,
+        span: Span[Any],
         span_data: ResponseSpanData | GenerationSpanData,
     ) -> None:
-        invocation = self._get_agent(span_id)
+        """Records one model-call attempt of an agent turn."""
+        invocation = self._get_agent(span.span_id)
         if invocation is None or not invocation.should_capture_content:
             return
         response = (
@@ -195,6 +202,23 @@ class GenAITracingProcessor(TracingProcessor):
         turn_tools = (
             None if response is None else get_turn_tools(response.tools)
         )
+        turn = (
+            self._turn_spans.get(span.parent_id)
+            if span.parent_id is not None
+            else None
+        )
+        if turn is None:
+            self._record_turn(span.span_id, turn_tools)
+        elif getattr(span, "error", None) is not None:
+            self._turn_results.setdefault(turn, None)
+        else:
+            self._turn_results[turn] = turn_tools
+
+    def _record_turn(self, span_id: str, turn_tools: TurnTools | None) -> None:
+        """Compares one turn's tools with the agent's first turn."""
+        invocation = self._get_agent(span_id)
+        if invocation is None or not invocation.should_capture_content:
+            return
         if invocation not in self._first_turn_tools:
             self._first_turn_tools[invocation] = turn_tools
             if turn_tools is not None and turn_tools.definitions:
@@ -229,6 +253,7 @@ class GenAITracingProcessor(TracingProcessor):
         self._agent_spans.clear()
         self._turn_spans.clear()
         self._first_turn_tools.clear()
+        self._turn_results.clear()
 
     def force_flush(self) -> None:  # pragma: no cover - nothing to flush
         pass
