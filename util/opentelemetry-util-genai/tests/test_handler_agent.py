@@ -935,6 +935,10 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertIn("gen_ai.invoke_agent.duration", metrics)
         duration_point = metrics["gen_ai.invoke_agent.duration"][0]
         self.assertEqual(
+            duration_point.attributes.get(GenAI.GEN_AI_OPERATION_NAME),
+            "invoke_agent",
+        )
+        self.assertEqual(
             duration_point.attributes.get("error.type"), "ValueError"
         )
         self.assertEqual(
@@ -1105,6 +1109,10 @@ class TestAgentInvocationMetrics(TestBase):
         )
         self.assertAlmostEqual(inf_point.sum, 2.0, places=3)
         duration_point = metrics["gen_ai.invoke_agent.duration"][0]
+        self.assertEqual(
+            duration_point.attributes.get(GenAI.GEN_AI_OPERATION_NAME),
+            "invoke_agent",
+        )
         self.assertEqual(
             duration_point.attributes.get("error.type"), "ValueError"
         )
