@@ -500,3 +500,53 @@ def test_react_v2_finish_reason_when_forced_submit_fails(
     attrs = agent_spans[0].attributes or {}
     assert attrs.get(error_attributes.ERROR_TYPE) == "ValueError"
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_react_v2_uninstrument(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    use_async: bool,
+) -> None:
+    if use_async and not hasattr(ReActV2, "aforward"):
+        pytest.skip("ReActV2.aforward not available in this DSPy version")
+
+    original_forward = ReActV2.__dict__.get("forward")
+    original_aforward = ReActV2.__dict__.get("aforward")
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        react_v2 = dspy.ReActV2("question -> answer", tools=[add])
+        react_v2.react = MockSyncPredictV2()
+        if use_async:
+            res = await react_v2.aforward(question="What is 2 + 2?")
+        else:
+            res = react_v2(question="What is 2 + 2?")
+        assert res.answer == "4"
+
+    assert [
+        s.name
+        for s in span_exporter.get_finished_spans()
+        if s.name.startswith("invoke_agent")
+    ] == ["invoke_agent dspy.ReActV2"]
+
+    assert ReActV2.__dict__.get("forward") is original_forward
+    assert ReActV2.__dict__.get("aforward") is original_aforward
+
+    span_exporter.clear()
+    react_v2 = dspy.ReActV2("question -> answer", tools=[add])
+    react_v2.react = MockSyncPredictV2()
+    if use_async:
+        res = await react_v2.aforward(question="What is 2 + 2?")
+    else:
+        res = react_v2(question="What is 2 + 2?")
+    assert res.answer == "4"
+    assert span_exporter.get_finished_spans() == ()

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import inspect
 from typing import Any
@@ -155,9 +156,18 @@ def test_http_inference(
     assert attributes[GenAI.GEN_AI_PROVIDER_NAME] == "openai"
     assert attributes[GenAI.GEN_AI_REQUEST_MODEL] == "gpt-4o-mini"
     assert attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-mini"
-    assert attributes[GenAI.GEN_AI_RESPONSE_ID] == (
-        "resp-mock-001" if uses_responses else "chatcmpl-mock-001"
-    )
+    if uses_responses and engine == "litellm":
+        response_id = attributes[GenAI.GEN_AI_RESPONSE_ID]
+        assert isinstance(response_id, str)
+        assert response_id.startswith("resp_")
+        decoded_id = base64.b64decode(
+            response_id.removeprefix("resp_")
+        ).decode("utf-8")
+        assert "response_id:resp-mock-001" in decoded_id
+    else:
+        assert attributes[GenAI.GEN_AI_RESPONSE_ID] == (
+            "resp-mock-001" if uses_responses else "chatcmpl-mock-001"
+        )
     assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
     assert attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12

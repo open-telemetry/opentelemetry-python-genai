@@ -87,7 +87,6 @@ _COMPUTE_EMBEDDINGS = "_compute_embeddings"
 _ACOMPUTE_EMBEDDINGS = "_acompute_embeddings"
 _CACHED_COMPUTE_EMBEDDINGS = "_cached_compute_embeddings"
 _CACHED_ACOMPUTE_EMBEDDINGS = "_cached_acompute_embeddings"
-_RESPONSE_EMBEDDINGS = "_response_embeddings"
 _GET_LITELLM = "_get_litellm"
 _ORIG_EMBEDDING_ATTR = "_otel_orig_cached_embedding_fn"
 
@@ -378,24 +377,23 @@ def patch_dspy(handler: TelemetryHandler) -> None:
                     _wrap_get_litellm(),
                 )
         elif hasattr(embedding_mod, _CACHED_COMPUTE_EMBEDDINGS):
+            # DSPy 3.5 hosted string models delegate to the OpenAI SDK; skip
+            # them here so OpenAI instrumentation owns their telemetry and keep
+            # wrappers for custom embedding callables.
             _wrap_cached_embedding_fn(
                 embedding_mod,
                 _CACHED_COMPUTE_EMBEDDINGS,
-                _embedder_compute_embeddings(handler),
+                _embedder_compute_embeddings(handler, skip_hosted_models=True),
             )
             _wrap_cached_embedding_fn(
                 embedding_mod,
                 _CACHED_ACOMPUTE_EMBEDDINGS,
                 _embedder_acompute_embeddings(
-                    handler, delegates_non_str_to_sync=True
+                    handler,
+                    delegates_non_str_to_sync=True,
+                    skip_hosted_models=True,
                 ),
             )
-            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
-                _wrap_function(
-                    _EMBEDDING_MODULE,
-                    _RESPONSE_EMBEDDINGS,
-                    _wrap_response_embeddings(),
-                )
     except (ImportError, AttributeError):
         pass
 
@@ -493,8 +491,6 @@ def unpatch_dspy() -> None:
             _unwrap_cached_embedding_fn(
                 embedding_mod, _CACHED_ACOMPUTE_EMBEDDINGS
             )
-            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
-                unwrap(embedding_mod, _RESPONSE_EMBEDDINGS)
     if hasattr(dspy, "LM"):
         unwrap(dspy.LM, "__call__")
         unwrap(dspy.LM, "acall")
@@ -569,6 +565,8 @@ def _start_lm_invocation(
 
     if handler.should_capture_content():
         bound = bind_arguments(wrapped, args, kwargs)
+        if req_obj is not None:
+            bound["request"] = req_obj
         invocation.input_messages = extract_lm_input_messages(bound)
 
     return invocation
@@ -1444,22 +1442,6 @@ def _wrap_get_litellm() -> Callable[..., Any]:
     return traced_method
 
 
-def _wrap_response_embeddings() -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        inv = _active_embedding_invocation.get()
-        if inv is not None:
-            response = get_argument("response", wrapped, args, kwargs)
-            _record_embedding_response(inv, response)
-        return wrapped(*args, **kwargs)
-
-    return traced_method
-
-
 def _wrap_cached_embedding_fn(
     embedding_mod: ModuleType,
     attr_name: str,
@@ -1541,6 +1523,8 @@ def _start_embedding_invocation(
 
 def _embedder_compute_embeddings(
     handler: TelemetryHandler,
+    *,
+    skip_hosted_models: bool = False,
 ) -> Callable[..., Any]:
     def traced_method(
         wrapped: Callable[..., Any],
@@ -1555,6 +1539,8 @@ def _embedder_compute_embeddings(
             finally:
                 _async_embedder_fallback_pending.reset(fallback_token)
         model = _extract_model(args, kwargs)
+        if skip_hosted_models and isinstance(model, str):
+            return wrapped(*args, **kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
         try:
@@ -1574,6 +1560,7 @@ def _embedder_acompute_embeddings(
     handler: TelemetryHandler,
     *,
     delegates_non_str_to_sync: bool = False,
+    skip_hosted_models: bool = False,
 ) -> Callable[..., Any]:
     async def traced_method(
         wrapped: Callable[..., Awaitable[Any]],
@@ -1582,6 +1569,8 @@ def _embedder_acompute_embeddings(
         kwargs: dict[str, Any],
     ) -> Any:
         model = _extract_model(args, kwargs)
+        if skip_hosted_models and isinstance(model, str):
+            return await wrapped(*args, **kwargs)
         invocation = _start_embedding_invocation(handler, model, kwargs)
         token = _active_embedding_invocation.set(invocation)
         fallback_token = (

@@ -11,7 +11,10 @@ This package provides OpenTelemetry instrumentation for the
 semantic conventions for DSPy language models (``dspy.LM``), Tool executions,
 ReAct agent loops (supporting both ``dspy.ReAct`` and ``dspy.ReActV2``),
 retrieval operations (``dspy.Retrieve``, ``dspy.ColBERTv2``, and
-``dspy.Embeddings``), and ``dspy.Embedder`` embedding operations.
+``dspy.Embeddings``), and ``dspy.Embedder`` embedding operations (on DSPy 3.5+,
+hosted OpenAI/Azure ``dspy.Embedder`` calls delegate to the ``openai`` SDK and
+are left to ``opentelemetry-instrumentation-genai-openai``, while custom
+embedding callables remain instrumented here).
 
 Installation
 ------------

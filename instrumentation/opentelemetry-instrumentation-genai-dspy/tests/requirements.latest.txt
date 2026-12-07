@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Exercise the latest supported DSPy release with workspace instrumentation.
-dspy[numpy,openai]~=3.5.0
+dspy[litellm,numpy,openai]~=3.5.0
 
 -e util/opentelemetry-util-genai
 -e instrumentation/opentelemetry-instrumentation-genai-dspy
