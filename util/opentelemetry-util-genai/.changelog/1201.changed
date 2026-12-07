@@ -1,0 +1,1 @@
+Make `BlobPart.content` optional (`bytes | None = None`), omitting `content` when unset during span, event, and upload serialization.
