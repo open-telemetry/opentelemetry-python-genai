@@ -38,6 +38,7 @@ from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
 
 from opentelemetry.context import Context, attach, detach
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
@@ -54,6 +55,7 @@ _AnyInvocation: TypeAlias = (
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
+    Error,
     FunctionToolDefinition,
     GenericToolDefinition,
     InputMessage,
@@ -84,7 +86,8 @@ _ACTIVE_WORKFLOW_TOOL: ContextVar[tuple[str, ToolInvocation] | None] = (
 
 
 def _finish_member_agent(
-    invocation: LocalAgentInvocation, error: BaseException | None = None
+    invocation: LocalAgentInvocation,
+    error: Error | BaseException | None = None,
 ) -> None:
     if error is None:
         invocation.stop()
@@ -552,7 +555,7 @@ class _LlamaIndexInvocation(BaseSpan):
     _workflow_run_id: str | None = PrivateAttr()
     _workflow_tool_counts: dict[str, int] = PrivateAttr()
     _workflow_return_direct_runs: set[str] = PrivateAttr()
-    _workflow_tool_errors: dict[str, BaseException] = PrivateAttr()
+    _workflow_tool_errors: dict[str, Error | BaseException] = PrivateAttr()
     _workflow_pending_handoffs: dict[str, LocalAgentInvocation] = PrivateAttr()
 
     def __init__(
@@ -698,12 +701,14 @@ class _LlamaIndexInvocation(BaseSpan):
         _set_return_direct_agent_output(invocation, tool_output)
 
     def record_workflow_tool_error(
-        self, run_id: str, error: BaseException
+        self, run_id: str, error: Error | BaseException
     ) -> None:
         """Preserve the first failure across a concurrent tool turn."""
         self._workflow_tool_errors.setdefault(run_id, error)
 
-    def take_workflow_tool_error(self, run_id: str) -> BaseException | None:
+    def take_workflow_tool_error(
+        self, run_id: str
+    ) -> Error | BaseException | None:
         """Return and clear the failure recorded for a completed tool turn."""
         return self._workflow_tool_errors.pop(run_id, None)
 
@@ -1089,7 +1094,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         self,
         span: _LlamaIndexInvocation,
         handoff_succeeded: bool = True,
-        error: BaseException | None = None,
+        error: Error | BaseException | None = None,
     ) -> None:
         """Release one tool of a member agent's turn and close the agent last.
 
@@ -1189,17 +1194,31 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                             tool_output,
                         )
                 if span._invocation.should_capture_content:
-                    span._invocation.tool_result = object_to_any_value(
+                    raw_result = (
                         tool_output.raw_output
+                        if tool_output.raw_output is not None
+                        else (
+                            tool_output.content or None
+                            if tool_output.is_error
+                            else None
+                        )
+                    )
+                    span._invocation.tool_result = object_to_any_value(
+                        raw_result
                     )
                 if tool_output.is_error:
-                    # LlamaIndex reports failures such as unknown tools without an
-                    # exception, so provide one to record error telemetry:
+                    # LlamaIndex reports non-exception failures (such as unknown
+                    # tools or ToolOutput(is_error=True)) without an exception:
                     # https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/agent/workflow/base_agent.py
-                    error = (
+                    # Record error.type = "_OTHER" without synthesizing a fake
+                    # exception or leaking tool result content into status.
+                    error: Error | BaseException = (
                         tool_output.exception
                         if isinstance(tool_output.exception, BaseException)
-                        else RuntimeError(tool_output.content)
+                        else Error(
+                            type=ErrorTypeValues.OTHER.value,
+                            message=None,
+                        )
                     )
                     span._invocation.fail(error)
                     self._finish_workflow_tool(
