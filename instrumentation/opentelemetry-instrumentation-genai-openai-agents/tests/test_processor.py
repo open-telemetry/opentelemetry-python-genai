@@ -25,6 +25,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
@@ -559,3 +562,35 @@ def test_state_uses_weakref_so_dropped_spans_are_collected() -> None:
 
     assert len(processor._invocations) == 0
     assert not processor._agent_spans
+
+
+def test_function_span_inherits_trace_group_id_as_conversation_id(
+    tracer_provider: TracerProvider,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    processor = GenAITracingProcessor(handler, provider="openai")
+    trace = _Trace("trace-1", "Agent workflow", group_id="chat-thread-42")
+    agent_span = _Span(AgentSpanData(name="weather_specialist"))
+    fn_span = _Span(
+        FunctionSpanData(name="get_weather", input=None, output=None),
+        parent_id=agent_span.span_id,
+    )
+
+    processor.on_trace_start(trace)
+    processor.on_span_start(agent_span)
+    processor.on_span_start(fn_span)
+    processor.on_span_end(fn_span)
+    processor.on_span_end(agent_span)
+    processor.on_trace_end(trace)
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "chat-thread-42"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str)

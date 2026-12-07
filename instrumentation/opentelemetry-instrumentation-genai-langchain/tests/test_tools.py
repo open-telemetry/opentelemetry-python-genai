@@ -642,7 +642,12 @@ async def test_tool_parents_to_workflow_instead_of_ambient_span(
     assert tool_span.parent.span_id != ambient_span.context.span_id
     assert tool_span.context.trace_id == workflow_span.context.trace_id
     assert tool_span.attributes is not None
-    assert gen_ai_attributes.GEN_AI_CONVERSATION_ID not in tool_span.attributes
+    assert (
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID] == "t1"
+    )
+    assert isinstance(
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID], str
+    )
 
 
 @pytest.mark.asyncio
