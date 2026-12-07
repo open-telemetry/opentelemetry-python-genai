@@ -51,13 +51,14 @@ class ToolInvocation(GenAIInvocation):
 
     Use handler.tool(name) rather than constructing this directly.
 
-    Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-spans.md#execute-tool-span
+    Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md#span-gen_aiexecute_tool
 
     Semantic convention attributes for execute_tool spans:
     - gen_ai.operation.name: "execute_tool" (Required)
     - gen_ai.tool.name: Name of the tool (Recommended)
     - gen_ai.agent.name: Human-readable name of the agent executing the tool
-      (Conditionally Required "When applicable")
+      (Conditionally Required "When applicable"; set at span start when
+      ``agent_name`` is provided)
     - gen_ai.tool.call.id: Tool call identifier (Recommended if available)
     - gen_ai.tool.type: Type classification - "function", "extension", or "datastore" (Recommended if available)
     - gen_ai.tool.description: Tool description (Recommended if available)
@@ -96,6 +97,7 @@ class ToolInvocation(GenAIInvocation):
             for k, v in (
                 (GenAI.GEN_AI_TOOL_NAME, name),
                 (GenAI.GEN_AI_TOOL_TYPE, tool_type),
+                (GenAI.GEN_AI_AGENT_NAME, agent_name),
             )
             if v is not None
         }
@@ -192,7 +194,6 @@ class ToolInvocation(GenAIInvocation):
             (GenAI.GEN_AI_TOOL_TYPE, self._data.tool_type),
             (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
             (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
-            (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
             (
                 GenAI.GEN_AI_TOOL_CALL_ARGUMENTS,
                 object_to_any_value(self.arguments)

@@ -48,6 +48,7 @@ from opentelemetry.util.genai.types import (
     ToolCallResponse,
     ToolCallResponsePart,
 )
+from opentelemetry.util.types import AttributeValue
 
 
 def _make_handler() -> TelemetryHandler:
@@ -209,9 +210,8 @@ def test_tool_span_is_internal_kind():
     assert span_exporter.get_finished_spans()[0].kind == SpanKind.INTERNAL
 
 
-def test_tool_passes_sampling_attributes_at_span_creation():
-    """Verify that only sampling-relevant attributes are available at start_span() time for tools."""
-    captured_attributes = {}
+def _make_sampling_handler():
+    captured_attributes: dict[str, AttributeValue] = {}
 
     class AttributeCapturingSampler:  # pylint: disable=no-self-use
         def should_sample(
@@ -233,22 +233,32 @@ def test_tool_passes_sampling_attributes_at_span_creation():
     sampler_provider = TracerProvider(sampler=AttributeCapturingSampler())
     sampler_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
     handler = TelemetryHandler(tracer_provider=sampler_provider)
+    return captured_attributes, span_exporter, handler
+
+
+def test_tool_passes_sampling_attributes_at_span_creation():
+    """Verify that only sampling-relevant attributes are available at start_span() time for tools."""
+    captured_attributes, span_exporter, handler = _make_sampling_handler()
 
     invocation = handler.tool(
         "get_weather",
         tool_call_id="call_123",
         tool_type="function",
         tool_description="Gets weather for a location",
+        agent_name="weather_agent",
     )
     invocation.stop()
 
     assert captured_attributes[GenAI.GEN_AI_OPERATION_NAME] == "execute_tool"
     assert captured_attributes[GenAI.GEN_AI_TOOL_NAME] == "get_weather"
     assert captured_attributes[GenAI.GEN_AI_TOOL_TYPE] == "function"
+    assert captured_attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+    assert isinstance(captured_attributes[GenAI.GEN_AI_AGENT_NAME], str)
     assert GenAI.GEN_AI_TOOL_CALL_ID not in captured_attributes
     assert GenAI.GEN_AI_TOOL_DESCRIPTION not in captured_attributes
 
     finished_attrs = span_exporter.get_finished_spans()[0].attributes
+    assert finished_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
     assert finished_attrs[GenAI.GEN_AI_TOOL_CALL_ID] == "call_123"
     assert (
         finished_attrs[GenAI.GEN_AI_TOOL_DESCRIPTION]
@@ -405,48 +415,31 @@ def test_tool_span_carries_agent_name_when_set():
 
     attrs = span_exporter.get_finished_spans()[0].attributes
     assert attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+    assert isinstance(attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+
+def test_tool_span_carries_agent_name_on_failure():
+    """`gen_ai.agent.name` is present at span start and on finished spans when a tool fails."""
+    captured_attributes, span_exporter, handler = _make_sampling_handler()
+    handler.tool("get_weather", agent_name="weather_agent").fail(
+        RuntimeError("boom")
+    )
+
+    assert captured_attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+    assert isinstance(captured_attributes[GenAI.GEN_AI_AGENT_NAME], str)
+    attrs = span_exporter.get_finished_spans()[0].attributes
+    assert attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
+    assert attrs[error_attributes.ERROR_TYPE] == "RuntimeError"
 
 
 def test_tool_span_omits_agent_name_when_absent():
-    """`gen_ai.agent.name` must not appear on the span when no agent context."""
-    span_exporter, handler = _make_span_exporter_and_handler()
+    """`gen_ai.agent.name` must not appear on the span at start or finish when unset."""
+    captured_attributes, span_exporter, handler = _make_sampling_handler()
     handler.tool("get_weather").stop()
 
+    assert GenAI.GEN_AI_AGENT_NAME not in captured_attributes
     attrs = span_exporter.get_finished_spans()[0].attributes
     assert GenAI.GEN_AI_AGENT_NAME not in attrs
-
-
-def test_tool_start_attributes_omit_agent_name_at_sampling_time():
-    """`gen_ai.agent.name` is not sampling-relevant for `execute_tool` in
-    current semconv"""
-    captured_attributes: dict[str, object] = {}
-
-    class AttributeCapturingSampler:  # pylint: disable=no-self-use
-        def should_sample(
-            self,
-            parent_context,
-            trace_id,
-            name,
-            kind=None,
-            attributes=None,
-            links=None,
-        ):
-            captured_attributes.update(attributes or {})
-            return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
-
-        def get_description(self):
-            return "AttributeCapturingSampler"
-
-    span_exporter = InMemorySpanExporter()
-    sampler_provider = TracerProvider(sampler=AttributeCapturingSampler())
-    sampler_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
-    handler = TelemetryHandler(tracer_provider=sampler_provider)
-
-    handler.tool("get_weather", agent_name="weather_agent").stop()
-
-    assert GenAI.GEN_AI_AGENT_NAME not in captured_attributes
-    finalized = span_exporter.get_finished_spans()[0].attributes
-    assert finalized[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
 
 
 def test_tool_should_capture_content_defaults_to_false():
