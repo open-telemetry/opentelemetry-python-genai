@@ -130,6 +130,45 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             invocation.span.attributes[GenAI.GEN_AI_REQUEST_STREAM], True
         )
         invocation.stop()
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertIs(attrs[GenAI.GEN_AI_REQUEST_STREAM], True)
+        self.assertIsInstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+        metric_points = self._get_metrics()[
+            "gen_ai.client.operation.duration"
+        ].data.data_points
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM, metric_points[0].attributes
+        )
+
+    def test_request_stream_set_after_construction_lands_on_span(self) -> None:
+        invocation = self._fetch_response()
+        invocation.request_stream = True
+        invocation.stop()
+
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertIs(attrs[GenAI.GEN_AI_REQUEST_STREAM], True)
+        self.assertIsInstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_suppressed_fetch_response_propagates_request_stream(self) -> None:
+        with self._fetch_response():
+            inner = self._fetch_response()
+            inner.request_stream = True
+            inner.stop()
+
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertIs(attrs[GenAI.GEN_AI_REQUEST_STREAM], True)
+        self.assertIsInstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_request_stream_false_omits_attribute(self) -> None:
+        invocation = self._fetch_response(request_stream=False)
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM, invocation.span.attributes
+        )
+        invocation.request_stream = False
+        invocation.stop()
+
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertNotIn(GenAI.GEN_AI_REQUEST_STREAM, attrs)
 
     def test_stop_sets_server_address_and_port(self) -> None:
         self._fetch_response(

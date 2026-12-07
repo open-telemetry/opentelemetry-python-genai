@@ -1493,7 +1493,7 @@ _TRUE_STREAM_STRINGS = frozenset({"1", "true", "yes", "on", "t", "y"})
 
 
 def _requests_stream(value: object) -> bool:
-    """Whether the SDK sends a create request with this ``stream`` as streaming.
+    """Whether the SDK sends a request with this ``stream`` as streaming.
 
     Google GenAI >= 2.9.0 validates ``stream`` as a pydantic bool and rejects
     other values before sending; older SDKs stream on any truthy value.
@@ -1607,6 +1607,7 @@ def _start_interactions_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
+    streaming = _requests_stream(_get_field(request, "stream"))
     if agent := _get_field(request, "agent"):
         invocation: InferenceInvocation | RemoteAgentInvocation = (
             telemetry_handler.invoke_remote_agent(
@@ -1614,6 +1615,7 @@ def _start_interactions_invocation(
                 request_model=_get_field(request, "model"),
                 server_address=server_address,
                 agent_name=agent,
+                request_stream=True if streaming else None,
                 _attach_to_context=False,
             )
         )
@@ -1625,12 +1627,10 @@ def _start_interactions_invocation(
             error_type_resolver=resolve_error_type,
             _attach_to_context=False,
         )
-    # Raw-response streams are returned unparsed, never reaching the stream
-    # wrapper that would otherwise flag the request.
-    if isinstance(invocation, InferenceInvocation) and _requests_stream(
-        _get_field(request, "stream")
-    ):
-        invocation.request_stream = True
+        # Raw-response streams are returned unparsed, never reaching the stream
+        # wrapper that would otherwise flag the request.
+        if streaming:
+            invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
     input_capture: _PendingInputCapture | None = None
@@ -1841,12 +1841,11 @@ def _start_fetch_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
-    streaming = bool(kwargs.get("stream"))
-    # gen_ai.request.stream is not part of the fetch_response span's attributes;
-    # a resumed fetch is identified by gen_ai.request.stream_cursor instead.
+    streaming = _requests_stream(kwargs.get("stream"))
     invocation = telemetry_handler.fetch_response(
         provider=provider,
         response_id=interaction_id,
+        request_stream=True if streaming else None,
         server_address=server_address,
         error_type_resolver=resolve_error_type,
         _attach_to_context=False,

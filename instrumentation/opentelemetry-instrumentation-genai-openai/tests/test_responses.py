@@ -697,6 +697,7 @@ def test_responses_retrieve_streaming(
         response_model=response.model,
         response_status="completed",
         finish_reasons=("stop",),
+        request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
         response_service_tier=response.service_tier,
     )

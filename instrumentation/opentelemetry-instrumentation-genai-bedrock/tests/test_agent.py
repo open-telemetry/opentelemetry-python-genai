@@ -138,6 +138,10 @@ def test_invoke_agent_sync_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(ServerAttributes.SERVER_ADDRESS)
         == "bedrock-agent-runtime.us-east-1.amazonaws.com"
@@ -233,6 +237,7 @@ def test_invoke_agent_sync_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ResourceNotFoundException",
         "botocore.errorfactory.ResourceNotFoundException",
@@ -451,6 +456,10 @@ def test_invoke_inline_agent_sync_with_content(
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-inline-123"
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
     )
     assert (
         span.attributes.get(aws_attributes.AWS_BEDROCK_GUARDRAIL_ID)
@@ -1126,6 +1135,7 @@ async def test_async_invoke_agent_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ResourceNotFoundException",
         "botocore.errorfactory.ResourceNotFoundException",

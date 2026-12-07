@@ -765,6 +765,11 @@ async def test_raw_response_records_request_only_span(
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
 
 
+@pytest.mark.parametrize(
+    "target",
+    [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}],
+    ids=["model", "agent"],
+)
 @pytest.mark.parametrize("stream_value", [True, 1, "true", False, 0, "false"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("accessor", ["raw", "streaming"])
@@ -775,6 +780,7 @@ async def test_raw_response_records_request_stream(
     asynchronous: bool,
     accessor: str,
     stream_value: object,
+    target: dict[str, str],
 ) -> None:
     streaming = (
         stream_value in (True, 1, "true")
@@ -783,7 +789,7 @@ async def test_raw_response_records_request_stream(
     )
     server = _Server()
     params = {
-        "model": "gemini-2.5-flash",
+        **target,
         "input": "Say hello",
         "stream": stream_value,
     }

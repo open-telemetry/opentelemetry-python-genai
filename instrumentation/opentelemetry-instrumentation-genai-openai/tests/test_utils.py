@@ -491,6 +491,7 @@ def assert_fetch_response_attributes(
     response_model: str | None = None,
     response_status: str | None = None,
     finish_reasons: tuple | None = None,
+    request_stream: bool | None = None,
     stream_cursor: str | None = None,
     response_service_tier: str | None = None,
     server_address: str = "api.openai.com",
@@ -498,8 +499,8 @@ def assert_fetch_response_attributes(
     """Assert a ``gen_ai.fetch_response.client`` span matches the semconv.
 
     Fetching a stored response performs no inference, so the span must carry
-    neither request-side attributes nor any token usage from the fetched
-    response — those counts belong to the original generation.
+    neither inference-only request attributes nor any token usage from the
+    fetched response — those counts belong to the original generation.
     """
     # The response id is high cardinality, so it stays out of the span name.
     assert span.name == FETCH_RESPONSE_OPERATION_NAME
@@ -523,7 +524,17 @@ def assert_fetch_response_attributes(
     assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
     assert GenAIAttributes.GEN_AI_REQUEST_MODEL not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+
+    if request_stream is None:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM]
+            is request_stream
+        )
+        assert isinstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
 
     _assert_optional_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, response_model

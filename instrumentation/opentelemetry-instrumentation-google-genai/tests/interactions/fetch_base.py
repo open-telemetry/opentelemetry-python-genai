@@ -678,9 +678,12 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(
             span.attributes["gen_ai.response.status"], "completed"
         )
-        # fetch_response has no gen_ai.request.stream attribute; only a resumed
-        # fetch is distinguished, by its cursor.
-        self.assertNotIn("gen_ai.request.stream", span.attributes)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
+        self.assertIsInstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
         self.assertNotIn("gen_ai.request.stream_cursor", span.attributes)
 
     def test_resumed_streaming_fetch_records_cursor(self) -> None:
@@ -689,6 +692,9 @@ class TestCase(CommonTestCaseBase):
             "stream-id-2", stream=True, last_event_id="event-42"
         )
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(
             span.attributes["gen_ai.request.stream_cursor"], "event-42"
         )
@@ -700,7 +706,18 @@ class TestCase(CommonTestCaseBase):
         self.configure_valid_fetch()
         self.run_fetch("abc-123", last_event_id="event-42")
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_REQUEST_STREAM, span.attributes
+        )
         self.assertNotIn("gen_ai.request.stream_cursor", span.attributes)
+
+    def test_explicit_stream_false_omits_request_stream(self) -> None:
+        self.configure_valid_fetch()
+        self.run_fetch("abc-123", stream=False)
+        span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_REQUEST_STREAM, span.attributes
+        )
 
     def test_streaming_fetch_records_no_token_usage(self) -> None:
         self.configure_valid_fetch(input_tokens=15, output_tokens=25)
@@ -714,6 +731,9 @@ class TestCase(CommonTestCaseBase):
         with self.assertRaises(ValueError):
             self.run_streaming_fetch("abc-123", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(span.attributes["error.type"], "ValueError")
 
     def test_mid_stream_error_records_error(self) -> None:

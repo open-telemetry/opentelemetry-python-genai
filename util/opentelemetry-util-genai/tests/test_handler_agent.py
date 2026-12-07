@@ -588,6 +588,7 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         assert invocation.agent_id is None
         assert invocation.agent_version is None
         assert invocation.previous_response_id is None
+        assert invocation.request_stream is None
         assert invocation.cache_write_input_tokens is None
         assert invocation.cache_creation_input_tokens is None
         assert invocation.cache_read_input_tokens is None
@@ -605,6 +606,50 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         attrs = self.span_exporter.get_finished_spans()[0].attributes
         assert attrs[GenAI.GEN_AI_AGENT_ID] == "agent-999"
         assert attrs[GenAI.GEN_AI_AGENT_VERSION] == "2.0.0"
+
+    def test_request_stream_set_at_creation(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant", request_stream=True
+        )
+        assert invocation.request_stream is True
+        assert invocation.span.attributes[GenAI.GEN_AI_REQUEST_STREAM] is True
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+        assert isinstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_request_stream_set_after_creation(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant"
+        )
+        invocation.request_stream = True
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+        assert isinstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_request_stream_omitted_when_unset(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant"
+        )
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert GenAI.GEN_AI_REQUEST_STREAM not in attrs
+
+    def test_request_stream_false_omits_attribute(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant", request_stream=False
+        )
+        assert GenAI.GEN_AI_REQUEST_STREAM not in invocation.span.attributes
+        invocation.request_stream = False
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert GenAI.GEN_AI_REQUEST_STREAM not in attrs
+
+    def test_local_agent_does_not_expose_request_stream(self):
+        invocation = self.handler.invoke_local_agent(agent_name="local")
+        invocation.stop()
+        assert not hasattr(invocation, "request_stream")
 
     def test_cache_token_attributes(self):
         invocation = self.handler.invoke_remote_agent("openai")
@@ -1043,11 +1088,16 @@ class TestAgentInvocationMetrics(TestBase):
             server_address="api.openai.com",
             server_port=443,
             agent_name="RemoteAgent",
+            request_stream=True,
         )
         invocation.stop()
 
         metrics = self._harvest_metrics()
         self.assertIn("gen_ai.client.operation.duration", metrics)
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM,
+            metrics["gen_ai.client.operation.duration"][0].attributes,
+        )
         self.assertNotIn("gen_ai.invoke_agent.inference_calls", metrics)
         self.assertNotIn("gen_ai.invoke_agent.tool_calls", metrics)
 
