@@ -14,9 +14,13 @@ from opentelemetry.util.genai.types import (
 
 if TYPE_CHECKING:
     from openai.types.responses import Tool
+    from openai.types.responses.namespace_tool import Tool as NamespaceMember
+    from openai.types.responses.tool import McpAllowedTools
 
 
-def get_tool_definitions(tools: Sequence[Tool]) -> list[ToolDefinition]:
+def get_tool_definitions(
+    tools: Sequence[Tool | NamespaceMember],
+) -> list[ToolDefinition]:
     """Map Responses API ``Response.tools`` entries onto tool definitions."""
     definitions: list[ToolDefinition] = []
     for tool in tools:
@@ -40,11 +44,11 @@ def get_tool_definitions(tools: Sequence[Tool]) -> list[ToolDefinition]:
 
 
 class TurnTools(NamedTuple):
-    """A turn's tools: the definitions we record, plus the names each
-    namespace or MCP server makes available (recorded only as one name)."""
+    """A turn's tools: the definitions we record, plus what each namespace
+    or MCP server makes available (recorded only as one name)."""
 
     definitions: list[ToolDefinition]
-    available: list[tuple[str, ...] | None]
+    available: list[list[ToolDefinition] | McpAllowedTools | None]
 
 
 def get_turn_tools(tools: Sequence[Tool]) -> TurnTools:
@@ -53,13 +57,12 @@ def get_turn_tools(tools: Sequence[Tool]) -> TurnTools:
     )
 
 
-def _available_tools(tool: Tool) -> tuple[str, ...] | None:
+def _available_tools(
+    tool: Tool,
+) -> list[ToolDefinition] | McpAllowedTools | None:
     if tool.type == "namespace":
-        return tuple(member.name for member in tool.tools)
-    if tool.type != "mcp" or tool.allowed_tools is None:
-        return None
-    allowed = tool.allowed_tools
-    if isinstance(allowed, list):
-        return tuple(allowed)
-    names = tuple(allowed.tool_names or ())
-    return (*names, "<read_only>") if allowed.read_only else names
+        # Members are function/custom tools, compared like top-level ones.
+        return get_tool_definitions(tool.tools)
+    if tool.type == "mcp":
+        return tool.allowed_tools
+    return None

@@ -134,10 +134,10 @@ class GenAITracingProcessor(TracingProcessor):
             )
             self._invocations[span] = invocation
             return
-        # Other span_data types (GenerationSpanData, HandoffSpanData,
-        # GuardrailSpanData, Speech/TranscriptionSpanData) are
-        # intentionally ignored. LLM-level spans come from the openai
-        # instrumentation; the rest have no semconv yet.
+        # Other span_data types (Response/GenerationSpanData, HandoffSpanData,
+        # GuardrailSpanData, Speech/TranscriptionSpanData) create no
+        # invocation. LLM-level spans come from the openai instrumentation;
+        # the rest have no semconv yet.
 
     def on_span_end(self, span: Span[Any]) -> None:
         if isinstance(

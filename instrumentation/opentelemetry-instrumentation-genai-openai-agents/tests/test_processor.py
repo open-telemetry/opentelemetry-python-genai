@@ -97,11 +97,16 @@ def _response(*tools: Tool | dict[str, object]) -> Response:
     return Response.model_construct(tools=list(tools))
 
 
-def _billing_namespace(*members: str) -> dict[str, object]:
+def _billing_namespace(*members: str | dict[str, object]) -> dict[str, object]:
     return {
         "type": "namespace",
         "name": "billing",
-        "tools": [{"type": "function", "name": member} for member in members],
+        "tools": [
+            {"type": "function", "name": member}
+            if isinstance(member, str)
+            else member
+            for member in members
+        ],
     }
 
 
@@ -767,6 +772,47 @@ def test_tool_definitions_recorded_when_every_turn_matches(
                 _response(_docs_mcp(allowed_tools={"read_only": False})),
             ),
             id="mcp-tool-filter-changed",
+        ),
+        pytest.param(
+            (
+                _response(_docs_mcp(allowed_tools={"tool_names": ["read"]})),
+                _response(
+                    _docs_mcp(
+                        allowed_tools={
+                            "tool_names": ["read"],
+                            "read_only": False,
+                        }
+                    )
+                ),
+            ),
+            id="mcp-read-only-unset-vs-false",
+        ),
+        pytest.param(
+            (
+                _response(
+                    _billing_namespace(
+                        {
+                            "type": "function",
+                            "name": "refund",
+                            "parameters": {},
+                        }
+                    )
+                ),
+                _response(
+                    _billing_namespace(
+                        {
+                            "type": "function",
+                            "name": "refund",
+                            "parameters": {"type": "object"},
+                        }
+                    )
+                ),
+            ),
+            id="namespace-member-schema-changed",
+            marks=pytest.mark.skipif(
+                not hasattr(openai.types.responses, "NamespaceTool"),
+                reason="This openai version has no namespace tools",
+            ),
         ),
     ],
 )
