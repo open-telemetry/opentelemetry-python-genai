@@ -87,12 +87,13 @@ these spans are nested under the ``generate_content`` span.
 Only tool calls that the SDK executes are traced, if you disable the automatic function calling and instead
 do the function calling in your application, our instrumentation cannot trace them.
 
-For Gemini Live (``aio.live.connect``), client-side outbound inputs (``send_client_content``,
-``send_realtime_input``, ``send_tool_response``, and ``send``) are currently omitted from
+For Gemini Live (``aio.live.connect``), client-side outbound audio and text inputs
+(``send_client_content``, ``send_realtime_input``, and non-tool ``send``) are omitted from
 ``gen_ai.input.messages`` on ``realtime_inference`` spans because the Gemini Live protocol does not
 expose per-turn or per-generation correlation IDs to reliably match outbound client sends to inbound
 server generations. When content capture and input audio transcription are enabled, server-reported
-``input_transcription`` is still captured in ``gen_ai.input.messages``.
+``input_transcription`` is captured in ``gen_ai.input.messages`` alongside tool responses sent via
+``send_tool_response`` (or ``send``).
 
 For non-conversational Gemini Live translation and transcription models (models whose names contain
 ``-live-translate`` or ``-transcribe-live``), ``realtime_inference`` spans are skipped by default

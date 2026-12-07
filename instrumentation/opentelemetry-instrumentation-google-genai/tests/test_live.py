@@ -40,6 +40,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind, StatusCode, get_current_span
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+    OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 
@@ -492,8 +493,18 @@ async def test_live_gemini_2_5_two_generation_tool_call(
 
     assert span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span2.attributes[GenAI.GEN_AI_OUTPUT_TYPE] == "speech"
-    # Client-side outbound tool responses are omitted from gen_ai.input.messages
-    assert GenAI.GEN_AI_INPUT_MESSAGES not in span2.attributes
+    assert span2.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call-weather-1",
+                    "response": {"temp_c": 18, "condition": "sunny"},
+                },
+            ),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -1757,8 +1768,18 @@ async def test_live_public_client_tool_exchange_2_5_and_3_1_and_callable_tools(
         },
     )
     assert s25_2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
-    # Client-side outbound tool responses and text sends are omitted from gen_ai.input.messages
-    assert GenAI.GEN_AI_INPUT_MESSAGES not in s25_2.attributes
+    assert s25_2.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call-paris-1",
+                    "response": {"temp_c": 21},
+                },
+            ),
+        },
+    )
 
     if has_live_thinking:
         assert s31.attributes["gen_ai.request.reasoning.level"] == "HIGH"
@@ -2007,13 +2028,31 @@ async def test_live_transactional_sends_failed_requests_retries_and_session_send
     inf_spans = spans[:5]
     speech_span = spans[5]
 
-    # Client-side outbound inputs (send_realtime_input, send_client_content,
-    # send_tool_response, send) are omitted from gen_ai.input.messages.
+    # Accepted send_tool_response and session.send(FunctionResponse) are captured
+    # on the next generation, while rejected sends and audio/text sends are not.
+    assert inf_spans[0].attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call-ok",
+                    "response": {"accepted": True},
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-send-fn",
+                    "response": {"via": "send"},
+                },
+            ),
+        },
+    )
     for idx, span in enumerate(inf_spans, start=1):
         assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
             "stop",
         )
-        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        if idx > 1:
+            assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
         assert span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
             {
                 "role": "assistant",
@@ -4803,15 +4842,32 @@ async def test_live_gemini_4_non_blocking_and_thinking_tool_exchanges(
         "stop",
     )
     assert nb_span1.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 12
-    assert [
-        p["type"]
-        for p in nb_span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"]
-    ] == ["text"]
+    assert nb_span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"] == (
+        {"type": "text", "content": "Checking Berlin weather..."},
+        {
+            "type": "tool_call",
+            "id": "nb-1",
+            "name": "get_weather",
+            "arguments": {"city": "Berlin"},
+        },
+    )
 
     assert nb_span2.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
     assert nb_span2.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 24
+    assert nb_span2.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "nb-1",
+                    "response": {"temp_c": 15},
+                },
+            ),
+        },
+    )
     assert nb_span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"] == (
         {"type": "text", "content": "Berlin is 15C."},
     )
@@ -5023,7 +5079,7 @@ async def test_live_non_conversational_model_session_error_records_ended_event(
 
 
 @pytest.mark.asyncio
-async def test_live_event_only_without_hook_does_not_buffer_pending_input_transcripts(
+async def test_live_event_only_without_hook_omits_span_content_attributes(
     span_exporter,
     tracer_provider,
     logger_provider,
@@ -5035,21 +5091,18 @@ async def test_live_event_only_without_hook_does_not_buffer_pending_input_transc
     monkeypatch.setenv(
         OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "EVENT_ONLY"
     )
-    created_trackers: list[live_module._LiveSessionTracker] = []
-    orig_tracker_init = live_module._LiveSessionTracker.__init__
-
-    def _spy_tracker_init(self, *args, **kwargs):
-        orig_tracker_init(self, *args, **kwargs)
-        created_trackers.append(self)
+    # Even if an unresolvable hook entry point is configured, spans in
+    # EVENT_ONLY must omit content and Live must align with TelemetryHandler.
+    monkeypatch.setenv(
+        OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK, "nonexistent-hook-entry"
+    )
 
     fake_ws = _FakeWebSocket(
         [
             {"setupComplete": {}},
             {
                 "serverContent": {
-                    "inputTranscription": {
-                        "text": "Should not be buffered in EVENT_ONLY"
-                    }
+                    "inputTranscription": {"text": "Prompt in EVENT_ONLY"}
                 }
             },
             {
@@ -5064,12 +5117,7 @@ async def test_live_event_only_without_hook_does_not_buffer_pending_input_transc
         ]
     )
 
-    with (
-        patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
-        patch.object(
-            live_module._LiveSessionTracker, "__init__", _spy_tracker_init
-        ),
-    ):
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)):
         with instrument(
             GoogleGenAiSdkInstrumentor(),
             tracer_provider=tracer_provider,
@@ -5077,19 +5125,22 @@ async def test_live_event_only_without_hook_does_not_buffer_pending_input_transc
             meter_provider=meter_provider,
         ):
             client = genai.Client(api_key="test-key", vertexai=False)
+            config = genai_types.LiveConnectConfig(
+                response_modalities=[genai_types.Modality.TEXT],
+                system_instruction="Be concise.",
+            )
             async with client.aio.live.connect(
                 model="gemini-2.5-flash-native-audio-preview-12-2025",
+                config=config,
             ) as session:
-                # Consume inputTranscription before any model output starts.
-                await session._receive()
-                assert len(created_trackers) == 1
-                assert len(created_trackers[0]._pending_input_transcripts) == 0
                 async for _ in session.receive():
                     pass
 
     (span,) = span_exporter.get_finished_spans()
     assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+    assert GenAI.GEN_AI_TOOL_DEFINITIONS not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -5336,3 +5387,152 @@ async def test_live_ensure_active_generation_fails_invocation_on_context_error(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_live_async_tool_response_during_ongoing_span_and_trailing_close(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    created_trackers: list[live_module._LiveSessionTracker] = []
+    orig_tracker_init = live_module._LiveSessionTracker.__init__
+
+    def _spy_tracker_init(self, *args, **kwargs):
+        orig_tracker_init(self, *args, **kwargs)
+        created_trackers.append(self)
+
+    fake_ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            # Turn 1: non-blocking tool call followed by filler reply and turnComplete
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "nb-async-1",
+                            "name": "lookup_doc",
+                            "args": {"doc": "spec"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Looking that up."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+            # Turn 2 starts while the async tool completes mid-generation
+            {
+                "serverContent": {
+                    "inputTranscription": {"text": "Also say hi."},
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Hi! "}],
+                    },
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Doc says ready."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
+        patch.object(
+            live_module._LiveSessionTracker, "__init__", _spy_tracker_init
+        ),
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-4-live",
+            ) as session:
+                # Consume Turn 1 cleanly
+                async for _ in session.receive():
+                    pass
+                # Turn 2 begins and stays open after its first chunk
+                msg = await session._receive()
+                assert msg.server_content is not None
+                # Background async tool response completes while Turn 2 is ongoing
+                await session.send_tool_response(
+                    function_responses=[
+                        genai_types.FunctionResponse(
+                            id="nb-async-1",
+                            name="lookup_doc",
+                            response={"status": "ready"},
+                        )
+                    ]
+                )
+                # Finish Turn 2
+                async for _ in session.receive():
+                    pass
+                # A trailing tool response with no subsequent span is cleaned up
+                # at session close without starting a phantom span.
+                await session.send_tool_response(
+                    function_responses=[
+                        genai_types.FunctionResponse(
+                            id="trailing-1",
+                            name="lookup_doc",
+                            response={"unused": True},
+                        )
+                    ]
+                )
+
+    assert len(created_trackers) == 1
+    assert len(created_trackers[0]._pending_tool_responses) == 0
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    span1, span2 = spans
+    assert span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"] == (
+        {"type": "text", "content": "Looking that up."},
+        {
+            "type": "tool_call",
+            "id": "nb-async-1",
+            "name": "lookup_doc",
+            "arguments": {"doc": "spec"},
+        },
+    )
+    assert span2.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "nb-async-1",
+                    "response": {"status": "ready"},
+                },
+            ),
+        },
+        {
+            "role": "user",
+            "parts": ({"type": "transcription", "content": "Also say hi."},),
+        },
+    )
+    assert span2.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "Hi! Doc says ready."},),
+        },
+    )

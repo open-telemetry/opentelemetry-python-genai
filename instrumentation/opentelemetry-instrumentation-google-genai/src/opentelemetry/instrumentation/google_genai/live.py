@@ -18,7 +18,6 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from os import environ
 from typing import Final, cast
 from urllib.parse import urlsplit
 
@@ -29,8 +28,10 @@ from google.genai.types import (
     Content,
     ContentUnion,
     ContentUnionDict,
+    FunctionResponse,
     GenerationConfig,
     HttpOptions,
+    LiveClientToolResponse,
     LiveConnectConfig,
     LiveConnectConfigOrDict,
     LiveServerContent,
@@ -46,9 +47,6 @@ from opentelemetry.context import Context, get_current
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.util.genai.environment_variables import (
-    OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     RealtimeInferenceInvocation,
@@ -56,22 +54,20 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
-    ContentCapturingMode,
     InputMessage,
     MessagePart,
     Modality,
     OutputMessage,
     ReasoningPart,
+    Role,
     SystemInstructionPart,
     TextPart,
     ToolCallRequestPart,
+    ToolCallResponsePart,
     ToolDefinition,
     TranscriptionPart,
 )
-from opentelemetry.util.genai.utils import (
-    get_argument,
-    get_content_capturing_mode,
-)
+from opentelemetry.util.genai.utils import get_argument
 
 from ._error_type import resolve_error_type
 from .client_info import get_client_info
@@ -301,6 +297,65 @@ class _PendingSend:
     succeeded: bool = False
 
 
+@dataclass
+class _PendingToolCall:
+    part: ToolCallRequestPart
+    answered_response: ToolCallResponsePart | None = None
+
+
+def _normalize_function_responses(
+    raw_responses: object,
+) -> list[FunctionResponse]:
+    if raw_responses is None:
+        return []
+    items = (
+        list(raw_responses)
+        if isinstance(raw_responses, Sequence)
+        and not isinstance(raw_responses, (str, bytes, Mapping))
+        else [raw_responses]
+    )
+    normalized: list[FunctionResponse] = []
+    for item in items:
+        if isinstance(item, FunctionResponse):
+            normalized.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                normalized.append(FunctionResponse.model_validate(item))
+            except Exception:  # pylint: disable=broad-exception-caught
+                continue
+    return normalized
+
+
+def _extract_legacy_send_tool_responses(
+    raw_input: object,
+) -> list[FunctionResponse]:
+    if raw_input is None:
+        return []
+    if isinstance(raw_input, LiveClientToolResponse):
+        return _normalize_function_responses(raw_input.function_responses)
+    if isinstance(raw_input, FunctionResponse):
+        return [raw_input]
+    if isinstance(raw_input, Mapping):
+        if "function_responses" in raw_input:
+            return _normalize_function_responses(
+                raw_input.get("function_responses")
+            )
+        if "functionResponses" in raw_input:
+            return _normalize_function_responses(
+                raw_input.get("functionResponses")
+            )
+        if "name" in raw_input and "response" in raw_input:
+            return _normalize_function_responses(raw_input)
+        return []
+    if isinstance(raw_input, Sequence) and not isinstance(
+        raw_input, (str, bytes)
+    ):
+        responses = _normalize_function_responses(raw_input)
+        if responses and len(responses) == len(raw_input):
+            return responses
+    return []
+
+
 @dataclass(eq=False)
 class _ActiveGeneration:
     invocation: RealtimeInferenceInvocation
@@ -311,6 +366,9 @@ class _ActiveGeneration:
     completed_output_messages: list[OutputMessage] = field(
         default_factory=list
     )
+    input_tool_responses: list[ToolCallResponsePart] = field(
+        default_factory=list
+    )
     input_transcript_deltas: list[str] = field(default_factory=list)
     output_transcript_deltas: list[str] = field(default_factory=list)
     output_audio_chunks: list[bytes] = field(default_factory=list)
@@ -319,7 +377,7 @@ class _ActiveGeneration:
     output_text_deltas: list[str] = field(default_factory=list)
     output_thought_deltas: list[str] = field(default_factory=list)
     output_other_parts: list[MessagePart] = field(default_factory=list)
-    pending_tool_calls: list[ToolCallRequestPart] = field(default_factory=list)
+    pending_tool_calls: list[_PendingToolCall] = field(default_factory=list)
     has_pending_tool_call: bool = False
     usage_metadata: UsageMetadata | None = None
     turn_complete_reason: str | None = None
@@ -360,7 +418,7 @@ class _ActiveGeneration:
             parts.extend(self.output_other_parts)
             self.output_other_parts.clear()
         if self.pending_tool_calls:
-            parts.extend(self.pending_tool_calls)
+            parts.extend(tc.part for tc in self.pending_tool_calls)
             self.pending_tool_calls.clear()
 
         if not parts:
@@ -376,12 +434,14 @@ class _ActiveGeneration:
 class _LiveSessionTracker:
     """Tracks state for a single ``AsyncSession`` established by ``AsyncLive.connect``.
 
-    Client-side outbound inputs (``send_client_content``, ``send_realtime_input``,
-    ``send_tool_response``, ``send``) are intentionally not buffered or attached
-    to ``realtime_inference`` spans because Gemini Live does not expose
-    turn/generation correlation identifiers on the wire. Only server-reported
-    ``input_transcription`` is captured in ``gen_ai.input.messages`` when
-    content capture is enabled.
+    Client-side outbound audio and text inputs (``send_client_content``,
+    ``send_realtime_input``) are not buffered on spans because Gemini Live
+    does not expose per-turn correlation identifiers on the wire; user speech
+    uses server-reported ``input_transcription``. Tool responses sent via
+    ``send_tool_response`` (or legacy ``send``) are recorded on the ongoing
+    generation span or attached to the next generation span when sent between
+    turns, except for blocking single-span calls resolved within the same
+    generation.
     """
 
     def __init__(
@@ -396,7 +456,6 @@ class _LiveSessionTracker:
         server_port: int | None,
         config: LiveConnectConfig | None,
         caller_context: Context,
-        capture_realtime_content: bool,
     ) -> None:
         self._telemetry_handler = telemetry_handler
         self.provider = provider
@@ -405,7 +464,6 @@ class _LiveSessionTracker:
         self.server_address = server_address
         self.server_port = server_port
         self.caller_context = caller_context
-        self._capture_realtime_content = capture_realtime_content
 
         gen_config = config.generation_config if config is not None else None
         self.output_type = _resolve_output_type(config, gen_config, is_vertex)
@@ -444,6 +502,7 @@ class _LiveSessionTracker:
         self._pending_input_transcripts: deque[_PendingTranscriptBucket] = (
             deque()
         )
+        self._pending_tool_responses: deque[ToolCallResponsePart] = deque()
         self._pending_sends: deque[_PendingSend] = deque()
         self._active_gen: _ActiveGeneration | None = None
         self._speech_invocation: UserSpeechInvocation | None = None
@@ -515,6 +574,60 @@ class _LiveSessionTracker:
         if self._pending_input_transcripts:
             return self._pending_input_transcripts.popleft().deltas
         return []
+
+    def _pop_pending_tool_responses(self) -> list[ToolCallResponsePart]:
+        if not self._pending_tool_responses:
+            return []
+        responses = list(self._pending_tool_responses)
+        self._pending_tool_responses.clear()
+        return responses
+
+    @staticmethod
+    def _match_pending_tool_call(
+        active_gen: _ActiveGeneration,
+        call_id: str | None,
+        call_name: str | None,
+    ) -> _PendingToolCall | None:
+        for tc in active_gen.pending_tool_calls:
+            if tc.answered_response is not None:
+                continue
+            if call_id:
+                if tc.part.id == call_id:
+                    return tc
+            elif call_name and tc.part.name == call_name:
+                return tc
+        return None
+
+    def _record_tool_responses(
+        self, responses: list[FunctionResponse]
+    ) -> None:
+        if self._session_finalized or self._skip_realtime_inference:
+            return
+        if not self._telemetry_handler.should_capture_content():
+            return
+        for resp in responses:
+            part = ToolCallResponsePart(id=resp.id, response=resp.response)
+            if self._active_gen is not None:
+                matched = self._match_pending_tool_call(
+                    self._active_gen, resp.id, resp.name
+                )
+                if matched is not None:
+                    matched.answered_response = part
+                    continue
+                if self._active_gen.invocation.should_capture_content:
+                    self._active_gen.input_tool_responses.append(part)
+            else:
+                self._pending_tool_responses.append(part)
+
+    def on_send_tool_response(self, function_responses: object) -> None:
+        responses = _normalize_function_responses(function_responses)
+        if responses:
+            self._record_tool_responses(responses)
+
+    def on_legacy_send(self, raw_input: object) -> None:
+        responses = _extract_legacy_send_tool_responses(raw_input)
+        if responses:
+            self._record_tool_responses(responses)
 
     def _mark_new_user_utterance(self) -> None:
         if self._active_gen is not None:
@@ -588,7 +701,6 @@ class _LiveSessionTracker:
             )
             try:
                 capture_content = invocation.should_capture_content
-                self._capture_realtime_content = capture_content
                 if capture_content:
                     self._refresh_context()
                 invocation.output_type = self.output_type
@@ -597,8 +709,12 @@ class _LiveSessionTracker:
                 if self.reasoning_level is not None:
                     invocation.reasoning_level = self.reasoning_level
 
+                pending_tool_responses = self._pop_pending_tool_responses()
                 self._active_gen = _ActiveGeneration(
                     invocation=invocation,
+                    input_tool_responses=(
+                        pending_tool_responses if capture_content else []
+                    ),
                     input_transcript_deltas=self._pop_pending_input_transcript(),
                     system_instruction=(
                         list(self.system_instruction)
@@ -624,15 +740,34 @@ class _LiveSessionTracker:
         capture_content = invocation.should_capture_content
 
         if capture_content:
+            deferred_tool_responses = [
+                tc.answered_response
+                for tc in active_gen.pending_tool_calls
+                if tc.answered_response is not None
+            ]
+            if deferred_tool_responses:
+                self._pending_tool_responses.extend(deferred_tool_responses)
+
+            input_messages: list[InputMessage] = []
+            if active_gen.input_tool_responses:
+                input_messages.append(
+                    InputMessage(
+                        role=Role.TOOL.value,
+                        parts=list(active_gen.input_tool_responses),
+                    )
+                )
+                active_gen.input_tool_responses.clear()
             if active_gen.input_transcript_deltas:
                 input_transcript = "".join(active_gen.input_transcript_deltas)
                 active_gen.input_transcript_deltas.clear()
-                invocation.input_messages = [
+                input_messages.append(
                     InputMessage(
-                        role="user",
+                        role=Role.USER.value,
                         parts=[TranscriptionPart(content=input_transcript)],
                     )
-                ]
+                )
+            if input_messages:
+                invocation.input_messages = input_messages
             active_gen.flush_current_turn_output_message()
             invocation.output_messages = active_gen.completed_output_messages
             if active_gen.system_instruction:
@@ -744,7 +879,7 @@ class _LiveSessionTracker:
                         self._active_gen.input_transcript_deltas.append(
                             str(input_tx.text)
                         )
-                elif self._capture_realtime_content:
+                elif self._telemetry_handler.should_capture_content():
                     self._append_pending_input_transcript(str(input_tx.text))
 
         provider_reason = _turn_complete_reason(server_content)
@@ -814,15 +949,16 @@ class _LiveSessionTracker:
                 active_gen.turn_complete_reason = provider_reason
 
             model_turn = server_content.model_turn
-            if (
-                model_turn is not None
-                and model_turn.parts
-                and active_gen.has_pending_tool_call
-            ):
-                # A tool call followed by more model output in the same span is
-                # intermediate and stays out of gen_ai.output.messages.
+            if model_turn is not None and model_turn.parts:
+                # Drop intermediate tool calls already answered inside this same
+                # generation (blocking single-span exchanges), while keeping
+                # unanswered (non-blocking/async) calls on this span's output.
                 active_gen.has_pending_tool_call = False
-                active_gen.pending_tool_calls.clear()
+                active_gen.pending_tool_calls = [
+                    tc
+                    for tc in active_gen.pending_tool_calls
+                    if tc.answered_response is None
+                ]
 
             if capture_content:
                 output_tx = server_content.output_transcription
@@ -883,12 +1019,16 @@ class _LiveSessionTracker:
             if capture_content:
                 for fc in tool_call.function_calls or []:
                     active_gen.pending_tool_calls.append(
-                        ToolCallRequestPart(
-                            id=fc.id,
-                            name=fc.name or "",
-                            arguments=(
-                                dict(fc.args) if fc.args is not None else {}
-                            ),
+                        _PendingToolCall(
+                            part=ToolCallRequestPart(
+                                id=fc.id,
+                                name=fc.name or "",
+                                arguments=(
+                                    dict(fc.args)
+                                    if fc.args is not None
+                                    else {}
+                                ),
+                            )
                         )
                     )
 
@@ -939,6 +1079,7 @@ class _LiveSessionTracker:
             return
         self._session_finalized = True
         self._pending_sends.clear()
+        self._pending_tool_responses.clear()
         self._close_active_operations(error=error)
         effective_error = error if error is not None else self.terminal_error
         self._telemetry_handler.emit_realtime_session_ended(
@@ -1008,8 +1149,29 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
         tracker,
         on_success=lambda _a, _kw: tracker.on_send_client_content(),
     )
-    _wrap_send_method(session, "send_tool_response", tracker)
-    _wrap_send_method(session, "send", tracker)
+    orig_send_tool_response = getattr(session, "send_tool_response", None)
+    if callable(orig_send_tool_response):
+        _wrap_send_method(
+            session,
+            "send_tool_response",
+            tracker,
+            on_success=lambda args, kw: tracker.on_send_tool_response(
+                get_argument(
+                    "function_responses", orig_send_tool_response, args, kw
+                )
+            ),
+        )
+
+    orig_send = getattr(session, "send", None)
+    if callable(orig_send):
+        _wrap_send_method(
+            session,
+            "send",
+            tracker,
+            on_success=lambda args, kw: tracker.on_legacy_send(
+                get_argument("input", orig_send, args, kw)
+            ),
+        )
 
     orig_ctx = getattr(session, "send_context_update", None)
     if callable(orig_ctx):
@@ -1072,21 +1234,11 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
         setattr(session, "close", wrapped_close)
 
 
-def _default_capture_realtime_content(
-    telemetry_handler: TelemetryHandler,
-) -> bool:
-    return telemetry_handler.should_capture_content() and (
-        get_content_capturing_mode() != ContentCapturingMode.EVENT_ONLY
-        or bool(environ.get(OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK))
-    )
-
-
 @contextlib.asynccontextmanager
 async def _connect_context_manager(
     live_instance: AsyncLive,
     original_connect: Callable[..., AbstractAsyncContextManager[AsyncSession]],
     telemetry_handler: TelemetryHandler,
-    capture_realtime_content: bool,
     *args: object,
     **kwargs: object,
 ) -> AsyncIterator[AsyncSession]:
@@ -1140,7 +1292,6 @@ async def _connect_context_manager(
                 server_port=server_port,
                 config=effective_config,
                 caller_context=caller_context,
-                capture_realtime_content=capture_realtime_content,
             )
             _wrap_session(session, tracker)
             yield session
@@ -1173,8 +1324,6 @@ class _LiveMethodsSnapshot:
 
 def instrument_live(
     telemetry_handler: TelemetryHandler,
-    *,
-    capture_realtime_content: bool | None = None,
 ) -> _LiveMethodsSnapshot:
     """Instrument ``AsyncLive.connect`` on ``google.genai.live``."""
     snapshot = _LiveMethodsSnapshot()
@@ -1201,12 +1350,6 @@ def instrument_live(
             instrumented_t_live_connect_config,
         )
 
-    effective_capture = (
-        capture_realtime_content
-        if capture_realtime_content is not None
-        else _default_capture_realtime_content(telemetry_handler)
-    )
-
     @functools.wraps(original_connect)
     def instrumented_connect(
         self: AsyncLive, *args: object, **kwargs: object
@@ -1215,7 +1358,6 @@ def instrument_live(
             self,
             original_connect,
             telemetry_handler,
-            effective_capture,
             *args,
             **kwargs,
         )

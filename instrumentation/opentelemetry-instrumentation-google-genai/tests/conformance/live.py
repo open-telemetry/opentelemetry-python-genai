@@ -437,7 +437,18 @@ class LiveMultimodalAndToolsScenario(Scenario):
         assert tools_defs[0]["name"] == "_get_weather"
 
         assert _attr(gen25_2, "gen_ai.response.finish_reasons") == ["stop"]
-        assert _attr(gen25_2, "gen_ai.input.messages") is None
+        assert _attr(gen25_2, "gen_ai.input.messages") == [
+            {
+                "role": "tool",
+                "parts": [
+                    {
+                        "type": "tool_call_response",
+                        "id": "call-1",
+                        "response": {"temp_c": 20},
+                    }
+                ],
+            }
+        ]
         assert _part_types(_attr(gen25_2, "gen_ai.output.messages")) == [
             "text"
         ]
