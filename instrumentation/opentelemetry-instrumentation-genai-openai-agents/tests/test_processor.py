@@ -853,6 +853,11 @@ def test_tool_definitions_omitted(
             _docs_mcp(require_approval="never"),
             id="mcp-require-approval-changed",
         ),
+        pytest.param(
+            _docs_mcp(allowed_tools=["read"]),
+            _docs_mcp(allowed_tools={"tool_names": ["read"]}),
+            id="mcp-allowed-tools-list-vs-filter",
+        ),
     ],
 )
 def test_tool_settings_changes_keep_tool_definitions(
@@ -862,7 +867,8 @@ def test_tool_settings_changes_keep_tool_definitions(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Settings and credentials don't change which tools are available."""
+    """Settings, credentials, and equivalent ``allowed_tools`` forms don't
+    change which tools are available."""
     monkeypatch.setenv(
         OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY"
     )

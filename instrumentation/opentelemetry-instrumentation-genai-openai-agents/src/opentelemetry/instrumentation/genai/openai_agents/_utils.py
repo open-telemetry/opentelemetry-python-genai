@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+from openai.types.responses.tool import McpAllowedToolsMcpToolFilter
+
 from opentelemetry.util.genai.types import (
     FunctionToolDefinition,
     GenericToolDefinition,
@@ -15,7 +17,6 @@ from opentelemetry.util.genai.types import (
 if TYPE_CHECKING:
     from openai.types.responses import Tool
     from openai.types.responses.namespace_tool import Tool as NamespaceMember
-    from openai.types.responses.tool import McpAllowedTools
 
 
 def get_tool_definitions(
@@ -48,7 +49,7 @@ class TurnTools(NamedTuple):
     or MCP server makes available (recorded only as one name)."""
 
     definitions: list[ToolDefinition]
-    available: list[list[ToolDefinition] | McpAllowedTools | None]
+    available: list[list[ToolDefinition] | McpAllowedToolsMcpToolFilter | None]
 
 
 def get_turn_tools(tools: Sequence[Tool]) -> TurnTools:
@@ -59,10 +60,11 @@ def get_turn_tools(tools: Sequence[Tool]) -> TurnTools:
 
 def _available_tools(
     tool: Tool,
-) -> list[ToolDefinition] | McpAllowedTools | None:
+) -> list[ToolDefinition] | McpAllowedToolsMcpToolFilter | None:
     if tool.type == "namespace":
-        # Members are function/custom tools, compared like top-level ones.
         return get_tool_definitions(tool.tools)
     if tool.type == "mcp":
+        if isinstance(tool.allowed_tools, list):
+            return McpAllowedToolsMcpToolFilter(tool_names=tool.allowed_tools)
         return tool.allowed_tools
     return None
