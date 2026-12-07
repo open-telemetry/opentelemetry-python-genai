@@ -1,0 +1,1 @@
+Emit `gen_ai.request.stream` on streaming `fetch_response` and client `invoke_agent` spans, and add `request_stream` support to `TelemetryHandler.invoke_remote_agent()` and `RemoteAgentInvocation`.
