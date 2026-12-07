@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import Field, dataclass, fields
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -214,6 +214,18 @@ class ReasoningPart(_AnyValueMapping):
 
 
 @dataclass()
+class TranscriptionPart(_AnyValueMapping):
+    """Represents a text transcript of spoken audio, captured as a standalone part.
+
+    This model is specified as part of semconv in `GenAI messages Python models - TranscriptionPart
+    <https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/non-normative/models.py>`__.
+    """
+
+    content: str
+    type: Literal["transcription"] = "transcription"
+
+
+@dataclass()
 class CompactionPart(_AnyValueMapping):
     """Represents a server-side context compaction event.
 
@@ -232,7 +244,7 @@ class CompactionPart(_AnyValueMapping):
     type: Literal["compaction"] = "compaction"
 
 
-class Modality(str, Enum):
+class Modality(StrEnum):
     """Well-known content and token modalities.
 
     Based on the `GenAI messages Python models - Modality
@@ -247,9 +259,6 @@ class Modality(str, Enum):
     VIDEO = "video"
     AUDIO = "audio"
     DOCUMENT = "document"
-
-    def __str__(self) -> str:
-        return self.value
 
 
 ModalityTokens: TypeAlias = Iterable[tuple[Modality | str, int | None]]
@@ -393,6 +402,7 @@ MessagePart = Union[
     FilePart,
     UriPart,
     ReasoningPart,
+    TranscriptionPart,
     CompactionPart,
     GenericPart,  # Deprecated, kept for backwards compatibility.
 ]
@@ -404,7 +414,7 @@ FinishReason = Literal[
 
 
 # Semconv schemas: model/gen-ai/gen-ai-{input,output}-messages.json (pinned by SEMCONV_GENAI_REF).
-class Role(str, Enum):
+class Role(StrEnum):
     SYSTEM = "system"
     USER = "user"
     ASSISTANT = "assistant"

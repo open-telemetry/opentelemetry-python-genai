@@ -8,7 +8,13 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterator,
+)
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -50,6 +56,7 @@ if TYPE_CHECKING:
 else:
     from wrapt import ObjectProxy as _ObjectProxy
 
+
 _logger = logging.getLogger(__name__)
 
 
@@ -78,10 +85,13 @@ class RawResponseProxy(_ObjectProxy):
     ``with_streaming_response`` call, streaming or not.
 
     The span is finalized independently of ``parse()``. A caller that never
-    parses either reads the body directly (``read()``, ``.text``, ``.json()``)
-    or abandons it, so hooks on the httpx response's ``read`` / ``aread`` and
-    ``close`` / ``aclose`` finalize the span when no dispatch did: the read hook
-    with response attributes, the close hook with request attributes only.
+    parses either reads the body directly (``read()``, ``iter_raw()`` and the
+    iterators layered on it, ``.text``, ``.json()``) or abandons it, so the
+    httpx response's ``read`` / ``aread`` and ``close`` / ``aclose`` hooks
+    finalize the span when no dispatch did: the read hook with response
+    attributes, the close hook with request attributes only. The ``iter_raw`` /
+    ``aiter_raw`` / ``aiter_bytes`` hooks scope each chunk they read, like the
+    read hook does.
 
     Only the instrumented stream wrapper is ever substituted for what the SDK
     returns. Every other ``parse()`` call is delegated, so the caller gets the
@@ -148,15 +158,77 @@ class RawResponseProxy(_ObjectProxy):
             return
         # Stacking is safe: each hook calls the one it replaced, so two proxies
         # over one response finalize their own invocation in turn.
+        # Body iterators are layered on ``iter_raw`` / ``aiter_raw``, except
+        # httpx2 2.17's ``aiter_bytes``, which reads the stream itself.
         for name, wrap in (
             ("read", self._wrap_sync_read),
             ("aread", self._wrap_async_read),
             ("close", self._wrap_sync_close),
             ("aclose", self._wrap_async_close),
+            ("iter_raw", self._wrap_sync_iter),
+            ("aiter_raw", self._wrap_async_iter),
+            ("aiter_bytes", self._wrap_async_iter),
         ):
             original = getattr(http_response, name, None)
             if original is not None:
                 setattr(http_response, name, wrap(original))
+
+    def _wrap_sync_iter(
+        self, original: Callable[..., Generator[bytes, None, None]]
+    ) -> Callable[..., Generator[bytes, None, None]]:
+        # Iterating the body is a read like ``read()`` is: each chunk and the
+        # iterator's own close run in this response's context, and the fallbacks
+        # still decide how the span ends.
+        def _scoped(
+            iterator: Generator[bytes, None, None],
+        ) -> Generator[bytes, None, None]:
+            try:
+                while True:
+                    with self._current():
+                        try:
+                            chunk = next(iterator)
+                        except StopIteration:
+                            return
+                    yield chunk
+            finally:
+                with self._current():
+                    iterator.close()
+
+        # Call ``original`` eagerly so it rejects bad arguments at call time,
+        # as the unwrapped method does.
+        @functools.wraps(original)
+        def _iter(
+            *args: object, **kwargs: object
+        ) -> Generator[bytes, None, None]:
+            return _scoped(original(*args, **kwargs))
+
+        return _iter
+
+    def _wrap_async_iter(
+        self, original: Callable[..., AsyncGenerator[bytes, None]]
+    ) -> Callable[..., AsyncGenerator[bytes, None]]:
+        async def _scoped(
+            iterator: AsyncGenerator[bytes, None],
+        ) -> AsyncGenerator[bytes, None]:
+            try:
+                while True:
+                    with self._current():
+                        try:
+                            chunk = await anext(iterator)
+                        except StopAsyncIteration:
+                            return
+                    yield chunk
+            finally:
+                with self._current():
+                    await iterator.aclose()
+
+        @functools.wraps(original)
+        def _aiter(
+            *args: object, **kwargs: object
+        ) -> AsyncGenerator[bytes, None]:
+            return _scoped(original(*args, **kwargs))
+
+        return _aiter
 
     def _wrap_sync_read(
         self, original: Callable[..., Any]
