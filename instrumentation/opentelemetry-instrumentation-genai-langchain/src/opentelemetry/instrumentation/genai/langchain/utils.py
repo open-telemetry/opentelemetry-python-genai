@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
@@ -574,6 +575,12 @@ def _first_string(*values: Any) -> str | None:
     return None
 
 
+_LANGCHAIN_RUN_ID_RE = re.compile(
+    r"^(?:lc_run--|run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$)",
+    re.IGNORECASE,
+)
+
+
 def response_fields_from_generation(
     chat_generation: Any,
 ) -> tuple[str | None, str | None]:
@@ -593,7 +600,9 @@ def response_fields_from_generation(
         generation_info.get("model"),
     )
     raw_message_id = getattr(message, "id", None)
-    if isinstance(raw_message_id, str) and raw_message_id.startswith("lc_run--"):
+    if isinstance(raw_message_id, str) and _LANGCHAIN_RUN_ID_RE.match(
+        raw_message_id
+    ):
         raw_message_id = None
     response_id = _first_string(
         response_metadata.get("id"),

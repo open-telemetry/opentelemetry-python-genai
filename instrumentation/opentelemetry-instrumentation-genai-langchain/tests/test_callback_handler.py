@@ -3274,17 +3274,22 @@ def test_response_fields_from_generation_falls_back_to_message_id() -> None:
         "resp_999",
     )
 
-    synthetic_lc_id_gen = ChatGeneration(
-        message=AIMessage(
-            content="ok",
-            id="lc_run--00000000-0000-0000-0000-000000000000",
-            response_metadata={"model_name": "gpt-4o"},
+    for synthetic_id in (
+        "lc_run--00000000-0000-0000-0000-000000000000",
+        "run-00000000-0000-0000-0000-000000000000",
+        "run-00000000-0000-0000-0000-000000000000-0",
+    ):
+        synthetic_lc_id_gen = ChatGeneration(
+            message=AIMessage(
+                content="ok",
+                id=synthetic_id,
+                response_metadata={"model_name": "gpt-4o"},
+            )
         )
-    )
-    assert response_fields_from_generation(synthetic_lc_id_gen) == (
-        "gpt-4o",
-        None,
-    )
+        assert response_fields_from_generation(synthetic_lc_id_gen) == (
+            "gpt-4o",
+            None,
+        )
 
     gen_info_response_id_gen = ChatGeneration(
         message=AIMessage(content="ok", response_metadata={"model": "gpt-4o"}),
