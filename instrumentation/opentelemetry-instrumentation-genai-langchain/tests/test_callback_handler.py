@@ -3239,6 +3239,24 @@ def test_instrumentor_shares_handler_across_callback_managers(
         assert async_handlers[0].run_inline is False
 
 
+class _VertexFakeChatModel(FakeChatModel):
+    def _get_ls_params(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ls_provider": "vertexai",
+            "ls_model_type": "chat",
+            "ls_model_name": self.model_name,
+        }
+
+
+class _GoogleGenAIFakeChatModel(FakeChatModel):
+    def _get_ls_params(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ls_provider": "google_genai",
+            "ls_model_type": "chat",
+            "ls_model_name": self.model_name,
+        }
+
+
 def test_extract_token_usage_vertex_thinking_tokens():
     """Regression test for #1171: include excluded reasoning/thoughts tokens without double-counting."""
     from opentelemetry.instrumentation.genai.langchain.utils import (
@@ -3252,7 +3270,8 @@ def test_extract_token_usage_vertex_thinking_tokens():
             "output_tokens": 5,
             "total_tokens": 45,
             "output_token_details": {"reasoning": 30},
-        }
+        },
+        provider="gcp.vertex_ai",
     ) == (10, 35)
 
     # Vertex AI streaming with tool_use_prompt_token_count (total > input + output + reasoning)
@@ -3262,7 +3281,8 @@ def test_extract_token_usage_vertex_thinking_tokens():
             "output_tokens": 5,
             "total_tokens": 52,
             "output_token_details": {"reasoning": 30},
-        }
+        },
+        provider="gcp.vertex_ai",
     ) == (10, 35)
 
     # OpenAI / google-genai: output_tokens already includes reasoning
@@ -3291,7 +3311,7 @@ async def test_fake_chat_model_vertex_thinking_tokens(
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
-    model = FakeChatModel(
+    model = _VertexFakeChatModel(
         responses=[
             AIMessage(
                 content="hi",
@@ -3360,7 +3380,7 @@ async def test_fake_chat_model_vertex_streaming_empty_raw_usage_with_tool_use_pr
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
-    model = FakeChatModel(
+    model = _VertexFakeChatModel(
         responses=[AIMessage(content="unused")],
         chunks=[
             ChatGenerationChunk(message=AIMessageChunk(content="hi")),
@@ -3388,3 +3408,43 @@ async def test_fake_chat_model_vertex_streaming_empty_raw_usage_with_tool_use_pr
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 35
     assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 30
+
+
+def test_google_genai_does_not_double_count_reasoning_with_tool_use_prompt(
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    # langchain-google-genai 4.3.0 already includes reasoning in output_tokens (5+30=35)
+    # and omits tool-use prompt tokens (40) from input_tokens (10), with total_tokens=85.
+    model = _GoogleGenAIFakeChatModel(
+        responses=[
+            AIMessage(
+                content="ok",
+                usage_metadata={
+                    "input_tokens": 10,
+                    "output_tokens": 35,
+                    "total_tokens": 85,
+                    "output_token_details": {"reasoning": 30},
+                },
+            )
+        ]
+    )
+    model.invoke("Hello")
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 35
+    assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 30
+
+    from opentelemetry.instrumentation.genai.langchain.utils import (
+        extract_token_usage,
+    )
+
+    assert extract_token_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 35,
+            "total_tokens": 85,
+            "output_token_details": {"reasoning": 30},
+        },
+        provider="gcp.gen_ai",
+    ) == (10, 35)

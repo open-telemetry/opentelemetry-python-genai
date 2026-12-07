@@ -795,12 +795,13 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         )
                         llm_invocation.output_tokens = normalize_output_tokens(
                             usage_metadata,
-                            raw_usage
+                            cast(Mapping[str, Any], raw_usage)
                             if isinstance(raw_usage, Mapping)
                             else None,
                             input_tokens,
                             output_tokens,
                             token_details.get("reasoning_tokens"),
+                            provider=llm_invocation.provider,
                         )
                     elif (
                         llm_invocation.input_tokens is None
@@ -817,7 +818,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             if not isinstance(usage, Mapping):
                                 continue
                             input_tokens, output_tokens = extract_token_usage(
-                                cast(Mapping[str, AnyValue], usage)
+                                cast(Mapping[str, AnyValue], usage),
+                                provider=llm_invocation.provider,
                             )
                             if (
                                 input_tokens is not None

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from langchain_core.messages import (
     AIMessage,
@@ -633,7 +633,7 @@ def resolve_response_model_and_id(
     return response_model, response_id
 
 
-def _is_int(value: Any) -> bool:
+def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -643,17 +643,20 @@ def normalize_output_tokens(
     input_tokens: int | None,
     output_tokens: int,
     reasoning_tokens: int | None,
+    *,
+    provider: str | None = None,
 ) -> int:
     """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
     if isinstance(raw_usage, Mapping):
         candidates = raw_usage.get("candidates_token_count")
         thoughts = raw_usage.get("thoughts_token_count")
         if _is_int(candidates) and _is_int(thoughts) and thoughts > 0:
-            return int(candidates) + int(thoughts)
+            return candidates + thoughts
 
     total_tokens = usage_metadata.get("total_tokens")
     if (
-        input_tokens is not None
+        provider == GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
+        and input_tokens is not None
         and _is_int(reasoning_tokens)
         and reasoning_tokens > 0
         and _is_int(total_tokens)
@@ -666,6 +669,8 @@ def normalize_output_tokens(
 
 def extract_token_usage(
     usage: Mapping[str, AnyValue],
+    *,
+    provider: str | None = None,
 ) -> tuple[int | None, int | None]:
     """Read input and output totals from LangChain provider usage metadata."""
     input_tokens = usage.get(
@@ -704,6 +709,7 @@ def extract_token_usage(
                 input_tokens,
                 output_tokens,
                 reasoning_tokens if _is_int(reasoning_tokens) else None,
+                provider=provider,
             )
     else:
         output_tokens = None
