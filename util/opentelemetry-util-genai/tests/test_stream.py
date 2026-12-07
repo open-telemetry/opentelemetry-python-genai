@@ -9,7 +9,7 @@ import inspect
 import timeit
 from collections.abc import AsyncGenerator, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -177,6 +177,27 @@ def test_sync_stream_wrapper_fails_base_exception_stream_errors():
         next(wrapper)
 
     assert wrapper._self_failures == [error]
+
+
+def test_close_during_nested_stream_read_preserves_error() -> None:
+    error = ConnectionError("disconnected")
+
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            outer.close()
+            raise error
+
+    stream = ClosingStream()
+    inner = _TestSyncStreamWrapper(stream)
+    outer = _TestSyncStreamWrapper(inner)
+    with pytest.raises(ConnectionError) as raised:
+        next(outer)
+
+    assert raised.value is error
+    assert stream.close_count == 1
+    for wrapper in (inner, outer):
+        assert wrapper._self_stop_count == 0
+        assert wrapper._self_failures == [error]
 
 
 def test_sync_stream_wrapper_close_stops_once():
@@ -512,6 +533,46 @@ def test_async_stream_wrapper_close_stops_once():
         assert stream.close_count == 2
         assert wrapper._self_stop_count == 1
         assert not wrapper._self_failures
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "after_read", [False, True], ids=["pending", "completed"]
+)
+def test_explicit_close_from_another_task_ends_stream(
+    after_read: bool,
+) -> None:
+    async def exercise() -> None:
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        read_context = None
+
+        class PendingStream(_FakeAsyncStream):
+            async def __anext__(self) -> str:
+                nonlocal read_context
+                read_context = copy_context()
+                started.set()
+                await resume.wait()
+                return "chunk"
+
+        stream = PendingStream()
+        wrapper = _TestAsyncStreamWrapper(stream)
+        pending = asyncio.create_task(anext(wrapper))
+        await started.wait()
+        if after_read:
+            resume.set()
+            assert await pending == "chunk"
+            assert read_context is not None
+            await read_context.run(asyncio.create_task, wrapper.close())
+        else:
+            await wrapper.close()
+
+        assert stream.close_count == 1
+        assert wrapper._self_stop_count == 1
+        resume.set()
+        assert await pending == "chunk"
+        assert wrapper._self_failures == []
 
     asyncio.run(exercise())
 

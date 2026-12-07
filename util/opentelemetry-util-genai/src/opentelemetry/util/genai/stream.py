@@ -7,8 +7,16 @@ import inspect
 import logging
 import timeit
 from abc import ABCMeta, abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import (
+    AsyncIterable,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+)
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from types import TracebackType
 from typing import (
@@ -121,13 +129,39 @@ def _activation(
     return nullcontext()
 
 
+@dataclass(slots=True)
+class _StreamRead:
+    stream: object | None
+
+
+_active_reads: ContextVar[tuple[_StreamRead, ...]] = ContextVar(
+    "genai_stream_reads", default=()
+)
+
+
+@contextmanager
+def _reading(stream: object) -> Iterator[None]:
+    read = _StreamRead(stream)
+    token = _active_reads.set((*_active_reads.get(), read))
+    try:
+        yield
+    finally:
+        # A task spawned by the SDK can outlive the read and retain its context.
+        read.stream = None
+        _active_reads.reset(token)
+
+
 class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
     _self_finalized: bool
 
     def _finalize_success(self) -> None:
-        if self._self_finalized:
+        # SDK cleanup can close the response inside a read before raising a
+        # stream error. Let that read determine the outcome.
+        if self._self_finalized or any(
+            read.stream is self for read in _active_reads.get()
+        ):
             return
         self._self_finalized = True
         self._on_stream_end()
@@ -287,7 +321,8 @@ class SyncStreamWrapper(
     def _advance(self, read: Callable[[], ChunkT]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = read()
+                with _reading(self):
+                    chunk = read()
             except StopIteration:
                 self._finalize_success()
                 raise
@@ -506,7 +541,8 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = await read()
+                with _reading(self):
+                    chunk = await read()
             except StopAsyncIteration:
                 self._finalize_success()
                 raise
