@@ -736,8 +736,10 @@ def _assert_closed_early_span(
     assert span is not None
     assert span.status.status_code == StatusCode.UNSET
     assert "error.type" not in span.attributes
-    # Closing before the completion event leaves no status to report.
-    assert "gen_ai.response.finish_reasons" not in span.attributes
+    # Closing before the completion event reports an interrupted finish reason.
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
     assert "gen_ai.response.id" not in span.attributes
     if content_mode == "no_content_capture":
         assert "gen_ai.output.messages" not in span.attributes

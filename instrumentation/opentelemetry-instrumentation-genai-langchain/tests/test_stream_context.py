@@ -616,3 +616,49 @@ async def test_composite_stream_attaches_each_context_once(
     assert attached
     assert not any(attached)
     _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_context_stream_early_close_records_interrupted_finish_reason(
+    tracer_provider, span_exporter, asynchronous: bool
+) -> None:
+    from uuid import uuid4
+
+    from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
+        _InvocationManager,
+    )
+    from opentelemetry.util.genai.handler import TelemetryHandler
+
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    manager = _InvocationManager()
+    run_id = uuid4()
+    invocation = handler.invoke_local_agent(
+        agent_name="streamer", _attach_to_context=False
+    )
+    manager.add_invocation_state(run_id, None, invocation)
+    scope = _run_context._RunScope(invocations=manager, run_id=run_id)
+
+    if asynchronous:
+
+        async def _agen():
+            yield "part"
+            yield "rest"
+
+        stream = _run_context._AsyncContextStream(_agen(), scope)
+        assert await anext(stream) == "part"
+        await stream.aclose()
+    else:
+
+        def _gen():
+            yield "part"
+            yield "rest"
+
+        stream = _run_context._SyncContextStream(_gen(), scope)
+        assert next(stream) == "part"
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )

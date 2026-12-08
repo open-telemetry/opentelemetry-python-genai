@@ -556,8 +556,10 @@ def _finish_reason_from_status(
 ) -> str | None:
     if status == "completed":
         return "stop"
-    if status in {"failed", "cancelled"}:
+    if status == "failed":
         return "error"
+    if status == "cancelled":
+        return "interrupted"
     if status == "incomplete":
         if incomplete_reason is None:
             return status

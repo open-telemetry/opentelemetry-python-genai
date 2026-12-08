@@ -31,6 +31,7 @@ class _CompletionStreamMixin:
 
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
     _self_system_fingerprint: str | None
@@ -88,16 +89,29 @@ class _CompletionStreamMixin:
 
     def _finalize(self, error: BaseException | None) -> None:
         buffers = self._self_choice_buffers
+        if error is None and not self._self_exhausted:
+            finish_reasons = (
+                [
+                    buffer.finish_reason
+                    if buffer.finish_reason is not None
+                    else "interrupted"
+                    for buffer in buffers
+                ]
+                if buffers
+                else ["interrupted"]
+            )
+        else:
+            finish_reasons = [
+                buffer.finish_reason
+                for buffer in buffers
+                if buffer.finish_reason is not None
+            ]
         set_completion_response(
             self._self_invocation,
             response_id=self._self_response_id,
             system_fingerprint=self._self_system_fingerprint,
             usage=self._self_usage,
-            finish_reasons=[
-                buffer.finish_reason
-                for buffer in buffers
-                if buffer.finish_reason is not None
-            ],
+            finish_reasons=finish_reasons,
             # Buffers are allocated up to the highest index seen, so one with
             # no chunks belongs to a choice that never arrived.
             texts=[

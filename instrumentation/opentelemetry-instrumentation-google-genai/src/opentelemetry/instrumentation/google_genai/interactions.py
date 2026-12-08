@@ -222,7 +222,7 @@ _INTERACTION_STATUS_TO_SEMCONV: dict[str, str] = {
 # no finish reason yet.
 _INTERACTION_STATUS_FINISH_REASONS: dict[str, str] = {
     "budget_exceeded": "length",
-    "cancelled": "error",
+    "cancelled": "interrupted",
     "completed": "stop",
     "failed": "error",
     "incomplete": "length",
@@ -776,6 +776,7 @@ class _InteractionStreamMixin:
     _self_telemetry_handler: TelemetryHandler
     _self_last_interaction: Interaction | None
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_content: _StreamedContent
 
     def _init_stream_state(self, telemetry_handler: TelemetryHandler) -> None:
@@ -909,6 +910,11 @@ class _CreateStreamMixin(_InteractionStreamMixin):
 
     def _on_stream_end(self) -> None:
         self._record_response()
+        if (
+            not self._self_invocation.finish_reasons
+            and not self._self_exhausted
+        ):
+            self._self_invocation.finish_reasons = ["interrupted"]
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
@@ -1218,6 +1224,10 @@ class _FetchStreamMixin(_InteractionStreamMixin):
             # receives the response, so the retrieval itself failed.
             self._self_invocation.fail(self._self_stream_error)
             return
+        if not self._self_invocation.finish_reasons:
+            self._self_invocation.finish_reasons = [
+                "error" if self._self_exhausted else "interrupted"
+            ]
         self._self_invocation.stop()
 
 

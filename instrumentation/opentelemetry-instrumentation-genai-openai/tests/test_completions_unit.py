@@ -431,8 +431,8 @@ def test_completion_stream_closed_early(
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
     assert_messages_attribute(
         span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
@@ -453,8 +453,8 @@ async def test_async_completion_stream_closed_early(
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
     assert_messages_attribute(
         span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],

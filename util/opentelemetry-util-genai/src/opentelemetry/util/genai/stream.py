@@ -125,6 +125,9 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
     _self_finalized: bool
+    # True once iteration terminates via StopIteration / StopAsyncIteration,
+    # distinguishing natural stream exhaustion from an early caller close.
+    _self_exhausted: bool
 
     def _finalize_success(self) -> None:
         if self._self_finalized:
@@ -199,6 +202,7 @@ class SyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_exhausted = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -289,6 +293,7 @@ class SyncStreamWrapper(
             try:
                 chunk = read()
             except StopIteration:
+                self._self_exhausted = True
                 self._finalize_success()
                 raise
             except BaseException as error:
@@ -334,6 +339,7 @@ class AsyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_exhausted = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -508,6 +514,7 @@ class AsyncStreamWrapper(
             try:
                 chunk = await read()
             except StopAsyncIteration:
+                self._self_exhausted = True
                 self._finalize_success()
                 raise
             except BaseException as error:

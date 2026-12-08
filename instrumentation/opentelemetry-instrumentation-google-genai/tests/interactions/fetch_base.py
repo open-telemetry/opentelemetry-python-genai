@@ -516,7 +516,7 @@ class TestCase(CommonTestCaseBase):
             ("completed", "completed", ("stop",)),
             ("incomplete", "incomplete", ("length",)),
             ("failed", "failed", ("error",)),
-            ("cancelled", "cancelled", ("error",)),
+            ("cancelled", "cancelled", ("interrupted",)),
             # No semconv member covers a spent budget; "incomplete" is the
             # closest: generation stopped before completing.
             ("budget_exceeded", "incomplete", ("length",)),
@@ -1001,5 +1001,8 @@ class TestCase(CommonTestCaseBase):
         self.run_streaming_fetch_closed_early("closed-early", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
         self.assertEqual(span.attributes["gen_ai.response.id"], "closed-early")
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("interrupted",)
+        )
         self.assertNotIn("error.type", span.attributes)
         self.assertTrue(self._last_stream.closed)

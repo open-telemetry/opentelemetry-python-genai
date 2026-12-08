@@ -826,6 +826,9 @@ async def test_async_messages_stream_closed_early_by_caller(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 @pytest.mark.asyncio
@@ -3182,6 +3185,9 @@ async def test_async_beta_messages_stream_closed_early_by_caller(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 _stream_params = set(inspect.signature(_AsyncMessages.stream).parameters)

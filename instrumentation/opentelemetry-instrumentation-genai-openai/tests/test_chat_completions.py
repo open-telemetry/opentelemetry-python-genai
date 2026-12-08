@@ -1570,10 +1570,13 @@ def test_chat_completion_streaming_not_complete(
             spans[0].attributes["gen_ai.input.messages"],
             USER_ONLY_EXPECTED_INPUT_MESSAGES,
         )
+        assert spans[0].attributes["gen_ai.response.finish_reasons"] == (
+            "interrupted",
+        )
         assert_messages_attribute(
             spans[0].attributes["gen_ai.output.messages"],
             format_simple_expected_output_message(
-                response_stream_result, finish_reason="error"
+                response_stream_result, finish_reason="interrupted"
             ),
         )
     else:
@@ -2176,3 +2179,108 @@ def test_chat_completion_malformed_messages_reach_the_client(
         == "openai.APIConnectionError"
     )
     assert not trace.get_current_span().get_span_context().is_valid
+
+
+def test_chat_stream_wrapper_early_close_finish_reasons(
+    tracer_provider, span_exporter
+):
+    from openai.types.chat import ChatCompletionChunk
+    from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
+
+    from opentelemetry.instrumentation.genai.openai.chat_wrappers import (
+        ChatStreamWrapper,
+    )
+    from opentelemetry.util.genai.handler import TelemetryHandler
+
+    def _chunk(choices):
+        return ChatCompletionChunk(
+            id="chatcmpl-1",
+            choices=choices,
+            created=0,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+        )
+
+    def _stream(chunks):
+        yield from chunks
+
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+
+    # 1. Closed after 0 chunks (no content capture)
+    inv0 = handler.inference(
+        "openai", request_model="gpt-4o-mini", _attach_to_context=False
+    )
+    w0 = ChatStreamWrapper(_stream([]), inv0, capture_content=False)
+    w0.close()
+
+    # 2. Closed after partial chunk without finish_reason (no content capture)
+    inv1 = handler.inference(
+        "openai", request_model="gpt-4o-mini", _attach_to_context=False
+    )
+    w1 = ChatStreamWrapper(
+        _stream([_chunk([Choice(index=0, delta=ChoiceDelta(content="hi"))])]),
+        inv1,
+        capture_content=False,
+    )
+    next(w1)
+    w1.close()
+
+    # 3. Multi-choice: choice 0 finished with "stop", choice 1 still open
+    inv2 = handler.inference(
+        "openai", request_model="gpt-4o-mini", _attach_to_context=False
+    )
+    w2 = ChatStreamWrapper(
+        _stream(
+            [
+                _chunk(
+                    [
+                        Choice(
+                            index=0,
+                            delta=ChoiceDelta(content="done"),
+                            finish_reason="stop",
+                        ),
+                        Choice(index=1, delta=ChoiceDelta(content="part")),
+                    ]
+                )
+            ]
+        ),
+        inv2,
+        capture_content=False,
+    )
+    next(w2)
+    w2.close()
+
+    # 4. Closed after provider already reported "stop"
+    inv3 = handler.inference(
+        "openai", request_model="gpt-4o-mini", _attach_to_context=False
+    )
+    w3 = ChatStreamWrapper(
+        _stream(
+            [
+                _chunk(
+                    [
+                        Choice(
+                            index=0,
+                            delta=ChoiceDelta(content="done"),
+                            finish_reason="stop",
+                        )
+                    ]
+                )
+            ]
+        ),
+        inv3,
+        capture_content=False,
+    )
+    next(w3)
+    w3.close()
+
+    reasons = [
+        s.attributes["gen_ai.response.finish_reasons"]
+        for s in span_exporter.get_finished_spans()
+    ]
+    assert reasons == [
+        ("interrupted",),
+        ("interrupted",),
+        ("stop", "interrupted"),
+        ("stop",),
+    ]

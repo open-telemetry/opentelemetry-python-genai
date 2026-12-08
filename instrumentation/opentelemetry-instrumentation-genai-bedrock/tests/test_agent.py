@@ -2273,6 +2273,35 @@ def test_retrieve_and_generate_stream_sync_guardrail_intervened(
     ) == ("content_filter",)
 
 
+def test_retrieve_and_generate_stream_early_close_records_interrupted(
+    tracer_provider, span_exporter
+) -> None:
+    from opentelemetry.instrumentation.genai.bedrock.stream import (
+        BedrockRetrieveAndGenerateStreamWrapper,
+    )
+    from opentelemetry.util.genai.handler import TelemetryHandler
+
+    def _events():
+        yield {"output": {"text": "partial"}}
+        yield {"output": {"text": " more"}}
+
+    invocation = TelemetryHandler(tracer_provider=tracer_provider).inference(
+        "aws.bedrock",
+        request_model="amazon.nova-micro-v1:0",
+        _attach_to_context=False,
+    )
+    stream = BedrockRetrieveAndGenerateStreamWrapper(
+        _events(), invocation, capture_content=False
+    )
+    next(stream)
+    stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ) == ("interrupted",)
+
+
 def test_retrieve_and_generate_stream_sync_stream_error(
     agent_client,
     instrument_with_content,

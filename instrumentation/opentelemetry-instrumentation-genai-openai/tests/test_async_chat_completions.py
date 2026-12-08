@@ -1351,10 +1351,13 @@ async def test_async_chat_completion_streaming_not_complete(
             spans[0].attributes["gen_ai.input.messages"],
             USER_ONLY_EXPECTED_INPUT_MESSAGES,
         )
+        assert spans[0].attributes["gen_ai.response.finish_reasons"] == (
+            "interrupted",
+        )
         assert_messages_attribute(
             spans[0].attributes["gen_ai.output.messages"],
             format_simple_expected_output_message(
-                response_stream_result, finish_reason="error"
+                response_stream_result, finish_reason="interrupted"
             ),
         )
     else:

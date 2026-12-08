@@ -125,6 +125,8 @@ _accumulation_disabled = False
 
 
 class _ReadScope(Protocol):
+    _self_exhausted: bool
+
     def _execution_context(self) -> AbstractContextManager[None]: ...
 
     def _finalize_failure(self, error: BaseException) -> None: ...
@@ -163,6 +165,7 @@ def _scope_sdk_events(
                 try:
                     event = next(events)
                 except StopIteration:
+                    wrapper._self_exhausted = True
                     return
                 except BaseException as error:
                     # Before ``activate()`` fails it, so partial output is kept.
@@ -188,6 +191,7 @@ def _ascope_sdk_events(
                 try:
                     event = await anext(events)
                 except StopAsyncIteration:
+                    wrapper._self_exhausted = True
                     return
                 except BaseException as error:
                     wrapper._finalize_failure(error)
@@ -240,6 +244,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         | None
     )
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_message_telemetry_finalized: bool
     _self_json_bufs: dict[int, bytes]
     _self_is_beta: bool
@@ -256,6 +261,11 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             self._self_message,
             self._self_capture_content,
         )
+        if (
+            not self._self_invocation.finish_reasons
+            and not self._self_exhausted
+        ):
+            self._self_invocation.finish_reasons = ["interrupted"]
         self._self_invocation.stop()
         self._self_message_telemetry_finalized = True
 

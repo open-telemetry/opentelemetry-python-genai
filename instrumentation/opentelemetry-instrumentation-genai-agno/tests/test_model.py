@@ -614,8 +614,8 @@ def test_model_response_stream_early_close(
     span = spans[0]
     assert span.name == "chat early-close-model"
     assert span.status.status_code != StatusCode.ERROR
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
 
 
@@ -761,8 +761,8 @@ def test_model_aresponse_stream_early_close(
     span = spans[0]
     assert span.name == "chat async-early-close-model"
     assert span.status.status_code != StatusCode.ERROR
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
 
 

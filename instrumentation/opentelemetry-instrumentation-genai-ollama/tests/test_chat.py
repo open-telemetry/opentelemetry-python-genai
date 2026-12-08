@@ -242,6 +242,9 @@ def test_chat_stream_closed_after_caller_error_ends_span(
     # it ends the span like any other early close.
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
 
 
 def test_chat_stream_records_tool_calls(

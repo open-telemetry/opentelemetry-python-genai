@@ -630,6 +630,35 @@ def _merge_streamed_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return [merged[index] for index in sorted(merged)]
 
 
+def _finalize_generate_content_stream(
+    invocation: InferenceInvocation,
+    telemetry_handler: TelemetryHandler,
+    candidates: list[Candidate],
+    *,
+    exhausted: bool,
+) -> None:
+    capture_content = telemetry_handler.should_capture_content()
+    merged = (
+        _merge_streamed_candidates(candidates)
+        if candidates and (capture_content or not exhausted)
+        else []
+    )
+    if not exhausted:
+        if merged:
+            if any(not candidate.finish_reason for candidate in merged):
+                invocation.finish_reasons = [
+                    candidate.finish_reason.value.lower()
+                    if candidate.finish_reason
+                    else "interrupted"
+                    for candidate in merged
+                ]
+        elif not invocation.finish_reasons:
+            invocation.finish_reasons = ["interrupted"]
+    if capture_content and merged:
+        invocation.output_messages = to_output_messages(candidates=merged)
+    invocation.stop()
+
+
 class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
     def __init__(
         self,
@@ -653,14 +682,12 @@ class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
             self._self_candidates.extend(chunk.candidates)
 
     def _on_stream_end(self) -> None:
-        if (
-            self._self_telemetry_handler.should_capture_content()
-            and self._self_candidates
-        ):
-            self._self_invocation.output_messages = to_output_messages(
-                candidates=_merge_streamed_candidates(self._self_candidates)
-            )
-        self._self_invocation.stop()
+        _finalize_generate_content_stream(
+            self._self_invocation,
+            self._self_telemetry_handler,
+            self._self_candidates,
+            exhausted=self._self_exhausted,
+        )
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_invocation.fail(error)
@@ -693,14 +720,12 @@ class AsyncGenerateContentStreamWrapper(
             self._self_candidates.extend(chunk.candidates)
 
     def _on_stream_end(self) -> None:
-        if (
-            self._self_telemetry_handler.should_capture_content()
-            and self._self_candidates
-        ):
-            self._self_invocation.output_messages = to_output_messages(
-                candidates=_merge_streamed_candidates(self._self_candidates)
-            )
-        self._self_invocation.stop()
+        _finalize_generate_content_stream(
+            self._self_invocation,
+            self._self_telemetry_handler,
+            self._self_candidates,
+            exhausted=self._self_exhausted,
+        )
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_invocation.fail(error)

@@ -541,6 +541,9 @@ def test_streaming_run_close_finalizes_once(
     )
     assert len(agent_spans) == 1
     assert attr(agent_spans[0], GenAI.GEN_AI_OUTPUT_MESSAGES) is None
+    assert attr(agent_spans[0], GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == (
+        "interrupted",
+    )
 
 
 @pytest.mark.parametrize("use_context_manager", [True, False])

@@ -2677,3 +2677,36 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.stream requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+def test_finish_reason_literal_includes_interrupted() -> None:
+    from typing import get_args  # pylint: disable=import-outside-toplevel
+
+    from opentelemetry.util.genai.types import (  # pylint: disable=import-outside-toplevel
+        FinishReason,
+    )
+
+    assert "interrupted" in get_args(FinishReason)
+
+
+def test_sync_stream_wrapper_tracks_exhausted() -> None:
+    drained = _TestSyncStreamWrapper(_FakeSyncStream(["a", "b"]))
+    assert list(drained) == ["a", "b"]
+    assert drained._self_exhausted is True
+
+    closed_early = _TestSyncStreamWrapper(_FakeSyncStream(["a", "b"]))
+    assert next(closed_early) == "a"
+    closed_early.close()
+    assert closed_early._self_exhausted is False
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_tracks_exhausted() -> None:
+    drained = _TestAsyncStreamWrapper(_FakeAsyncStream(["a", "b"]))
+    assert [chunk async for chunk in drained] == ["a", "b"]
+    assert drained._self_exhausted is True
+
+    closed_early = _TestAsyncStreamWrapper(_FakeAsyncStream(["a", "b"]))
+    assert await anext(closed_early) == "a"
+    await closed_early.close()
+    assert closed_early._self_exhausted is False

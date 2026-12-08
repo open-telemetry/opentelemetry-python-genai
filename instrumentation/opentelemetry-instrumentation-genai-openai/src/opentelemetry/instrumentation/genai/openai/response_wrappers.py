@@ -125,6 +125,7 @@ def _get_stream_response(stream):
 class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_invocation: _ResponseInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_response_telemetry_finalized: bool
     # provided by the stream wrapper base class the mixin is combined with
     _execution_context: Callable[[], AbstractContextManager[None]]
@@ -138,12 +139,19 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
 
+    def _missing_finish_reason(self) -> str | None:
+        return None if self._self_exhausted else "interrupted"
+
     def _stop(
         self, result: ParsedResponse[TextFormatT] | Response | None
     ) -> None:
         if self._self_response_telemetry_finalized:
             return
         self._apply_response_attributes(result)
+        if result is None and not self._self_invocation.finish_reasons:
+            missing = self._missing_finish_reason()
+            if missing is not None:
+                self._self_invocation.finish_reasons = [missing]
         if get_served_model is not None:
             stream = getattr(self, "stream", None)
             if stream is not None:
@@ -298,6 +306,10 @@ class _FetchResponseStreamMixin(Generic[TextFormatT]):
 
     _self_invocation: FetchResponseInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
+
+    def _missing_finish_reason(self) -> str | None:
+        return "error" if self._self_exhausted else "interrupted"
 
     def _apply_response_attributes(
         self, result: ParsedResponse[TextFormatT] | Response | None
