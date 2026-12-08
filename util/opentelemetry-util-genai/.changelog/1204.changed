@@ -1,0 +1,1 @@
+Allow stream wrappers to exclude metadata-only stream events from time-to-first-chunk and time-per-output-chunk telemetry, omitting them when no qualifying output chunks arrive.
