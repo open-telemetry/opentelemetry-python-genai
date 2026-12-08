@@ -10,7 +10,7 @@ with the CLI, it exports traces and logs to an OTLP compatible endpoint.
 
 Note: `.env <.env>`_ file configures additional environment variables:
 
-- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY` configures
+- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY` configures
   Amazon Bedrock instrumentation to capture prompt and completion contents on
   span attributes.
 
