@@ -3337,7 +3337,9 @@ def test_chat_span_exports_message_id_when_metadata_id_missing(
         )
         run_id = uuid4()
         handler.on_chat_model_start(
-            serialized={"id": ["langchain_openai", "chat_models", "ChatOpenAI"]},
+            serialized={
+                "id": ["langchain_openai", "chat_models", "ChatOpenAI"]
+            },
             messages=[[HumanMessage(content="hi")]],
             run_id=run_id,
             invocation_params={"model": "gpt-4o"},
@@ -3361,4 +3363,7 @@ def test_chat_span_exports_message_id_when_metadata_id_missing(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-span-fallback"
+    assert (
+        spans[0].attributes[GenAI.GEN_AI_RESPONSE_ID]
+        == "chatcmpl-span-fallback"
+    )
