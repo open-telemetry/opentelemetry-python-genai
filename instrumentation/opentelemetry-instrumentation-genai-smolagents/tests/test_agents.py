@@ -468,6 +468,7 @@ def test_agent_run_metrics(
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+    assert attr(agent_span, "gen_ai.agent.invocation.root") is True
 
 
 @pytest.mark.parametrize("stream", [False, True])

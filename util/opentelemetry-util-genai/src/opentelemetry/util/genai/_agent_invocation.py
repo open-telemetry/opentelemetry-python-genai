@@ -117,15 +117,16 @@ class AgentInvocation(GenAIInvocation, ABC):
         conversation_id: str | None = None,
     ) -> None:
         _operation_name = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value
-        if start_attributes is None:
-            start_attributes = {
-                k: v
-                for k, v in (
-                    (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                    (GenAI.GEN_AI_AGENT_NAME, agent_name),
-                )
-                if v is not None
-            }
+        merged_start_attributes: dict[str, AttributeValue] = {
+            k: v
+            for k, v in (
+                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
+                (GenAI.GEN_AI_AGENT_NAME, agent_name),
+            )
+            if v is not None
+        }
+        if start_attributes:
+            merged_start_attributes.update(start_attributes)
         self._data: AgentData = AgentData(
             agent_name=agent_name,
             request_model=request_model,
@@ -144,7 +145,7 @@ class AgentInvocation(GenAIInvocation, ABC):
             if agent_name
             else _operation_name,
             span_kind=span_kind,
-            start_attributes=start_attributes,
+            start_attributes=merged_start_attributes,
             context=context,
             conversation_id=conversation_id,
             content_capturing_mode=content_capturing_mode,
@@ -451,16 +452,9 @@ class LocalAgentInvocation(AgentInvocation):
         conversation_id: str | None = None,
     ) -> None:
         self._is_root: bool = not has_active_agent_invocation(context)
-        start_attributes: dict[str, AttributeValue] = {
-            k: v
-            for k, v in (
-                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                (GenAI.GEN_AI_AGENT_NAME, agent_name),
-            )
-            if v is not None
-        }
-        if self._is_root:
-            start_attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
+        start_attributes: dict[str, AttributeValue] | None = (
+            {GEN_AI_AGENT_INVOCATION_ROOT: True} if self._is_root else None
+        )
         super().__init__(
             tracer,
             instruments,
