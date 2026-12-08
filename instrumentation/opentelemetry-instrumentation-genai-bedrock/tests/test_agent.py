@@ -17,6 +17,7 @@ from botocore.stub import Stubber
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_retrieve_response,
 )
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.semconv._incubating.attributes import (
     aws_attributes,
 )
@@ -25,6 +26,9 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
+)
+from opentelemetry.semconv._incubating.metrics import (
+    gen_ai_metrics as GenAIMetrics,
 )
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
@@ -993,6 +997,34 @@ def test_retrieve_sync_error(
     )
 
 
+def _assert_agent_streaming_metrics(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metrics = [
+        metric
+        for resource_metric in metrics_data.resource_metrics
+        for scope_metric in resource_metric.scope_metrics
+        for metric in scope_metric.metrics
+    ]
+    metric_names = {metric.name for metric in metrics}
+    duration_metrics = [
+        metric
+        for metric in metrics
+        if metric.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+    ]
+    assert duration_metrics
+    for duration_metric in duration_metrics:
+        assert duration_metric.data.data_points
+        for point in duration_metric.data.data_points:
+            assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in (
+                point.attributes or {}
+            )
+    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+
+
 # --- Async invoke_agent and retrieve tests ---
 
 
@@ -1001,6 +1033,7 @@ async def test_async_invoke_agent_with_content(
     async_agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     stubber = Stubber(async_agent_client)
     stubber._validate_response = lambda *args, **kwargs: None
@@ -1051,6 +1084,10 @@ async def test_async_invoke_agent_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(ServerAttributes.SERVER_ADDRESS)
         == "bedrock-agent-runtime.us-east-1.amazonaws.com"
@@ -1061,6 +1098,8 @@ async def test_async_invoke_agent_with_content(
 
     output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
     assert output_msgs[0]["parts"][0]["content"] == "Async agent response"
+
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 @pytest.mark.asyncio
@@ -1241,6 +1280,7 @@ async def test_async_invoke_inline_agent_with_content(
     async_agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     stubber = Stubber(async_agent_client)
     stubber._validate_response = lambda *args, **kwargs: None
@@ -1367,6 +1407,10 @@ async def test_async_invoke_inline_agent_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-inline-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(aws_attributes.AWS_BEDROCK_GUARDRAIL_ID)
         == "gr-async-1"
@@ -1414,6 +1458,8 @@ async def test_async_invoke_inline_agent_with_content(
             "city": {"type": "string"},
         },
     }
+
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 @pytest.mark.asyncio
