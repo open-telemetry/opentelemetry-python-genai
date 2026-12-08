@@ -1,0 +1,1 @@
+Report `"interrupted"` in `gen_ai.response.finish_reasons` when an open agent or inference stream is closed early by the caller without an error or end callback.
