@@ -373,11 +373,16 @@ def test_lm_call_vertex_provider(
     assert span.attributes[GenAI.GEN_AI_PROVIDER_NAME] == "gcp.vertex_ai"
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["mistral/mistral-large-latest", "mistral_ai/mistral-large-latest"],
+)
 def test_lm_call_mistral_provider(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
+    model: str,
 ) -> None:
-    lm = FakeLM(responses=["Paris"], model="mistral/mistral-large-latest")
+    lm = FakeLM(responses=["Paris"], model=model)
     res = lm("Capital of France?")
 
     assert res is not None

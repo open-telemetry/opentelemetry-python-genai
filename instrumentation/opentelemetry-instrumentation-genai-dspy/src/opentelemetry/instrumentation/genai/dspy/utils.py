@@ -80,6 +80,7 @@ _KNOWN_PROVIDERS: dict[str, str] = {
     "groq": GenAiProviderNameValues.GROQ.value,
     # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
     "mistral": "mistral",
+    "mistral_ai": "mistral",
     "deepseek": GenAiProviderNameValues.DEEPSEEK.value,
     "azure": GenAiProviderNameValues.AZURE_AI_OPENAI.value,
     "watsonx": GenAiProviderNameValues.IBM_WATSONX_AI.value,

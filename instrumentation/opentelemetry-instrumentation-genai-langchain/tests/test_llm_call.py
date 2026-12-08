@@ -2242,7 +2242,7 @@ def test_chat_openai_astreamed_response_model(
     )
 
 
-@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai"])
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
 def test_mistral_provider_name(
     span_exporter,
     start_instrumentation,

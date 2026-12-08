@@ -56,6 +56,7 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
     "mistral": "mistral",
     "mistral-ai": "mistral",
+    "mistral_ai": "mistral",
     "mistralai": "mistral",
     "perplexity": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,
     "perplexity-ai": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,

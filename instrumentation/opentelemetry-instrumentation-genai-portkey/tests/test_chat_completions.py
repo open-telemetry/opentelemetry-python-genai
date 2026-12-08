@@ -1550,6 +1550,7 @@ def test_chat_completions_alternative_keys_p_and_max_completion_tokens(
         ("gemini", "gcp.gemini"),
         ("mistral", "mistral"),
         ("mistral-ai", "mistral"),
+        ("mistral_ai", "mistral"),
         ("mistralai", "mistral"),
         ("openai", "openai"),
         ("anthropic", "anthropic"),
