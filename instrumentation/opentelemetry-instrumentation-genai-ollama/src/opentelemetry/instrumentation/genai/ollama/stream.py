@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, cast
 
 from opentelemetry.instrumentation.genai.ollama.utils import (
     apply_final_chunk,
@@ -19,6 +20,39 @@ from opentelemetry.util.genai.stream import (
     SyncStreamWrapper,
 )
 from opentelemetry.util.genai.types import MessagePart
+
+
+def _has_ollama_chunk_output(chunk: Any) -> bool:
+    message = get(chunk, "message")
+    if message is None:
+        return False
+    content = get(message, "content")
+    if isinstance(content, str) and content:
+        return True
+    thinking = get(message, "thinking")
+    if isinstance(thinking, str) and thinking:
+        return True
+    images = get(message, "images")
+    if (
+        images
+        and isinstance(images, Iterable)
+        and not isinstance(images, (str, bytes, bytearray))
+        and any(cast(Iterable[Any], images))
+    ):
+        return True
+    tool_calls = get(message, "tool_calls")
+    if (
+        tool_calls
+        and isinstance(tool_calls, Iterable)
+        and not isinstance(tool_calls, (str, bytes, bytearray))
+    ):
+        for tool_call in cast(Iterable[Any], tool_calls):
+            function = get(tool_call, "function")
+            if function is not None and (
+                get(function, "name") or get(function, "arguments")
+            ):
+                return True
+    return False
 
 
 class _ChatStreamMixin:
@@ -50,6 +84,9 @@ class _ChatStreamMixin:
         # Only the last chunk carries the done reason and token counts.
         if get(chunk, "done"):
             self._self_final_chunk = chunk
+
+    def _is_output_chunk(self, chunk: Any) -> bool:
+        return _has_ollama_chunk_output(chunk)
 
     def _record_response(self) -> None:
         invocation = self._self_invocation

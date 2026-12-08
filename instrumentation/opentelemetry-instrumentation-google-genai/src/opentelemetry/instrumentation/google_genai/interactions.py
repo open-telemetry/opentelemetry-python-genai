@@ -847,6 +847,87 @@ class _InteractionStreamMixin:
         self._self_invocation.fail(error)
 
 
+_INTERACTION_MEDIA_TYPES = frozenset({"audio", "image", "video", "document"})
+_INTERACTION_ARG_TOOL_CALL_TYPES = frozenset(
+    {
+        "code_execution_call",
+        "google_search_call",
+        "google_maps_call",
+        "url_context_call",
+        "retrieval_call",
+        "tool_search_call",
+    }
+)
+
+
+def _interaction_content_item_has_output(item: Any) -> bool:
+    item_type = _get_field(item, "type")
+    if item_type == "text" or item_type is None:
+        text = _get_field(item, "text")
+        return isinstance(text, str) and bool(text)
+    if item_type in _INTERACTION_MEDIA_TYPES:
+        return bool(_get_field(item, "data") or _get_field(item, "uri"))
+    return bool(
+        _get_field(item, "text")
+        or _get_field(item, "data")
+        or _get_field(item, "uri")
+    )
+
+
+def _has_interaction_chunk_output(chunk: InteractionSSEEvent) -> bool:
+    event_type = _get_field(chunk, "event_type")
+    if event_type == "step.start":
+        step = _get_field(chunk, "step")
+        step_type = _get_field(step, "type")
+        if step_type == "model_output":
+            content = _get_field(step, "content")
+            return isinstance(content, list) and any(
+                _interaction_content_item_has_output(item) for item in content
+            )
+        if step_type in ("function_call", "mcp_server_tool_call"):
+            return bool(
+                _get_field(step, "name") or _get_field(step, "arguments")
+            )
+        if step_type == "thought":
+            summary = _get_field(step, "summary")
+            return isinstance(summary, list) and any(
+                _interaction_content_item_has_output(item) for item in summary
+            )
+        if step_type in _INTERACTION_ARG_TOOL_CALL_TYPES:
+            return bool(_get_field(step, "arguments"))
+        return False
+
+    if event_type == "step.delta":
+        delta = _get_field(chunk, "delta")
+        if delta is None:
+            return False
+        delta_type = _get_field(delta, "type")
+        if delta_type in ("thought_signature", "text_annotation_delta"):
+            return False
+        if delta_type == "text" or delta_type is None:
+            text = _get_field(delta, "text")
+            return isinstance(text, str) and bool(text)
+        if delta_type == "arguments_delta":
+            return bool(_get_field(delta, "arguments"))
+        if delta_type == "thought_summary":
+            content = _get_field(delta, "content")
+            return (
+                content is not None
+                and _interaction_content_item_has_output(content)
+            )
+        if delta_type in _INTERACTION_MEDIA_TYPES:
+            return bool(_get_field(delta, "data") or _get_field(delta, "uri"))
+        if delta_type == "mcp_server_tool_call":
+            return bool(
+                _get_field(delta, "name") or _get_field(delta, "arguments")
+            )
+        if delta_type in _INTERACTION_ARG_TOOL_CALL_TYPES:
+            return bool(_get_field(delta, "arguments"))
+        return False
+
+    return False
+
+
 class _CreateStreamMixin(_InteractionStreamMixin):
     """Records a streamed ``interactions.create``.
 
@@ -859,6 +940,9 @@ class _CreateStreamMixin(_InteractionStreamMixin):
     _self_invocation: InferenceInvocation | RemoteAgentInvocation
     _self_hop_usages: list[Usage]
     _self_closed_hop_parts: list[MessagePart]
+
+    def _is_output_chunk(self, chunk: InteractionSSEEvent) -> bool:
+        return _has_interaction_chunk_output(chunk)
 
     def _process_completed_interaction(self, interaction: Interaction) -> None:
         super()._process_completed_interaction(interaction)

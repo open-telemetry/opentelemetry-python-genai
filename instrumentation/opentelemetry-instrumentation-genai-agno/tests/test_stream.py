@@ -1305,3 +1305,154 @@ def test_tool_aexecute_closed_while_tool_is_pending_fails_the_span(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "GeneratorExit"
+
+
+def _agno_metric_points(metric_reader):
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        metric.name: list(metric.data.data_points)
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+def test_model_stream_excludes_metadata_chunks_from_ttfc_and_tpoc(
+    instrument_agno, span_exporter, metric_reader
+) -> None:
+    from agno.media import Audio
+    from agno.models.base import MessageData
+    from agno.models.message import Message
+    from agno.models.response import ModelResponseEvent
+
+    try:
+        from agno.models.message import MessageMetrics
+    except ImportError:
+        from agno.models.message import Metrics as MessageMetrics
+
+    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
+
+    model = MockModel(id="mock-model")
+    responses = [
+        ModelResponse(content="", role="assistant"),
+        ModelResponse(
+            event=ModelResponseEvent.tool_call_started.value,
+            content="ignored",
+        ),
+        ModelResponse(audio=Audio.model_construct(id="audio-1")),
+        ModelResponse(
+            tool_calls=[{"index": 0, "id": "call-1", "type": "function"}]
+        ),
+        ModelResponse(redacted_reasoning_content="opaque-reasoning"),
+        ModelResponse(
+            response_usage=MessageMetrics(input_tokens=5, output_tokens=1)
+        ),
+        ModelResponse(content="Hello"),
+        ModelResponse(
+            tool_calls=[
+                {"index": 0, "function": {"name": "lookup", "arguments": ""}}
+            ]
+        ),
+        ModelResponse(
+            content="",
+            response_usage=MessageMetrics(input_tokens=5, output_tokens=3),
+        ),
+    ]
+
+    def fake_invoke_stream(*args, **kwargs):
+        yield from responses
+
+    def fake_parse_delta(delta, response_data=None):
+        return delta
+
+    model.invoke_stream = fake_invoke_stream
+    model.parse_provider_response_delta = fake_parse_delta
+
+    # start=100.0; 9 chunks at +0.1 each -> qualifying outputs at idx 4 (100.5),
+    # idx 6 (100.7), idx 7 (100.8); stop=102.0.
+    clock = iter([100.0 + 0.1 * i for i in range(10)] + [102.0])
+    with patch("timeit.default_timer", side_effect=clock):
+        stream = model.process_response_stream(
+            messages=[Message(role="user", content="Hi")],
+            assistant_message=Message(role="assistant"),
+            stream_data=MessageData(),
+        )
+        assert len(list(stream)) == len(responses)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.5)
+
+    points = _agno_metric_points(metric_reader)
+    (ttfc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.5)
+    (tpoc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ]
+    # Gaps: 0.2 (100.7 - 100.5) and 0.1 (100.8 - 100.7) -> count=2, sum=0.3.
+    assert tpoc.count == 2
+    assert tpoc.sum == pytest.approx(0.3)
+
+
+def test_async_model_stream_metadata_only_omits_ttfc_and_tpoc(
+    instrument_agno, span_exporter, metric_reader
+) -> None:
+    from agno.models.base import MessageData
+    from agno.models.message import Message
+
+    try:
+        from agno.models.message import MessageMetrics
+    except ImportError:
+        from agno.models.message import Metrics as MessageMetrics
+
+    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
+
+    model = MockModel(id="mock-model")
+    responses = [
+        ModelResponse(content="", role="assistant"),
+        ModelResponse(
+            response_usage=MessageMetrics(input_tokens=4, output_tokens=0)
+        ),
+    ]
+
+    async def fake_ainvoke_stream(*args, **kwargs):
+        for r in responses:
+            yield r
+
+    model.ainvoke_stream = fake_ainvoke_stream
+    model.parse_provider_response_delta = lambda delta, response_data=None: (
+        delta
+    )
+
+    async def drain():
+        stream = model.aprocess_response_stream(
+            messages=[Message(role="user", content="Hi")],
+            assistant_message=Message(role="assistant"),
+            stream_data=MessageData(),
+        )
+        return [chunk async for chunk in stream]
+
+    assert len(asyncio.run(drain())) == 2
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    points = _agno_metric_points(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in points
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in points
+    )

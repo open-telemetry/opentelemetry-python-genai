@@ -29,11 +29,11 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class InferenceBetaStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
+    # The recorded beta cassette emits a single text_delta, so TPOC is omitted.
     expected_metrics = (
         "gen_ai.client.operation.duration",
         "gen_ai.client.token.usage",
         "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:

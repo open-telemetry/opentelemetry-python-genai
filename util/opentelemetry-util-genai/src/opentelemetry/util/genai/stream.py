@@ -162,6 +162,18 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     def _process_chunk(self, chunk: ChunkT) -> None:
         """Process one stream chunk for telemetry."""
 
+    def _is_output_chunk(self, chunk: ChunkT) -> bool:
+        """Whether ``chunk`` carries new, non-empty model output.
+
+        Subclasses for inference streams override this to return ``False`` for
+        metadata-only events (empty start events, usage, roles, IDs,
+        signatures, keep-alive events, progress/status updates, end markers,
+        and synthetic SDK events) so they are excluded from
+        time-to-first-chunk and time-per-output-chunk measurements. Defaults
+        to ``True``.
+        """
+        return True
+
     @abstractmethod
     def _on_stream_end(self) -> None:
         """Finalize the stream successfully."""
@@ -301,7 +313,8 @@ class SyncStreamWrapper(
             chunk_at = timeit.default_timer()
             self._process_chunk(chunk)
             # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
+            if self._is_output_chunk(chunk):
+                invocation._on_stream_chunk(chunk_at)
             return chunk
 
 
@@ -521,7 +534,8 @@ class AsyncStreamWrapper(
             chunk_at = timeit.default_timer()
             self._process_chunk(chunk)
             # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
+            if self._is_output_chunk(chunk):
+                invocation._on_stream_chunk(chunk_at)
             return chunk
 
 

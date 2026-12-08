@@ -122,10 +122,73 @@ def _get_stream_response(stream):
             return None
 
 
+_RESPONSE_DELTA_EVENT_TYPES = frozenset(
+    {
+        "response.output_text.delta",
+        "response.refusal.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.audio.delta",
+        "response.audio.transcript.delta",
+        "response.function_call_arguments.delta",
+        "response.custom_tool_call_input.delta",
+        "response.code_interpreter_call_code.delta",
+        "response.mcp_call_arguments.delta",
+    }
+)
+
+
+def _is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _response_content_part_has_output(part: object) -> bool:
+    return _is_non_empty_str(getattr(part, "text", None)) or _is_non_empty_str(
+        getattr(part, "refusal", None)
+    )
+
+
+def _response_item_has_output(item: object) -> bool:
+    item_type = getattr(item, "type", None)
+    if item_type in ("function_call", "mcp_call"):
+        return _is_non_empty_str(
+            getattr(item, "name", None)
+        ) or _is_non_empty_str(getattr(item, "arguments", None))
+    if item_type == "custom_tool_call":
+        return _is_non_empty_str(
+            getattr(item, "name", None)
+        ) or _is_non_empty_str(getattr(item, "input", None))
+    if item_type == "computer_call":
+        return bool(
+            getattr(item, "action", None) or getattr(item, "actions", None)
+        )
+    if item_type == "image_generation_call":
+        return _is_non_empty_str(getattr(item, "result", None))
+    if item_type == "reasoning":
+        if _is_non_empty_str(getattr(item, "encrypted_content", None)):
+            return True
+        summary = getattr(item, "summary", None) or ()
+        if any(
+            _is_non_empty_str(getattr(block, "text", None))
+            for block in summary
+        ):
+            return True
+        content = getattr(item, "content", None) or ()
+        return any(
+            _is_non_empty_str(getattr(block, "text", None))
+            for block in content
+        )
+    if item_type == "message":
+        content = getattr(item, "content", None) or ()
+        return any(_response_content_part_has_output(part) for part in content)
+    return False
+
+
 class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_invocation: _ResponseInvocation
     _self_capture_content: bool
     _self_response_telemetry_finalized: bool
+    _self_output_item_indices: set[int]
     # provided by the stream wrapper base class the mixin is combined with
     _execution_context: Callable[[], AbstractContextManager[None]]
 
@@ -137,6 +200,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
+        self._self_output_item_indices = set()
 
     def _stop(
         self, result: ParsedResponse[TextFormatT] | Response | None
@@ -187,6 +251,40 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
 
     def _process_chunk(self, chunk: ResponseStreamEvent[TextFormatT]) -> None:
         self.process_event(chunk)
+
+    def _is_output_chunk(
+        self, chunk: ResponseStreamEvent[TextFormatT]
+    ) -> bool:
+        event_type = getattr(chunk, "type", None)
+        if not isinstance(event_type, str):
+            return False
+        output_index = getattr(chunk, "output_index", None)
+        has_output = False
+        if event_type in _RESPONSE_DELTA_EVENT_TYPES:
+            has_output = _is_non_empty_str(getattr(chunk, "delta", None))
+        elif event_type == "response.image_generation_call.partial_image":
+            has_output = _is_non_empty_str(
+                getattr(chunk, "partial_image_b64", None)
+            )
+        elif event_type == "response.content_part.added":
+            part = getattr(chunk, "part", None)
+            has_output = (
+                part is not None and _response_content_part_has_output(part)
+            )
+        elif (
+            event_type == "response.output_item.added"
+            or event_type == "response.output_item.done"
+            and not (
+                isinstance(output_index, int)
+                and output_index in self._self_output_item_indices
+            )
+        ):
+            item = getattr(chunk, "item", None)
+            has_output = item is not None and _response_item_has_output(item)
+
+        if has_output and isinstance(output_index, int):
+            self._self_output_item_indices.add(output_index)
+        return has_output
 
     def _on_stream_end(self) -> None:
         self._stop(None)

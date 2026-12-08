@@ -473,20 +473,28 @@ class TestCase(CommonTestCaseBase):
         )
 
     def test_streaming_generates_span(self) -> None:
-        self.configure_valid_interaction(
+        interaction = create_mock_interaction(
             interaction_id="stream-id-1",
             model_name="gemini-2.5-flash",
             output_text="Streaming response!",
             input_tokens=5,
             output_tokens=8,
         )
+        stream_events = [
+            create_mock_step_event("step.start", 0, step_type="model_output"),
+            create_mock_step_event("step.delta", 0, text="Streaming "),
+            create_mock_step_event("step.delta", 0, text="response!"),
+            create_mock_step_event("step.stop", 0),
+            create_mock_completed_event(interaction),
+        ]
+        self.mock_create.side_effect = lambda *args, **kwargs: stream_events
         events = self.run_streaming_interaction(
             model="gemini-2.5-flash",
             input="Streaming test",
             stream=True,
         )
-        self.assertEqual(len(events), 2)
-        self.assertEqual(events[1].interaction.id, "stream-id-1")
+        self.assertEqual(len(events), 5)
+        self.assertEqual(events[-1].interaction.id, "stream-id-1")
 
         self.otel.assert_has_span_named("chat gemini-2.5-flash")
         span = self.otel.get_span_named("chat gemini-2.5-flash")
@@ -497,6 +505,107 @@ class TestCase(CommonTestCaseBase):
         )
         self.otel.assert_has_metrics_data_named(
             "gen_ai.client.operation.time_per_output_chunk"
+        )
+
+    def test_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
+        self,
+    ) -> None:
+        interaction = create_mock_interaction(
+            interaction_id="stream-meta-1",
+            model_name="gemini-2.5-flash",
+            output_text="Hello world",
+            input_tokens=5,
+            output_tokens=8,
+        )
+        stream_events = [
+            create_mock_step_event("interaction.created", 0),
+            create_mock_step_event("interaction.status_update", 0),
+            create_mock_step_event("step.start", 0, step_type="thought"),
+            create_mock_step_event(
+                "step.delta",
+                0,
+                delta={"type": "thought_signature", "signature": "sig-only"},
+            ),
+            create_mock_step_event("step.start", 1, step_type="model_output"),
+            create_mock_step_event(
+                "step.delta", 1, delta={"type": "text", "text": "Hello"}
+            ),
+            create_mock_step_event(
+                "step.delta",
+                1,
+                delta={"type": "text_annotation_delta", "annotations": []},
+            ),
+            create_mock_step_event(
+                "step.delta", 1, delta={"type": "text", "text": " world"}
+            ),
+            create_mock_step_event("step.stop", 1),
+            create_mock_completed_event(interaction),
+        ]
+        self.mock_create.side_effect = lambda *args, **kwargs: stream_events
+        # start=100.0; 10 events at +0.1 each -> qualifying outputs at idx 5
+        # (100.6) and idx 7 (100.8); stop=102.0.
+        clock = iter([100.0 + 0.1 * i for i in range(11)] + [102.0])
+        with patch("timeit.default_timer", side_effect=clock):
+            self.run_streaming_interaction(
+                model="gemini-2.5-flash", input="Hi", stream=True
+            )
+
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertIs(span.attributes["gen_ai.request.stream"], True)
+        self.assertAlmostEqual(
+            span.attributes["gen_ai.response.time_to_first_chunk"],
+            0.6,
+            places=6,
+        )
+        (ttfc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_to_first_chunk"
+        )[0].data.data_points
+        self.assertEqual(ttfc.count, 1)
+        self.assertAlmostEqual(ttfc.sum, 0.6, places=6)
+        (tpoc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_per_output_chunk"
+        )[0].data.data_points
+        self.assertEqual(tpoc.count, 1)
+        self.assertAlmostEqual(tpoc.sum, 0.2, places=6)
+
+    def test_streaming_metadata_only_omits_ttfc_and_tpoc(self) -> None:
+        interaction = create_mock_interaction(
+            interaction_id="stream-empty-1",
+            model_name="gemini-2.5-flash",
+            output_text="",
+            input_tokens=5,
+            output_tokens=0,
+        )
+        stream_events = [
+            create_mock_step_event("interaction.created", 0),
+            create_mock_step_event("step.start", 0, step_type="model_output"),
+            create_mock_step_event(
+                "step.delta", 0, delta={"type": "text", "text": ""}
+            ),
+            create_mock_step_event("step.stop", 0),
+            create_mock_completed_event(interaction),
+        ]
+        self.mock_create.side_effect = lambda *args, **kwargs: stream_events
+        self.run_streaming_interaction(
+            model="gemini-2.5-flash", input="Hi", stream=True
+        )
+
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertIs(span.attributes["gen_ai.request.stream"], True)
+        self.assertNotIn(
+            "gen_ai.response.time_to_first_chunk", span.attributes
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.time_to_first_chunk"
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.time_per_output_chunk"
+            ),
+            [],
         )
 
     def test_generates_agent_span(self) -> None:
