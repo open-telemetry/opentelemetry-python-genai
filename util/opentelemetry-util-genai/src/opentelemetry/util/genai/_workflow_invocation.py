@@ -13,6 +13,11 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_invocation_context import (
+    GEN_AI_AGENT_INVOCATION_ROOT,
+    has_active_agent_invocation,
+    with_active_agent_invocation,
+)
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
@@ -49,6 +54,12 @@ class WorkflowInvocation(GenAIInvocation):
     and retrieval invocations). A workflow groups multiple operations together,
     accepting input(s) and producing final output(s).
 
+    Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at creation
+    time) and on the duration metric when no in-process agent or workflow
+    invocation is already active in the parent Context; leaves it unset when
+    nested. Marks this invocation's Context as having an active in-process
+    agent invocation regardless of span sampling.
+
     Use handler.workflow(name) rather than constructing this directly.
     """
 
@@ -67,9 +78,12 @@ class WorkflowInvocation(GenAIInvocation):
     ) -> None:
         """Use handler.workflow(name) rather than calling this directly."""
         _operation_name = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
+        self._is_root: bool = not has_active_agent_invocation(context)
         start_attributes: dict[str, AttributeValue] = (
             {GenAI.GEN_AI_WORKFLOW_NAME: name} if name is not None else {}
         )
+        if self._is_root:
+            start_attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
         self._data: WorkflowData = WorkflowData(
             workflow_name=name,
             conversation_id=conversation_id,
@@ -150,10 +164,17 @@ class WorkflowInvocation(GenAIInvocation):
             key: value for key, value in optional_attrs if value is not None
         }
 
+    def _build_span_context(self, context: Context) -> Context:
+        if self._is_root:
+            return with_active_agent_invocation(context)
+        return context
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {}
         if self._data.workflow_name is not None:
             attrs[GenAI.GEN_AI_WORKFLOW_NAME] = self._data.workflow_name
+        if self._is_root:
+            attrs[GEN_AI_AGENT_INVOCATION_ROOT] = True
         attrs.update(self.metric_attributes)
         return attrs
 

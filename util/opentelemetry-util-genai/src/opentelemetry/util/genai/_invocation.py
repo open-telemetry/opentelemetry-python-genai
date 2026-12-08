@@ -274,7 +274,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
                     self._dataclass_class_object(),
                     context=ctx,
                 )
-            self._span_context: Context = ctx
+            self._span_context: Context = self._build_span_context(ctx)
             self._context_token: ContextToken | None = (
                 attach(self._span_context) if _attach_to_context else None
             )
@@ -369,6 +369,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         finally:
             if token is not None:
                 detach(token)
+
+    def _build_span_context(self, context: Context) -> Context:  # pylint: disable=no-self-use
+        """Customize the Context exposed by this invocation after ``start_span``."""
+        return context
 
     def _get_attributes(self) -> dict[str, AttributeValue]:  # pylint: disable=no-self-use
         """Return typed attributes for span/event recording."""

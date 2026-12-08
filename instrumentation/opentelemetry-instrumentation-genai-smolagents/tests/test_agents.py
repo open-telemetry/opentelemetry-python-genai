@@ -458,6 +458,7 @@ def test_agent_run_metrics(
     assert {
         GenAI.GEN_AI_AGENT_NAME: "CodeAgent",
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
+        "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
     # A run reports no token counts of its own: each model call records its
     # own, and totalling the steps here would count them a second time.
