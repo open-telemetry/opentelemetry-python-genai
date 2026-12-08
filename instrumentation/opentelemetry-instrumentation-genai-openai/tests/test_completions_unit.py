@@ -47,6 +47,7 @@ from .test_utils import (
     COMPLETION_MODEL,
     TEXT_COMPLETION_OPERATION_NAME,
     assert_messages_attribute,
+    format_simple_expected_output_message,
     format_text_output_messages,
 )
 
@@ -677,9 +678,16 @@ async def test_async_completion_with_raw_response_stream_error_mid_read(
 
 @pytest.mark.asyncio()
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "content_mode",
+    [(True, "no_content"), (True, "span_only")],
+    indirect=True,
+    ids=["without-content", "with-content"],
+)
 async def test_chat_with_raw_response_stream_error_mid_read(
     span_exporter: InMemorySpanExporter,
-    instrument_no_content: OpenAIInstrumentor,
+    instrument_with_content: OpenAIInstrumentor,
+    content_mode: tuple[bool, str],
     asynchronous: bool,
 ) -> None:
     error = ConnectionError("connection dropped")
@@ -720,6 +728,20 @@ async def test_chat_with_raw_response_stream_error_mid_read(
     assert span.name == "chat gpt-4"
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+    if content_mode[1] == "span_only":
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+            _expected_input_messages(["hi"]),
+        )
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_simple_expected_output_message(
+                "hello", finish_reason="error"
+            ),
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.asyncio()

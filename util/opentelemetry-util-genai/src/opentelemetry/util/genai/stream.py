@@ -36,6 +36,8 @@ from opentelemetry.util.genai._tool_invocation import ToolInvocation
 from opentelemetry.util.genai.utils import object_to_any_value
 
 if TYPE_CHECKING:
+    from contextvars import Token
+
     from opentelemetry.util.genai.types import Error
 
     class _ObjectProxy:
@@ -132,6 +134,8 @@ def _activation(
 @dataclass(slots=True)
 class _StreamRead:
     stream: object | None
+    token: Token[tuple[_StreamRead, ...]] | None = None
+    close_requested: bool = False
 
 
 _active_reads: ContextVar[tuple[_StreamRead, ...]] = ContextVar(
@@ -140,15 +144,34 @@ _active_reads: ContextVar[tuple[_StreamRead, ...]] = ContextVar(
 
 
 @contextmanager
-def _reading(stream: object) -> Iterator[None]:
+def _reading(stream: object) -> Iterator[_StreamRead]:
     read = _StreamRead(stream)
-    token = _active_reads.set((*_active_reads.get(), read))
+    read.token = _active_reads.set((*_active_reads.get(), read))
     try:
-        yield
+        yield read
     finally:
         # A task spawned by the SDK can outlive the read and retain its context.
+        _active_reads.reset(read.token)
+        read.token = None
         read.stream = None
-        _active_reads.reset(token)
+
+
+def _defer_close(stream: object) -> bool:
+    reads = _active_reads.get()
+    for read in reversed(reads):
+        token = read.token
+        if read.stream is not stream or token is None:
+            continue
+        # A copied context inherits the read, but only its original context
+        # can reset the token. Restore the full stack, including nested reads.
+        try:
+            _active_reads.reset(token)
+        except (ValueError, RuntimeError):
+            continue
+        read.token = _active_reads.set(reads)
+        read.close_requested = True
+        return True
+    return False
 
 
 class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
@@ -159,12 +182,27 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     def _finalize_success(self) -> None:
         # SDK cleanup can close the response inside a read before raising a
         # stream error. Let that read determine the outcome.
-        if self._self_finalized or any(
-            read.stream is self for read in _active_reads.get()
-        ):
+        if self._self_finalized or _defer_close(self):
             return
         self._self_finalized = True
         self._on_stream_end()
+
+    def _finish_chunk(
+        self,
+        chunk: ChunkT,
+        read: _StreamRead,
+        invocation: _StreamInvocation | None,
+    ) -> ChunkT:
+        if isinstance(invocation, InferenceInvocation):
+            chunk_at = timeit.default_timer()
+            self._process_chunk(chunk)
+            # Record after _process_chunk so response.model is on the metrics.
+            invocation._on_stream_chunk(chunk_at)
+        else:
+            self._process_chunk(chunk)
+        if read.close_requested:
+            self._finalize_success()
+        return chunk
 
     def _finalize_failure(self, error: BaseException) -> None:
         if self._self_finalized:
@@ -321,7 +359,7 @@ class SyncStreamWrapper(
     def _advance(self, read: Callable[[], ChunkT]) -> ChunkT:
         with self._execution_context():
             try:
-                with _reading(self):
+                with _reading(self) as active_read:
                     chunk = read()
             except StopIteration:
                 self._finalize_success()
@@ -329,15 +367,9 @@ class SyncStreamWrapper(
             except BaseException as error:
                 self._finalize_failure(error)
                 raise
-            invocation = self._self_invocation
-            if not isinstance(invocation, InferenceInvocation):
-                self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
-            return chunk
+            return self._finish_chunk(
+                chunk, active_read, self._self_invocation
+            )
 
 
 class AsyncStreamWrapper(
@@ -541,7 +573,7 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                with _reading(self):
+                with _reading(self) as active_read:
                     chunk = await read()
             except StopAsyncIteration:
                 self._finalize_success()
@@ -550,15 +582,9 @@ class AsyncStreamWrapper(
                 self._finalize_failure(error)
                 raise
 
-            invocation = self._self_invocation
-            if not isinstance(invocation, InferenceInvocation):
-                self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
-            return chunk
+            return self._finish_chunk(
+                chunk, active_read, self._self_invocation
+            )
 
 
 class SyncToolStreamWrapper(SyncStreamWrapper[ChunkT]):
