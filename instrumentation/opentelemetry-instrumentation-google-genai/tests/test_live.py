@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
 import json
 import time
@@ -5539,3 +5540,529 @@ async def test_live_async_tool_response_during_ongoing_span_and_trailing_close(
             "parts": ({"type": "text", "content": "Hi! Doc says ready."},),
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_live_deferred_send_callback_uses_originating_context(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    class _BlockingFirstTextWebSocket(_FakeWebSocket):
+        async def send(self, payload: str | bytes) -> None:
+            raw = (
+                payload.decode("utf-8")
+                if isinstance(payload, bytes)
+                else str(payload)
+            )
+            frame = json.loads(raw)
+            realtime_input = (
+                frame.get("realtime_input") or frame.get("realtimeInput") or {}
+            )
+            if realtime_input.get("text") == "blocker":
+                first_entered.set()
+                await release_first.wait()
+            await super().send(payload)
+
+    ws = _BlockingFirstTextWebSocket([{"setupComplete": {}}])
+    tracer = tracer_provider.get_tracer(__name__)
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+
+                async def _send_a():
+                    with tracer.start_as_current_span("parent-a") as parent_a:
+                        await session.send_realtime_input(text="blocker")
+                        # Draining B's and C's callbacks must restore A's context.
+                        assert (
+                            get_current_span().get_span_context().span_id
+                            == parent_a.get_span_context().span_id
+                        )
+                        return parent_a.get_span_context()
+
+                async def _send_b():
+                    with tracer.start_as_current_span("parent-b") as parent_b:
+                        await session.send_realtime_input(
+                            activity_start=genai_types.ActivityStart()
+                        )
+                        await session.send_realtime_input(
+                            activity_end=genai_types.ActivityEnd()
+                        )
+                        return parent_b.get_span_context()
+
+                async def _send_c_root():
+                    await session.send_realtime_input(
+                        activity_start=genai_types.ActivityStart()
+                    )
+                    await session.send_realtime_input(
+                        activity_end=genai_types.ActivityEnd()
+                    )
+
+                task_a = asyncio.create_task(_send_a())
+                await first_entered.wait()
+
+                parent_b_ctx = await asyncio.create_task(_send_b())
+                await asyncio.create_task(_send_c_root())
+
+                # Both speech spans remain deferred until send A finishes.
+                assert not [
+                    s
+                    for s in span_exporter.get_finished_spans()
+                    if s.attributes.get(GenAI.GEN_AI_OPERATION_NAME)
+                    == "user_speech"
+                ]
+
+                release_first.set()
+                parent_a_ctx = await task_a
+
+    speech_spans = [
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.attributes.get(GenAI.GEN_AI_OPERATION_NAME) == "user_speech"
+    ]
+    assert len(speech_spans) == 2
+    speech_b, speech_c = speech_spans
+
+    assert speech_b.parent is not None
+    assert speech_b.parent.span_id == parent_b_ctx.span_id
+    assert speech_b.parent.span_id != parent_a_ctx.span_id
+    assert speech_b.context.trace_id == parent_b_ctx.trace_id
+    assert speech_c.parent is None
+
+
+def _reachable_from_pending_sends(
+    pending_sends: Any,
+    tracker: live_module._LiveSessionTracker,
+) -> set[int]:
+    """Return object ids transitively referenced by queued pending-send entries."""
+    import types as py_types
+
+    seen: set[int] = set()
+    stack: list[object] = list(pending_sends)
+    while stack:
+        obj = stack.pop()
+        obj_id = id(obj)
+        if (
+            obj_id in seen
+            or obj is tracker
+            or isinstance(obj, (type, py_types.ModuleType))
+        ):
+            continue
+        seen.add(obj_id)
+        if isinstance(obj, py_types.FunctionType):
+            # Walk closures/defaults without traversing module __globals__.
+            stack.extend(
+                [obj.__closure__, obj.__defaults__, obj.__kwdefaults__]
+            )
+        else:
+            stack.extend(gc.get_referents(obj))
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_mode", ["NO_CONTENT", "SPAN_ONLY"])
+async def test_live_deferred_sends_do_not_retain_raw_payloads(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    capture_mode: str,
+):
+    from google import genai
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    created_trackers: list[live_module._LiveSessionTracker] = []
+    orig_tracker_init = live_module._LiveSessionTracker.__init__
+
+    def _spy_tracker_init(self, *args, **kwargs):
+        orig_tracker_init(self, *args, **kwargs)
+        created_trackers.append(self)
+
+    class _BlockingFirstTextWebSocket(_FakeWebSocket):
+        async def send(self, payload: str | bytes) -> None:
+            raw = (
+                payload.decode("utf-8")
+                if isinstance(payload, bytes)
+                else str(payload)
+            )
+            frame = json.loads(raw)
+            realtime_input = (
+                frame.get("realtime_input") or frame.get("realtimeInput") or {}
+            )
+            if realtime_input.get("text") == "blocker":
+                first_entered.set()
+                await release_first.wait()
+
+    has_context_update = hasattr(
+        genai_types, "LiveClientContextUpdate"
+    ) and hasattr(genai_live.AsyncSession, "send_context_update")
+
+    ws = _BlockingFirstTextWebSocket([{"setupComplete": {}}])
+
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)),
+        patch.object(
+            live_module._LiveSessionTracker, "__init__", _spy_tracker_init
+        ),
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=capture_mode,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                tracker = created_trackers[0]
+                blocker = asyncio.create_task(
+                    session.send_realtime_input(text="blocker")
+                )
+                await first_entered.wait()
+
+                audio_bytes = b"\x11" * 2048
+                audio_blob = genai_types.Blob(
+                    data=audio_bytes, mime_type="audio/pcm;rate=16000"
+                )
+                video_bytes = b"\x22" * 2048
+                video_blob = genai_types.Blob(
+                    data=video_bytes, mime_type="image/jpeg"
+                )
+                await session.send_realtime_input(audio=audio_blob)
+                await session.send_realtime_input(video=video_blob)
+                # No-op media sends are pruned immediately instead of accumulating.
+                assert len(tracker._pending_sends) == 1
+
+                legacy_bytes = b"\x33" * 2048
+                legacy_blob = genai_types.Blob(
+                    data=legacy_bytes, mime_type="image/png"
+                )
+                await session.send(input=legacy_blob)
+
+                secret_text = "secret-realtime-" + ("q" * 512)
+                activity_start = genai_types.ActivityStart()
+                activity_end = genai_types.ActivityEnd()
+                await session.send_realtime_input(text=secret_text)
+                await session.send_realtime_input(
+                    activity_start=activity_start
+                )
+                await session.send_realtime_input(activity_end=activity_end)
+
+                client_bytes = b"\x44" * 2048
+                client_blob = genai_types.Blob(
+                    data=client_bytes, mime_type="audio/pcm"
+                )
+                client_content = genai_types.Content(
+                    role="user",
+                    parts=[genai_types.Part(inline_data=client_blob)],
+                )
+                await session.send_client_content(turns=client_content)
+
+                tool_nested: list[str] = ["secret-item"]
+                tool_resp_dict: dict[str, Any] = {
+                    "secret": "val",
+                    "nested": tool_nested,
+                }
+                fn_resp = genai_types.FunctionResponse(
+                    id="call-retain-1",
+                    name="fn",
+                    response=tool_resp_dict,
+                )
+                fn_resp_list = [fn_resp]
+                await session.send_tool_response(
+                    function_responses=fn_resp_list
+                )
+
+                legacy_nested: list[str] = ["legacy-item"]
+                legacy_fn_dict: dict[str, Any] = {
+                    "legacy_secret": "val",
+                    "nested": legacy_nested,
+                }
+                legacy_fn = genai_types.FunctionResponse(
+                    id="call-retain-2",
+                    name="fn",
+                    response=legacy_fn_dict,
+                )
+                await session.send(input=legacy_fn)
+
+                forbidden: list[object] = [
+                    audio_bytes,
+                    audio_blob,
+                    video_bytes,
+                    video_blob,
+                    legacy_bytes,
+                    legacy_blob,
+                    secret_text,
+                    activity_start,
+                    activity_end,
+                    client_bytes,
+                    client_blob,
+                    client_content,
+                    tool_nested,
+                    tool_resp_dict,
+                    fn_resp,
+                    fn_resp.response,
+                    fn_resp_list,
+                    legacy_nested,
+                    legacy_fn_dict,
+                    legacy_fn,
+                    legacy_fn.response,
+                ]
+
+                if has_context_update:
+                    sys_content = genai_types.Content(
+                        parts=[genai_types.Part(text="Secret instruction")]
+                    )
+                    ctx_schema: dict[str, Any] = {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                    }
+                    ctx_tool = genai_types.Tool(
+                        function_declarations=[
+                            genai_types.FunctionDeclaration(
+                                name="ctx_fn",
+                                description="desc",
+                                parameters_json_schema=ctx_schema,
+                            )
+                        ]
+                    )
+                    ctx_tools_list = [ctx_tool]
+                    await session.send_context_update(
+                        system_instruction=sys_content,
+                        tools=ctx_tools_list,
+                    )
+                    forbidden.extend(
+                        [sys_content, ctx_schema, ctx_tool, ctx_tools_list]
+                    )
+
+                reachable = _reachable_from_pending_sends(
+                    tracker._pending_sends, tracker
+                )
+                for obj in forbidden:
+                    assert id(obj) not in reachable
+
+                if capture_mode == "NO_CONTENT":
+                    # Only blocker + text + activity_start + activity_end + client_content.
+                    assert len(tracker._pending_sends) == 5
+
+                release_first.set()
+                await blocker
+
+    assert len(span_exporter.get_finished_spans()) == 1
+    assert (
+        span_exporter.get_finished_spans()[0].attributes[
+            GenAI.GEN_AI_OPERATION_NAME
+        ]
+        == "user_speech"
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_deferred_sends_isolate_post_send_mutations(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    class _BlockingFirstTextWebSocket(_FakeWebSocket):
+        async def send(self, payload: str | bytes) -> None:
+            raw = (
+                payload.decode("utf-8")
+                if isinstance(payload, bytes)
+                else str(payload)
+            )
+            frame = json.loads(raw)
+            realtime_input = (
+                frame.get("realtime_input") or frame.get("realtimeInput") or {}
+            )
+            if realtime_input.get("text") == "blocker":
+                first_entered.set()
+                await release_first.wait()
+            await super().send(payload)
+
+    has_context_update = hasattr(
+        genai_types, "LiveClientContextUpdate"
+    ) and hasattr(genai_live.AsyncSession, "send_context_update")
+
+    ws = _BlockingFirstTextWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Done."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                blocker = asyncio.create_task(
+                    session.send_realtime_input(text="blocker")
+                )
+                await first_entered.wait()
+
+                nested_items = ["alpha", "beta"]
+                resp_payload: dict[str, Any] = {
+                    "status": "original",
+                    "nested": {"items": nested_items},
+                }
+                fn_resp = genai_types.FunctionResponse(
+                    id="call-1",
+                    name="lookup",
+                    response=resp_payload,
+                )
+                dict_vals = [1, 2]
+                dict_resp: dict[str, Any] = {
+                    "id": "call-dict",
+                    "name": "dict_fn",
+                    "response": {"vals": dict_vals},
+                }
+                fr_list: list[Any] = [fn_resp, dict_resp]
+                await session.send_tool_response(function_responses=fr_list)
+
+                fr_list.clear()
+                fn_resp.id = "mutated-id"
+                fn_resp.name = "mutated-name"
+                if fn_resp.response is not None:
+                    fn_resp.response["status"] = "mutated"
+                resp_payload["status"] = "mutated"
+                resp_payload["extra"] = "injected"
+                nested_items.append("mutated")
+                dict_resp["id"] = "mutated-dict-id"
+                dict_resp["response"]["extra"] = True
+                dict_vals.append(99)
+
+                legacy_tags = ["v1"]
+                legacy_resp_payload: dict[str, Any] = {
+                    "source": "legacy",
+                    "tags": legacy_tags,
+                }
+                legacy_fr = genai_types.FunctionResponse(
+                    id="call-2",
+                    name="legacy_fn",
+                    response=legacy_resp_payload,
+                )
+                await session.send(input=legacy_fr)
+
+                legacy_fr.id = "mutated-legacy-id"
+                if legacy_fr.response is not None:
+                    legacy_fr.response["source"] = "mutated"
+                legacy_resp_payload["source"] = "mutated"
+                legacy_tags.append("mutated")
+
+                if has_context_update:
+                    sys_part = genai_types.Part(text="Original instruction")
+                    sys_content = genai_types.Content(parts=[sys_part])
+                    schema_props: dict[str, Any] = {"city": {"type": "string"}}
+                    schema: dict[str, Any] = {
+                        "type": "object",
+                        "properties": schema_props,
+                    }
+                    fn_decl = genai_types.FunctionDeclaration(
+                        name="get_weather",
+                        description="Original description",
+                        parameters_json_schema=schema,
+                    )
+                    tool = genai_types.Tool(function_declarations=[fn_decl])
+                    tools_list = [tool]
+                    await session.send_context_update(
+                        system_instruction=sys_content,
+                        tools=tools_list,
+                    )
+
+                    sys_part.text = "Mutated instruction"
+                    sys_content.parts = []
+                    schema_props["city"]["type"] = "integer"
+                    schema_props["extra"] = {"type": "boolean"}
+                    fn_decl.name = "mutated_weather"
+                    fn_decl.description = "Mutated description"
+                    tools_list.clear()
+
+                release_first.set()
+                await blocker
+
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": {
+                        "status": "original",
+                        "nested": {"items": ("alpha", "beta")},
+                    },
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-dict",
+                    "response": {"vals": (1, 2)},
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": {
+                        "source": "legacy",
+                        "tags": ("v1",),
+                    },
+                },
+            ),
+        },
+    )
+    if has_context_update:
+        assert span.attributes[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"type": "text", "content": "Original instruction"},
+        )
+        assert span.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS] == (
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Original description",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        )

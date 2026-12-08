@@ -43,7 +43,7 @@ from google.genai.types import (
     UsageMetadata,
 )
 
-from opentelemetry.context import Context, get_current
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -54,6 +54,7 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
+    FunctionToolDefinition,
     InputMessage,
     MessagePart,
     Modality,
@@ -67,7 +68,7 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
     TranscriptionPart,
 )
-from opentelemetry.util.genai.utils import get_argument
+from opentelemetry.util.genai.utils import get_argument, object_to_any_value
 
 from ._error_type import resolve_error_type
 from .client_info import get_client_info
@@ -292,6 +293,7 @@ class _PendingTranscriptBucket:
 
 @dataclass
 class _PendingSend:
+    context: Context | None = None
     callback: Callable[[], None] | None = None
     completed: bool = False
     succeeded: bool = False
@@ -301,6 +303,43 @@ class _PendingSend:
 class _PendingToolCall:
     part: ToolCallRequestPart
     answered_response: ToolCallResponsePart | None = None
+
+
+@dataclass(frozen=True)
+class _ToolResponseSnapshot:
+    name: str | None
+    part: ToolCallResponsePart
+
+
+def _snapshot_tool_definitions(
+    definitions: Sequence[ToolDefinition],
+) -> list[ToolDefinition]:
+    return [
+        FunctionToolDefinition(
+            name=defn.name,
+            description=defn.description,
+            parameters=object_to_any_value(defn.parameters),
+        )
+        if isinstance(defn, FunctionToolDefinition)
+        and defn.parameters is not None
+        else defn
+        for defn in definitions
+    ]
+
+
+def _snapshot_tool_responses(
+    responses: Sequence[FunctionResponse],
+) -> tuple[_ToolResponseSnapshot, ...]:
+    return tuple(
+        _ToolResponseSnapshot(
+            name=resp.name,
+            part=ToolCallResponsePart(
+                id=resp.id,
+                response=object_to_any_value(resp.response),
+            ),
+        )
+        for resp in responses
+    )
 
 
 def _normalize_function_responses(
@@ -534,7 +573,7 @@ class _LiveSessionTracker:
             self.tool_definitions = _extract_tool_definitions(self._raw_tools)
 
     def enqueue_send(self) -> _PendingSend:
-        entry = _PendingSend()
+        entry = _PendingSend(context=get_current())
         self._pending_sends.append(entry)
         return entry
 
@@ -546,6 +585,8 @@ class _LiveSessionTracker:
         entry.completed = True
         entry.succeeded = callback is not None
         entry.callback = callback
+        if callback is None:
+            entry.context = None
         while self._pending_sends and self._pending_sends[0].completed:
             head = self._pending_sends.popleft()
             if (
@@ -553,7 +594,20 @@ class _LiveSessionTracker:
                 and head.callback is not None
                 and not self._session_finalized
             ):
-                head.callback()
+                if head.context is not None:
+                    token = attach(head.context)
+                    try:
+                        head.callback()
+                    finally:
+                        detach(token)
+                else:
+                    head.callback()
+        while (
+            self._pending_sends
+            and self._pending_sends[-1].completed
+            and self._pending_sends[-1].callback is None
+        ):
+            self._pending_sends.pop()
 
     def _append_pending_input_transcript(self, text: str) -> None:
         if (
@@ -598,18 +652,23 @@ class _LiveSessionTracker:
                 return tc
         return None
 
+    def _can_capture_content(self) -> bool:
+        return (
+            not self._session_finalized
+            and not self._skip_realtime_inference
+            and self._telemetry_handler.should_capture_content()
+        )
+
     def _record_tool_responses(
-        self, responses: list[FunctionResponse]
+        self, responses: Sequence[_ToolResponseSnapshot]
     ) -> None:
-        if self._session_finalized or self._skip_realtime_inference:
-            return
-        if not self._telemetry_handler.should_capture_content():
+        if not self._can_capture_content():
             return
         for resp in responses:
-            part = ToolCallResponsePart(id=resp.id, response=resp.response)
+            part = resp.part
             if self._active_gen is not None:
                 matched = self._match_pending_tool_call(
-                    self._active_gen, resp.id, resp.name
+                    self._active_gen, part.id, resp.name
                 )
                 if matched is not None:
                     matched.answered_response = part
@@ -619,15 +678,29 @@ class _LiveSessionTracker:
             else:
                 self._pending_tool_responses.append(part)
 
-    def on_send_tool_response(self, function_responses: object) -> None:
-        responses = _normalize_function_responses(function_responses)
-        if responses:
-            self._record_tool_responses(responses)
+    def snapshot_send_tool_response(
+        self, function_responses: object
+    ) -> Callable[[], None] | None:
+        if not self._can_capture_content():
+            return None
+        responses = _snapshot_tool_responses(
+            _normalize_function_responses(function_responses)
+        )
+        if not responses:
+            return None
+        return functools.partial(self._record_tool_responses, responses)
 
-    def on_legacy_send(self, raw_input: object) -> None:
-        responses = _extract_legacy_send_tool_responses(raw_input)
-        if responses:
-            self._record_tool_responses(responses)
+    def snapshot_legacy_send(
+        self, raw_input: object
+    ) -> Callable[[], None] | None:
+        if not self._can_capture_content():
+            return None
+        responses = _snapshot_tool_responses(
+            _extract_legacy_send_tool_responses(raw_input)
+        )
+        if not responses:
+            return None
+        return functools.partial(self._record_tool_responses, responses)
 
     def _mark_new_user_utterance(self) -> None:
         if self._active_gen is not None:
@@ -657,35 +730,88 @@ class _LiveSessionTracker:
         else:
             speech.stop()
 
-    def on_send_realtime_input(self, kwargs: Mapping[str, object]) -> None:
+    def _apply_realtime_input(
+        self,
+        *,
+        activity_start: bool,
+        new_utterance: bool,
+        activity_end: bool,
+    ) -> None:
         if self._session_finalized:
             return
-        if kwargs.get("activity_start") is not None:
+        if activity_start:
             self._start_user_speech()
-        if kwargs.get("text") is not None or kwargs.get("audio_stream_end"):
+        if new_utterance:
             self._mark_new_user_utterance()
-        if kwargs.get("activity_end") is not None:
+        if activity_end:
             self._mark_new_user_utterance()
             self._stop_user_speech()
+
+    def snapshot_send_realtime_input(
+        self, kwargs: Mapping[str, object]
+    ) -> Callable[[], None] | None:
+        if self._session_finalized:
+            return None
+        activity_start = kwargs.get("activity_start") is not None
+        new_utterance = kwargs.get("text") is not None or bool(
+            kwargs.get("audio_stream_end")
+        )
+        activity_end = kwargs.get("activity_end") is not None
+        if not (activity_start or new_utterance or activity_end):
+            return None
+        return functools.partial(
+            self._apply_realtime_input,
+            activity_start=activity_start,
+            new_utterance=new_utterance,
+            activity_end=activity_end,
+        )
 
     def on_send_client_content(self) -> None:
         if self._session_finalized:
             return
         self._mark_new_user_utterance()
 
-    def on_send_context_update(
+    def _apply_context_update(
         self,
-        system_instruction: ContentUnion | ContentUnionDict | None = None,
-        tools: ToolListUnion | ToolListUnionDict | None = None,
+        *,
+        system_instruction: list[SystemInstructionPart] | None = None,
+        tools: list[ToolDefinition] | None = None,
     ) -> None:
         if self._session_finalized:
             return
         if system_instruction is not None:
-            self._raw_system_instruction = system_instruction
-            self._system_instruction_dirty = True
+            self.system_instruction = system_instruction
+            self._raw_system_instruction = None
+            self._system_instruction_dirty = False
         if tools is not None:
-            self._raw_tools = tools
-            self._tool_definitions_dirty = True
+            self.tool_definitions = tools
+            self._raw_tools = None
+            self._tool_definitions_dirty = False
+
+    def snapshot_send_context_update(
+        self,
+        system_instruction: ContentUnion | ContentUnionDict | None = None,
+        tools: ToolListUnion | ToolListUnionDict | None = None,
+    ) -> Callable[[], None] | None:
+        if not self._can_capture_content():
+            return None
+        extracted_sys = (
+            _extract_system_instruction(system_instruction)
+            if system_instruction is not None
+            else None
+        )
+        extracted_tools = (
+            _snapshot_tool_definitions(_extract_tool_definitions(tools))
+            if tools is not None
+            else None
+        )
+        if extracted_sys is None and extracted_tools is None:
+            return None
+        return functools.partial(
+            self._apply_context_update,
+            system_instruction=extracted_sys,
+            tools=extracted_tools,
+        )
 
     def ensure_active_generation(self) -> _ActiveGeneration:
         if self._active_gen is None:
@@ -1100,7 +1226,10 @@ def _wrap_send_method(
     tracker: _LiveSessionTracker,
     *,
     ignore_validation_errors: bool = True,
-    on_success: Callable[[tuple[object, ...], Mapping[str, object]], None]
+    build_callback: Callable[
+        [tuple[object, ...], Mapping[str, object]],
+        Callable[[], None] | None,
+    ]
     | None = None,
 ) -> None:
     orig = getattr(obj, name, None)
@@ -1109,7 +1238,9 @@ def _wrap_send_method(
 
     @functools.wraps(orig)
     async def wrapped(*args: object, **kwargs: object) -> object:
-        pending = tracker.enqueue_send() if on_success is not None else None
+        pending = (
+            tracker.enqueue_send() if build_callback is not None else None
+        )
         try:
             res = orig(*args, **kwargs)
             if inspect.isawaitable(res):
@@ -1123,8 +1254,13 @@ def _wrap_send_method(
             ):
                 tracker.on_error(exc)
             raise
-        if pending is not None and on_success is not None:
-            tracker.complete_send(pending, lambda: on_success(args, kwargs))
+        if pending is not None and build_callback is not None:
+            try:
+                callback = build_callback(args, kwargs)
+            except BaseException:
+                tracker.complete_send(pending, None)
+                raise
+            tracker.complete_send(pending, callback)
         return res
 
     with contextlib.suppress(Exception):
@@ -1141,13 +1277,13 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
         session,
         "send_realtime_input",
         tracker,
-        on_success=lambda _a, kw: tracker.on_send_realtime_input(kw),
+        build_callback=lambda _a, kw: tracker.snapshot_send_realtime_input(kw),
     )
     _wrap_send_method(
         session,
         "send_client_content",
         tracker,
-        on_success=lambda _a, _kw: tracker.on_send_client_content(),
+        build_callback=lambda _a, _kw: tracker.on_send_client_content,
     )
     orig_send_tool_response = getattr(session, "send_tool_response", None)
     if callable(orig_send_tool_response):
@@ -1155,9 +1291,11 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
             session,
             "send_tool_response",
             tracker,
-            on_success=lambda args, kw: tracker.on_send_tool_response(
-                get_argument(
-                    "function_responses", orig_send_tool_response, args, kw
+            build_callback=lambda args, kw: (
+                tracker.snapshot_send_tool_response(
+                    get_argument(
+                        "function_responses", orig_send_tool_response, args, kw
+                    )
                 )
             ),
         )
@@ -1168,7 +1306,7 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
             session,
             "send",
             tracker,
-            on_success=lambda args, kw: tracker.on_legacy_send(
+            build_callback=lambda args, kw: tracker.snapshot_legacy_send(
                 get_argument("input", orig_send, args, kw)
             ),
         )
@@ -1179,15 +1317,17 @@ def _wrap_session(session: AsyncSession, tracker: _LiveSessionTracker) -> None:
             session,
             "send_context_update",
             tracker,
-            on_success=lambda args, kw: tracker.on_send_context_update(
-                system_instruction=cast(
-                    ContentUnion | ContentUnionDict | None,
-                    get_argument("system_instruction", orig_ctx, args, kw),
-                ),
-                tools=cast(
-                    ToolListUnion | ToolListUnionDict | None,
-                    get_argument("tools", orig_ctx, args, kw),
-                ),
+            build_callback=lambda args, kw: (
+                tracker.snapshot_send_context_update(
+                    system_instruction=cast(
+                        ContentUnion | ContentUnionDict | None,
+                        get_argument("system_instruction", orig_ctx, args, kw),
+                    ),
+                    tools=cast(
+                        ToolListUnion | ToolListUnionDict | None,
+                        get_argument("tools", orig_ctx, args, kw),
+                    ),
+                )
             ),
         )
 
