@@ -694,6 +694,11 @@ class RemoteAgentInvocation(AgentInvocation):
         return attrs
 
     def _get_metric_token_counts(self) -> dict[str, int]:
+        # gen_ai.client.token.usage requires gen_ai.provider.name; suppress
+        # token metric samples when provider is unknown (semconv #707 only
+        # relaxed provider on the client invoke_agent span and duration metric).
+        if not self.provider:
+            return {}
         counts: dict[str, int] = {}
         if self._data.usage_input_tokens is not None:
             counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (

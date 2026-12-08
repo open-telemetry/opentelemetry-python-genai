@@ -1252,14 +1252,14 @@ class TestAgentInvocationMetrics(TestBase):
             duration_point.attributes[server_attributes.SERVER_PORT], 443
         )
 
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        token_points = metrics["gen_ai.client.token.usage"]
-        self.assertEqual(len(token_points), 2)
-        for point in token_points:
-            self.assertEqual(
-                point.attributes[GenAI.GEN_AI_OPERATION_NAME], "invoke_agent"
-            )
-            self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, point.attributes)
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        span_attrs = spans[0].attributes or {}
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, span_attrs)
+        self.assertEqual(span_attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 10)
+        self.assertEqual(span_attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 20)
 
     def test_remote_agent_fail_omits_provider_from_metrics_when_none(
         self,
