@@ -1,0 +1,1 @@
+Include `gen_ai.operation.name` on `gen_ai.client.agent.duration` metrics
