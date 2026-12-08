@@ -750,6 +750,22 @@ def test_assistant_failed_tool_execution_is_counted(
     }
 
 
+class _StubRetrievalTool(BaseTool):
+    name = "retrieval"
+    description = "Retrieve snippets from local files."
+    parameters = []
+
+    def call(self, params, **kwargs):
+        return json.dumps(
+            [
+                {
+                    "url": "guide.txt",
+                    "text": ["Telemetry counts matter."],
+                }
+            ]
+        )
+
+
 @pytest.mark.vcr()
 def test_assistant_file_run_excludes_memory_from_call_counts(
     tmp_path,
@@ -759,23 +775,7 @@ def test_assistant_file_run_excludes_memory_from_call_counts(
     instrument_no_content,
 ):
     """Memory runs do not emit inference_calls or tool_calls observations."""
-
-    class _TestRetrievalTool(BaseTool):
-        name = "retrieval"
-        description = "Retrieve snippets from local files."
-        parameters = []
-
-        def call(self, params, **kwargs):
-            return json.dumps(
-                [
-                    {
-                        "url": "guide.txt",
-                        "text": ["Telemetry counts matter."],
-                    }
-                ]
-            )
-
-    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _TestRetrievalTool)
+    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _StubRetrievalTool)
     doc_path = tmp_path / "guide.txt"
     doc_path.write_text("Telemetry counts matter.", encoding="utf-8")
 
@@ -808,24 +808,8 @@ def test_parallel_doc_qa_excludes_orchestrator_from_call_counts(
     instrument_no_content,
 ):
     """ParallelDocQA delegates to sub-agents and does not emit 0-call counts."""
-
-    class _TestRetrievalTool(BaseTool):
-        name = "retrieval"
-        description = "Retrieve snippets from local files."
-        parameters = []
-
-        def call(self, params, **kwargs):
-            return json.dumps(
-                [
-                    {
-                        "url": "guide.txt",
-                        "text": ["Telemetry counts matter."],
-                    }
-                ]
-            )
-
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _TestRetrievalTool)
+    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _StubRetrievalTool)
     doc_path = tmp_path / "guide.txt"
     doc_path.write_text("Telemetry counts matter.", encoding="utf-8")
 

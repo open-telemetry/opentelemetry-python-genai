@@ -145,7 +145,7 @@ def wrap_agent_run(
 
 def wrap_agent_call_llm(
     wrapped: Callable[..., Any],
-    instance: Any,
+    instance: Agent,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     handler: TelemetryHandler,
