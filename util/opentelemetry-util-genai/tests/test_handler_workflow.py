@@ -60,6 +60,20 @@ class TelemetryHandlerWorkflowTest(_WorkflowTestBase):
         self.assertEqual(invocation.workflow_name, "wf")
         self.assertEqual(invocation.workflow_name, invocation.agent_name)
 
+    def test_operation_name_tells_workflows_from_agents(self) -> None:
+        workflow = self.handler.workflow(name="wf")
+        agent = self.handler.invoke_local_agent(agent_name="agent")
+        self.assertEqual(
+            workflow.operation_name,
+            GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value,
+        )
+        self.assertEqual(
+            agent.operation_name,
+            GenAI.GenAiOperationNameValues.INVOKE_AGENT.value,
+        )
+        agent.stop()
+        workflow.stop()
+
     def test_workflow_span_name(self) -> None:
         invocation = self.handler.workflow(name="my_pipeline")
         invocation.stop()
