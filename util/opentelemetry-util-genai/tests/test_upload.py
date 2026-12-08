@@ -17,12 +17,18 @@ from unittest.mock import ANY, MagicMock, patch
 import fsspec
 
 from opentelemetry.logs import LogRecord
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai import types
 from opentelemetry.util.genai._upload.completion_hook import (
     UploadCompletionHook,
     _serialize_payload,
 )
+from opentelemetry.util.genai.handler import TelemetryHandler
 
 # Use MemoryFileSystem for testing
 # https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.implementations.memory.MemoryFileSystem
@@ -961,3 +967,102 @@ class TestUploadCompletionHookIntegration(TestBase):
             ref_uri.startswith("memory://"),
             f"{ref_uri=} does not start with final destination uri memory://",
         )
+
+    def test_on_content_uploads_generic_attributes_and_stamps_refs(
+        self,
+    ) -> None:
+        tracer = self.tracer_provider.get_tracer(__name__)
+        event_attributes: dict[str, Any] = {"existing": "value"}
+
+        with tracer.start_as_current_span("op") as span:
+            self.hook.on_content(attributes={}, span=span)
+            self.hook.on_content(
+                attributes={
+                    "gen_ai.input.messages": FAKE_INPUTS,
+                    "gen_ai.tool.call.arguments": {"city": "Paris"},
+                    "gen_ai.retrieval.query.text": "capital of France",
+                },
+                span=span,
+                event_attributes=event_attributes,
+                operation_name="chat",
+            )
+        self.hook.shutdown()
+
+        span_attrs = self.get_finished_spans()[0].attributes
+        expected_args = '{"city":"Paris"}\n'
+        expected_query = '"capital of France"\n'
+        expected_refs = {
+            "gen_ai.input.messages_ref": (
+                f"memory://{_sha256_hex(EXPECTED_INPUTS_JSON)}_input_messages.json"
+            ),
+            "gen_ai.tool.call.arguments_ref": (
+                f"memory://{_sha256_hex(expected_args)}_tool_call_arguments.json"
+            ),
+            "gen_ai.retrieval.query.text_ref": (
+                f"memory://{_sha256_hex(expected_query)}_retrieval_query_text.json"
+            ),
+        }
+        for key, uri in expected_refs.items():
+            self.assertEqual(span_attrs[key], uri)
+            self.assertEqual(event_attributes[key], uri)
+        self.assertEqual(event_attributes["existing"], "value")
+        self.assert_fsspec_equal(
+            expected_refs["gen_ai.input.messages_ref"], EXPECTED_INPUTS_JSON
+        )
+        self.assert_fsspec_equal(
+            expected_refs["gen_ai.tool.call.arguments_ref"], expected_args
+        )
+        self.assert_fsspec_equal(
+            expected_refs["gen_ai.retrieval.query.text_ref"], expected_query
+        )
+
+    def test_on_content_skips_span_write_when_not_recording(self) -> None:
+        span = MagicMock()
+        span.is_recording.return_value = False
+        event_attributes: dict[str, Any] = {}
+
+        self.hook.on_content(
+            attributes={"gen_ai.input.messages": FAKE_INPUTS},
+            span=span,
+            event_attributes=event_attributes,
+        )
+        self.hook.shutdown()
+
+        span.set_attributes.assert_not_called()
+        ref_uri = event_attributes["gen_ai.input.messages_ref"]
+        self.assert_fsspec_equal(ref_uri, EXPECTED_INPUTS_JSON)
+
+    def test_on_content_integration_with_telemetry_handler(self) -> None:
+        log_exporter = InMemoryLogRecordExporter()
+        logger_provider = LoggerProvider()
+        logger_provider.add_log_record_processor(
+            SimpleLogRecordProcessor(log_exporter)
+        )
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=logger_provider,
+            completion_hook=self.hook,
+            content_capturing_mode=types.ContentCapturingMode.NO_CONTENT,
+        )
+
+        with patch.object(
+            self.hook, "on_completion", wraps=self.hook.on_completion
+        ) as on_completion_spy:
+            inv = handler.inference("openai", request_model="gpt-4o")
+            inv.input_messages = FAKE_INPUTS
+            inv.stop()
+            on_completion_spy.assert_not_called()
+
+        self.hook.shutdown()
+        expected_uri = (
+            f"memory://{_sha256_hex(EXPECTED_INPUTS_JSON)}_input_messages.json"
+        )
+        span_attrs = self.get_finished_spans()[0].attributes
+        event_attrs = log_exporter.get_finished_logs()[0].log_record.attributes
+        self.assertEqual(span_attrs["gen_ai.input.messages_ref"], expected_uri)
+        self.assertEqual(
+            event_attrs["gen_ai.input.messages_ref"], expected_uri
+        )
+        self.assertNotIn("gen_ai.input.messages", span_attrs)
+        self.assertNotIn("gen_ai.input.messages", event_attrs)
+        self.assert_fsspec_equal(expected_uri, EXPECTED_INPUTS_JSON)
