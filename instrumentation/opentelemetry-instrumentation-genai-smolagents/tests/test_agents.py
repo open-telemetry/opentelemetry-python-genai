@@ -446,6 +446,8 @@ def test_streaming_run_with_stream_outputs(
     )
     outputs = parse_messages(agent_span, GenAI.GEN_AI_OUTPUT_MESSAGES)
     assert outputs[0]["parts"][0]["content"] == "Test result from CodeAgent"
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
 
 
 def test_agent_run_metrics(
@@ -598,6 +600,52 @@ def test_streaming_run_closed_early_reports_the_token_usage_of_finished_steps(
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 5
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_streaming_run_closed_after_a_later_run_reports_only_its_own_usage(
+    instrument_with_content, span_exporter, reset: bool
+) -> None:
+    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=3)
+    stream = agent.run("First question", stream=True)
+    for step in stream:
+        if isinstance(step, ActionStep):
+            break
+    agent.run("Second question", reset=reset)
+    stream.close()
+
+    later, streamed = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(streamed, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+    assert attr(streamed, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 5
+    assert attr(later, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 12
+    assert attr(later, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+
+
+@pytest.mark.parametrize(
+    ("stream", "stream_outputs"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_run_reports_token_usage_without_content_capture(
+    instrument_no_content, span_exporter, stream: bool, stream_outputs: bool
+) -> None:
+    model = FakeStreamingCodeModel() if stream_outputs else FakeCodeModel()
+    agent = CodeAgent(
+        tools=[], model=model, max_steps=3, stream_outputs=stream_outputs
+    )
+    if stream:
+        list(agent.run("Test question", stream=True))
+    else:
+        agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+    assert attr(agent_span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+    assert attr(agent_span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
 
 
 @pytest.mark.parametrize("stream", [False, True])

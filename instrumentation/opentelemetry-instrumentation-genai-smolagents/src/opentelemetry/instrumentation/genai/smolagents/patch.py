@@ -409,17 +409,19 @@ def _record_run_answer(
         ]
 
 
-def _record_run_usage(
-    invocation: LocalAgentInvocation,
-    agent: MultiStepAgent,
-    prior_steps: _MemorySteps,
-    prior_count: int,
-) -> None:
+def _run_start(
+    agent: MultiStepAgent, prior_steps: _MemorySteps, prior_count: int
+) -> int:
     # ``run()`` swaps in a new step list when it resets the memory and appends
-    # to the old one otherwise. As in ``RunResult.token_usage``, a step without
-    # counts leaves the total unknown.
-    steps = agent.memory.steps
-    run_steps = steps[prior_count:] if steps is prior_steps else steps
+    # to the old one otherwise.
+    return prior_count if agent.memory.steps is prior_steps else 0
+
+
+def _record_run_usage(
+    invocation: LocalAgentInvocation, run_steps: _MemorySteps
+) -> None:
+    # As in ``RunResult.token_usage``, a step without counts leaves the total
+    # unknown.
     usages: list[TokenUsage] = []
     for step in run_steps:
         if isinstance(step, (ActionStep, PlanningStep)):
@@ -437,16 +439,18 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
         stream: Generator[_RunStreamChunk, None, None],
         invocation: LocalAgentInvocation,
         agent: MultiStepAgent,
-        prior_steps: _MemorySteps,
-        prior_count: int,
+        run_start: int,
         *,
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_agent_invocation = invocation
         self._self_agent = agent
-        self._self_prior_steps = prior_steps
-        self._self_prior_count = prior_count
+        # The stream may be finalized after a later run on the same agent, so
+        # only the steps appended before the last chunk read belong to it.
+        self._self_steps = agent.memory.steps
+        self._self_run_start = run_start
+        self._self_run_end = len(self._self_steps)
         self._self_capture_content = capture_content
         self._self_final_output: object = None
         self._self_saw_final = False
@@ -462,6 +466,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
             pass
 
     def _process_chunk(self, chunk: _RunStreamChunk) -> None:
+        self._self_run_end = len(self._self_steps)
         if isinstance(chunk, FinalAnswerStep):
             self._self_final_output = chunk.output
             self._self_saw_final = True
@@ -470,9 +475,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
     def _record_usage(self) -> None:
         _record_run_usage(
             self._self_agent_invocation,
-            self._self_agent,
-            self._self_prior_steps,
-            self._self_prior_count,
+            self._self_steps[self._self_run_start : self._self_run_end],
         )
 
     def _on_stream_end(self) -> None:
@@ -528,20 +531,20 @@ def _record_agent_run(
             agent.task or bound.get("task"), bound.get("images")
         )
 
+    run_start = _run_start(agent, prior_steps, prior_count)
     if bound.get("stream") and isinstance(result, Generator):
         return _AgentRunStreamWrapper(
             result,
             invocation,
             agent,
-            prior_steps,
-            prior_count,
+            run_start,
             capture_content=capture_content,
         )
 
     # ``return_full_result`` can be set on the agent, so ``run(task)`` can
     # return ``RunResult``.
     output = result.output if isinstance(result, RunResult) else result
-    _record_run_usage(invocation, agent, prior_steps, prior_count)
+    _record_run_usage(invocation, agent.memory.steps[run_start:])
     _record_run_answer(
         invocation, agent, output, capture_content=capture_content
     )
@@ -576,7 +579,12 @@ def agent_run(handler: TelemetryHandler) -> _Wrapper[MultiStepAgent]:
             try:
                 result = wrapped(*args, **kwargs)
             except BaseException:
-                _record_run_usage(invocation, agent, prior_steps, prior_count)
+                _record_run_usage(
+                    invocation,
+                    agent.memory.steps[
+                        _run_start(agent, prior_steps, prior_count) :
+                    ],
+                )
                 raise
             stream = _record_agent_run(
                 invocation,
