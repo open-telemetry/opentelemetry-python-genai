@@ -373,6 +373,21 @@ def test_lm_call_vertex_provider(
     assert span.attributes[GenAI.GEN_AI_PROVIDER_NAME] == "gcp.vertex_ai"
 
 
+def test_lm_call_mistral_provider(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+) -> None:
+    lm = FakeLM(responses=["Paris"], model="mistral/mistral-large-latest")
+    res = lm("Capital of France?")
+
+    assert res is not None
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert span.attributes[GenAI.GEN_AI_OPERATION_NAME] == "chat"
+    assert span.attributes[GenAI.GEN_AI_PROVIDER_NAME] == "mistral"
+
+
 def test_lm_call_model_name_only_provider(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,

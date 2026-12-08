@@ -300,6 +300,54 @@ async def test_async_embedder_hosted_model(
     assert attrs.get(GenAI.GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 2
 
 
+def test_sync_embedder_mistral_prefix_provider(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_embedding(
+        model: str, input: list[str], **kwargs: Any
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            model="mistral-embed",
+            data=[{"embedding": [0.1, 0.2]} for _ in input],
+            usage=SimpleNamespace(prompt_tokens=2),
+        )
+
+    fake_litellm = SimpleNamespace(
+        cache=None,
+        embedding=MagicMock(side_effect=_fake_embedding),
+    )
+    monkeypatch.setattr(
+        dspy.clients.embedding,
+        "_get_litellm",
+        lambda: fake_litellm,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        dspy.clients.embedding,
+        "litellm",
+        fake_litellm,
+        raising=False,
+    )
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        embedder = dspy.Embedder("mistral-embed", caching=False)
+        result = embedder(["hello"])
+        assert result.shape == (1, 2)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "embeddings mistral-embed"
+    assert (span.attributes or {}).get(GenAI.GEN_AI_PROVIDER_NAME) == "mistral"
+
+
 def test_sync_embedder_error_records_failure(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,

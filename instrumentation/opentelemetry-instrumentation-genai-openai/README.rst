@@ -37,7 +37,7 @@ Many LLM platforms support the OpenAI SDK. This means systems such as the follow
    * - `Groq <https://console.groq.com/docs/openai>`_
      - ``groq``
    * - `MistralAI <https://docs.mistral.ai/api/>`_
-     - ``mistral_ai``
+     - ``mistral``
 
 Installation
 ------------
