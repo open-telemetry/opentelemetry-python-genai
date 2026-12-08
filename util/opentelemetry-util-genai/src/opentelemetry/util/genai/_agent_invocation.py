@@ -535,10 +535,6 @@ class RemoteAgentInvocation(AgentInvocation):
             for k, v in (
                 (GenAI.GEN_AI_REQUEST_MODEL, request_model),
                 (GenAI.GEN_AI_AGENT_NAME, agent_name),
-                (
-                    GenAI.GEN_AI_REQUEST_STREAM,
-                    True if request_stream else None,
-                ),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),

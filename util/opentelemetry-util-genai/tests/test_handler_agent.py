@@ -612,7 +612,8 @@ class TestRemoteAgentInvocation(unittest.TestCase):
             "openai", agent_name="assistant", request_stream=True
         )
         assert invocation.request_stream is True
-        assert invocation.span.attributes[GenAI.GEN_AI_REQUEST_STREAM] is True
+        # gen_ai.request.stream is not sampling-relevant on invoke_agent.
+        assert GenAI.GEN_AI_REQUEST_STREAM not in invocation.span.attributes
         invocation.stop()
         attrs = self.span_exporter.get_finished_spans()[0].attributes
         assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True

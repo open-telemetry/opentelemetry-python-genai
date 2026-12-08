@@ -8,6 +8,11 @@ import inspect
 import json
 
 import pytest
+
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 from openai import (
     APIConnectionError,
     BadRequestError,
@@ -786,6 +791,45 @@ def test_responses_retrieve_api_error(
     )
     # The fetch failed before any response existed to describe.
     assert GEN_AI_RESPONSE_STATUS not in span.attributes
+
+
+def test_responses_retrieve_streaming_api_error(
+    span_exporter, instrument_no_content
+):
+    """A streaming retrieve that fails before returning a stream keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    def _not_found(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "Response not found.",
+                    "type": "invalid_request_error",
+                }
+            },
+            request=request,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(_not_found)),
+    )
+    with pytest.raises(NotFoundError) as exc_info:
+        client.responses.retrieve(RETRIEVE_MISSING_RESPONSE_ID, stream=True)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "fetch_response"
+    assert span.status.status_code is StatusCode.ERROR
+    assert (
+        span.attributes[ErrorAttributes.ERROR_TYPE]
+        == f"openai.{type(exc_info.value).__name__}"
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert isinstance(
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+    )
 
 
 def test_responses_retrieve_does_not_record_token_usage_metric(

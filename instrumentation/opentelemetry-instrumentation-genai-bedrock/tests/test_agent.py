@@ -595,6 +595,10 @@ def test_invoke_inline_agent_sync_error(
         "ValidationException",
         "botocore.errorfactory.ValidationException",
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
 
 
 def test_invoke_inline_agent_sync_stream_error(
@@ -1504,6 +1508,10 @@ async def test_async_invoke_inline_agent_error(
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ValidationException",
         "botocore.errorfactory.ValidationException",
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
     )
 
 
