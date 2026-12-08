@@ -264,6 +264,14 @@ def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
 
 
+def _as_double(value: object) -> float | None:
+    # The semantic conventions define temperature and top_p as doubles, so a
+    # whole number such as 1 is recorded as 1.0.
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
 def extract_params(  # pylint: disable=too-many-locals
     *,
     max_tokens: int | None = None,
@@ -289,9 +297,9 @@ def extract_params(  # pylint: disable=too-many-locals
     max_tokens = _none_if_unset(max_tokens)
     model = _none_if_unset(model)
     stop_sequences = _none_if_unset(stop_sequences)
-    temperature = _none_if_unset(temperature)
+    temperature = _as_double(_none_if_unset(temperature))
     top_k = _none_if_unset(top_k)
-    top_p = _none_if_unset(top_p)
+    top_p = _as_double(_none_if_unset(top_p))
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
