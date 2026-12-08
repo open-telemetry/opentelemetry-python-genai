@@ -39,6 +39,7 @@ from opentelemetry.util.genai.stream import (
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
     SyncToolStreamWrapper,
+    _active_reads,
     finalize_on_aclose,
     finalize_on_close,
 )
@@ -198,6 +199,23 @@ def test_close_during_nested_stream_read_preserves_error() -> None:
     for wrapper in (inner, outer):
         assert wrapper._self_stop_count == 0
         assert wrapper._self_failures == [error]
+
+
+def test_copied_read_context_only_keeps_current_nested_reads() -> None:
+    continuation = copy_context()
+
+    class CopyingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            nonlocal continuation
+            continuation = copy_context()
+            return super().__next__()
+
+    chunks = ["first", "second", "third"]
+    inner = _TestSyncStreamWrapper(CopyingStream(chunks))
+    with _TestSyncStreamWrapper(inner) as outer:
+        for chunk in chunks:
+            assert continuation.run(next, outer) == chunk
+            assert len(continuation[_active_reads]) == 2
 
 
 def test_sync_stream_wrapper_close_stops_once():
