@@ -212,6 +212,24 @@ def test_sync_stream_wrapper_close_stops_once():
     assert not wrapper._self_failures
 
 
+def test_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestSyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    wrapper = Wrapper(ClosingStream())
+    assert next(wrapper) == "last chunk"
+    assert wrapper._self_stop_count == 1
+    wrapper.close()
+    assert wrapper._self_stop_count == 1
+
+
 def test_sync_stream_wrapper_close_fails_with_close_error():
     error = RuntimeError("close failure")
     wrapper = _TestSyncStreamWrapper(
@@ -538,10 +556,13 @@ def test_async_stream_wrapper_close_stops_once():
 
 
 @pytest.mark.parametrize(
-    "after_read", [False, True], ids=["pending", "completed"]
+    ("after_read", "copy_read_context"),
+    [(False, False), (False, True), (True, True)],
+    ids=["pending", "pending-copied-context", "completed-copied-context"],
 )
 def test_explicit_close_from_another_task_ends_stream(
     after_read: bool,
+    copy_read_context: bool,
 ) -> None:
     async def exercise() -> None:
         started = asyncio.Event()
@@ -563,6 +584,7 @@ def test_explicit_close_from_another_task_ends_stream(
         if after_read:
             resume.set()
             assert await pending == "chunk"
+        if copy_read_context:
             assert read_context is not None
             await read_context.run(asyncio.create_task, wrapper.close())
         else:
@@ -572,8 +594,30 @@ def test_explicit_close_from_another_task_ends_stream(
         assert wrapper._self_stop_count == 1
         resume.set()
         assert await pending == "chunk"
+        assert wrapper._self_stop_count == 1
         assert wrapper._self_failures == []
 
+    asyncio.run(exercise())
+
+
+def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            await wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestAsyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    async def exercise() -> None:
+        assert await anext(wrapper) == "last chunk"
+        assert wrapper._self_stop_count == 1
+        await wrapper.close()
+        assert wrapper._self_stop_count == 1
+
+    wrapper = Wrapper(ClosingStream())
     asyncio.run(exercise())
 
 
