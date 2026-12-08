@@ -19,6 +19,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
 from opentelemetry.util.genai.types import (
@@ -35,19 +36,35 @@ logger = logging.getLogger(__name__)
 
 
 def get_content_capturing_mode() -> ContentCapturingMode:
-    """Gets ContentCapturingMode from associated envvar, defaulting to NO_CONTENT if unset."""
-    envvar = os.environ.get(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, ""
-    ).strip()
+    """Gets ContentCapturingMode from associated envvar, defaulting to NO_CONTENT if unset.
+
+    Reads :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` first, falling
+    back to the deprecated
+    :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` when unset or
+    empty.
+    """
+    envvar_name = OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT
+    envvar = os.environ.get(envvar_name, "").strip()
     if not envvar:
-        return ContentCapturingMode.NO_CONTENT
+        legacy = os.environ.get(
+            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, ""
+        ).strip()
+        if not legacy:
+            return ContentCapturingMode.NO_CONTENT
+        logger.warning(
+            "`%s` is deprecated; use `%s` instead.",
+            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+            OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
+        )
+        envvar_name = OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+        envvar = legacy
     try:
         return ContentCapturingMode[envvar.upper()]
     except KeyError:
         logger.warning(
             "%s is not a valid option for `%s` environment variable. Must be one of %s. Defaulting to `NO_CONTENT`.",
             envvar,
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+            envvar_name,
             ", ".join(e.name for e in ContentCapturingMode),
         )
         return ContentCapturingMode.NO_CONTENT

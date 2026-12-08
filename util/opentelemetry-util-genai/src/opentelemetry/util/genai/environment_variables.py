@@ -1,9 +1,27 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT = (
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"
+)
+"""
+.. envvar:: OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT
+
+Controls where GenAI content attributes are captured. Must be one of
+``NO_CONTENT`` (default), ``SPAN_ONLY``, ``EVENT_ONLY``, or
+``SPAN_AND_EVENT`` (case-insensitive). Unrecognized values default to
+``NO_CONTENT``.
+"""
+
 OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT = (
     "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 )
+"""
+.. envvar:: OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+
+.. deprecated:: 1.4b0
+    Use :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` instead.
+"""
 
 OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT = "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT"
 """
@@ -14,11 +32,24 @@ OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT = "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT"
     whenever the logger is enabled; use logger configuration to disable them.
 """
 
+OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK = (
+    "OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK"
+)
+"""
+.. envvar:: OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK
+
+Name of the completion hook entry point to load from the
+``opentelemetry_genai_completion_hook`` group (e.g. ``upload``).
+"""
+
 OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK = (
     "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK"
 )
 """
 .. envvar:: OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK
+
+.. deprecated:: 1.4b0
+    Use :envvar:`OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` instead.
 """
 
 OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH = (
