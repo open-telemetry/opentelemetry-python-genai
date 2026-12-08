@@ -3,9 +3,11 @@
 
 
 # pylint: disable=no-name-in-module
+import hashlib
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from platform import python_implementation
 from typing import Any
@@ -19,6 +21,7 @@ from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai import types
 from opentelemetry.util.genai._upload.completion_hook import (
     UploadCompletionHook,
+    _serialize_payload,
 )
 
 # Use MemoryFileSystem for testing
@@ -69,6 +72,23 @@ FAKE_TOOL_DEFINITIONS: list[types.ToolDefinition] = [
     ),
 ]
 
+EXPECTED_INPUTS_JSON = (
+    '[{"parts":[{"content":"What is the capital of France?","type":"text"}],"role":"user"},'
+    '{"parts":[{"arguments":{"city":"Paris"},"id":"get_capital_0","name":"get_capital","type":"tool_call"}],"role":"assistant"},'
+    '{"parts":[{"id":"get_capital_0","response":{"capital":"Paris"},"type":"tool_call_response"}],"role":"user"}]\n'
+)
+EXPECTED_OUTPUTS_JSON = '[{"finish_reason":"stop","parts":[{"content":"Paris","type":"text"}],"role":"assistant"}]\n'
+EXPECTED_SYSTEM_INSTRUCTION_JSON = (
+    '[{"content":"You are a helpful assistant.","type":"text"}]\n'
+)
+EXPECTED_TOOL_DEFINITIONS_JSON = (
+    '[{"description":"does something","name":"test_tool","type":"function"}]\n'
+)
+
+
+def _sha256_hex(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
 
 class ThreadSafeMagicMock(MagicMock):
     def __init__(self, *args, **kwargs) -> None:
@@ -80,6 +100,42 @@ class ThreadSafeMagicMock(MagicMock):
             super()._increment_mock_call(*args, **kwargs)
 
 
+class TestSerializePayload(TestCase):
+    def test_empty_values_return_none(self) -> None:
+        for value in (None, "", b"", [], {}, [object()]):
+            with self.subTest(value=value):
+                self.assertIsNone(_serialize_payload(value, "json"))
+                self.assertIsNone(_serialize_payload(value, "jsonl"))
+
+    def test_falsy_scalars_are_preserved(self) -> None:
+        for value, expected in (
+            (0, b"0\n"),
+            (0.0, b"0.0\n"),
+            (False, b"false\n"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_serialize_payload(value, "json"), expected)
+                self.assertEqual(_serialize_payload(value, "jsonl"), expected)
+
+    def test_non_list_of_dict_shapes_in_json_and_jsonl(self) -> None:
+        cases: list[tuple[object, bytes]] = [
+            ("what is the weather?", b'"what is the weather?"\n'),
+            ({"b": 1, "a": 2}, b'{"a":2,"b":1}\n'),
+            (["x", "y"], b'["x","y"]\n'),
+            ([{"a": 1}, "mixed"], b'[{"a":1},"mixed"]\n'),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(_serialize_payload(value, "json"), expected)
+                self.assertEqual(_serialize_payload(value, "jsonl"), expected)
+
+    def test_dict_key_order_produces_identical_bytes(self) -> None:
+        self.assertEqual(
+            _serialize_payload({"b": {"y": 2, "x": 1}, "a": 0}, "json"),
+            _serialize_payload({"a": 0, "b": {"x": 1, "y": 2}}, "json"),
+        )
+
+
 class TestUploadCompletionHook(TestCase):
     def setUp(self):
         self._fsspec_patcher = patch(
@@ -88,6 +144,7 @@ class TestUploadCompletionHook(TestCase):
         mock_fsspec = self._fsspec_patcher.start()
         self.mock_fs = ThreadSafeMagicMock()
         mock_fsspec.url_to_fs.return_value = self.mock_fs, ""
+        self.mock_fs.unstrip_protocol.return_value = BASE_PATH
         self.mock_fs.exists.return_value = False
 
         self.hook = UploadCompletionHook(
@@ -185,6 +242,23 @@ class TestUploadCompletionHook(TestCase):
             in self.hook.lru_dict
         )
 
+    def test_lru_cache_disabled_when_max_size_zero(self):
+        hook = UploadCompletionHook(
+            base_path=BASE_PATH, max_queue_size=MAXSIZE, lru_cache_max_size=0
+        )
+        self.addCleanup(hook.shutdown)
+        self.mock_fs.reset_mock()
+
+        hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=FAKE_SYSTEM_INSTRUCTION,
+            tool_definitions=[],
+        )
+        hook.shutdown()
+        self.assertEqual(len(hook.lru_dict), 0)
+        self.assertEqual(self.mock_fs.exists.call_count, 1)
+
     def test_upload_when_inputs_outputs_empty(self):
         record = LogRecord()
         self.hook.on_completion(
@@ -213,15 +287,15 @@ class TestUploadCompletionHook(TestCase):
             else:
                 self.assertNotIn(ref_key, record.attributes)
 
-    def test_upload_blocked(self):
+    def test_upload_blocked_drops_and_omits_ref(self):
         with self.block_upload():
-            # fill the queue
-            for _ in range(MAXSIZE):
+            for idx in range(MAXSIZE):
                 self.hook.on_completion(
-                    inputs=FAKE_INPUTS,
-                    outputs=FAKE_OUTPUTS,
-                    system_instruction=FAKE_SYSTEM_INSTRUCTION,
-                    tool_definitions=FAKE_TOOL_DEFINITIONS,
+                    inputs=[],
+                    outputs=[],
+                    system_instruction=[
+                        types.TextPart(content=f"instruction-{idx}")
+                    ],
                 )
 
             self.assertLessEqual(
@@ -230,17 +304,190 @@ class TestUploadCompletionHook(TestCase):
                 f"uploader should only be called {MAXSIZE=} times",
             )
 
+            dropped_record = LogRecord()
             with self.assertLogs(level=logging.WARNING) as logs:
                 self.hook.on_completion(
-                    inputs=FAKE_INPUTS,
-                    outputs=FAKE_OUTPUTS,
-                    system_instruction=FAKE_SYSTEM_INSTRUCTION,
-                    tool_definitions=FAKE_TOOL_DEFINITIONS,
+                    inputs=[],
+                    outputs=[],
+                    system_instruction=[
+                        types.TextPart(content="instruction-overflow")
+                    ],
+                    log_record=dropped_record,
                 )
 
             self.assertIn(
                 "upload queue is full, dropping upload", logs.output[0]
             )
+            self.assertIsNone(dropped_record.attributes)
+
+    def test_in_flight_duplicate_uploads_are_coalesced(self):
+        records: list[LogRecord] = []
+        with self.block_upload():
+            for _ in range(MAXSIZE + 2):
+                record = LogRecord()
+                self.hook.on_completion(
+                    inputs=FAKE_INPUTS,
+                    outputs=[],
+                    system_instruction=[],
+                    log_record=record,
+                )
+                records.append(record)
+
+        self.hook.shutdown()
+        self.assertEqual(self.mock_fs.open.call_count, 1)
+        refs = {
+            record.attributes["gen_ai.input.messages_ref"]
+            for record in records
+            if record.attributes is not None
+        }
+        self.assertEqual(len(refs), 1)
+        self.assertTrue(all(r.attributes is not None for r in records))
+
+    def test_failed_upload_clears_in_flight_for_retry(self):
+        first_failed = threading.Event()
+        attempts = 0
+
+        def fail_once(*args: Any, **kwargs: Any):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                first_failed.set()
+                raise RuntimeError("transient error")
+            return MagicMock()
+
+        self.mock_fs.open.side_effect = fail_once
+
+        with self.assertLogs(level=logging.ERROR):
+            self.hook.on_completion(
+                inputs=FAKE_INPUTS,
+                outputs=[],
+                system_instruction=[],
+            )
+            self.assertTrue(first_failed.wait(timeout=5))
+            deadline = time.monotonic() + 5
+            while self.hook._in_flight and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        self.assertEqual(len(self.hook.lru_dict), 0)
+        self.assertEqual(len(self.hook._in_flight), 0)
+
+        self.hook.on_completion(
+            inputs=FAKE_INPUTS,
+            outputs=[],
+            system_instruction=[],
+        )
+        self.hook.shutdown()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(self.hook.lru_dict), 1)
+
+    def test_exists_failure_warns_once_and_proceeds_with_upload(self):
+        self.mock_fs.exists.side_effect = PermissionError("write-only bucket")
+
+        with self.assertLogs(
+            "opentelemetry.util.genai._upload.completion_hook",
+            level=logging.DEBUG,
+        ) as logs:
+            for idx in range(2):
+                self.hook.on_completion(
+                    inputs=[],
+                    outputs=[],
+                    system_instruction=[types.TextPart(content=f"item-{idx}")],
+                )
+            self.hook.shutdown()
+
+        self.assertEqual(self.mock_fs.open.call_count, 2)
+        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
+        debugs = [r for r in logs.records if r.levelno == logging.DEBUG]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("proceeding with upload", warnings[0].message)
+        self.assertEqual(len(debugs), 1)
+
+    def test_serialization_failure_skips_only_failing_attribute(self):
+        bad_tool = types.FunctionToolDefinition(
+            name="huge_int_tool",
+            description=None,
+            parameters={"n": 10**5000},
+            type="function",
+        )
+        record = LogRecord()
+        with self.assertLogs(level=logging.ERROR) as logs:
+            self.hook.on_completion(
+                inputs=[],
+                outputs=[],
+                system_instruction=FAKE_SYSTEM_INSTRUCTION,
+                tool_definitions=[bad_tool],
+                log_record=record,
+            )
+            self.hook.shutdown()
+
+        self.assertIn("gen_ai.tool.definitions", logs.output[0])
+        self.assertIsNotNone(record.attributes)
+        self.assertNotIn("gen_ai.tool.definitions_ref", record.attributes)
+        self.assertIn("gen_ai.system_instructions_ref", record.attributes)
+        self.assertEqual(self.mock_fs.open.call_count, 1)
+
+    def test_invalid_min_size_bytes(self):
+        with self.assertRaisesRegex(ValueError, "Invalid min_size_bytes"):
+            UploadCompletionHook(base_path=BASE_PATH, min_size_bytes=-1)
+
+    def test_min_size_bytes_skips_smaller_payloads(self):
+        exact_size = len(EXPECTED_OUTPUTS_JSON.encode("utf-8"))
+        hook = UploadCompletionHook(
+            base_path=BASE_PATH,
+            max_queue_size=MAXSIZE,
+            min_size_bytes=exact_size,
+        )
+        self.addCleanup(hook.shutdown)
+        self.mock_fs.reset_mock()
+
+        record = LogRecord()
+        hook.on_completion(
+            inputs=FAKE_INPUTS,
+            outputs=FAKE_OUTPUTS,
+            system_instruction=FAKE_SYSTEM_INSTRUCTION,
+            tool_definitions=[],
+            log_record=record,
+        )
+        hook.shutdown()
+
+        self.assertIsNotNone(record.attributes)
+        # FAKE_SYSTEM_INSTRUCTION is shorter than FAKE_OUTPUTS; FAKE_OUTPUTS matches exact_size.
+        self.assertNotIn("gen_ai.system_instructions_ref", record.attributes)
+        self.assertIn("gen_ai.output.messages_ref", record.attributes)
+        self.assertIn("gen_ai.input.messages_ref", record.attributes)
+        self.assertEqual(self.mock_fs.open.call_count, 2)
+
+    def test_concurrent_uploads_are_thread_safe(self):
+        hook = UploadCompletionHook(
+            base_path=BASE_PATH, max_queue_size=16, lru_cache_max_size=4
+        )
+        self.addCleanup(hook.shutdown)
+        errors: list[BaseException] = []
+
+        def worker(thread_id: int) -> None:
+            try:
+                for idx in range(25):
+                    hook.on_completion(
+                        inputs=[],
+                        outputs=[],
+                        system_instruction=[
+                            types.TextPart(
+                                content=f"msg-{(thread_id + idx) % 8}"
+                            )
+                        ],
+                    )
+            except BaseException as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(worker, i) for i in range(8)]
+            for future in futures:
+                future.result()
+
+        hook.shutdown()
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(hook.lru_dict), 4)
+        self.assertEqual(len(hook._in_flight), 0)
 
     def test_shutdown_timeout(self):
         with self.block_upload():
@@ -291,23 +538,26 @@ class TestUploadCompletionHook(TestCase):
             hook.shutdown()
 
             self.mock_fs.open.assert_called_with(
-                ANY, "w", content_type=expect_content_type
+                ANY, "wb", content_type=expect_content_type
             )
 
-    def test_upload_after_shutdown_logs(self):
+    def test_upload_after_shutdown_logs_and_omits_refs(self):
         self.hook.shutdown()
+        record = LogRecord()
         with self.assertLogs(level=logging.INFO) as logs:
             self.hook.on_completion(
                 inputs=FAKE_INPUTS,
                 outputs=FAKE_OUTPUTS,
                 system_instruction=FAKE_SYSTEM_INSTRUCTION,
                 tool_definitions=FAKE_TOOL_DEFINITIONS,
+                log_record=record,
             )
         self.assertEqual(len(logs.output), 4)
         self.assertIn(
             "attempting to upload file after UploadCompletionHook.shutdown() was already called",
             logs.output[0],
         )
+        self.assertIsNone(record.attributes)
 
     def test_threadpool_max_workers(self):
         for max_queue_size, expect_threadpool_workers in ((10, 10), (100, 64)):
@@ -326,32 +576,27 @@ class TestUploadCompletionHook(TestCase):
 class TestUploadCompletionHookIntegration(TestBase):
     def setUp(self):
         super().setUp()
+        fsspec.filesystem("memory").store.clear()
         self.hook = UploadCompletionHook(base_path=BASE_PATH)
-
-    def create_hook(self) -> UploadCompletionHook:
-        self.hook = UploadCompletionHook(base_path=BASE_PATH)
-        return self.hook
 
     def tearDown(self):
         super().tearDown()
         self.hook.shutdown()
+        fsspec.filesystem("memory").store.clear()
 
     def assert_fsspec_equal(self, path: str, value: str) -> None:
         with fsspec.open(path, "r") as file:
             self.assertEqual(file.read(), value)
 
-    def test_system_insruction_is_hashed_to_avoid_reupload(self):
-        expected_hash = (
-            "7e35acac4feca03ab47929d4cc6cfef1df2190ae1ee1752196a05ffc2a6cb360"
+    def test_system_instruction_is_hashed_to_avoid_reupload(self):
+        expected_content = (
+            '[{"content":"You are a helpful assistant.","type":"text"},'
+            '{"content":"You will do your best.","type":"text"}]\n'
         )
-        # Create the file before upload..
-        expected_file_name = (
-            f"memory://{expected_hash}_system_instruction.json"
-        )
+        expected_file_name = f"memory://{_sha256_hex(expected_content)}_system_instructions.json"
         with fsspec.open(expected_file_name, "wb") as file:
-            file.write(b"asg")
-        # FIle should exist.
-        self.assertTrue(self.hook._file_exists(expected_file_name))
+            file.write(b"sentinel")
+
         system_instructions = [
             types.TextPart(content="You are a helpful assistant."),
             types.TextPart(content="You will do your best."),
@@ -366,25 +611,101 @@ class TestUploadCompletionHookIntegration(TestBase):
         )
         self.hook.shutdown()
         self.assertIsNotNone(record.attributes)
-
         self.assertEqual(
             record.attributes["gen_ai.system_instructions_ref"],
             expected_file_name,
         )
-        # Content should not have been overwritten.
-        self.assert_fsspec_equal(expected_file_name, "asg")
+        self.assert_fsspec_equal(expected_file_name, "sentinel")
+
+    def test_system_instruction_newline_does_not_collide(self):
+        record_single = LogRecord()
+        record_split = LogRecord()
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[types.TextPart(content="a\nb")],
+            log_record=record_single,
+        )
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[
+                types.TextPart(content="a"),
+                types.TextPart(content="b"),
+            ],
+            log_record=record_split,
+        )
+        self.hook.shutdown()
+        self.assertIsNotNone(record_single.attributes)
+        self.assertIsNotNone(record_split.attributes)
+        self.assertNotEqual(
+            record_single.attributes["gen_ai.system_instructions_ref"],
+            record_split.attributes["gen_ai.system_instructions_ref"],
+        )
+
+    def test_system_instruction_non_text_part_is_hashed(self):
+        part: Any = {"type": "custom", "content": "extra"}
+        record1 = LogRecord()
+        record2 = LogRecord()
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[part],
+            log_record=record1,
+        )
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[{"content": "extra", "type": "custom"}],
+            log_record=record2,
+        )
+        self.hook.shutdown()
+        self.assertIsNotNone(record1.attributes)
+        self.assertIsNotNone(record2.attributes)
+        self.assertEqual(
+            record1.attributes["gen_ai.system_instructions_ref"],
+            record2.attributes["gen_ai.system_instructions_ref"],
+        )
+
+    def test_inputs_and_outputs_are_hashed_to_avoid_reupload(self):
+        expected_input_ref = (
+            f"memory://{_sha256_hex(EXPECTED_INPUTS_JSON)}_input_messages.json"
+        )
+        expected_output_ref = f"memory://{_sha256_hex(EXPECTED_OUTPUTS_JSON)}_output_messages.json"
+        with fsspec.open(expected_input_ref, "wb") as file:
+            file.write(b"existing-in")
+        with fsspec.open(expected_output_ref, "wb") as file:
+            file.write(b"existing-out")
+
+        record = LogRecord()
+        self.hook.on_completion(
+            inputs=FAKE_INPUTS,
+            outputs=FAKE_OUTPUTS,
+            system_instruction=[],
+            log_record=record,
+        )
+        self.hook.shutdown()
+
+        self.assertIsNotNone(record.attributes)
+        self.assertEqual(
+            record.attributes["gen_ai.input.messages_ref"], expected_input_ref
+        )
+        self.assertEqual(
+            record.attributes["gen_ai.output.messages_ref"],
+            expected_output_ref,
+        )
+        self.assert_fsspec_equal(expected_input_ref, "existing-in")
+        self.assert_fsspec_equal(expected_output_ref, "existing-out")
 
     def test_tool_definitions_is_hashed_to_avoid_reupload(self):
-        expected_hash = (
-            "1f559d0102f8c440a667fd5ed587beeed488ec9f3ce0828d39c424bed6546cf5"
+        expected_content = '[{"description":"does something","name":"some_tool","type":"function"}]\n'
+        expected_file_name = (
+            f"memory://{_sha256_hex(expected_content)}_tool_definitions.json"
         )
-        # Create the file before upload..
-        expected_file_name = f"memory://{expected_hash}_tool.definitions.json"
         with fsspec.open(expected_file_name, "wb") as file:
-            file.write(b"asg")
-        # FIle should exist.
-        self.assertTrue(self.hook._file_exists(expected_file_name))
-        tool_definitions = [
+            file.write(b"sentinel")
+
+        tool_definitions: list[types.ToolDefinition] = [
             types.FunctionToolDefinition(
                 name="some_tool",
                 description="does something",
@@ -402,13 +723,51 @@ class TestUploadCompletionHookIntegration(TestBase):
         )
         self.hook.shutdown()
         self.assertIsNotNone(record.attributes)
-
         self.assertEqual(
             record.attributes["gen_ai.tool.definitions_ref"],
             expected_file_name,
         )
-        # Content should not have been overwritten.
-        self.assert_fsspec_equal(expected_file_name, "asg")
+        self.assert_fsspec_equal(expected_file_name, "sentinel")
+
+    def test_tool_definitions_with_bytes_is_hashed(self):
+        tool_definitions: list[types.ToolDefinition] = [
+            types.FunctionToolDefinition(
+                name="bytes_tool",
+                description=None,
+                parameters={"raw": b"hello"},
+                type="function",
+            ),
+        ]
+        record1 = LogRecord()
+        record2 = LogRecord()
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[],
+            tool_definitions=tool_definitions,
+            log_record=record1,
+        )
+        self.hook.on_completion(
+            inputs=[],
+            outputs=[],
+            system_instruction=[],
+            tool_definitions=tool_definitions,
+            log_record=record2,
+        )
+        self.hook.shutdown()
+        expected_content = '[{"name":"bytes_tool","parameters":{"raw":"aGVsbG8="},"type":"function"}]\n'
+        expected_ref = (
+            f"memory://{_sha256_hex(expected_content)}_tool_definitions.json"
+        )
+        self.assertIsNotNone(record1.attributes)
+        self.assertIsNotNone(record2.attributes)
+        self.assertEqual(
+            record1.attributes["gen_ai.tool.definitions_ref"], expected_ref
+        )
+        self.assertEqual(
+            record2.attributes["gen_ai.tool.definitions_ref"], expected_ref
+        )
+        self.assert_fsspec_equal(expected_ref, expected_content)
 
     def test_tool_definitions_with_different_uploads_get_different_refs(self):
         def tool_definitions_ref(parameters: Any) -> str:
@@ -456,34 +815,39 @@ class TestUploadCompletionHookIntegration(TestBase):
         self.assertEqual(len(finished_spans), 1)
         span = finished_spans[0]
 
-        # span attributes, log attributes, and log body have refs
-        for attributes in [
-            span.attributes,
-            log_record.attributes,
-        ]:
-            for ref_key in [
-                "gen_ai.input.messages_ref",
-                "gen_ai.output.messages_ref",
-                "gen_ai.system_instructions_ref",
-                "gen_ai.tool.definitions_ref",
-            ]:
-                self.assertIn(ref_key, attributes)
+        for attributes in [span.attributes, log_record.attributes]:
+            self.assertEqual(
+                attributes["gen_ai.input.messages_ref"],
+                f"memory://{_sha256_hex(EXPECTED_INPUTS_JSON)}_input_messages.json",
+            )
+            self.assertEqual(
+                attributes["gen_ai.output.messages_ref"],
+                f"memory://{_sha256_hex(EXPECTED_OUTPUTS_JSON)}_output_messages.json",
+            )
+            self.assertEqual(
+                attributes["gen_ai.system_instructions_ref"],
+                f"memory://{_sha256_hex(EXPECTED_SYSTEM_INSTRUCTION_JSON)}_system_instructions.json",
+            )
+            self.assertEqual(
+                attributes["gen_ai.tool.definitions_ref"],
+                f"memory://{_sha256_hex(EXPECTED_TOOL_DEFINITIONS_JSON)}_tool_definitions.json",
+            )
 
         self.assert_fsspec_equal(
             span.attributes["gen_ai.input.messages_ref"],
-            '[{"role":"user","parts":[{"content":"What is the capital of France?","type":"text"}]},{"role":"assistant","parts":[{"arguments":{"city":"Paris"},"name":"get_capital","id":"get_capital_0","type":"tool_call"}]},{"role":"user","parts":[{"response":{"capital":"Paris"},"id":"get_capital_0","type":"tool_call_response"}]}]\n',
+            EXPECTED_INPUTS_JSON,
         )
         self.assert_fsspec_equal(
             span.attributes["gen_ai.output.messages_ref"],
-            '[{"role":"assistant","parts":[{"content":"Paris","type":"text"}],"finish_reason":"stop"}]\n',
+            EXPECTED_OUTPUTS_JSON,
         )
         self.assert_fsspec_equal(
             span.attributes["gen_ai.system_instructions_ref"],
-            '[{"content":"You are a helpful assistant.","type":"text"}]\n',
+            EXPECTED_SYSTEM_INSTRUCTION_JSON,
         )
         self.assert_fsspec_equal(
             span.attributes["gen_ai.tool.definitions_ref"],
-            '[{"name":"test_tool","description":"does something","type":"function"}]\n',
+            EXPECTED_TOOL_DEFINITIONS_JSON,
         )
 
     def test_stamps_empty_log(self):
@@ -496,7 +860,6 @@ class TestUploadCompletionHookIntegration(TestBase):
             log_record=log_record,
         )
 
-        # stamp on both body and attributes
         self.assertIn("gen_ai.input.messages_ref", log_record.attributes)
         self.assertIn("gen_ai.output.messages_ref", log_record.attributes)
         self.assertIn("gen_ai.system_instructions_ref", log_record.attributes)
@@ -525,7 +888,7 @@ class TestUploadCompletionHookIntegration(TestBase):
 
         self.assert_fsspec_equal(
             log_record.attributes["gen_ai.input.messages_ref"],
-            '[{"role":"user","parts":[{"content":"What is the capital of France?","type":"text"},{"type":"generic_bytes","bytes":"aGVsbG8="}]}]\n',
+            '[{"parts":[{"content":"What is the capital of France?","type":"text"},{"bytes":"aGVsbG8=","type":"generic_bytes"}],"role":"user"}]\n',
         )
 
     def test_upload_json(self) -> None:
@@ -543,14 +906,11 @@ class TestUploadCompletionHookIntegration(TestBase):
         hook.shutdown()
 
         ref_uri: str = log_record.attributes["gen_ai.input.messages_ref"]
-        self.assertTrue(
-            ref_uri.endswith(".json"), f"{ref_uri=} does not end with .json"
-        )
-
-        self.assert_fsspec_equal(
+        self.assertEqual(
             ref_uri,
-            '[{"role":"user","parts":[{"content":"What is the capital of France?","type":"text"}]},{"role":"assistant","parts":[{"arguments":{"city":"Paris"},"name":"get_capital","id":"get_capital_0","type":"tool_call"}]},{"role":"user","parts":[{"response":{"capital":"Paris"},"id":"get_capital_0","type":"tool_call_response"}]}]\n',
+            f"memory://{_sha256_hex(EXPECTED_INPUTS_JSON)}_input_messages.json",
         )
+        self.assert_fsspec_equal(ref_uri, EXPECTED_INPUTS_JSON)
 
     def test_upload_jsonlines(self) -> None:
         hook = UploadCompletionHook(base_path=BASE_PATH, upload_format="jsonl")
@@ -566,19 +926,17 @@ class TestUploadCompletionHookIntegration(TestBase):
         )
         hook.shutdown()
 
+        expected_jsonl = """\
+{"index":0,"parts":[{"content":"What is the capital of France?","type":"text"}],"role":"user"}
+{"index":1,"parts":[{"arguments":{"city":"Paris"},"id":"get_capital_0","name":"get_capital","type":"tool_call"}],"role":"assistant"}
+{"index":2,"parts":[{"id":"get_capital_0","response":{"capital":"Paris"},"type":"tool_call_response"}],"role":"user"}
+"""
         ref_uri: str = log_record.attributes["gen_ai.input.messages_ref"]
-        self.assertTrue(
-            ref_uri.endswith(".jsonl"), f"{ref_uri=} does not end with .jsonl"
-        )
-
-        self.assert_fsspec_equal(
+        self.assertEqual(
             ref_uri,
-            """\
-{"role":"user","parts":[{"content":"What is the capital of France?","type":"text"}],"index":0}
-{"role":"assistant","parts":[{"arguments":{"city":"Paris"},"name":"get_capital","id":"get_capital_0","type":"tool_call"}],"index":1}
-{"role":"user","parts":[{"response":{"capital":"Paris"},"id":"get_capital_0","type":"tool_call_response"}],"index":2}
-""",
+            f"memory://{_sha256_hex(expected_jsonl)}_input_messages.jsonl",
         )
+        self.assert_fsspec_equal(ref_uri, expected_jsonl)
 
     def test_upload_chained_filesystem_ref(self) -> None:
         """Using a chained filesystem like simplecache should refer to the final remote destination"""

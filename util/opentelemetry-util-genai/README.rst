@@ -248,6 +248,7 @@ Completion Hook / Upload
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``). Required when using the ``upload`` hook.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT``: Format for uploaded data -- ``json`` (default) or ``jsonl``.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE``: Maximum number of concurrent uploads to queue (default: ``20``).
+- ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE``: Minimum serialized payload size in bytes required to upload an attribute (default: ``0``, upload all non-empty attributes). Smaller payloads are skipped and no ``*_ref`` attribute is recorded (under ``NO_CONTENT``, skipped payloads are not recorded anywhere).
 
 
 Span Attributes
