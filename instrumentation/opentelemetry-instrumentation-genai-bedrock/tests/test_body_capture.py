@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 
 import pytest
+from botocore.utils import determine_content_length
 
 from opentelemetry.instrumentation.genai.bedrock._body_capture import (
     BodyCapture,
@@ -81,6 +82,22 @@ def test_records_the_pass_the_sdk_makes() -> None:
     assert capture is not None
 
     assert read_pass(capture) == DATA
+    assert capture.snapshot() == DATA
+
+
+def test_records_a_seekable_body_when_seek_returns_none() -> None:
+    """botocore measures these streams via ``tell()``, not ``seek()``'s return."""
+
+    class NoneReturningSeekBody(RecordingBody):
+        def seek(self, offset: int, whence: int = 0) -> None:
+            super().seek(offset, whence)
+
+    capture = capture_body(NoneReturningSeekBody(DATA))
+    assert capture is not None
+
+    assert determine_content_length(capture) == len(DATA)
+    assert capture.tell() == 0
+    assert capture.read() == DATA
     assert capture.snapshot() == DATA
 
 

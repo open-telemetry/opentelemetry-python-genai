@@ -129,8 +129,12 @@ class BodyCapture(_ObjectProxy):
             return
 
         if not isinstance(position, int):
-            # A stream that does not report a position cannot be placed.
-            self._self_usable = False
+            # botocore gets positions through ``tell()`` and does not require
+            # ``seek()`` to return one. The capture cannot infer a contiguous
+            # pass across this seek, but a later full read can still complete.
+            self._self_buffer.clear()
+            self._self_start = None
+            self._self_end = None
             return
 
         if whence == io.SEEK_END and position >= 0:
