@@ -3,9 +3,9 @@
 
 """Conformance scenario: anthropic streaming chat beta (inference).
 
-Exercises the streaming messages path so the streaming timing metrics
-(time-to-first-chunk and time-per-output-chunk) are emitted and validated in
-addition to the duration and token usage metrics.
+Exercises the streaming messages path so streaming span attributes and
+time-to-first-chunk are emitted and validated in addition to the duration and
+token usage metrics.
 """
 
 from __future__ import annotations
