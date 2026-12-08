@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, NonCallableMock
 
@@ -14,6 +14,7 @@ import pytest
 from openai.types.responses import Response, ResponseCompletedEvent
 
 from opentelemetry import trace
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.instrumentation.genai.openai_agents import (
     OpenAIAgentsInstrumentor,
 )
@@ -25,11 +26,18 @@ from opentelemetry.instrumentation.genai.openai_agents.processor import (
 )
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.sdk.trace.sampling import Decision, SamplingResult
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import Link, SpanKind, StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import Attributes, AttributeValue
 
 
 def _registered_processors() -> tuple:
@@ -794,3 +802,85 @@ async def test_spans_are_current_only_inside_their_work(
     assert tool_span.parent.span_id == agent_span.context.span_id
     assert current["model"] == [agent_span.context.span_id] * 2
     assert current["tool"] == [tool_span.context.span_id]
+
+
+@pytest.mark.parametrize(
+    ("sdk_agent_name", "ambient_mode", "expected_agent_name"),
+    [
+        ("sdk_parent", "missing", "sdk_parent"),
+        ("sdk_parent", "conflicting", "sdk_parent"),
+        ("", "conflicting", None),
+    ],
+    ids=["missing-ambient", "conflicting-ambient", "empty-sdk-parent"],
+)
+def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
+    sdk_agent_name: str,
+    ambient_mode: str,
+    expected_agent_name: str | None,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    captured_spans: list[tuple[str, dict[str, AttributeValue]]] = []
+
+    class _CapturingSampler:
+        def should_sample(
+            self,
+            parent_context: Context | None,
+            trace_id: int,
+            name: str,
+            kind: SpanKind | None = None,
+            attributes: Attributes = None,
+            links: Sequence[Link] | None = None,
+        ) -> SamplingResult:
+            captured_spans.append((name, dict(attributes or {})))
+            return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
+
+        def get_description(self) -> str:
+            return "_CapturingSampler"
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(sampler=_CapturingSampler())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    other_handler = TelemetryHandler(tracer_provider=provider)
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("sdk_parent_lookup"),
+            agents.agent_span(name=sdk_agent_name),
+        ):
+            if ambient_mode == "missing":
+                token = attach(Context())
+                try:
+                    with agents.function_span(name="get_weather"):
+                        pass
+                finally:
+                    detach(token)
+            else:
+                with other_handler.invoke_local_agent(
+                    agent_name="wrong_ambient"
+                ):
+                    with agents.function_span(name="get_weather"):
+                        pass
+
+    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    tool_span = next(
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    if expected_agent_name is None:
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
+    else:
+        assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+        assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_AGENT_NAME]
+            == expected_agent_name
+        )
