@@ -1,0 +1,1 @@
+Emit `gen_ai.agent.invocation.root = True` at span start and on duration metrics for outermost `LocalAgentInvocation` and `WorkflowInvocation` runs (omitted when nested), and export `has_active_agent_invocation` and `with_active_agent_invocation` from `opentelemetry.util.genai.invocation`.
