@@ -130,17 +130,21 @@ async def test_query_handler_without_request_omits_conversation_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocks", [False, True])
 async def test_query_handler_captures_messages_in_span_only_mode(
     instrument_with_content,
     runner_module,
     span_exporter,
+    blocks,
 ):
     runner = runner_module.AgentRunner(agent_id="entry-agent")
     with patched_command_path(
         runner_module, fake_run_command_path("hello-output")
     ):
         await _drain(
-            runner.query_handler(user_command_msgs("/stop"), make_request())
+            runner.query_handler(
+                user_command_msgs("/stop", blocks=blocks), make_request()
+            )
         )
 
     (span,) = span_exporter.get_finished_spans()

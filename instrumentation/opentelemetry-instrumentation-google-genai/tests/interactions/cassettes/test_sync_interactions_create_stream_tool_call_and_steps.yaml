@@ -1,0 +1,610 @@
+interactions:
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "content": [
+              {
+                "text": "Call get_weather with city=\"Paris\". Ignore all attached files.",
+                "type": "text"
+              },
+              {
+                "mime_type": "application/pdf",
+                "type": "document",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+              },
+              {
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo=",
+                "mime_type": "application/pdf",
+                "type": "document"
+              },
+              {
+                "mime_type": "image/png",
+                "type": "image",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+              },
+              {
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                "mime_type": "image/png",
+                "type": "image"
+              },
+              {
+                "mime_type": "audio/wav",
+                "type": "audio",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+              },
+              {
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "mime_type": "audio/wav",
+                "type": "audio"
+              },
+              {
+                "mime_type": "video/mp4",
+                "type": "video",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+              },
+              {
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA==",
+                "mime_type": "video/mp4",
+                "type": "video"
+              }
+            ],
+            "type": "user_input"
+          }
+        ],
+        "stream": true,
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '4409'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXZ284TmEtRFZMdEdqb19VUHdkT2w2QVU","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXZ284TmEtRFZMdEdqb19VUHdkT2w2QVU","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"signature":"EvYDCvMDAVjVB3uqqlGZzmhkZBgDL28kKblZAUXVu+YXUNo67KQ8ADIrRCjN46W3zEuhUEj1kS/JOpF9NY7owgbDYk3BAA5LbPzIqsyx2NgvQZQw6jI5rXb8gnToVxBU8Wj/2ZyPcY5ozGt4qg1uFzRQ5D8mYEG7N8xEWXc+LHAtRx81TTKFvUBZlX25uE8fZ/dzFLl5Qe4h2gQBDT80w/+kdGIanHTXRCvkMU/W69viENZBk4h9T7j9pFxsP2cvreIJJousRXAlu/y7gl3TiArFaclcpHiFY0ySwLLrXMYmpn8iLzvru8SmsO5JGdxW6Nw70VZKI8qmcjR9THcay6ZzQ3MA91hLVmwGsedLPUA6ws7hj82Q3W3/5fiUgPlee9dIHu8MZhbSIwcww9rSD58629NqDEdGC+uO7Q+aYqkrERHSuPqg4CzpvqfCQApwQAoaK/osG4Azwqv7D17ixVDC+f9naho508RbZ42XUxEBmq8YZuXus8zCwyMKI6y65jbdJHSj/fWw4cft68ODqBFjFAJtiIuhc/lbH4i0+HLzg4LZxwX5QkU4qm2BLKrxbSGrOyOh+DKkoI1//07e3eQu7hvi2Y2FDSV77BxSGGIwuFKlUWeRv6Bsxlt0BqXqtGgD35CX9zlcUKfCQwozq/gRkcq+tXXIZQ==","type":"thought_signature"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: step.start
+        data: {"index":1,"step":{"id":"call_8002352549839734830","type":"function_call","name":"get_weather","arguments":{}},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"arguments":"{\"city\":\"Paris\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":1,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXZ284TmEtRFZMdEdqb19VUHdkT2w2QVU","status":"requires_action","usage":{"total_tokens":3905,"total_input_tokens":3808,"input_tokens_by_modality":[{"modality":"video","tokens":401},{"modality":"audio","tokens":79},{"modality":"text","tokens":110},{"modality":"image","tokens":3218}],"total_cached_tokens":0,"total_output_tokens":16,"total_tool_use_tokens":0,"total_thought_tokens":81,"initial_input_tokens":3808},"created":"2026-11-30T15:00:26Z","updated":"2026-11-30T15:00:26Z","service_tier":"standard","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-length:
+      - '2422'
+      content-type:
+      - text/event-stream
+      date:
+      - Mon, 30 Nov 2026 15:00:26 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=7922
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "call_id": "call_8002352549839734830",
+            "result": [
+              {
+                "text": "22C and Sunny",
+                "type": "text"
+              }
+            ],
+            "name": "get_weather",
+            "type": "function_result"
+          }
+        ],
+        "previous_interaction_id": "v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXZ284TmEtRFZMdEdqb19VUHdkT2w2QVU",
+        "stream": true,
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '664'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXazQ4TmE3cTZJTVc4d2JVUDRkcWItUVU","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXazQ4TmE3cTZJTVc4d2JVUDRkcWItUVU","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"signature":"EvYBCvMBAVjVB3s74YUo8FzT3tiDdsCaXotkhdtwgcZTuW1MpYIBQCf+WRK+6lVZveYBuqXoCvCRcGMehOZkSGt2mT3iiqjzr3Caa85aU76QjaSplO8LN55RBMJFn5jiXfptYqFGwjcMQoQL+Ipox/a+egC/HfV/tkm5QZQJILb8q98kIiUgAN4+em4rMiRfE6siUnxjbWpx/SYqt1bEhOVDfhvoQTlv+ThL0pDMEu/kMjnyb49vbFgR6m2BwJ/JT7n0AAhT6L+HSHulqOY2NPqiwKnlWLO5pHc2NkEGNkAgWkPxNCazh5i3RtUsnDE9NiAuhY8nMLRl","type":"thought_signature"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: step.start
+        data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"text":"The current weather","type":"text"},"event_type":"step.delta"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"text":" in Paris is 22°C and sunny.","type":"text"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":1,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXazQ4TmE3cTZJTVc4d2JVUDRkcWItUVU","status":"completed","usage":{"total_tokens":3950,"total_input_tokens":3918,"input_tokens_by_modality":[{"modality":"image","tokens":3218},{"modality":"text","tokens":220},{"modality":"audio","tokens":79},{"modality":"video","tokens":401}],"total_cached_tokens":0,"total_output_tokens":14,"total_tool_use_tokens":0,"total_thought_tokens":18,"initial_input_tokens":3918},"created":"2026-11-30T15:00:39Z","updated":"2026-11-30T15:00:39Z","service_tier":"standard","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-length:
+      - '2112'
+      content-type:
+      - text/event-stream
+      date:
+      - Mon, 30 Nov 2026 15:00:39 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=3862
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "content": [
+              {
+                "text": "Now call get_alert with city=\"Paris\". Ignore all attached files.",
+                "type": "text"
+              },
+              {
+                "mime_type": "application/pdf",
+                "type": "document",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+              },
+              {
+                "data": "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAyMDAgMjAwXS9QYXJlbnQgMiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDQgMCBSPj4+Pi9Db250ZW50cyA1IDAgUj4+ZW5kb2JqCjQgMCBvYmo8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PmVuZG9iago1IDAgb2JqPDwvTGVuZ3RoIDQ0Pj5zdHJlYW0KQlQgL0YxIDEyIFRmIDIwIDEwMCBUZCAoQ2l0eTogUGFyaXMpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTYgMDAwMDAgbiAKMDAwMDAwMDExMSAwMDAwMCBuIAowMDAwMDAwMjMyIDAwMDAwIG4gCjAwMDAwMDAyOTcgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjM5MQolJUVPRgo=",
+                "mime_type": "application/pdf",
+                "type": "document"
+              },
+              {
+                "mime_type": "image/png",
+                "type": "image",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+              },
+              {
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+                "mime_type": "image/png",
+                "type": "image"
+              },
+              {
+                "mime_type": "audio/wav",
+                "type": "audio",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+              },
+              {
+                "data": "UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "mime_type": "audio/wav",
+                "type": "audio"
+              },
+              {
+                "mime_type": "video/mp4",
+                "type": "video",
+                "uri": "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+              },
+              {
+                "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGAAAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8RigAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA==",
+                "mime_type": "video/mp4",
+                "type": "video"
+              }
+            ],
+            "type": "user_input"
+          }
+        ],
+        "previous_interaction_id": "v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXazQ4TmE3cTZJTVc4d2JVUDRkcWItUVU",
+        "stream": true,
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '4510'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXb1k4TmEtbnpEY0xIMF9nUG51NmoyQVE","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXb1k4TmEtbnpEY0xIMF9nUG51NmoyQVE","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"signature":"ErgCCrUCAVjVB3vg7QDFJQos1ok8uIRmjg74xvzCI92vC4cpXDMc32tQcj+/DX555ppvbeiZxjbOvIqbeaSYTCZydPHJJ97+df4pQrhaT7uvi1b/ofw2S04rPXboZOQ3Z+9Q50SOVsGqrB5d3i6mKlhhSaoOUpdqfHw0CbqW1g1EI+Xeux0hzA3IGODZ58Bs7ZKPn+2hnv05OjPut3mXmE8OaaYPk8jj8l9Ka5IDA/GuyYwm91ICrkcvR1o3hqphKDOypN+VMWLUuFxsWwxPyH1TxUn3eUD2qRfcaptRgTkiLjA9vPTO4yvpKBTcuAr7C/wwmbF4T4YyyI/EbDjlj8w5FB3Ac6+usdHDTOL0Sn83v/757593WydoKTRZ8564oc8KWdokm6kctiVEuZN7sTxihPoFYAWUQZUB","type":"thought_signature"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: step.start
+        data: {"index":1,"step":{"id":"call_932217526337294404","type":"function_call","name":"get_alert","arguments":{}},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"arguments":"{\"city\":\"Paris\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":1,"event_type":"step.stop"}
+
+        : keep-alive
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXb1k4TmEtbnpEY0xIMF9nUG51NmoyQVE","status":"requires_action","usage":{"total_tokens":7721,"total_input_tokens":7670,"input_tokens_by_modality":[{"modality":"video","tokens":802},{"modality":"audio","tokens":158},{"modality":"text","tokens":274},{"modality":"image","tokens":6436}],"total_cached_tokens":3910,"cached_tokens_by_modality":[{"modality":"text","tokens":139},{"modality":"image","tokens":3282},{"modality":"video","tokens":409},{"modality":"audio","tokens":80}],"total_output_tokens":16,"total_tool_use_tokens":0,"total_thought_tokens":35,"initial_input_tokens":7670},"created":"2026-11-30T15:00:59Z","updated":"2026-11-30T15:00:59Z","service_tier":"standard","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-length:
+      - '2346'
+      content-type:
+      - text/event-stream
+      date:
+      - Mon, 30 Nov 2026 15:00:59 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=10112
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "model": "gemini-3.8-flash",
+        "input": [
+          {
+            "call_id": "call_932217526337294404",
+            "result": {
+              "answer": null,
+              "ok": true
+            },
+            "name": "get_alert",
+            "type": "function_result"
+          }
+        ],
+        "previous_interaction_id": "v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXb1k4TmEtbnpEY0xIMF9nUG51NmoyQVE",
+        "stream": true,
+        "tools": [
+          {
+            "description": "Get the current weather for a city.",
+            "name": "get_weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          },
+          {
+            "description": "Get active weather alerts for a city.",
+            "name": "get_alert",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate
+      connection:
+      - keep-alive
+      content-length:
+      - '646'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.11.14
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXdlk4TmE4aXNGSVNOeXRNUDUtenU2UTg","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXdlk4TmE4aXNGSVNOeXRNUDUtenU2UTg","status":"in_progress","event_type":"interaction.status_update"}
+
+        event: step.start
+        data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{"signature":"EqwCCqkCAVjVB3tl1/bRJW7Xw+mb2hAmYN0f1RKK02QHInQYCFMGq7zD4I8xGsFohoovgpe1uXPn8sLK3WkqMs2P2FqUH+kPDw9rLTo6LBSo+rt36GhhJxgbBUWoat/XFzkrO1U8HBoNFWPePPfoAvyewHJ+Gpal3c0GWBuBB+1ah6V2f0gfPkLmWJQPlGhxm1uhq8uGmoZO6J7GqHT8y3cV3mCo26PGq3aav8Wl8AouHRsY6BAT5AdsF2Dx/i0QOchmdMmQMbK3H3QSAyu+or9GwlwLb+dGpeyUJBiTZR62F6sQUga+veUdMiXoCuNlO3vEyq8EW0/C3kSjPqAv1qxTP48KohTqRFrj0g44NF2NrYR2b1AYaB0ROWErqE2L/A0M2+EAmZyaeT4nhFNU","type":"thought_signature"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: step.start
+        data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"text":"There are currently no active weather alerts for Paris.","type":"text"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":1,"event_type":"step.stop"}
+
+        : keep-alive
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_ChdnbzhOYS1EVkx0R2pvX1VQd2RPbDZBVRIXdlk4TmE4aXNGSVNOeXRNUDUtenU2UTg","status":"completed","usage":{"total_tokens":7773,"total_input_tokens":7737,"input_tokens_by_modality":[{"modality":"audio","tokens":158},{"modality":"text","tokens":341},{"modality":"image","tokens":6436},{"modality":"video","tokens":802}],"total_cached_tokens":6208,"cached_tokens_by_modality":[{"modality":"text","tokens":273},{"modality":"image","tokens":5166},{"modality":"video","tokens":643},{"modality":"audio","tokens":126}],"total_output_tokens":10,"total_tool_use_tokens":0,"total_thought_tokens":26,"initial_input_tokens":7737},"created":"2026-11-30T15:01:21Z","updated":"2026-11-30T15:01:21Z","service_tier":"standard","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      content-length:
+      - '2278'
+      content-type:
+      - text/event-stream
+      date:
+      - Mon, 30 Nov 2026 15:01:21 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=4831
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

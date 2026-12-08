@@ -73,7 +73,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     to_output_messages,
 )
 from opentelemetry.instrumentation.genai.langchain.version import __version__
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
@@ -914,7 +914,10 @@ async def test_chat_token_details(
                     **details,
                 },
             )
-        ]
+        ],
+        llm_output={
+            "token_usage": {"prompt_tokens": 99, "completion_tokens": 98}
+        },
     )
     assert (await invoke(model, "Hello", asynchronous)).content == "hi"
     attrs = finished_chat(span_exporter).attributes
@@ -936,6 +939,278 @@ async def test_chat_token_details(
     assert all(
         name not in attrs for name in detail_names if name not in expected
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("generation_count", [1, 2])
+@pytest.mark.parametrize(
+    ("llm_output", "generation_usage", "expected"),
+    [
+        pytest.param(
+            {"token_usage": {"prompt_tokens": 11, "completion_tokens": 7}},
+            None,
+            (11, 7),
+            id="openai",
+        ),
+        pytest.param(
+            {"usage": {"input_tokens": 11, "output_tokens": 7}},
+            None,
+            (11, 7),
+            id="anthropic",
+        ),
+        pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 5,
+                }
+            },
+            None,
+            (19, 7),
+            id="anthropic-cache-inclusive-input",
+        ),
+        pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 5,
+                }
+            },
+            None,
+            (8, 0),
+            id="anthropic-zero-uncached-input",
+        ),
+        pytest.param(
+            {
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": True,
+                    "cache_creation_input_tokens": 1.5,
+                }
+            },
+            None,
+            (11, 7),
+            id="anthropic-invalid-cache-counts",
+        ),
+        pytest.param(
+            None,
+            {"prompt_token_count": 11, "candidates_token_count": 7},
+            (11, 7),
+            id="vertex",
+        ),
+        pytest.param(
+            None,
+            {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "input_token_details": {
+                    "cache_read": 3,
+                    "cache_creation": 5,
+                },
+            },
+            (11, 7),
+            id="normalized-generation-usage",
+        ),
+        pytest.param(
+            {
+                "token_usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                "usage": {"input_tokens": 13, "output_tokens": 9},
+            },
+            {"prompt_token_count": 17, "candidates_token_count": 5},
+            (11, 7),
+            id="response-source-precedence",
+        ),
+        pytest.param(
+            {"token_usage": {}, "usage": {"output_tokens": 7}},
+            {"prompt_token_count": 11},
+            (None, 7),
+            id="empty-source-and-no-cross-source-mixing",
+        ),
+        pytest.param(
+            {"token_usage": {"prompt_tokens": 11}},
+            None,
+            (11, None),
+            id="input-only",
+        ),
+        pytest.param(
+            {"token_usage": {"prompt_tokens": 0, "completion_tokens": 0}},
+            {"prompt_token_count": 11, "candidates_token_count": 7},
+            (0, 0),
+            id="zero-is-not-missing",
+        ),
+        pytest.param(
+            {"token_usage": {"prompt_tokens": True, "completion_tokens": "7"}},
+            {"prompt_token_count": 11, "candidates_token_count": 7},
+            (11, 7),
+            id="invalid-counts-fall-through",
+        ),
+        pytest.param(
+            {
+                "token_usage": {
+                    "prompt_tokens": 1.5,
+                    "completion_tokens": False,
+                }
+            },
+            None,
+            (None, None),
+            id="invalid-counts-unset",
+        ),
+        pytest.param(
+            {
+                "token_usage": {"prompt_tokens": 0, "completion_tokens": "7"},
+                "usage": {"input_tokens": 11, "output_tokens": 7},
+            },
+            None,
+            (0, None),
+            id="partial-invalid-counts-preserve-zero",
+        ),
+        pytest.param(
+            {
+                "token_usage": ["not", "usage"],
+                "usage": {"input_tokens": 11, "output_tokens": 7},
+            },
+            None,
+            (11, 7),
+            id="invalid-token-usage-container-falls-through",
+        ),
+        pytest.param(
+            {"usage": "not-a-mapping"},
+            {"prompt_token_count": 11, "candidates_token_count": 7},
+            (11, 7),
+            id="invalid-usage-container-falls-through",
+        ),
+        pytest.param(
+            None,
+            ["not", "usage"],
+            (None, None),
+            id="invalid-generation-usage-container",
+        ),
+        pytest.param(
+            {"token_usage": 17, "usage": False},
+            None,
+            (None, None),
+            id="invalid-scalar-containers",
+        ),
+        pytest.param(
+            {"token_usage": ["not", "usage"], "usage": None},
+            None,
+            (None, None),
+            id="invalid-container",
+        ),
+        pytest.param(None, None, (None, None), id="missing"),
+    ],
+)
+async def test_chat_token_usage_fallbacks(
+    asynchronous: bool,
+    generation_count: int,
+    llm_output: dict[str, object] | None,
+    generation_usage: dict[str, object] | list[str] | None,
+    expected: tuple[int | None, int | None],
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="hi")],
+        generations=[
+            ChatGeneration(
+                message=AIMessage(content="hi"),
+                generation_info={
+                    "finish_reason": "stop",
+                    "usage_metadata": generation_usage,
+                },
+            )
+            for _ in range(generation_count)
+        ],
+        llm_output=llm_output,
+    )
+    assert (await invoke(model, "Hello", asynchronous)).content == "hi"
+    attrs = finished_chat(span_exporter).attributes
+    for attribute, count in (
+        (GenAI.GEN_AI_USAGE_INPUT_TOKENS, expected[0]),
+        (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, expected[1]),
+    ):
+        if count is None:
+            assert attribute not in attrs
+        else:
+            assert attrs[attribute] == count
+            assert type(attrs[attribute]) is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("message_first", [False, True])
+async def test_chat_message_usage_precedes_fallbacks(
+    asynchronous: bool,
+    message_first: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    generations = [
+        ChatGeneration(message=AIMessage(content="hi")),
+        ChatGeneration(
+            message=AIMessage(
+                content="hi",
+                usage_metadata={
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                },
+            )
+        ),
+    ]
+    if message_first:
+        generations.reverse()
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        generations=generations,
+        llm_output={
+            "token_usage": {"prompt_tokens": 11, "completion_tokens": 7}
+        },
+    )
+    assert (await invoke(model, "Hello", asynchronous)).content == "hi"
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 0
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_streamed_chat_token_usage_fallback(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(message=AIMessageChunk(content="hi")),
+            ChatGenerationChunk(
+                message=AIMessageChunk(content=""),
+                generation_info={
+                    "finish_reason": "stop",
+                    "usage_metadata": {
+                        "prompt_token_count": 11,
+                        "candidates_token_count": 7,
+                    },
+                },
+            ),
+        ],
+    )
+    chunks = (
+        [chunk async for chunk in model.astream("Hello")]
+        if asynchronous
+        else list(model.stream("Hello"))
+    )
+    assert "".join(str(chunk.content) for chunk in chunks) == "hi"
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 11
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
 
 
 @pytest.mark.asyncio

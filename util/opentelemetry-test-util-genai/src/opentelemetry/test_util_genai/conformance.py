@@ -47,8 +47,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -165,7 +165,7 @@ def _build_providers(
     # OTLP/gRPC exporters are only installed in the *-conformance tox envs
     # (see dev-requirements-conformance.txt). Import lazily so this module
     # stays importable in regular test envs that exclude conformance tests.
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+    from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
         OTLPLogExporter,
     )
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -419,7 +419,7 @@ def _dump_report(scenario: Scenario, report: LiveCheckReport) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         json.dumps(
-            report._report,
+            report.to_dict(),
             indent=2,
             sort_keys=True,
             default=lambda o: repr(o) if isinstance(o, bytes) else str(o),
@@ -466,7 +466,9 @@ def run_conformance(
         )
         _dump_report(scenario, report)
 
-        _check_violations(scenario, report)
+        _check_violations(
+            scenario, report, stdout=weaver.stdout, stderr=weaver.stderr
+        )
         scenario.validate(report)
         return report
     finally:
@@ -475,7 +477,13 @@ def run_conformance(
         logger_provider.shutdown()
 
 
-def _check_violations(scenario: Scenario, report: LiveCheckReport) -> None:
+def _check_violations(
+    scenario: Scenario,
+    report: LiveCheckReport,
+    *,
+    stdout: str = "",
+    stderr: str = "",
+) -> None:
     """Reconcile weaver violations against ``scenario.expected_violations``."""
     violations = report.violations
     expected = scenario.expected_violations
@@ -489,6 +497,8 @@ def _check_violations(scenario: Scenario, report: LiveCheckReport) -> None:
             "scenario.expected_violations):\n"
             + "\n".join(f"- {v}" for v in unexpected),
             report,
+            stdout=stdout,
+            stderr=stderr,
         )
 
     unmet = [
