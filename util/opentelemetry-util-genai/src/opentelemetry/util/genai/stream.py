@@ -145,8 +145,12 @@ _active_reads: ContextVar[tuple[_StreamRead, ...]] = ContextVar(
 
 @contextmanager
 def _reading(stream: object) -> Iterator[_StreamRead]:
+    reads = _active_reads.get()
+    if reads:
+        # A continuation can inherit reads that ended before it started.
+        reads = tuple(active for active in reads if active.stream is not None)
     read = _StreamRead(stream)
-    read.token = _active_reads.set((*_active_reads.get(), read))
+    read.token = _active_reads.set((*reads, read))
     try:
         yield read
     finally:
