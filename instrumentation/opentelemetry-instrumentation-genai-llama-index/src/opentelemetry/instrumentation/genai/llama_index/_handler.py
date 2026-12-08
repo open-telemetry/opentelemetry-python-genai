@@ -836,7 +836,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 or not workflow_name
                 or workflow_name == default_workflow_name
             ):
-                workflow_name = type(instance).__name__
+                workflow_name = None
             workflow_invocation = self._handler.workflow(
                 name=workflow_name, _attach_to_context=False
             )

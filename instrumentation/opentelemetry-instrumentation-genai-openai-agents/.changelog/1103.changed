@@ -1,0 +1,1 @@
+Workflow spans no longer record the default `RunConfig.workflow_name` (`"Agent workflow"`) as `gen_ai.agent.name`.

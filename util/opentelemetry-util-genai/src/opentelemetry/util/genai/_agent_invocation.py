@@ -103,6 +103,7 @@ class AgentInvocation(GenAIInvocation, ABC):
         completion_hook: CompletionHook,
         *,
         span_kind: SpanKind,
+        operation_name: str = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value,
         start_attributes: dict[str, AttributeValue] | None = None,
         request_model: str | None = None,
         agent_name: str | None = None,
@@ -111,7 +112,6 @@ class AgentInvocation(GenAIInvocation, ABC):
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
     ) -> None:
-        _operation_name = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value
         if start_attributes is None:
             start_attributes = {
                 k: v
@@ -134,10 +134,10 @@ class AgentInvocation(GenAIInvocation, ABC):
             instruments,
             logger,
             completion_hook,
-            operation_name=_operation_name,
-            span_name=f"{_operation_name} {agent_name}"
+            operation_name=operation_name,
+            span_name=f"{operation_name} {agent_name}"
             if agent_name
-            else _operation_name,
+            else operation_name,
             span_kind=span_kind,
             start_attributes=start_attributes,
             context=context,
@@ -414,10 +414,8 @@ class AgentInvocation(GenAIInvocation, ABC):
         """Record invocation metrics."""
 
 
-class LocalAgentInvocation(AgentInvocation):
-    """Represents an in-process agent invocation (INTERNAL span kind).
-
-    Use handler.invoke_local_agent() rather than constructing this directly.
+class _InternalAgentInvocation(AgentInvocation):
+    """In-process agent or workflow invocation (INTERNAL span kind).
 
     Reference:
         https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
@@ -432,6 +430,7 @@ class LocalAgentInvocation(AgentInvocation):
         logger: Logger,
         completion_hook: CompletionHook,
         *,
+        operation_name: str = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value,
         request_model: str | None = None,
         agent_name: str | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
@@ -445,6 +444,7 @@ class LocalAgentInvocation(AgentInvocation):
             logger,
             completion_hook,
             span_kind=SpanKind.INTERNAL,
+            operation_name=operation_name,
             request_model=request_model,
             agent_name=agent_name,
             content_capturing_mode=content_capturing_mode,
@@ -499,6 +499,34 @@ class LocalAgentInvocation(AgentInvocation):
         if self._agent_name is not None:
             call_attributes[GenAI.GEN_AI_AGENT_NAME] = self._agent_name
         self._record_call_metrics(call_attributes)
+
+
+class LocalAgentInvocation(_InternalAgentInvocation):
+    """Represents an in-process agent invocation (INTERNAL span kind).
+
+    Use handler.invoke_local_agent() rather than constructing this directly.
+
+    Reference:
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
+    """
+
+
+# A sibling of LocalAgentInvocation, not an alias: released instrumentations
+# tell workflows from agents with isinstance checks between the two classes.
+class WorkflowInvocation(_InternalAgentInvocation):
+    """Represents a workflow invocation: a predetermined sequence of
+    operations (e.g. agent, LLM, tool, and retrieval invocations) that
+    accepts input(s) and produces final output(s).
+
+    Recorded as an ``invoke_agent`` INTERNAL span with
+    ``gen_ai.operation.name`` set to ``invoke_workflow`` and the workflow name
+    as ``gen_ai.agent.name``.
+
+    Use handler.workflow(name) rather than constructing this directly.
+
+    Reference:
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
+    """
 
 
 class RemoteAgentInvocation(AgentInvocation):

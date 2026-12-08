@@ -786,7 +786,8 @@ async def test_spans_are_current_only_inside_their_work(
 
     spans = {s.name: s for s in span_exporter.get_finished_spans()}
     caller_span = spans["caller"]
-    workflow_span = spans["invoke_workflow Agent workflow"]
+    workflow_span = spans["invoke_workflow"]
+    assert "gen_ai.agent.name" not in (workflow_span.attributes or {})
     agent_span = spans["invoke_agent test_agent"]
     tool_span = spans["execute_tool get_weather"]
     assert workflow_span.parent is not None

@@ -273,7 +273,7 @@ class TelemetryHandlerWorkflowContextManagerTest(_WorkflowTestBase):
     def test_workflow_context_manager_default_invocation(self) -> None:
         with self.handler.workflow() as inv:
             self.assertIsInstance(inv, WorkflowInvocation)
-            self.assertIsNone(inv._name)
+            self.assertIsNone(inv.agent_name)
             self.assertEqual(inv._operation_name, "invoke_workflow")
 
 
@@ -515,3 +515,25 @@ class TestWorkflowInvocationMetrics(TestBase):
             {GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow"},
         )
         self.assertEqual(duration_point.count, 1)
+
+    def test_workflow_records_call_counts(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.workflow(name="test-workflow")
+        invocation.inference_calls = 3
+        invocation.tool_calls = 2
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        expected_attributes = {
+            GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+            GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+        }
+        (inference_point,) = metrics["gen_ai.invoke_agent.inference_calls"]
+        self.assertEqual(dict(inference_point.attributes), expected_attributes)
+        self.assertEqual(inference_point.sum, 3)
+        (tool_point,) = metrics["gen_ai.invoke_agent.tool_calls"]
+        self.assertEqual(dict(tool_point.attributes), expected_attributes)
+        self.assertEqual(tool_point.sum, 2)

@@ -54,6 +54,9 @@ from opentelemetry.logs import (
     get_logger,
 )
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace import (
     TracerProvider,
@@ -658,7 +661,8 @@ class TelemetryHandler:
             self._instruments,
             self._logger,
             self._completion_hook,
-            name,
+            operation_name=GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value,
+            agent_name=name,
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,

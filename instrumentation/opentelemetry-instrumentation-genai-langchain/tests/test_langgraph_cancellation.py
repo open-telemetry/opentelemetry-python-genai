@@ -65,13 +65,13 @@ def test_langgraph_ainvoke_cancellation_records_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_workflow LangGraph"
+    assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.ERROR
     assert (
         span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == gen_ai_attributes.GenAiOperationNameValues.INVOKE_WORKFLOW.value
     )
-    assert span.attributes[gen_ai_attributes.GEN_AI_AGENT_NAME] == "LangGraph"
+    assert gen_ai_attributes.GEN_AI_AGENT_NAME not in span.attributes
     assert (
         span.attributes[error_attributes.ERROR_TYPE]
         == "asyncio.exceptions.CancelledError"
@@ -115,13 +115,13 @@ def test_langgraph_astream_cancellation_records_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_workflow LangGraph"
+    assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.ERROR
     assert (
         span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == gen_ai_attributes.GenAiOperationNameValues.INVOKE_WORKFLOW.value
     )
-    assert span.attributes[gen_ai_attributes.GEN_AI_AGENT_NAME] == "LangGraph"
+    assert gen_ai_attributes.GEN_AI_AGENT_NAME not in span.attributes
     assert (
         span.attributes[error_attributes.ERROR_TYPE]
         == "asyncio.exceptions.CancelledError"
@@ -219,13 +219,13 @@ def test_langgraph_multinode_cancellation_records_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_workflow LangGraph"
+    assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.ERROR
     assert (
         span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == gen_ai_attributes.GenAiOperationNameValues.INVOKE_WORKFLOW.value
     )
-    assert span.attributes[gen_ai_attributes.GEN_AI_AGENT_NAME] == "LangGraph"
+    assert gen_ai_attributes.GEN_AI_AGENT_NAME not in span.attributes
     assert (
         span.attributes[error_attributes.ERROR_TYPE]
         == "asyncio.exceptions.CancelledError"
@@ -255,7 +255,7 @@ def test_langgraph_clean_invocation_leaves_status_unset(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_workflow LangGraph"
+    assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.UNSET
     assert (
         span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]

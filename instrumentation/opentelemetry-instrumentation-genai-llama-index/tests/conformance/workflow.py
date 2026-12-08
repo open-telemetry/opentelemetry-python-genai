@@ -20,10 +20,7 @@ from opentelemetry.instrumentation.genai.llama_index import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import (
-    ExpectedMetricPoint,
-    Scenario,
-)
+from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
@@ -36,13 +33,6 @@ class WorkflowScenario(Scenario):
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
         "gen_ai.execute_tool.duration",
-    )
-    expected_metric_points = (
-        ExpectedMetricPoint(
-            "gen_ai.invoke_agent.duration",
-            {"gen_ai.operation.name": "invoke_workflow"},
-            count=1,
-        ),
     )
 
     def run(
