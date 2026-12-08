@@ -1,0 +1,1 @@
+Add ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` and ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` environment variables to configure content capture mode and completion hook loading per GenAI semantic conventions.
