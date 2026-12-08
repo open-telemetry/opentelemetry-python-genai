@@ -49,6 +49,14 @@ class InferenceBetaStreamingScenario(Scenario):
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
         )
+        tpoc_count = report["statistics"]["seen_registry_metrics"].get(
+            "gen_ai.client.operation.time_per_output_chunk", 0
+        )
+        assert tpoc_count == 0, (
+            "single-output stream should not emit "
+            "gen_ai.client.operation.time_per_output_chunk; "
+            f"saw {tpoc_count} observation(s)"
+        )
 
     def run(
         self,

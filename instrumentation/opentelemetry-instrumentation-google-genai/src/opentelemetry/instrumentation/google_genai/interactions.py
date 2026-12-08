@@ -874,6 +874,52 @@ def _interaction_content_item_has_output(item: Any) -> bool:
     )
 
 
+def _has_non_empty_str_item(values: object) -> bool:
+    if not isinstance(values, Iterable) or isinstance(
+        values, (str, bytes, bytearray)
+    ):
+        return False
+    return any(isinstance(value, str) and bool(value) for value in values)
+
+
+def _has_non_empty_payload(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (str, bytes, bytearray)):
+        return bool(value)
+    if isinstance(value, Mapping):
+        return any(_has_non_empty_payload(item) for item in value.values())
+    if isinstance(value, Iterable):
+        return any(_has_non_empty_payload(item) for item in value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(exclude_none=True)
+        if isinstance(dumped, Mapping):
+            return any(
+                _has_non_empty_payload(item) for item in dumped.values()
+            )
+    return True
+
+
+def _interaction_tool_arguments_have_output(
+    call_type: object, arguments: object
+) -> bool:
+    if arguments is None:
+        return False
+    if call_type == "code_execution_call":
+        code = _get_field(arguments, "code")
+        return isinstance(code, str) and bool(code)
+    if call_type in (
+        "google_search_call",
+        "google_maps_call",
+        "retrieval_call",
+    ):
+        return _has_non_empty_str_item(_get_field(arguments, "queries"))
+    if call_type == "url_context_call":
+        return _has_non_empty_str_item(_get_field(arguments, "urls"))
+    return _has_non_empty_payload(arguments)
+
+
 def _has_interaction_chunk_output(chunk: InteractionSSEEvent) -> bool:
     event_type = _get_field(chunk, "event_type")
     if event_type == "step.start":
@@ -894,7 +940,9 @@ def _has_interaction_chunk_output(chunk: InteractionSSEEvent) -> bool:
                 _interaction_content_item_has_output(item) for item in summary
             )
         if step_type in _INTERACTION_ARG_TOOL_CALL_TYPES:
-            return bool(_get_field(step, "arguments"))
+            return _interaction_tool_arguments_have_output(
+                step_type, _get_field(step, "arguments")
+            )
         return False
 
     if event_type == "step.delta":
@@ -922,7 +970,9 @@ def _has_interaction_chunk_output(chunk: InteractionSSEEvent) -> bool:
                 _get_field(delta, "name") or _get_field(delta, "arguments")
             )
         if delta_type in _INTERACTION_ARG_TOOL_CALL_TYPES:
-            return bool(_get_field(delta, "arguments"))
+            return _interaction_tool_arguments_have_output(
+                delta_type, _get_field(delta, "arguments")
+            )
         return False
 
     return False

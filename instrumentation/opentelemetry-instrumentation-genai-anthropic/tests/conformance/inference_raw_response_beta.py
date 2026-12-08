@@ -22,6 +22,7 @@ from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     Scenario,
 )
@@ -83,6 +84,17 @@ class InferenceBetaRawResponseStreamingScenario(Scenario):
         "gen_ai.client.token.usage",
         "gen_ai.client.operation.time_to_first_chunk",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        tpoc_count = report["statistics"]["seen_registry_metrics"].get(
+            "gen_ai.client.operation.time_per_output_chunk", 0
+        )
+        assert tpoc_count == 0, (
+            "single-output stream should not emit "
+            "gen_ai.client.operation.time_per_output_chunk; "
+            f"saw {tpoc_count} observation(s)"
+        )
 
     def run(
         self,

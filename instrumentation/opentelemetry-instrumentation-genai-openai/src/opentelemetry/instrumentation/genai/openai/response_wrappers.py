@@ -340,7 +340,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
                 payload_kinds.add("commands")
         elif event_type == "response.image_generation_call.partial_image":
             if _is_non_empty_str(getattr(chunk, "partial_image_b64", None)):
-                payload_kinds.add("image")
+                payload_kinds.add("partial_image")
         elif event_type == "response.content_part.added":
             part = getattr(chunk, "part", None)
             if part is not None:
