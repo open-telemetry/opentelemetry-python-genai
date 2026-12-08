@@ -181,6 +181,77 @@ def test_lm_call_sync_messages(
     assert input_messages[0]["parts"][0]["content"] == "Capital of Germany?"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "capture_content", [True, False], ids=["span", "none"]
+)
+async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
+    asynchronous: bool,
+    capture_content: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter,
+) -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "audio",
+                    "data": "aGVsbG8=",
+                    "media_type": "audio/wav",
+                },
+                {
+                    "type": "video",
+                    "data": "aGVsbG8=",
+                    "media_type": "video/mp4",
+                },
+            ],
+        }
+    ]
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY" if capture_content else "NO_CONTENT",
+    ):
+        lm = FakeLM(responses=["Described"])
+        if asynchronous:
+            res = await lm.acall(messages=messages)
+        else:
+            res = lm(messages=messages)
+
+    assert res is not None
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    if capture_content:
+        assert attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+            {
+                "role": "user",
+                "parts": (
+                    {
+                        "type": "blob",
+                        "modality": "audio",
+                        "mime_type": "audio/wav",
+                    },
+                    {
+                        "type": "blob",
+                        "modality": "video",
+                        "mime_type": "video/mp4",
+                    },
+                ),
+            },
+        )
+        for part in attrs[GenAI.GEN_AI_INPUT_MESSAGES][0]["parts"]:
+            assert "content" not in part
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
 def test_lm_call_request_parameters(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
