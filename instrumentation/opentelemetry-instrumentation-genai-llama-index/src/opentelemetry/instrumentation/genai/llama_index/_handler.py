@@ -1198,7 +1198,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                         tool_output.raw_output
                         if tool_output.raw_output is not None
                         else (
-                            tool_output.content or None
+                            tool_output.content
                             if tool_output.is_error
                             else None
                         )

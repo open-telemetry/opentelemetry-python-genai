@@ -1047,6 +1047,37 @@ async def test_standalone_function_tool_error_output_sets_error_status(
     ] == []
 
 
+def test_standalone_function_tool_empty_error_content_preserved_when_raw_output_none(
+    span_exporter, instrument_llama_index_with_content
+) -> None:
+    def fetch(city: str) -> str:
+        """Fetch weather."""
+        return city
+
+    def make_empty_error(_raw: Any) -> ToolOutput:
+        return ToolOutput(
+            content="",
+            tool_name="fetch",
+            raw_input={"city": "Paris"},
+            raw_output=None,
+            is_error=True,
+        )
+
+    tool = FunctionTool.from_defaults(
+        fetch, name="fetch", callback=make_empty_error
+    )
+    output = tool.call(city="Paris")
+    assert output.is_error is True
+
+    tool_span = _spans_named(span_exporter, "execute_tool fetch")[0]
+    assert tool_span.status.status_code == StatusCode.ERROR
+    assert (
+        tool_span.attributes[ErrorAttributes.ERROR_TYPE]
+        == ErrorAttributes.ErrorTypeValues.OTHER.value
+    )
+    assert tool_span.attributes[GenAIAttributes.GEN_AI_TOOL_CALL_RESULT] == ""
+
+
 @pytest.mark.asyncio
 async def test_agent_workflow_emits_span_hierarchy(
     span_exporter, instrument_llama_index
