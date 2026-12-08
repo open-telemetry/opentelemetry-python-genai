@@ -11,7 +11,7 @@ your Anthropic requests.
 
 Note: `.env <.env>`_ file configures additional environment variables:
 
-- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` configures
+- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true` configures
   Anthropic instrumentation to capture prompt and completion contents on
   events.
 
