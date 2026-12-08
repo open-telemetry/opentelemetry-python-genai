@@ -188,10 +188,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
     def _is_incomplete_response(self) -> bool:
         stop_reason = self._self_stop_reason
         if stop_reason is None and self._self_message is not None:
-            raw_stop_reason = getattr(self._self_message, "stop_reason", None)
-            stop_reason = (
-                raw_stop_reason if isinstance(raw_stop_reason, str) else None
-            )
+            stop_reason = self._self_message.stop_reason
         return (
             self._self_message is not None
             and not self._self_seen_message_stop
@@ -207,35 +204,14 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             content = self._self_message.content
             last_index = len(content) - 1
             for index, block in enumerate(content):
-                # Content blocks stream strictly in order, so every block
-                # before the last one has already seen its content_block_stop
-                # and the snapshot holds its final data. Text, thinking and
-                # redacted thinking accumulate with no parse-attempt
-                # placeholder (redacted thinking arrives whole, with no delta
-                # event at all), so the snapshot is trustworthy for those even
-                # as the last, possibly still-forming block.
-                #
-                # A tool call (or any other block type) as the last block is
-                # different: the SDK parses its input JSON in partial_mode on
-                # every delta, so a genuinely unfinished call still looks like
-                # a plausible, if wrong, parsed value, and nothing in the
-                # snapshot marks whether content_block_stop actually fired for
-                # it. .text_stream bypasses our own per-chunk tracking, so a
-                # connection that dies mid-delta looks identical, from here,
-                # to one that finished cleanly; there is no sole-last-block
-                # exception for it.
+                # Earlier blocks are complete. The last tool block may hold a
+                # partial parse of unfinished JSON, so only text/thinking are
+                # taken from it.
                 if index < last_index or block.type in (
                     "text",
                     "thinking",
                     "redacted_thinking",
                 ):
-                    # A trusted block is a real, complete SDK object, so the
-                    # same converter the non-streaming path uses applies
-                    # directly. StreamBlockState only knows text, thinking
-                    # and a generic tool call; it has no branch for a server
-                    # tool call or its paired result block (e.g. a web
-                    # search and its result), so routing a trusted block
-                    # through it would silently drop the result.
                     indices[index] = _convert_content_block_to_part(block)
 
         parts = [
@@ -244,23 +220,15 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         if not parts:
             return None
 
-        role = getattr(self._self_message, "role", "assistant")
         return [
             OutputMessage(
-                role=role if isinstance(role, str) else "assistant",
+                role="assistant",
                 parts=parts,
                 finish_reason="error",
             )
         ]
 
     def _prepare_finish(self) -> None:
-        """Shared finalization prep for ``_stop`` and ``_fail``.
-
-        Adopts the SDK snapshot, classifies completeness, and sets the
-        response and partial-output attributes identically for both a
-        caller close and a provider error; only the final ``stop()`` vs.
-        ``fail(exc)`` call differs between them.
-        """
         # text_stream and the get_final_* helpers bypass _process_chunk, so the
         # snapshot can be the only record of the response.
         self._adopt_sdk_snapshot()
@@ -411,8 +379,6 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         ):
             return
         if chunk_type == "content_block_start":
-            if not self._self_capture_content:
-                return
             index = getattr(chunk, "index", None)
             content_block = getattr(chunk, "content_block", None)
             if isinstance(index, int) and content_block is not None:
@@ -422,8 +388,6 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             return
 
         if chunk_type == "content_block_delta":
-            if not self._self_capture_content:
-                return
             index = getattr(chunk, "index", None)
             delta = getattr(chunk, "delta", None)
             state = (
