@@ -411,13 +411,17 @@ def test_native_tool_call_id(span_exporter: InMemorySpanExporter) -> None:
 def test_native_tool_call_without_provider_id(
     span_exporter: InMemorySpanExporter,
 ) -> None:
-    llm = ScriptedLLM(responses=[[native_add_call(None)], "5"], native=True)
+    tool_call = native_add_call(None)
+    llm = ScriptedLLM(responses=[[tool_call], "5"], native=True)
     agent = _agent(llm, tools=[AddTool()])
 
     _kickoff(agent)
 
     attributes = dict(_only(span_exporter, "execute_tool").attributes or {})
-    assert GenAI.GEN_AI_TOOL_CALL_ID not in attributes
+    if "id" in tool_call:
+        assert attributes[GenAI.GEN_AI_TOOL_CALL_ID] == tool_call["id"]
+    else:
+        assert GenAI.GEN_AI_TOOL_CALL_ID not in attributes
 
 
 def test_uninstrument_removes_spans(

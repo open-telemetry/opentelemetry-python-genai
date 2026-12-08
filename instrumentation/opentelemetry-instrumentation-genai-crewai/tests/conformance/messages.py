@@ -9,6 +9,8 @@ import base64
 import json
 from typing import Any, cast
 
+from crewai import Agent
+
 from opentelemetry.instrumentation.genai.crewai import CrewAIInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
@@ -16,8 +18,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
-
-from crewai import Agent
 
 from ..scripted import ScriptedLLM
 
