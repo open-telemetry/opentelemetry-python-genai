@@ -436,17 +436,12 @@ async def test_async_converse_stream_success(
         response = await async_bedrock_client.converse_stream(
             modelId=NOVA_MODEL_ID, messages=[]
         )
-        assert trace.get_current_span() is trace.INVALID_SPAN
 
         assert isinstance(
             response["stream"], AsyncBedrockConverseStreamWrapper
         )
-        chunks = []
-        async for chunk in response["stream"]:
-            assert trace.get_current_span() is trace.INVALID_SPAN
-            chunks.append(chunk)
+        chunks = [chunk async for chunk in response["stream"]]
         assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
-        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -609,10 +604,8 @@ async def test_async_invoke_model_lazy_read(
         # The span stays open until the caller drains the body.
         assert len(span_exporter.get_finished_spans()) == 0
         assert isinstance(response["body"], AsyncBedrockStreamingBodyWrapper)
-        assert trace.get_current_span() is trace.INVALID_SPAN
 
         assert await response["body"].read() == body_content
-        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1

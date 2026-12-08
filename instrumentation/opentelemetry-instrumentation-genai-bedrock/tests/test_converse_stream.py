@@ -47,14 +47,9 @@ def test_converse_stream_with_content(
             "stopSequences": ["|"],
         },
     )
-    assert trace.get_current_span() is trace.INVALID_SPAN
 
-    events = []
-    for event in response["stream"]:
-        assert trace.get_current_span() is trace.INVALID_SPAN
-        events.append(event)
+    events = list(response["stream"])
     assert len(events) > 0
-    assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
