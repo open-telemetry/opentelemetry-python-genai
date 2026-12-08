@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from types import TracebackType
@@ -122,73 +122,138 @@ def _get_stream_response(stream):
             return None
 
 
-_RESPONSE_DELTA_EVENT_TYPES = frozenset(
-    {
-        "response.output_text.delta",
-        "response.refusal.delta",
-        "response.reasoning_text.delta",
-        "response.reasoning_summary_text.delta",
-        "response.audio.delta",
-        "response.audio.transcript.delta",
-        "response.function_call_arguments.delta",
-        "response.custom_tool_call_input.delta",
-        "response.code_interpreter_call_code.delta",
-        "response.mcp_call_arguments.delta",
-    }
-)
+_RESPONSE_DELTA_EVENT_PAYLOAD_KINDS: dict[str, str] = {
+    "response.output_text.delta": "text",
+    "response.refusal.delta": "refusal",
+    "response.reasoning_text.delta": "reasoning_text",
+    "response.reasoning_summary_text.delta": "reasoning_summary",
+    "response.audio.delta": "audio",
+    "response.audio.transcript.delta": "audio_transcript",
+    "response.function_call_arguments.delta": "arguments",
+    "response.custom_tool_call_input.delta": "arguments",
+    "response.code_interpreter_call_code.delta": "code",
+    "response.mcp_call_arguments.delta": "arguments",
+    "response.shell_call_command.delta": "commands",
+}
 
 
 def _is_non_empty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def _response_content_part_has_output(part: object) -> bool:
-    return _is_non_empty_str(getattr(part, "text", None)) or _is_non_empty_str(
-        getattr(part, "refusal", None)
+def _get_attr(obj: object, name: str) -> object:
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _has_non_empty_str_item(values: object) -> bool:
+    if not isinstance(values, Iterable) or isinstance(
+        values, (str, bytes, bytearray)
+    ):
+        return False
+    return any(_is_non_empty_str(value) for value in values)
+
+
+def _response_content_part_output_kinds(part: object) -> set[str]:
+    kinds: set[str] = set()
+    if _is_non_empty_str(_get_attr(part, "text")):
+        part_type = _get_attr(part, "type")
+        kinds.add(
+            "reasoning_text" if part_type == "reasoning_text" else "text"
+        )
+    if _is_non_empty_str(_get_attr(part, "refusal")):
+        kinds.add("refusal")
+    return kinds
+
+
+def _web_search_action_has_output(action: object) -> bool:
+    if action is None:
+        return False
+    return (
+        _is_non_empty_str(_get_attr(action, "query"))
+        or _has_non_empty_str_item(_get_attr(action, "queries"))
+        or _is_non_empty_str(_get_attr(action, "url"))
+        or _is_non_empty_str(_get_attr(action, "pattern"))
     )
 
 
-def _response_item_has_output(item: object) -> bool:
-    item_type = getattr(item, "type", None)
-    if item_type in ("function_call", "mcp_call"):
-        return _is_non_empty_str(
-            getattr(item, "name", None)
-        ) or _is_non_empty_str(getattr(item, "arguments", None))
-    if item_type == "custom_tool_call":
-        return _is_non_empty_str(
-            getattr(item, "name", None)
-        ) or _is_non_empty_str(getattr(item, "input", None))
-    if item_type == "computer_call":
-        return bool(
-            getattr(item, "action", None) or getattr(item, "actions", None)
-        )
-    if item_type == "image_generation_call":
-        return _is_non_empty_str(getattr(item, "result", None))
-    if item_type == "reasoning":
-        if _is_non_empty_str(getattr(item, "encrypted_content", None)):
-            return True
-        summary = getattr(item, "summary", None) or ()
-        if any(
-            _is_non_empty_str(getattr(block, "text", None))
-            for block in summary
+def _response_item_output_kinds(item: object) -> set[str]:
+    item_type = _get_attr(item, "type")
+    kinds: set[str] = set()
+    if item_type in ("function_call", "mcp_call", "mcp_approval_request"):
+        if _is_non_empty_str(_get_attr(item, "name")):
+            kinds.add("name")
+        if _is_non_empty_str(_get_attr(item, "arguments")):
+            kinds.add("arguments")
+    elif item_type == "custom_tool_call":
+        if _is_non_empty_str(_get_attr(item, "name")):
+            kinds.add("name")
+        if _is_non_empty_str(_get_attr(item, "input")):
+            kinds.add("arguments")
+    elif item_type == "computer_call":
+        if _get_attr(item, "action") or _get_attr(item, "actions"):
+            kinds.add("action")
+    elif item_type == "web_search_call":
+        if _web_search_action_has_output(_get_attr(item, "action")):
+            kinds.add("arguments")
+    elif item_type == "file_search_call":
+        if _has_non_empty_str_item(_get_attr(item, "queries")):
+            kinds.add("arguments")
+    elif item_type in ("code_interpreter_call", "program"):
+        if _is_non_empty_str(_get_attr(item, "code")):
+            kinds.add("code")
+    elif item_type == "tool_search_call":
+        if _get_attr(item, "arguments"):
+            kinds.add("arguments")
+    elif item_type == "shell_call":
+        action = _get_attr(item, "action")
+        if action is not None and _has_non_empty_str_item(
+            _get_attr(action, "commands")
         ):
-            return True
-        content = getattr(item, "content", None) or ()
-        return any(
-            _is_non_empty_str(getattr(block, "text", None))
-            for block in content
-        )
-    if item_type == "message":
-        content = getattr(item, "content", None) or ()
-        return any(_response_content_part_has_output(part) for part in content)
-    return False
+            kinds.add("commands")
+    elif item_type == "local_shell_call":
+        action = _get_attr(item, "action")
+        if action is not None and _has_non_empty_str_item(
+            _get_attr(action, "command")
+        ):
+            kinds.add("commands")
+    elif item_type == "apply_patch_call":
+        operation = _get_attr(item, "operation")
+        if operation is not None and (
+            _is_non_empty_str(_get_attr(operation, "path"))
+            or _is_non_empty_str(_get_attr(operation, "diff"))
+        ):
+            kinds.add("arguments")
+    elif item_type == "image_generation_call":
+        if _is_non_empty_str(_get_attr(item, "result")):
+            kinds.add("image")
+    elif item_type == "reasoning":
+        if _is_non_empty_str(_get_attr(item, "encrypted_content")):
+            kinds.add("reasoning_encrypted")
+        summary = _get_attr(item, "summary")
+        if isinstance(summary, Iterable) and any(
+            _is_non_empty_str(_get_attr(block, "text")) for block in summary
+        ):
+            kinds.add("reasoning_summary")
+        content = _get_attr(item, "content")
+        if isinstance(content, Iterable) and any(
+            _is_non_empty_str(_get_attr(block, "text")) for block in content
+        ):
+            kinds.add("reasoning_text")
+    elif item_type == "message":
+        content = _get_attr(item, "content")
+        if isinstance(content, Iterable):
+            for part in content:
+                kinds.update(_response_content_part_output_kinds(part))
+    return kinds
 
 
 class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_invocation: _ResponseInvocation
     _self_capture_content: bool
     _self_response_telemetry_finalized: bool
-    _self_output_item_indices: set[int]
+    _self_output_item_payloads: dict[int, set[str]]
     # provided by the stream wrapper base class the mixin is combined with
     _execution_context: Callable[[], AbstractContextManager[None]]
 
@@ -200,7 +265,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
-        self._self_output_item_indices = set()
+        self._self_output_item_payloads = {}
 
     def _stop(
         self, result: ParsedResponse[TextFormatT] | Response | None
@@ -258,33 +323,52 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         event_type = getattr(chunk, "type", None)
         if not isinstance(event_type, str):
             return False
-        output_index = getattr(chunk, "output_index", None)
-        has_output = False
-        if event_type in _RESPONSE_DELTA_EVENT_TYPES:
-            has_output = _is_non_empty_str(getattr(chunk, "delta", None))
+        raw_index = getattr(chunk, "output_index", None)
+        output_index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+            else None
+        )
+        payload_kinds: set[str] = set()
+        if (
+            delta_kind := _RESPONSE_DELTA_EVENT_PAYLOAD_KINDS.get(event_type)
+        ) is not None:
+            if _is_non_empty_str(getattr(chunk, "delta", None)):
+                payload_kinds.add(delta_kind)
+        elif event_type == "response.shell_call_command.added":
+            if _is_non_empty_str(getattr(chunk, "command", None)):
+                payload_kinds.add("commands")
         elif event_type == "response.image_generation_call.partial_image":
-            has_output = _is_non_empty_str(
-                getattr(chunk, "partial_image_b64", None)
-            )
+            if _is_non_empty_str(getattr(chunk, "partial_image_b64", None)):
+                payload_kinds.add("image")
         elif event_type == "response.content_part.added":
             part = getattr(chunk, "part", None)
-            has_output = (
-                part is not None and _response_content_part_has_output(part)
-            )
-        elif (
-            event_type == "response.output_item.added"
-            or event_type == "response.output_item.done"
-            and not (
-                isinstance(output_index, int)
-                and output_index in self._self_output_item_indices
-            )
-        ):
+            if part is not None:
+                payload_kinds = _response_content_part_output_kinds(part)
+        elif event_type == "response.reasoning_summary_part.added":
+            part = getattr(chunk, "part", None)
+            if part is not None and _is_non_empty_str(_get_attr(part, "text")):
+                payload_kinds.add("reasoning_summary")
+        elif event_type == "response.output_item.added":
             item = getattr(chunk, "item", None)
-            has_output = item is not None and _response_item_has_output(item)
+            if item is not None:
+                payload_kinds = _response_item_output_kinds(item)
+        elif event_type == "response.output_item.done":
+            item = getattr(chunk, "item", None)
+            if item is not None:
+                item_kinds = _response_item_output_kinds(item)
+                seen = (
+                    self._self_output_item_payloads.get(output_index)
+                    if output_index is not None
+                    else None
+                )
+                payload_kinds = item_kinds - seen if seen else item_kinds
 
-        if has_output and isinstance(output_index, int):
-            self._self_output_item_indices.add(output_index)
-        return has_output
+        if payload_kinds and output_index is not None:
+            self._self_output_item_payloads.setdefault(
+                output_index, set()
+            ).update(payload_kinds)
+        return bool(payload_kinds)
 
     def _on_stream_end(self) -> None:
         self._stop(None)

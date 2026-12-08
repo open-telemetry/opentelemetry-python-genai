@@ -641,8 +641,12 @@ def _part_has_output(part: Part) -> bool:
     ):
         return True
     tool_call = getattr(part, "tool_call", None)
-    if tool_call is not None and (tool_call.name or tool_call.args):
-        return True
+    if tool_call is not None:
+        tool_type = getattr(tool_call, "tool_type", None)
+        if (
+            bool(tool_type) and tool_type != "TOOL_TYPE_UNSPECIFIED"
+        ) or getattr(tool_call, "args", None):
+            return True
     if part.inline_data is not None and part.inline_data.data:
         return True
     if part.file_data is not None and part.file_data.file_uri:

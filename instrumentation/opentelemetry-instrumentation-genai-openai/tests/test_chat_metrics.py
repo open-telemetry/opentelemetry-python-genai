@@ -643,6 +643,7 @@ def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
             "output_index": 0,
             "content_index": 0,
             "delta": "Hello",
+            "logprobs": [],
         },
         {
             "type": "response.output_text.delta",
@@ -651,6 +652,7 @@ def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
             "output_index": 0,
             "content_index": 0,
             "delta": "",
+            "logprobs": [],
         },
         {
             "type": "response.output_text.done",
@@ -659,6 +661,7 @@ def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
             "output_index": 0,
             "content_index": 0,
             "text": "Hello",
+            "logprobs": [],
         },
         {
             "type": "response.output_item.done",
@@ -820,3 +823,410 @@ async def test_async_responses_streaming_metadata_only_omits_ttfc_and_tpoc(
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
         not in metrics
     )
+
+
+def _base_responses_payload(response_id: str = "resp_1") -> dict[str, object]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 0,
+        "status": "in_progress",
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "max_output_tokens": None,
+        "model": "gpt-4o-mini-2024-07-18",
+        "output": [],
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1.0,
+    }
+
+
+def _responses_sse_body(events: list[dict[str, object]]) -> bytes:
+    return "".join(
+        f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events
+    ).encode()
+
+
+def test_responses_streaming_shell_call_command_delta_counts_as_output(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+    responses_types = getattr(openai.types, "responses", None)
+    if responses_types is None or not hasattr(
+        responses_types, "ResponseShellCallCommandDeltaEvent"
+    ):
+        pytest.skip(
+            "response.shell_call_command.delta not available in this openai version"
+        )
+
+    base_response = _base_responses_payload("resp_shell")
+    events: list[dict[str, object]] = [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "sh_1",
+                "call_id": "call_sh_1",
+                "type": "shell_call",
+                "status": "in_progress",
+                "action": {"commands": []},
+            },
+        },
+        {
+            "type": "response.shell_call_command.added",
+            "sequence_number": 2,
+            "output_index": 0,
+            "command_index": 0,
+            "command": "",
+        },
+        {
+            "type": "response.shell_call_command.delta",
+            "sequence_number": 3,
+            "output_index": 0,
+            "command_index": 0,
+            "delta": "echo ",
+        },
+        {
+            "type": "response.shell_call_command.delta",
+            "sequence_number": 4,
+            "output_index": 0,
+            "command_index": 0,
+            "delta": "",
+        },
+        {
+            "type": "response.shell_call_command.delta",
+            "sequence_number": 5,
+            "output_index": 0,
+            "command_index": 0,
+            "delta": "hi",
+        },
+        {
+            "type": "response.shell_call_command.done",
+            "sequence_number": 6,
+            "output_index": 0,
+            "command_index": 0,
+            "command": "echo hi",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 0,
+            "item": {
+                "id": "sh_1",
+                "call_id": "call_sh_1",
+                "type": "shell_call",
+                "status": "completed",
+                "action": {"commands": ["echo hi"]},
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+    # start=100.0; 9 events at +0.1 each -> qualifying outputs at idx 3 (100.4)
+    # and idx 5 (100.6); stop runs inside idx 8 (100.9).
+    clock = iter([100.0 + 0.1 * i for i in range(10)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.4)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.4)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    # Gap: 100.6 - 100.4 = 0.2; repeated output_item.done is excluded.
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.2)
+
+
+def test_responses_streaming_builtin_tool_calls_count_payload_only(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    base_response = _base_responses_payload("resp_builtin")
+    events: list[dict[str, object]] = [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "ws_1",
+                "type": "web_search_call",
+                "status": "in_progress",
+                "action": {"type": "search", "query": ""},
+            },
+        },
+        {
+            "type": "response.web_search_call.searching",
+            "sequence_number": 2,
+            "item_id": "ws_1",
+            "output_index": 0,
+        },
+        {
+            "type": "response.web_search_call.completed",
+            "sequence_number": 3,
+            "item_id": "ws_1",
+            "output_index": 0,
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "item": {
+                "id": "ws_1",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "OpenTelemetry"},
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": {
+                "id": "fs_1",
+                "type": "file_search_call",
+                "status": "in_progress",
+                "queries": [],
+            },
+        },
+        {
+            "type": "response.file_search_call.searching",
+            "sequence_number": 6,
+            "item_id": "fs_1",
+            "output_index": 1,
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "item": {
+                "id": "fs_1",
+                "type": "file_search_call",
+                "status": "completed",
+                "queries": ["OpenTelemetry"],
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 8,
+            "output_index": 2,
+            "item": {
+                "id": "ws_2",
+                "type": "web_search_call",
+                "status": "in_progress",
+                "action": {"type": "search", "query": "GenAI semconv"},
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 9,
+            "output_index": 2,
+            "item": {
+                "id": "ws_2",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "GenAI semconv"},
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 10,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+    # start=100.0; 11 events at +0.1 each -> qualifying outputs at idx 4 (100.5),
+    # idx 7 (100.8), idx 8 (100.9); idx 9 repeats ws_2 query and is excluded.
+    clock = iter([100.0 + 0.1 * i for i in range(12)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.5)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.5)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    # Gaps: 0.3 (100.8 - 100.5) and 0.1 (100.9 - 100.8) -> count=2, sum=0.4.
+    assert tpoc.count == 2
+    assert tpoc.sum == pytest.approx(0.4)
+
+
+def test_responses_streaming_reasoning_summary_then_encrypted_content_done(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    base_response = _base_responses_payload("resp_reasoning")
+    events: list[dict[str, object]] = [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 2,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": "Thinking...",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "sequence_number": 3,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "text": "Thinking...",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Thinking..."}],
+                "encrypted_content": "gAAAAABencrypted_payload",
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": {
+                "id": "rs_2",
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 6,
+            "item_id": "rs_2",
+            "output_index": 1,
+            "summary_index": 0,
+            "delta": "More thought",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "item": {
+                "id": "rs_2",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "More thought"}],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+    # start=100.0; 9 events at +0.1 each -> qualifying outputs at idx 2 (100.3),
+    # idx 4 (100.5, newly delivered encrypted_content), and idx 6 (100.7);
+    # idx 7 only repeats rs_2 summary and is excluded.
+    clock = iter([100.0 + 0.1 * i for i in range(10)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.3)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.3)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    # Gaps: 0.2 (100.5 - 100.3) and 0.2 (100.7 - 100.5) -> count=2, sum=0.4.
+    assert tpoc.count == 2
+    assert tpoc.sum == pytest.approx(0.4)
