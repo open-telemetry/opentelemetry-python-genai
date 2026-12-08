@@ -25,7 +25,6 @@ from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     ContextData,
     Error,
-    _build_content_attributes,
     _resolve_suppressed_content_and_hook,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
@@ -522,19 +521,10 @@ class InferenceInvocation(_BaseInferenceInvocation):
         if self._request_stream is not None:
             self.data.request_stream = self._request_stream
         self._record_client_metrics()
-        is_recording = self.span.is_recording()
         base_attributes = (
             self._get_attributes()
-            if (is_recording or self._emit_event)
+            if (self.span.is_recording() or self._emit_event)
             else {}
-        )
-        capture_any = (
-            is_recording and self._should_capture_content_on_span
-        ) or (self._emit_event and self._should_capture_content_on_event)
-        extra_content = (
-            _build_content_attributes(prompt_variables=self.prompt_variables)
-            if (capture_any and self.prompt_variables)
-            else None
         )
         # Event reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-events.md#event-eventgen_aiclientinferenceoperationdetails
         self._apply_attributes_and_hook(
@@ -543,7 +533,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
             outputs=self.output_messages,
             system_instruction=self.system_instruction,
             tool_definitions=self.tool_definitions,
-            extra_content_attributes=extra_content,
+            prompt_variables=self.prompt_variables,
             exclude_start_attributes="keys",
             event_name=(
                 "gen_ai.client.inference.operation.details"
@@ -646,6 +636,7 @@ class SuppressedInferenceInvocation(InferenceInvocation):
                 outputs=self.output_messages,
                 system_instruction=self.system_instruction,
                 tool_definitions=self.tool_definitions,
+                prompt_variables=self.prompt_variables,
                 log_record=None,
             )
 

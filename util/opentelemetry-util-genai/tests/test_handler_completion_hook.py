@@ -41,14 +41,17 @@ from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
     CLIENT_INFERENCE_CONTEXT_KEY,
+    CLIENT_RETRIEVAL_CONTEXT_KEY,
     FetchResponseData,
     InferenceData,
+    RetrievalData,
 )
 from opentelemetry.util.genai.types import (
     ContentCapturingMode,
     FunctionToolDefinition,
     InputMessage,
     OutputMessage,
+    RetrievalDocument,
     TextPart,
 )
 
@@ -591,6 +594,7 @@ class TestHandlerOnContentHook(TestCase):
                 GenAI.GEN_AI_OUTPUT_MESSAGES,
                 GenAI.GEN_AI_SYSTEM_INSTRUCTIONS,
                 GenAI.GEN_AI_TOOL_DEFINITIONS,
+                "gen_ai.prompt.variables",
             },
         )
         self.assertEqual(
@@ -606,6 +610,9 @@ class TestHandlerOnContentHook(TestCase):
         self.assertEqual(
             call["attributes"][GenAI.GEN_AI_TOOL_DEFINITIONS], tool_definitions
         )
+        self.assertEqual(
+            call["attributes"]["gen_ai.prompt.variables"], {"city": "Paris"}
+        )
         # Non-content attributes are already set; content attributes are not.
         span_during = call["span_attrs_during_hook"]
         self.assertEqual(span_during[GenAI.GEN_AI_REQUEST_MODEL], "gpt-4o")
@@ -614,14 +621,16 @@ class TestHandlerOnContentHook(TestCase):
         )
         self.assertNotIn(GenAI.GEN_AI_INPUT_MESSAGES, span_during)
         self.assertNotIn(GenAI.GEN_AI_OUTPUT_MESSAGES, span_during)
+        self.assertNotIn("gen_ai.prompt.variables", span_during)
 
         event_during = call["event_attributes"]
         self.assertEqual(
             event_during[GenAI.GEN_AI_RESPONSE_MODEL], "gpt-4o-2024-08-06"
         )
         self.assertNotIn(GenAI.GEN_AI_INPUT_MESSAGES, event_during)
+        self.assertNotIn("gen_ai.prompt.variables", event_during)
 
-        # Finished span and event include both the 4 attributes and prompt_variables.
+        # Finished span and event include all 5 content attributes.
         finished_span = self.span_exporter.get_finished_spans()[0]
         self.assertIn(GenAI.GEN_AI_INPUT_MESSAGES, finished_span.attributes)
         self.assertEqual(
@@ -1127,3 +1136,425 @@ class TestHandlerOnContentHook(TestCase):
             ],
             "caller-override",
         )
+
+    def test_inference_prompt_variables_mutation_and_no_content(self):
+        class RedactVarsHook(CompletionHook):
+            def on_content(
+                self,
+                *,
+                attributes,
+                span,
+                event_attributes=None,
+                operation_name=None,
+            ) -> None:
+                attributes["gen_ai.prompt.variables"] = {"user": "[REDACTED]"}
+                ref = {"gen_ai.prompt.variables_ref": "memory://vars.json"}
+                span.set_attributes(ref)
+                if event_attributes is not None:
+                    event_attributes.update(ref)
+
+        for mode, expect_span, expect_event in (
+            (ContentCapturingMode.NO_CONTENT, False, False),
+            (ContentCapturingMode.SPAN_AND_EVENT, True, True),
+        ):
+            with self.subTest(mode=mode):
+                self.span_exporter.clear()
+                self.log_exporter.clear()
+                handler = self._make_handler(
+                    RedactVarsHook(), content_capturing_mode=mode
+                )
+                inv = handler.inference("openai")
+                inv.prompt_variables = {"user": "Alice"}
+                inv.stop()
+
+                span_attrs = self.span_exporter.get_finished_spans()[
+                    0
+                ].attributes
+                event_attrs = self.log_exporter.get_finished_logs()[
+                    0
+                ].log_record.attributes
+                self.assertEqual(
+                    span_attrs["gen_ai.prompt.variables_ref"],
+                    "memory://vars.json",
+                )
+                self.assertEqual(
+                    event_attrs["gen_ai.prompt.variables_ref"],
+                    "memory://vars.json",
+                )
+                for attrs, expected in (
+                    (span_attrs, expect_span),
+                    (event_attrs, expect_event),
+                ):
+                    if expected:
+                        self.assertEqual(
+                            attrs["gen_ai.prompt.variables"],
+                            {"user": "[REDACTED]"},
+                        )
+                    else:
+                        self.assertNotIn("gen_ai.prompt.variables", attrs)
+
+    def test_suppressed_inference_passes_prompt_variables_to_on_content(self):
+        hook = _RecordingContentHook()
+        handler = self._make_handler(hook)
+        data = InferenceData(upload_completion=True, capture_content=False)
+        tracer = self.tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("outer") as outer_span:
+            ctx = set_value(
+                CLIENT_INFERENCE_CONTEXT_KEY,
+                data,
+                context=set_span_in_context(outer_span),
+            )
+            inv = handler.inference("openai", context=ctx)
+            self.assertTrue(inv.should_capture_content)
+            inv.prompt_variables = {"topic": "otel"}
+            inv.stop()
+
+        self.assertEqual(len(hook.calls), 1)
+        self.assertEqual(
+            hook.calls[0]["attributes"],
+            {"gen_ai.prompt.variables": {"topic": "otel"}},
+        )
+        self.assertIsNone(data.prompt_variable)
+
+    def test_tool_on_content_stop_fail_mutation_and_falsy_values(self):
+        class ToolHook(_RecordingContentHook):
+            def on_content(
+                self,
+                *,
+                attributes,
+                span,
+                event_attributes=None,
+                operation_name=None,
+            ) -> None:
+                super().on_content(
+                    attributes=attributes,
+                    span=span,
+                    event_attributes=event_attributes,
+                    operation_name=operation_name,
+                )
+                if GenAI.GEN_AI_TOOL_CALL_ARGUMENTS in attributes:
+                    attributes[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS] = {
+                        "city": "[REDACTED]"
+                    }
+                    span.set_attribute(
+                        "gen_ai.tool.call.arguments_ref", "memory://args.json"
+                    )
+
+        for mode, expect_inline in (
+            (ContentCapturingMode.NO_CONTENT, False),
+            (ContentCapturingMode.EVENT_ONLY, False),
+            (ContentCapturingMode.SPAN_ONLY, True),
+            (ContentCapturingMode.SPAN_AND_EVENT, True),
+        ):
+            for fail in (False, True):
+                with self.subTest(mode=mode, fail=fail):
+                    self.span_exporter.clear()
+                    hook = ToolHook()
+                    handler = self._make_handler(
+                        hook, content_capturing_mode=mode
+                    )
+                    inv = handler.tool("get_weather")
+                    self.assertTrue(inv.should_capture_content)
+                    inv.tool_call_id = "call_1"
+                    inv.tool_description = "Fetch weather"
+                    inv.arguments = {"city": "Paris"}
+                    inv.tool_result = False
+                    if fail:
+                        inv.fail(RuntimeError("tool boom"))
+                    else:
+                        inv.stop()
+
+                    self.assertFalse(hook.on_completion_called)
+                    self.assertEqual(len(hook.calls), 1)
+                    call = hook.calls[0]
+                    self.assertEqual(call["operation_name"], "execute_tool")
+                    self.assertIsNone(call["event_attributes"])
+                    self.assertEqual(
+                        call["attributes"],
+                        {
+                            GenAI.GEN_AI_TOOL_CALL_ARGUMENTS: {
+                                "city": "Paris"
+                            },
+                            GenAI.GEN_AI_TOOL_CALL_RESULT: False,
+                        },
+                    )
+                    span_during = call["span_attrs_during_hook"]
+                    self.assertEqual(
+                        span_during[GenAI.GEN_AI_TOOL_CALL_ID], "call_1"
+                    )
+                    if fail:
+                        self.assertEqual(
+                            span_during[error_attributes.ERROR_TYPE],
+                            "RuntimeError",
+                        )
+                    self.assertNotIn(
+                        GenAI.GEN_AI_TOOL_CALL_ARGUMENTS, span_during
+                    )
+                    self.assertNotIn(
+                        GenAI.GEN_AI_TOOL_CALL_RESULT, span_during
+                    )
+
+                    finished = self.span_exporter.get_finished_spans()[
+                        0
+                    ].attributes
+                    self.assertEqual(
+                        finished["gen_ai.tool.call.arguments_ref"],
+                        "memory://args.json",
+                    )
+                    if expect_inline:
+                        self.assertEqual(
+                            finished[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS],
+                            {"city": "[REDACTED]"},
+                        )
+                        self.assertIs(
+                            finished[GenAI.GEN_AI_TOOL_CALL_RESULT], False
+                        )
+                    else:
+                        self.assertNotIn(
+                            GenAI.GEN_AI_TOOL_CALL_ARGUMENTS, finished
+                        )
+                        self.assertNotIn(
+                            GenAI.GEN_AI_TOOL_CALL_RESULT, finished
+                        )
+
+    def test_retrieval_on_content_stop_fail_sanitization_and_mutation(self):
+        class RetrievalHook(_RecordingContentHook):
+            def on_content(
+                self,
+                *,
+                attributes,
+                span,
+                event_attributes=None,
+                operation_name=None,
+            ) -> None:
+                super().on_content(
+                    attributes=attributes,
+                    span=span,
+                    event_attributes=event_attributes,
+                    operation_name=operation_name,
+                )
+                if GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT in attributes:
+                    attributes[GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT] = (
+                        "[REDACTED]"
+                    )
+                    span.set_attribute(
+                        "gen_ai.retrieval.query.text_ref",
+                        "memory://query.json",
+                    )
+
+        for mode, expect_inline in (
+            (ContentCapturingMode.NO_CONTENT, False),
+            (ContentCapturingMode.EVENT_ONLY, False),
+            (ContentCapturingMode.SPAN_ONLY, True),
+            (ContentCapturingMode.SPAN_AND_EVENT, True),
+        ):
+            for fail in (False, True):
+                with self.subTest(mode=mode, fail=fail):
+                    self.span_exporter.clear()
+                    hook = RetrievalHook()
+                    handler = self._make_handler(
+                        hook, content_capturing_mode=mode
+                    )
+                    inv = handler.retrieval(data_source_id="ds-1")
+                    self.assertTrue(inv.should_capture_content)
+                    inv.top_k = 5
+                    inv.query_text = "secret query"
+                    inv.documents = [
+                        RetrievalDocument(id="d1", score=float("nan")),
+                        RetrievalDocument(id="d2", score=0.9),
+                    ]
+                    if fail:
+                        inv.fail(RuntimeError("retrieval boom"))
+                    else:
+                        inv.stop()
+
+                    self.assertFalse(hook.on_completion_called)
+                    self.assertEqual(len(hook.calls), 1)
+                    call = hook.calls[0]
+                    self.assertEqual(call["operation_name"], "retrieval")
+                    self.assertIsNone(call["event_attributes"])
+                    self.assertEqual(
+                        call["attributes"][GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT],
+                        "secret query",
+                    )
+                    docs = call["attributes"][GenAI.GEN_AI_RETRIEVAL_DOCUMENTS]
+                    self.assertEqual(docs[0], {"id": "d1"})
+                    self.assertIsInstance(docs[1], RetrievalDocument)
+                    self.assertEqual(docs[1].id, "d2")
+
+                    span_during = call["span_attrs_during_hook"]
+                    self.assertEqual(span_during["gen_ai.retrieval.top_k"], 5)
+                    if fail:
+                        self.assertEqual(
+                            span_during[error_attributes.ERROR_TYPE],
+                            "RuntimeError",
+                        )
+                    self.assertNotIn(
+                        GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT, span_during
+                    )
+                    self.assertNotIn(
+                        GenAI.GEN_AI_RETRIEVAL_DOCUMENTS, span_during
+                    )
+
+                    finished = self.span_exporter.get_finished_spans()[
+                        0
+                    ].attributes
+                    self.assertEqual(
+                        finished["gen_ai.retrieval.query.text_ref"],
+                        "memory://query.json",
+                    )
+                    if expect_inline:
+                        self.assertEqual(
+                            finished[GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT],
+                            "[REDACTED]",
+                        )
+                        self.assertEqual(
+                            finished[GenAI.GEN_AI_RETRIEVAL_DOCUMENTS],
+                            ({"id": "d1"}, {"id": "d2", "score": 0.9}),
+                        )
+                    else:
+                        self.assertNotIn(
+                            GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT, finished
+                        )
+                        self.assertNotIn(
+                            GenAI.GEN_AI_RETRIEVAL_DOCUMENTS, finished
+                        )
+
+    def test_suppressed_retrieval_on_content_and_legacy_behavior(self):
+        class RefHook(_RecordingContentHook):
+            def on_content(
+                self,
+                *,
+                attributes,
+                span,
+                event_attributes=None,
+                operation_name=None,
+            ) -> None:
+                super().on_content(
+                    attributes=attributes,
+                    span=span,
+                    event_attributes=event_attributes,
+                    operation_name=operation_name,
+                )
+                span.set_attribute(
+                    "gen_ai.retrieval.documents_ref", "memory://docs.json"
+                )
+
+        tracer = self.tracer_provider.get_tracer(__name__)
+
+        # upload_completion=True triggers on_content without leaking to context.
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.span_exporter.clear()
+                hook = RefHook()
+                handler = self._make_handler(hook)
+                data = RetrievalData(
+                    upload_completion=True, capture_content=False
+                )
+                with tracer.start_as_current_span("outer") as outer_span:
+                    ctx = set_value(
+                        CLIENT_RETRIEVAL_CONTEXT_KEY,
+                        data,
+                        context=set_span_in_context(outer_span),
+                    )
+                    inv = handler.retrieval(data_source_id="ds-1", context=ctx)
+                    self.assertTrue(inv.should_capture_content)
+                    inv.query_text = "q"
+                    inv.documents = [
+                        RetrievalDocument(id="d1", score=float("inf"))
+                    ]
+                    if fail:
+                        inv.fail(RuntimeError("boom"))
+                    else:
+                        inv.stop()
+
+                self.assertEqual(len(hook.calls), 1)
+                self.assertEqual(hook.calls[0]["operation_name"], "retrieval")
+                self.assertEqual(
+                    hook.calls[0]["attributes"],
+                    {
+                        GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT: "q",
+                        GenAI.GEN_AI_RETRIEVAL_DOCUMENTS: [{"id": "d1"}],
+                    },
+                )
+                self.assertIsNone(data.retrieval_query_text)
+                self.assertIsNone(data.retrieval_documents)
+                self.assertEqual(
+                    self.span_exporter.get_finished_spans()[0].attributes[
+                        "gen_ai.retrieval.documents_ref"
+                    ],
+                    "memory://docs.json",
+                )
+
+        # Default upload_completion=False suppresses hook.
+        hook_default = RefHook()
+        handler_default = self._make_handler(hook_default)
+        with tracer.start_as_current_span("outer") as outer_span:
+            ctx = set_value(
+                CLIENT_RETRIEVAL_CONTEXT_KEY,
+                RetrievalData(),
+                context=set_span_in_context(outer_span),
+            )
+            inv = handler_default.retrieval(context=ctx)
+            self.assertFalse(inv.should_capture_content)
+            inv.stop()
+        self.assertEqual(len(hook_default.calls), 0)
+
+        # Legacy on_completion hook is not invoked even when upload_completion=True.
+        legacy_hook = MagicMock()
+        handler_legacy = self._make_handler(legacy_hook)
+        with tracer.start_as_current_span("outer") as outer_span:
+            ctx = set_value(
+                CLIENT_RETRIEVAL_CONTEXT_KEY,
+                RetrievalData(upload_completion=True),
+                context=set_span_in_context(outer_span),
+            )
+            inv = handler_legacy.retrieval(context=ctx)
+            self.assertFalse(inv.should_capture_content)
+            inv.stop()
+        legacy_hook.on_completion.assert_not_called()
+
+    def test_tool_and_retrieval_on_content_unsampled_and_enabled_gating(self):
+        class DisabledForToolAndRetrieval(_RecordingContentHook):
+            def enabled(self, *, operation_name=None, context=None) -> bool:
+                return operation_name not in ("execute_tool", "retrieval")
+
+        disabled_hook = DisabledForToolAndRetrieval()
+        disabled_handler = self._make_handler(disabled_hook)
+        tool_inv = disabled_handler.tool("fn")
+        self.assertFalse(tool_inv.should_capture_content)
+        tool_inv.stop()
+        ret_inv = disabled_handler.retrieval()
+        self.assertFalse(ret_inv.should_capture_content)
+        ret_inv.stop()
+        self.assertEqual(len(disabled_hook.calls), 0)
+
+        unsampled_hook = _RecordingContentHook()
+        unsampled_handler = self._make_handler(
+            unsampled_hook,
+            tracer_provider=TracerProvider(sampler=ALWAYS_OFF),
+        )
+        t = unsampled_handler.tool("fn")
+        t.arguments = {"x": 1}
+        t.stop()
+        r = unsampled_handler.retrieval()
+        r.query_text = "hello"
+        r.stop()
+        self.assertEqual(
+            [c["operation_name"] for c in unsampled_hook.calls],
+            ["execute_tool", "retrieval"],
+        )
+
+    def test_embedding_and_user_speech_do_not_call_on_content(self):
+        hook = _RecordingContentHook()
+        handler = self._make_handler(hook)
+
+        emb = handler.embedding("openai", request_model="text-embedding-3")
+        self.assertFalse(emb.should_capture_content)
+        emb.stop()
+
+        speech = handler.user_speech(provider="openai")
+        self.assertFalse(speech.should_capture_content)
+        speech.stop()
+
+        self.assertEqual(len(hook.calls), 0)

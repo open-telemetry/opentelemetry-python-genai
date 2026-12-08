@@ -17,7 +17,10 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
 )
-from opentelemetry.util.genai.completion_hook import _NoOpCompletionHook
+from opentelemetry.util.genai.completion_hook import (
+    CompletionHook,
+    _NoOpCompletionHook,
+)
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,
     object_to_any_value,
@@ -67,6 +70,7 @@ class ToolInvocation(GenAIInvocation):
     """
 
     _exception_event_name = "gen_ai.execute_tool.exception"
+    _supports_legacy_completion_hook = False
 
     def __init__(
         self,
@@ -75,6 +79,7 @@ class ToolInvocation(GenAIInvocation):
         logger: Logger,
         name: str,
         *,
+        completion_hook: CompletionHook | None = None,
         tool_type: str | None = None,
         agent_name: str | None = None,
         tool_call_id: str | None = None,
@@ -110,7 +115,9 @@ class ToolInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            _NoOpCompletionHook(),
+            completion_hook
+            if completion_hook is not None
+            else _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {name}" if name else _operation_name,
             span_kind=SpanKind.INTERNAL,
@@ -182,35 +189,39 @@ class ToolInvocation(GenAIInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
+    def _get_content_attributes(self) -> dict[str, AttributeValue]:
+        optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
+            (
+                GenAI.GEN_AI_TOOL_CALL_ARGUMENTS,
+                object_to_any_value(self.arguments),
+            ),
+            (
+                GenAI.GEN_AI_TOOL_CALL_RESULT,
+                object_to_any_value(self.tool_result),
+            ),
+        )
+        return {k: v for k, v in optional_attrs if v is not None}
+
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        capture_content_on_span = self._should_capture_content_on_span
-        optional_attrs = (
-            (GenAI.GEN_AI_TOOL_TYPE, self._data.tool_type),
-            (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
-            (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
-            (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
-            (
-                GenAI.GEN_AI_TOOL_CALL_ARGUMENTS,
-                object_to_any_value(self.arguments)
-                if capture_content_on_span
-                else None,
-            ),
-            (
-                GenAI.GEN_AI_TOOL_CALL_RESULT,
-                object_to_any_value(self.tool_result)
-                if capture_content_on_span
-                else None,
-            ),
+        base_attributes: dict[str, AttributeValue] = {}
+        if self.span.is_recording():
+            optional_attrs = (
+                (GenAI.GEN_AI_TOOL_TYPE, self._data.tool_type),
+                (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
+                (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
+                (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
+            )
+            base_attributes = {
+                k: v for k, v in optional_attrs if v is not None
+            }
+        self._apply_attributes_and_hook(
+            base_attributes,
+            build_content_attributes=self._get_content_attributes,
         )
-        attributes: dict[str, AttributeValue] = {
-            k: v for k, v in optional_attrs if v is not None
-        }
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
         self._record_metrics()
 
     def _record_metrics(self) -> None:
