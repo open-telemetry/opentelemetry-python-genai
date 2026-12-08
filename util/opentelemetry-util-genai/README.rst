@@ -187,12 +187,17 @@ Environment Variables
 
 Message content capture can be configured through the environment or programmatically.
 By default, message content will not be captured.
-Set the environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of:
+Set the environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of:
 
 - ``NO_CONTENT``: Do not capture message content (default).
 - ``SPAN_ONLY``: Capture message content in spans only.
 - ``EVENT_ONLY``: Capture message content in events only.
 - ``SPAN_AND_EVENT``: Capture message content in both spans and events.
+
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` is deprecated and remains
+supported as a fallback when ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` is
+unset or empty (when both are set, ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``
+takes precedence).
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``TelemetryHandler``.
@@ -243,7 +248,9 @@ information. The event is not emitted for failures reported without an exception
 Completion Hook / Upload
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK``: Name of the completion hook entry point to load (e.g. ``upload``).
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK``: Name of the completion hook entry point to load (e.g. ``upload``).
+  ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` is deprecated and remains supported as a fallback when
+  ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` is unset or empty.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH``: An ``fsspec``-compatible URI/path for uploading prompts and completions
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``). Required when using the ``upload`` hook.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT``: Format for uploaded data -- ``json`` (default) or ``jsonl``.
@@ -389,7 +396,7 @@ Additional capabilities are provided via optional extras:
       pip install opentelemetry-util-genai[wrapt]
 
 - ``upload`` -- Installs ``fsspec`` for the built-in ``upload`` completion hook
-  (``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``) to upload captured prompts and
+  (``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``) to upload captured prompts and
   completions to local or cloud object storage::
 
       pip install opentelemetry-util-genai[upload]

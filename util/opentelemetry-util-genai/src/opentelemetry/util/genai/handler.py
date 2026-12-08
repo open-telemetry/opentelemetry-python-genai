@@ -138,7 +138,7 @@ class TelemetryHandler:
                 library, reported as the instrumentation scope version.
             content_capturing_mode: overrides the environment-configured
                 content-capturing mode. When None, the value is read from
-                OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT.
+                OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT.
         """
         schema_url = Schemas.V1_37_0.value
         # The scope name and version must describe the same library, so a
