@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from smolagents import AgentMaxStepsError
 from smolagents.agents import RunResult
-from smolagents.memory import ActionStep, FinalAnswerStep
+from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep
 from smolagents.models import REMOVE_PARAMETER
 
 from opentelemetry.semconv._incubating.attributes import (
@@ -50,12 +50,13 @@ from .provider import resolve_provider
 
 if TYPE_CHECKING:
     from smolagents.agents import MultiStepAgent
-    from smolagents.memory import PlanningStep
+    from smolagents.memory import TaskStep
     from smolagents.models import (
         ChatMessage,
         ChatMessageStreamDelta,
         Model,
     )
+    from smolagents.monitoring import TokenUsage
 
 _logger = logging.getLogger(__name__)
 
@@ -65,11 +66,12 @@ _Wrapper: TypeAlias = Callable[
     [Callable[..., Any], _InstanceT, tuple[Any, ...], dict[str, Any]], Any
 ]
 
-# Quote the alias because ``PlanningStep`` and ``ChatMessageStreamDelta`` are
+# Quote the aliases because ``ChatMessageStreamDelta`` and ``TaskStep`` are
 # imported only for type checking.
 _RunStreamChunk: TypeAlias = (
     "ActionStep | PlanningStep | FinalAnswerStep | ChatMessageStreamDelta"
 )
+_MemorySteps: TypeAlias = "list[TaskStep | ActionStep | PlanningStep]"
 
 
 def _finish(
@@ -407,18 +409,44 @@ def _record_run_answer(
         ]
 
 
+def _record_run_usage(
+    invocation: LocalAgentInvocation,
+    agent: MultiStepAgent,
+    prior_steps: _MemorySteps,
+    prior_count: int,
+) -> None:
+    # ``run()`` swaps in a new step list when it resets the memory and appends
+    # to the old one otherwise. As in ``RunResult.token_usage``, a step without
+    # counts leaves the total unknown.
+    steps = agent.memory.steps
+    run_steps = steps[prior_count:] if steps is prior_steps else steps
+    usages: list[TokenUsage] = []
+    for step in run_steps:
+        if isinstance(step, (ActionStep, PlanningStep)):
+            if step.token_usage is None:
+                return
+            usages.append(step.token_usage)
+    if usages:
+        invocation.input_tokens = sum(usage.input_tokens for usage in usages)
+        invocation.output_tokens = sum(usage.output_tokens for usage in usages)
+
+
 class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
     def __init__(
         self,
         stream: Generator[_RunStreamChunk, None, None],
         invocation: LocalAgentInvocation,
         agent: MultiStepAgent,
+        prior_steps: _MemorySteps,
+        prior_count: int,
         *,
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_agent_invocation = invocation
         self._self_agent = agent
+        self._self_prior_steps = prior_steps
+        self._self_prior_count = prior_count
         self._self_capture_content = capture_content
         self._self_final_output: object = None
         self._self_saw_final = False
@@ -439,8 +467,17 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
             self._self_saw_final = True
             self._finalize_success()
 
+    def _record_usage(self) -> None:
+        _record_run_usage(
+            self._self_agent_invocation,
+            self._self_agent,
+            self._self_prior_steps,
+            self._self_prior_count,
+        )
+
     def _on_stream_end(self) -> None:
         try:
+            self._record_usage()
             if self._self_saw_final:
                 _record_run_answer(
                     self._self_agent_invocation,
@@ -452,6 +489,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
             _finish(self._self_agent_invocation)
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._record_usage()
         _finish(self._self_agent_invocation, error)
 
 
@@ -478,6 +516,8 @@ def _record_agent_run(
     agent: MultiStepAgent,
     bound: dict[str, Any],
     result: object,
+    prior_steps: _MemorySteps,
+    prior_count: int,
     *,
     capture_content: bool,
 ) -> _AgentRunStreamWrapper | None:
@@ -493,12 +533,15 @@ def _record_agent_run(
             result,
             invocation,
             agent,
+            prior_steps,
+            prior_count,
             capture_content=capture_content,
         )
 
     # ``return_full_result`` can be set on the agent, so ``run(task)`` can
     # return ``RunResult``.
     output = result.output if isinstance(result, RunResult) else result
+    _record_run_usage(invocation, agent, prior_steps, prior_count)
     _record_run_answer(
         invocation, agent, output, capture_content=capture_content
     )
@@ -523,17 +566,25 @@ def agent_run(handler: TelemetryHandler) -> _Wrapper[MultiStepAgent]:
             request_model=getattr(agent.model, "model_id", None),
             _attach_to_context=False,
         )
+        prior_steps = agent.memory.steps
+        prior_count = len(prior_steps)
 
         with invocation.activate():
             _record_agent(
                 invocation, agent, bound, capture_content=capture_content
             )
-            result = wrapped(*args, **kwargs)
+            try:
+                result = wrapped(*args, **kwargs)
+            except BaseException:
+                _record_run_usage(invocation, agent, prior_steps, prior_count)
+                raise
             stream = _record_agent_run(
                 invocation,
                 agent,
                 bound,
                 result,
+                prior_steps,
+                prior_count,
                 capture_content=capture_content,
             )
         if stream is not None:

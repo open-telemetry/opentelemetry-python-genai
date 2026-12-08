@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from smolagents import (
+    AgentError,
     AgentExecutionError,
     CodeAgent,
     OpenAIModel,
@@ -459,14 +460,144 @@ def test_agent_run_metrics(
         GenAI.GEN_AI_AGENT_NAME: "CodeAgent",
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
     } in data_point_attributes(duration)
-    # A run reports no token counts of its own: each model call records its
+    # A run records no token metric of its own: each model call records its
     # own, and totalling the steps here would count them a second time.
     assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_run_reports_the_token_usage_of_all_its_steps(
+    instrument_with_content, span_exporter, stream: bool
+) -> None:
+    # Two steps plus the answer synthesized at ``max_steps``: three calls.
+    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=2)
+    if stream:
+        list(agent.run("Test question", stream=True))
+    else:
+        agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 9
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 15
+
+
+def test_run_token_usage_includes_planning_steps(
+    instrument_with_content, span_exporter
+) -> None:
+    agent = CodeAgent(
+        tools=[], model=FakeCodeModel(), max_steps=3, planning_interval=1
+    )
+    agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 22
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 14
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_run_token_usage_leaves_out_earlier_runs(
+    instrument_with_content, span_exporter, reset: bool
+) -> None:
+    agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+    agent.run("First question")
+    agent.run("Second question", reset=reset)
+
+    spans = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert len(spans) == 2
+    for span in spans:
+        assert attr(span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+        assert attr(span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+
+
+def test_run_rejected_before_it_starts_reports_no_token_usage(
+    instrument_with_content, span_exporter
+) -> None:
+    agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+    agent.run("First question")
+    with pytest.raises(TypeError):
+        agent.run("Second question", unknown_argument=True)
+
+    _, rejected = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert rejected.status.status_code == StatusCode.ERROR
+    assert attr(rejected, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
+    assert attr(rejected, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+
+
+class _ModelWithoutTokenUsage(FakeCodeModel):
+    def generate(self, messages: list[Any], **kwargs: Any) -> ChatMessage:
+        message = super().generate(messages, **kwargs)
+        message.token_usage = None
+        return message
+
+
+def test_run_with_a_step_without_token_counts_reports_no_token_usage(
+    instrument_with_content, span_exporter
+) -> None:
+    agent = CodeAgent(tools=[], model=_ModelWithoutTokenUsage(), max_steps=3)
+    agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_interrupted_run_reports_the_token_usage_of_finished_steps(
+    instrument_with_content, span_exporter, stream: bool
+) -> None:
+    def _interrupt(step: ActionStep, agent: CodeAgent) -> None:
+        agent.interrupt()
+
+    agent = CodeAgent(
+        tools=[],
+        model=NeverFinishingCodeModel(),
+        max_steps=3,
+        step_callbacks=[_interrupt],
+    )
+    with pytest.raises(AgentError, match="interrupted"):
+        if stream:
+            list(agent.run("Test question", stream=True))
+        else:
+            agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert agent_span.status.status_code == StatusCode.ERROR
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 5
+
+
+def test_streaming_run_closed_early_reports_the_token_usage_of_finished_steps(
+    instrument_with_content, span_exporter
+) -> None:
+    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=3)
+    stream = agent.run("Test question", stream=True)
+    for step in stream:
+        if isinstance(step, ActionStep):
+            break
+    stream.close()
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 5
 
 
 @pytest.mark.parametrize("stream", [False, True])
