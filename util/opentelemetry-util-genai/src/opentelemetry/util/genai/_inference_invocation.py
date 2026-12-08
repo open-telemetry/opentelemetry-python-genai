@@ -8,9 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
-from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
-from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+from opentelemetry.logs import Logger, SeverityNumber
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -26,9 +25,8 @@ from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     ContextData,
     Error,
-    _is_active_completion_hook,
+    _build_content_attributes,
     _resolve_suppressed_content_and_hook,
-    get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
@@ -346,19 +344,6 @@ class InferenceInvocation(_BaseInferenceInvocation):
     def prompt_variables(self, value: Mapping[str, object] | None) -> None:
         self.data.prompt_variable = value
 
-    def _get_message_attributes(
-        self, *, for_span: bool
-    ) -> dict[str, AttributeValue]:
-        return get_content_attributes(
-            input_messages=self.input_messages,
-            output_messages=self.output_messages,
-            system_instruction=self.system_instruction,
-            tool_definitions=self.tool_definitions,
-            prompt_variables=self.prompt_variables,
-            for_span=for_span,
-            content_capturing_mode=self._content_capturing_mode,
-        )
-
     def record_stream_chunk(self) -> None:
         """Mark the request as streamed and record one output chunk arriving."""
         if self._finished:
@@ -536,49 +521,35 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.metric_attributes = self.metric_attributes
         if self._request_stream is not None:
             self.data.request_stream = self._request_stream
-        attributes: dict[str, AttributeValue] = {}
-        attributes.update(self._get_attributes())
-        attributes.update(self._get_message_attributes(for_span=True))
-        attributes.update(self.attributes)
-        start_keys = set(self._start_attributes)
-        span_attributes = {
-            k: v for k, v in attributes.items() if k not in start_keys
-        }
-        self.span.set_attributes(span_attributes)
         self._record_client_metrics()
-        log_record = self._maybe_create_event()
-        self._call_completion_hook(
+        is_recording = self.span.is_recording()
+        base_attributes = (
+            self._get_attributes()
+            if (is_recording or self._emit_event)
+            else {}
+        )
+        capture_any = (
+            is_recording and self._should_capture_content_on_span
+        ) or (self._emit_event and self._should_capture_content_on_event)
+        extra_content = (
+            _build_content_attributes(prompt_variables=self.prompt_variables)
+            if (capture_any and self.prompt_variables)
+            else None
+        )
+        # Event reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-events.md#event-eventgen_aiclientinferenceoperationdetails
+        self._apply_attributes_and_hook(
+            base_attributes,
             inputs=self.input_messages,
             outputs=self.output_messages,
             system_instruction=self.system_instruction,
             tool_definitions=self.tool_definitions,
-            log_record=log_record,
-        )
-        if log_record is not None:
-            self._logger.emit(log_record)
-
-    def _maybe_create_event(self) -> LogRecord | None:
-        """Emit a gen_ai.client.inference.operation.details event.
-
-        For more details, see the semantic convention documentation:
-        https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-events.md#event-eventgen_aiclientinferenceoperationdetails
-        """
-        if not self._emit_event:
-            return None
-
-        attributes: dict[str, AttributeValue] = {}
-        attributes.update(self._start_attributes)
-        attributes.update(self._get_attributes())
-        attributes.update(self._get_message_attributes(for_span=False))
-        attributes.update(self.attributes)
-        if _is_active_completion_hook(self._completion_hook):
-            # Hooks run before emission and may mutate the content models.
-            attributes = dict(BoundedAttributes(attributes=attributes))
-        return LogRecord(
-            event_name="gen_ai.client.inference.operation.details",
-            attributes=attributes,
-            context=self._span_context,
-            severity_number=SeverityNumber.DEBUG,
+            extra_content_attributes=extra_content,
+            exclude_start_attributes="keys",
+            event_name=(
+                "gen_ai.client.inference.operation.details"
+                if self._emit_event
+                else None
+            ),
         )
 
 
