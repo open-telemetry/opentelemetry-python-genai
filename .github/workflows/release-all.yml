@@ -51,11 +51,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           packages=()
+          util_is_dev=false
           while IFS= read -r package; do
             [[ -z "$package" ]] && continue
             version=$(./scripts/eachdist.py version --package "$package")
             if [[ "$version" == *.dev ]]; then
               echo "Skipping ${package}: version still has .dev suffix (${version})"
+              [[ "$package" == "opentelemetry-util-genai" ]] && util_is_dev=true
               continue
             fi
             tag="${package}==${version}"
@@ -73,9 +75,15 @@ jobs:
           fi
 
           json=$(printf '%s\n' "${packages[@]}" | jq -R . | jq -s -c .)
+          instrumentations=$(jq -c 'map(select(. != "opentelemetry-util-genai"))' <<< "$json")
+          if [[ "$util_is_dev" == "true" && "$instrumentations" != "[]" ]]; then
+            echo "Cannot release instrumentations while opentelemetry-util-genai is still at a .dev version"
+            exit 1
+          fi
+
           echo "packages=${json}" >> "$GITHUB_OUTPUT"
           echo "util=$(jq -r 'index("opentelemetry-util-genai") != null' <<< "$json")" >> "$GITHUB_OUTPUT"
-          echo "instrumentations=$(jq -c 'map(select(. != "opentelemetry-util-genai"))' <<< "$json")" >> "$GITHUB_OUTPUT"
+          echo "instrumentations=${instrumentations}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: enumerate
