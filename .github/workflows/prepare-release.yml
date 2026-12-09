@@ -1,32 +1,6 @@
 name: "Prepare release"
 on:
   workflow_dispatch:
-    inputs:
-      package:
-        type: choice
-        options:
-        - ''
-        - opentelemetry-instrumentation-genai-agno
-        - opentelemetry-instrumentation-genai-anthropic
-        - opentelemetry-instrumentation-genai-bedrock
-        - opentelemetry-instrumentation-genai-claude-agent-sdk
-        - opentelemetry-instrumentation-genai-dspy
-        - opentelemetry-instrumentation-google-genai
-        - opentelemetry-instrumentation-genai-langchain
-        - opentelemetry-instrumentation-genai-llama-index
-        - opentelemetry-instrumentation-genai-ollama
-        - opentelemetry-instrumentation-genai-openai-agents
-        - opentelemetry-instrumentation-genai-openai
-        - opentelemetry-instrumentation-genai-portkey
-        - opentelemetry-instrumentation-genai-qwen-agent
-        - opentelemetry-instrumentation-genai-qwenpaw
-        - opentelemetry-instrumentation-genai-smolagents
-        - opentelemetry-util-genai
-        description: >
-          Restrict to a single package. Leave empty to prepare every package
-          with pending changelog fragments.
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -34,7 +8,7 @@ permissions:
 env:
   UV_LOCKED: "true"
 
-run-name: "Prepare release${{ inputs.package && format(': {0}', inputs.package) || ' (all)' }}"
+run-name: "Prepare release"
 
 jobs:
   prepare:
@@ -53,42 +27,19 @@ jobs:
             exit 1
           fi
 
-      - name: Select packages with changelog fragments
+      - name: Select packages
         id: packages
         run: |
-          set -e
-          mapfile -t candidates < <(./scripts/eachdist.py packages-with-changelog-fragments)
-          if [[ ${#candidates[@]} -eq 0 ]]; then
-            echo "No packages with changelog fragments found"
-            exit 1
-          fi
-
-          selected=()
-          filter='${{ inputs.package }}'
-          if [[ -n "$filter" ]]; then
-            for package in "${candidates[@]}"; do
-              if [[ "$package" == "$filter" ]]; then
-                selected+=("$package")
-              fi
-            done
-            if [[ ${#selected[@]} -eq 0 ]]; then
-              echo "Package '$filter' has no changelog fragments to release"
-              exit 1
-            fi
-          else
-            selected=("${candidates[@]}")
-          fi
-
-          printf 'Preparing: %s\n' "${selected[@]}"
+          # Instrumentations pin opentelemetry-util-genai to one minor, so every
+          # published package ships on every release, with or without changes.
           {
             echo "packages<<EOF"
-            printf '%s\n' "${selected[@]}"
+            ./scripts/eachdist.py list-release-packages
             echo "EOF"
-            echo "count=${#selected[@]}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Prepare selected packages for release
         run: |
@@ -99,6 +50,9 @@ jobs:
           done <<< "${STEPS_PACKAGES_OUTPUTS_PACKAGES}"
         env:
           STEPS_PACKAGES_OUTPUTS_PACKAGES: ${{ steps.packages.outputs.packages }}
+
+      - name: Regenerate instrumentations README
+        run: python3 ./scripts/generate_instrumentation_readme.py
 
       - name: Configure CLA-approved git bot
         run: .github/scripts/use-cla-approved-github-bot.sh
@@ -114,20 +68,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_TOKEN: ${{ steps.otelbot-token.outputs.token }}
-          PACKAGES: ${{ steps.packages.outputs.packages }}
-          COUNT: ${{ steps.packages.outputs.count }}
         run: |
-          if [[ "$COUNT" -eq 1 ]]; then
-            package=$(echo "$PACKAGES" | head -n1)
-            version=$(./scripts/eachdist.py version --package "$package")
-            title="Prepare release for ${package} v${version}"
-            body="Prepare \`${package}\` v\`${version}\` for release."
-            branch="otelbot/prepare-${package}-v${version}"
-          else
-            title="Prepare release for all packages with changelog fragments"
-            body="Prepare all packages that have towncrier changelog fragments for release."
-            branch="otelbot/prepare-release-all-$(date +%Y%m%d)"
-          fi
+          version=$(./scripts/eachdist.py version --package opentelemetry-util-genai)
+          title="Prepare release v${version}"
+          body="Prepare all published packages for release v\`${version}\`."
+          branch="otelbot/prepare-release-v${version}"
 
           git commit -a -m "$title"
           gh auth setup-git
