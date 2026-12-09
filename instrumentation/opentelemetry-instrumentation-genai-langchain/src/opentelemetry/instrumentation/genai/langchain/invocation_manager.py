@@ -76,6 +76,10 @@ class _InvocationManager:
         invocation_state = self._invocations.get(run_id)
         return invocation_state.invocation if invocation_state else None
 
+    def is_invocation_ended(self, run_id: UUID) -> bool:
+        invocation_state = self._invocations.get(run_id)
+        return invocation_state is None or invocation_state.ended
+
     def get_agent_name(self, run_id: UUID) -> str | None:
         invocation_state = self._invocations.get(run_id)
         return invocation_state.agent_name if invocation_state else None

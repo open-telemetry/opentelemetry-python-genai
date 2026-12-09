@@ -951,6 +951,10 @@ def test_chat_completion_with_raw_response_streaming_read_without_parse(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1  # span closed, did not leak
     assert spans[0].end_time is not None
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        not in spans[0].attributes
+    )
 
 
 def test_abandoned_streaming_response_still_emits_span(
@@ -2202,13 +2206,26 @@ def _chat_stream_chunk(choices):
     }
 
 
+class _ChatByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __iter__(self):
+        yield self._body
+
+    async def __aiter__(self):
+        yield self._body
+
+
 def _chat_sse_handler(chunks):
     body = (
         b"".join(f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks)
         + b"data: [DONE]\n\n"
     )
     return lambda _request: httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, content=body
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_ChatByteStream(body),
     )
 
 
@@ -2367,3 +2384,39 @@ def test_chat_completion_raw_response_stream_eof_without_finish_reason(
             not in span.attributes
         )
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "streaming_response", [False, True], ids=["raw", "streaming"]
+)
+def test_chat_completion_raw_response_stream_closed_without_parse(
+    span_exporter,
+    instrument_no_content,
+    streaming_response,
+):
+    chunks = [_chat_stream_chunk([(0, "hi", None)])]
+    client = OpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(_chat_sse_handler(chunks))
+        ),
+    )
+    if streaming_response:
+        with client.chat.completions.with_streaming_response.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        ) as raw:
+            pass
+    else:
+        raw = client.chat.completions.with_raw_response.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        )
+        raw.http_response.close()
+
+    assert not raw.http_response.is_stream_consumed
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )

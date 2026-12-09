@@ -239,10 +239,19 @@ class StreamWrapperFactory(Protocol):
     ) -> object: ...
 
 
-def _stop_inside(invocation: _StreamingInvocation) -> None:
+def _stop_inside(
+    invocation: _StreamingInvocation,
+    http_response: _http_lib.Response,
+) -> None:
     # A response closed without parse() ends the span inside it, as a parsed
-    # stream's cleanup does.
+    # stream's cleanup does. Leave finish_reasons unset when the caller already
+    # consumed the raw HTTP body directly.
     with invocation.activate():
+        if (
+            not http_response.is_stream_consumed
+            and not invocation.finish_reasons
+        ):
+            invocation.finish_reasons = ["interrupted"]
         invocation.stop()
 
 
@@ -266,6 +275,8 @@ def wrap_stream_result(
         return RawResponseStreamProxy(
             result,
             lambda stream: wrapper_cls(stream, invocation, capture_content),
-            finalize=functools.partial(_stop_inside, invocation),
+            finalize=functools.partial(
+                _stop_inside, invocation, result.http_response
+            ),
         )
     return wrapper_cls(result, invocation, capture_content)

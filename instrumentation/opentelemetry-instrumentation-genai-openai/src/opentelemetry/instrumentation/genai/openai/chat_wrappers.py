@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from types import TracebackType
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
@@ -76,8 +75,6 @@ class _ChatStreamMixin:
     _self_response_id: str | None
     _self_service_tier: str | None
     _self_usage: CompletionUsage | None
-    # True while the SDK stream is producing a chunk.
-    _self_reading: bool
 
     def _set_response_model(self, chunk: ChatCompletionChunk) -> None:
         # Set eagerly so the per-chunk streaming timing metrics carry
@@ -260,27 +257,7 @@ class ChatStreamWrapper(
         self._self_response_id = None
         self._self_service_tier = None
         self._self_usage = None
-        self._self_reading = False
         _register_entered_chat_stream(self)
-
-    def _advance(
-        self, read: Callable[[], ChatCompletionChunk]
-    ) -> ChatCompletionChunk:
-        def tracked_read() -> ChatCompletionChunk:
-            self._self_reading = True
-            try:
-                return read()
-            finally:
-                self._self_reading = False
-
-        return super()._advance(tracked_read)
-
-    def _finalize_success(self) -> None:
-        # The SDK closes the HTTP response inside a read at EOF or before
-        # re-raising a mid-stream error, which runs the raw-response close
-        # hook. The read finalizes with its own outcome instead.
-        if not self._self_reading:
-            super()._finalize_success()
 
     @property
     def response(self) -> _http_lib.Response:
@@ -311,25 +288,7 @@ class AsyncChatStreamWrapper(
         self._self_response_id = None
         self._self_service_tier = None
         self._self_usage = None
-        self._self_reading = False
         _register_entered_chat_stream(self)
-
-    async def _advance(
-        self, read: Callable[[], Awaitable[ChatCompletionChunk]]
-    ) -> ChatCompletionChunk:
-        async def tracked_read() -> ChatCompletionChunk:
-            self._self_reading = True
-            try:
-                return await read()
-            finally:
-                self._self_reading = False
-
-        return await super()._advance(tracked_read)
-
-    def _finalize_success(self) -> None:
-        # See ChatStreamWrapper._finalize_success.
-        if not self._self_reading:
-            super()._finalize_success()
 
     @property
     def response(self) -> _http_lib.Response:

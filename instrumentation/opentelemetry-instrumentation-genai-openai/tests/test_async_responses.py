@@ -672,6 +672,9 @@ async def test_async_responses_retrieve_with_streaming_response_stays_lazy(
         == RETRIEVE_RESPONSE_ID
     )
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
     assert response.id == RETRIEVE_RESPONSE_ID
 
 
@@ -2132,3 +2135,48 @@ async def test_async_responses_stream_missing_terminal_event_finish_reasons(
             span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
             == expected_reasons
         )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("operation", ["create", "retrieve"])
+@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    operation,
+    consume,
+):
+    client = AsyncOpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.AsyncClient(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = client.responses.with_raw_response
+    if operation == "create":
+        raw = await resource.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+    else:
+        raw = await resource.retrieve("resp_stream_1", stream=True)
+
+    if consume:
+        assert await raw.http_response.aread()
+    else:
+        await raw.http_response.aclose()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if consume:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)

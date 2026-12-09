@@ -102,7 +102,9 @@ class _RunScope:
                 if error is None:
                     if (
                         closed_early
-                        and not invocation._finished
+                        and not self.invocations.is_invocation_ended(
+                            self.run_id
+                        )
                         and isinstance(
                             invocation, (InferenceInvocation, AgentInvocation)
                         )

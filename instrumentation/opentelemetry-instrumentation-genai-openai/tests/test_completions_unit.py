@@ -104,12 +104,25 @@ def _json_handler(body, status=200):
     return lambda request: httpx.Response(status, json=body)
 
 
+class _ByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __iter__(self):
+        yield self._body
+
+    async def __aiter__(self):
+        yield self._body
+
+
 def _sse_handler(chunks):
     body = (
         b"".join(_sse_event(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
     )
     return lambda request: httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, content=body
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_ByteStream(body),
     )
 
 
@@ -687,6 +700,62 @@ async def test_async_completion_with_streaming_response(
         == TEXT_COMPLETION_OPERATION_NAME
     )
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
+
+
+@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+def test_completion_with_raw_response_streaming_unparsed_finish_reasons(
+    span_exporter, instrument_no_content, consume
+):
+    raw = _client(_sse_handler(_CHUNKS)).completions.with_raw_response.create(
+        **_STREAM_KWARGS
+    )
+    if consume:
+        assert raw.http_response.read()
+    else:
+        raw.http_response.close()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if consume:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+async def test_async_completion_with_raw_response_streaming_unparsed_finish_reasons(
+    span_exporter, instrument_no_content, consume
+):
+    raw = await _async_client(
+        _sse_handler(_CHUNKS)
+    ).completions.with_raw_response.create(**_STREAM_KWARGS)
+    if consume:
+        assert await raw.http_response.aread()
+    else:
+        await raw.http_response.aclose()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if consume:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
 
 
 class _UnrelatedChunk(BaseModel):

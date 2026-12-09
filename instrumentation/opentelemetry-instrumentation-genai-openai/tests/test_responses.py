@@ -757,6 +757,9 @@ def test_responses_retrieve_with_streaming_response_stays_lazy(
         == RETRIEVE_RESPONSE_ID
     )
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
     assert response.id == RETRIEVE_RESPONSE_ID
 
 
@@ -2209,6 +2212,17 @@ def test_responses_create_malformed_input_reaches_the_client(
 _httpx = getattr(base_client, "httpx2", None) or base_client.httpx
 
 
+class _ResponsesByteStream(_httpx.SyncByteStream, _httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __iter__(self):
+        yield self._body
+
+    async def __aiter__(self):
+        yield self._body
+
+
 def _non_terminal_responses_sse_handler(_request):
     event = {
         "type": "response.created",
@@ -2227,7 +2241,9 @@ def _non_terminal_responses_sse_handler(_request):
     }
     body = f"event: response.created\ndata: {json.dumps(event)}\n\n".encode()
     return _httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, content=body
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_ResponsesByteStream(body),
     )
 
 
@@ -2287,3 +2303,45 @@ def test_responses_stream_missing_terminal_event_finish_reasons(
             span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
             == expected_reasons
         )
+
+
+@pytest.mark.parametrize("operation", ["create", "retrieve"])
+@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+def test_responses_raw_response_stream_unparsed_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    operation,
+    consume,
+):
+    client = OpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.Client(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = client.responses.with_raw_response
+    if operation == "create":
+        raw = resource.create(model=DEFAULT_MODEL, input="hi", stream=True)
+    else:
+        raw = resource.retrieve("resp_stream_1", stream=True)
+
+    if consume:
+        assert raw.http_response.read()
+    else:
+        raw.http_response.close()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if consume:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
