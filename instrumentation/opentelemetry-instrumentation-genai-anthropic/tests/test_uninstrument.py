@@ -3,12 +3,18 @@
 
 import asyncio
 import inspect
+import json
 
 import anthropic
 import pytest
+from anthropic.resources.beta.messages import Messages as BetaMessages
+from anthropic.resources.messages import Messages
+from pydantic import BaseModel
 
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+from ._sse_transport import CHUNKS
 
 try:
     import httpx2 as httpx
@@ -20,7 +26,7 @@ _ANSWER = {
     "type": "message",
     "role": "assistant",
     "model": "claude-x",
-    "content": [{"type": "text", "text": "hi"}],
+    "content": [{"type": "text", "text": '{"greeting": "hi"}'}],
     "stop_reason": "end_turn",
     "usage": {"input_tokens": 1, "output_tokens": 1},
 }
@@ -31,10 +37,18 @@ _KW = {
 }
 
 
+def _respond(request):
+    if json.loads(request.content).get("stream"):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"".join(CHUNKS),
+        )
+    return httpx.Response(200, json=_ANSWER)
+
+
 def _transport():
-    return httpx.MockTransport(
-        lambda request: httpx.Response(200, json=_ANSWER)
-    )
+    return httpx.MockTransport(_respond)
 
 
 def _messages(client, beta):
@@ -124,4 +138,100 @@ def test_uninstrument_stops_tracing_cached_async_accessors(
 
     span_exporter.clear()
     asyncio.run(_async_call(client, accessor, beta))
+    assert len(span_exporter.get_finished_spans()) == 0
+
+
+class Greeting(BaseModel):
+    greeting: str
+
+
+def _parse(beta, supported):
+    return pytest.param(
+        "parse",
+        beta,
+        marks=pytest.mark.skipif(
+            not supported, reason="anthropic SDK has no parse()"
+        ),
+    )
+
+
+_METHODS = [
+    ("stream", False),
+    ("stream", True),
+    _parse(False, hasattr(Messages, "parse")),
+    _parse(True, hasattr(BetaMessages, "parse")),
+]
+
+
+def _call_retained(method, name):
+    if name == "parse":
+        method(**_KW, output_format=Greeting)
+    else:
+        with method(**_KW) as stream:
+            stream.get_final_message()
+
+
+async def _async_call_retained(method, name):
+    if name == "parse":
+        await method(**_KW, output_format=Greeting)
+    else:
+        async with method(**_KW) as stream:
+            await stream.get_final_message()
+
+
+@pytest.mark.parametrize("name, beta", _METHODS)
+def test_uninstrument_stops_tracing_retained_methods(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    name,
+    beta,
+):
+    client = anthropic.Anthropic(
+        api_key="x",
+        max_retries=0,
+        http_client=httpx.Client(transport=_transport()),
+    )
+    with instrument(
+        AnthropicInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        method = getattr(_messages(client, beta), name)
+        _call_retained(method, name)
+        assert len(span_exporter.get_finished_spans()) == 1
+
+    span_exporter.clear()
+    _call_retained(method, name)
+    assert len(span_exporter.get_finished_spans()) == 0
+
+
+@pytest.mark.parametrize("name, beta", _METHODS)
+def test_uninstrument_stops_tracing_retained_async_methods(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    name,
+    beta,
+):
+    client = anthropic.AsyncAnthropic(
+        api_key="x",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=_transport()),
+    )
+    with instrument(
+        AnthropicInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        method = getattr(_messages(client, beta), name)
+        asyncio.run(_async_call_retained(method, name))
+        assert len(span_exporter.get_finished_spans()) == 1
+
+    span_exporter.clear()
+    asyncio.run(_async_call_retained(method, name))
     assert len(span_exporter.get_finished_spans()) == 0
