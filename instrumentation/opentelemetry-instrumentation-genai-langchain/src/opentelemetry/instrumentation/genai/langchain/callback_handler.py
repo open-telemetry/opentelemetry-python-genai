@@ -263,6 +263,28 @@ def _document_to_retrieval_document(doc: object) -> RetrievalDocument:
     )
 
 
+def _apply_token_details(
+    llm_invocation: InferenceInvocation,
+    usage_metadata: Mapping[str, Any],
+) -> dict[str, int]:
+    """Apply cache, reasoning, and modality token breakdowns to an invocation."""
+    token_details = extract_token_details(usage_metadata)
+    llm_invocation.cache_write_input_tokens = token_details.get(
+        "cache_write_input_tokens"
+    )
+    llm_invocation.cache_read_input_tokens = token_details.get(
+        "cache_read_input_tokens"
+    )
+    llm_invocation.thinking_tokens = token_details.get("reasoning_tokens")
+    llm_invocation.set_input_tokens(
+        modality_tokens(usage_metadata, "input_token_details")
+    )
+    llm_invocation.set_output_tokens(
+        modality_tokens(usage_metadata, "output_token_details")
+    )
+    return token_details
+
+
 class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     """
     A callback handler for LangChain that uses OpenTelemetry to create spans for LLM calls and chains, tools etc,. in future.
@@ -764,28 +786,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             output_tokens = 0
 
                         # Cache, reasoning, and modality token break-downs
-                        token_details = extract_token_details(
-                            cast(dict[str, Any], usage_metadata)
-                        )
-                        llm_invocation.cache_write_input_tokens = (
-                            token_details.get("cache_write_input_tokens")
-                        )
-                        llm_invocation.cache_read_input_tokens = (
-                            token_details.get("cache_read_input_tokens")
-                        )
-                        llm_invocation.thinking_tokens = token_details.get(
-                            "reasoning_tokens"
-                        )
-
-                        llm_invocation.set_input_tokens(
-                            modality_tokens(
-                                usage_metadata, "input_token_details"
-                            )
-                        )
-                        llm_invocation.set_output_tokens(
-                            modality_tokens(
-                                usage_metadata, "output_token_details"
-                            )
+                        token_details = _apply_token_details(
+                            llm_invocation,
+                            cast(Mapping[str, Any], usage_metadata),
                         )
 
                         raw_usage = (
@@ -827,21 +830,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             ):
                                 llm_invocation.input_tokens = input_tokens
                                 llm_invocation.output_tokens = output_tokens
-                                token_details = extract_token_details(
-                                    cast(dict[str, Any], usage)
-                                )
-                                llm_invocation.cache_write_input_tokens = (
-                                    token_details.get(
-                                        "cache_write_input_tokens"
-                                    )
-                                )
-                                llm_invocation.cache_read_input_tokens = (
-                                    token_details.get(
-                                        "cache_read_input_tokens"
-                                    )
-                                )
-                                llm_invocation.thinking_tokens = (
-                                    token_details.get("reasoning_tokens")
+                                _apply_token_details(
+                                    llm_invocation,
+                                    cast(Mapping[str, Any], usage),
                                 )
                                 break
 

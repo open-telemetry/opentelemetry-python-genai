@@ -1145,6 +1145,59 @@ async def test_chat_token_usage_fallbacks(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "source",
+    ["llm_output", "generation_info"],
+    ids=["llm-output-token-usage", "generation-info-usage-metadata"],
+)
+async def test_chat_token_usage_fallback_details(
+    asynchronous: bool,
+    source: str,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    usage_payload: dict[str, object] = {
+        "input_tokens": 11,
+        "output_tokens": 7,
+        "input_token_details": {
+            "cache_read": 3,
+            "cache_creation": 5,
+            "audio": 4,
+        },
+        "output_token_details": {
+            "reasoning": 2,
+            "audio": 6,
+        },
+    }
+    model = FakeChatModel(
+        responses=[AIMessage(content="hi")],
+        generations=[
+            ChatGeneration(
+                message=AIMessage(content="hi"),
+                generation_info=(
+                    {"finish_reason": "stop", "usage_metadata": usage_payload}
+                    if source == "generation_info"
+                    else {"finish_reason": "stop"}
+                ),
+            )
+        ],
+        llm_output=(
+            {"token_usage": usage_payload} if source == "llm_output" else None
+        ),
+    )
+    assert (await invoke(model, "Hello", asynchronous)).content == "hi"
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 11
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
+    assert attrs[GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 3
+    assert attrs["gen_ai.usage.cache_write.input_tokens"] == 5
+    assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 2
+    assert attrs["gen_ai.usage.audio.input_tokens"] == 4
+    assert attrs["gen_ai.usage.audio.output_tokens"] == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("message_first", [False, True])
 async def test_chat_message_usage_precedes_fallbacks(
     asynchronous: bool,

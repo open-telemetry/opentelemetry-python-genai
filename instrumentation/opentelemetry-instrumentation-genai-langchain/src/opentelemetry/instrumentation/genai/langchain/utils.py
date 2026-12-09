@@ -738,30 +738,30 @@ def extract_token_usage(
     return (input_tokens, output_tokens)
 
 
-def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
+def extract_token_details(usage_metadata: Mapping[str, Any]) -> dict[str, int]:
     """Extract cache and reasoning token break-downs from LangChain usage metadata."""
 
     token_details: dict[str, int] = {}
     raw_input_details = usage_metadata.get("input_token_details")
-    input_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_input_details)
-        if isinstance(raw_input_details, dict)
+    input_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_input_details)
+        if isinstance(raw_input_details, Mapping)
         else {}
     )
     raw_output_details = usage_metadata.get("output_token_details")
-    output_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_output_details)
-        if isinstance(raw_output_details, dict)
+    output_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_output_details)
+        if isinstance(raw_output_details, Mapping)
         else {}
     )
 
-    def _get_positive_int(d: dict[str, Any], key: str) -> int | None:
+    def _get_positive_int(d: Mapping[str, Any], key: str) -> int | None:
         val = d.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val > 0:
             return val
         return None
 
-    def _get_detail(d: dict[str, Any], key: str) -> int | None:
+    def _get_detail(d: Mapping[str, Any], key: str) -> int | None:
         # langchain-openai prefixes these keys with the service tier
         # (e.g. ``flex_cache_read``) for flex and priority requests.
         for prefix in ("", "flex_", "priority_"):
