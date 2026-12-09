@@ -1,1 +1,0 @@
-Add ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS`` to optionally upload inline ``BlobPart`` payloads in input and output messages as deduplicated raw binary objects and replace them with ``UriPart`` entries before whole-attribute upload.

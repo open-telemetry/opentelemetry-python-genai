@@ -44,7 +44,6 @@ from opentelemetry.util.types import AnyValue, AttributeValue
 _MESSAGE_INDEX_KEY = "index"
 _DEFAULT_MAX_QUEUE_SIZE = 20
 _DEFAULT_MIN_SIZE_BYTES = 0
-_DEFAULT_UPLOAD_PARTS = False
 _DEFAULT_FORMAT = "json"
 _DEFAULT_PART_CONTENT_TYPE = "application/octet-stream"
 _DEFAULT_PART_EXTENSION = ".bin"
@@ -130,13 +129,11 @@ class UploadCompletionHook(CompletionHook):
         upload_format: Format = _DEFAULT_FORMAT,
         lru_cache_max_size: int = 1024,
         min_size_bytes: int = _DEFAULT_MIN_SIZE_BYTES,
-        upload_parts: bool = _DEFAULT_UPLOAD_PARTS,
     ) -> None:
         self._max_queue_size = max_queue_size
         if min_size_bytes < 0:
             raise ValueError(f"Invalid {min_size_bytes=}. Must be >= 0")
         self._min_size_bytes = min_size_bytes
-        self._upload_parts = upload_parts
         # fsspec.url_to_fs is poorly typed (returns tuple[Any, Unknown]).
         self._fs, base_path = fsspec.url_to_fs(base_path)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self._base_path: str = self._fs.unstrip_protocol(base_path)
@@ -375,8 +372,7 @@ class UploadCompletionHook(CompletionHook):
     ) -> None:
         if not attributes:
             return
-        if self._upload_parts:
-            self._offload_parts(attributes)
+        self._offload_parts(attributes)
         references = self._upload_attributes(attributes)
         if not references:
             return

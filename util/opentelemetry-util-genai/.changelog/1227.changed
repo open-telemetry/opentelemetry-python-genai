@@ -1,0 +1,1 @@
+Upload inline ``BlobPart`` payloads in ``gen_ai.input.messages`` and ``gen_ai.output.messages`` as deduplicated raw binary objects and replace them with ``UriPart`` entries before whole-attribute upload in the ``upload`` hook.

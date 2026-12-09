@@ -1166,33 +1166,6 @@ class TestUploadCompletionHookIntegration(TestBase):
             "gen_ai.retrieval.documents_ref", empty_ret_span.attributes
         )
 
-    def test_upload_parts_disabled_by_default(self) -> None:
-        png_bytes = b"\x89PNG\r\n\x1a\nraw-image"
-        blob = types.BlobPart(
-            mime_type="image/png",
-            modality=types.Modality.IMAGE,
-            content=png_bytes,
-        )
-        attrs: dict[str, Any] = {
-            "gen_ai.input.messages": [
-                types.InputMessage(role="user", parts=[blob])
-            ]
-        }
-        tracer = self.tracer_provider.get_tracer(__name__)
-        with tracer.start_as_current_span("chat") as span:
-            self.hook.on_content(attributes=attrs, span=span)
-        self.hook.shutdown()
-
-        self.assertIs(attrs["gen_ai.input.messages"][0].parts[0], blob)
-        digest = hashlib.sha256(png_bytes, usedforsecurity=False).hexdigest()
-        self.assertFalse(self.hook._fs.exists(f"memory://{digest}_part.png"))
-        ref = self.get_finished_spans()[0].attributes[
-            "gen_ai.input.messages_ref"
-        ]
-        with fsspec.open(ref, "r", encoding="utf-8") as file:
-            uploaded = json.load(file)
-        self.assertEqual(uploaded[0]["parts"][0]["type"], "blob")
-
     def test_upload_parts_across_capture_modes_and_does_not_mutate_caller(
         self,
     ) -> None:
@@ -1216,9 +1189,7 @@ class TestUploadCompletionHookIntegration(TestBase):
             with self.subTest(mode=mode):
                 self.memory_exporter.clear()
                 fsspec.filesystem("memory").store.clear()
-                hook = UploadCompletionHook(
-                    base_path=BASE_PATH, upload_parts=True
-                )
+                hook = UploadCompletionHook(base_path=BASE_PATH)
                 self.addCleanup(hook.shutdown)
                 log_exporter = InMemoryLogRecordExporter()
                 logger_provider = LoggerProvider()
@@ -1349,9 +1320,7 @@ class TestUploadCompletionHookIntegration(TestBase):
         for idx, (mime_type, expect_ext, expect_ct) in enumerate(cases):
             with self.subTest(mime_type=mime_type):
                 fsspec.filesystem("memory").store.clear()
-                hook = UploadCompletionHook(
-                    base_path=BASE_PATH, upload_parts=True
-                )
+                hook = UploadCompletionHook(base_path=BASE_PATH)
                 self.addCleanup(hook.shutdown)
                 recorded_opens: dict[str, str | None] = {}
                 orig_open = hook._fs.open
@@ -1393,9 +1362,7 @@ class TestUploadCompletionHookIntegration(TestBase):
                 self.assertEqual(recorded_opens[expected_uri], expect_ct)
 
     def test_upload_parts_reuses_min_size_threshold(self) -> None:
-        hook = UploadCompletionHook(
-            base_path=BASE_PATH, min_size_bytes=512, upload_parts=True
-        )
+        hook = UploadCompletionHook(base_path=BASE_PATH, min_size_bytes=512)
         self.addCleanup(hook.shutdown)
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
@@ -1444,7 +1411,7 @@ class TestUploadCompletionHookIntegration(TestBase):
         self.assertEqual(parts[1]["content"], small_bytes)
 
     def test_upload_parts_skips_empty_none_and_non_blob_parts(self) -> None:
-        hook = UploadCompletionHook(base_path=BASE_PATH, upload_parts=True)
+        hook = UploadCompletionHook(base_path=BASE_PATH)
         self.addCleanup(hook.shutdown)
         messages = [
             types.InputMessage(
@@ -1497,7 +1464,7 @@ class TestUploadCompletionHookIntegration(TestBase):
     def test_upload_parts_deduplicates_across_output_and_input_turns(
         self,
     ) -> None:
-        hook = UploadCompletionHook(base_path=BASE_PATH, upload_parts=True)
+        hook = UploadCompletionHook(base_path=BASE_PATH)
         self.addCleanup(hook.shutdown)
         img_bytes = b"\x89PNG\r\n\x1a\nshared-image"
         part_uri = (
@@ -1559,9 +1526,7 @@ class TestUploadCompletionHookIntegration(TestBase):
         )
 
     def test_upload_parts_coalesces_concurrent_identical_blobs(self) -> None:
-        hook = UploadCompletionHook(
-            base_path=BASE_PATH, max_queue_size=4, upload_parts=True
-        )
+        hook = UploadCompletionHook(base_path=BASE_PATH, max_queue_size=4)
         self.addCleanup(hook.shutdown)
         img_bytes = b"\x89PNG\r\n\x1a\nconcurrent-image"
         part_uri = (
@@ -1624,9 +1589,7 @@ class TestUploadCompletionHookIntegration(TestBase):
     def test_upload_parts_keeps_blob_on_full_queue_and_after_shutdown(
         self,
     ) -> None:
-        hook = UploadCompletionHook(
-            base_path=BASE_PATH, max_queue_size=1, upload_parts=True
-        )
+        hook = UploadCompletionHook(base_path=BASE_PATH, max_queue_size=1)
         self.addCleanup(hook.shutdown)
         blob = types.BlobPart(
             mime_type="image/png",
@@ -1661,7 +1624,7 @@ class TestUploadCompletionHookIntegration(TestBase):
 
     def test_upload_parts_on_local_filesystem(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            hook = UploadCompletionHook(base_path=tmpdir, upload_parts=True)
+            hook = UploadCompletionHook(base_path=tmpdir)
             self.addCleanup(hook.shutdown)
             png_bytes = b"\x89PNG\r\n\x1a\nlocal-file"
             attrs: dict[str, Any] = {
@@ -1690,7 +1653,7 @@ class TestUploadCompletionHookIntegration(TestBase):
                 self.assertEqual(file.read(), png_bytes)
 
     def test_upload_parts_via_legacy_on_completion(self) -> None:
-        hook = UploadCompletionHook(base_path=BASE_PATH, upload_parts=True)
+        hook = UploadCompletionHook(base_path=BASE_PATH)
         self.addCleanup(hook.shutdown)
         png_bytes = b"\x89PNG\r\n\x1a\nlegacy"
         blob = types.BlobPart(

@@ -65,22 +65,9 @@ OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE = (
 """
 .. envvar:: OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE
 
-The minimum payload size in bytes required to upload an attribute (serialized UTF-8 bytes) or,
-when :envvar:`OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS` is enabled, a ``BlobPart`` (raw bytes).
-Payloads smaller than this threshold are skipped and no ``*_ref`` attribute is stamped (under
-``NO_CONTENT``, skipped attribute payloads are not recorded anywhere; skipped ``BlobPart``
-entries remain inline in their message). Defaults to ``0`` (upload all non-empty payloads).
-"""
-
-OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS = (
-    "OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS"
-)
-"""
-.. envvar:: OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS
-
-When set to ``true`` (case-insensitive), upload inline ``BlobPart`` payloads inside
-``gen_ai.input.messages`` and ``gen_ai.output.messages`` as separate raw binary objects and
-replace them with ``UriPart`` entries before whole-attribute upload and inline recording.
-Reuses :envvar:`OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE` as the minimum raw byte size
-threshold. Defaults to ``false``.
+The minimum payload size in bytes required to upload an attribute (serialized UTF-8 bytes) or an
+inline ``BlobPart`` (raw bytes). Payloads smaller than this threshold are skipped and no ``*_ref``
+attribute is stamped (under ``NO_CONTENT``, skipped attribute payloads are not recorded anywhere;
+skipped ``BlobPart`` entries remain inline in their message). Defaults to ``0`` (upload all
+non-empty payloads).
 """
