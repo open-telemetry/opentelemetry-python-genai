@@ -96,6 +96,13 @@ def test_extract_params_records_whole_number_sampling_params_as_doubles():
     assert isinstance(params.top_p, float)
 
 
+def test_extract_params_drops_sampling_params_too_large_for_a_double():
+    params = extract_params(temperature=10**400, top_p=10**400)
+
+    assert params.temperature is None
+    assert params.top_p is None
+
+
 def test_extract_params_ignores_non_numeric_extra_body_sampling_params():
     params = extract_params(
         extra_body={"temperature": "high", "top_p": True, "top_k": 2.5}
