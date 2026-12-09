@@ -263,9 +263,15 @@ For more information about the maintainer role, see the [community repository](h
 
 - [Dylan Russell](https://github.com/DylanRussell), Google
 - [Mike Goldsmith](https://github.com/MikeGoldsmith), Honeycomb
-- [Keith Decker](https://github.com/keith-decker), Cisco
 - [Leighton Chen](https://github.com/lzchen), Microsoft
 - [Radhika Gupta](https://github.com/rads-1996), Microsoft
 
 For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
+
+### Emeritus
+
+- [Keith Decker](https://github.com/keith-decker), Approver
+
+For more information about the emeritus role, see the
+[community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#emeritus-maintainerapprovertriager).
