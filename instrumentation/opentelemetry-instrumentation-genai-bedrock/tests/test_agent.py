@@ -5,12 +5,22 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import struct
+import zlib
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import aiobotocore.session
 import boto3
 import pytest
 import pytest_asyncio
+from aiobotocore.awsrequest import AioAWSResponse
+from aiobotocore.eventstream import AioEventStream
+from botocore.awsrequest import AWSResponse
+from botocore.eventstream import EventStream
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
@@ -51,30 +61,116 @@ async def async_agent_client():
         yield client
 
 
-class _MockEventStream:
-    def __init__(self, events: list[dict[str, Any]]) -> None:
-        self._events = events
-        self._iter = iter(events)
+def _encode_eventstream_header(name: str, value: str) -> bytes:
+    name_bytes = name.encode("utf-8")
+    value_bytes = value.encode("utf-8")
+    # Header value type 7 is UTF-8 string in the AWS event stream wire format.
+    return (
+        struct.pack("!B", len(name_bytes))
+        + name_bytes
+        + struct.pack("!BH", 7, len(value_bytes))
+        + value_bytes
+    )
+
+
+def _encode_eventstream_chunk(data: bytes) -> bytes:
+    headers = (
+        _encode_eventstream_header(":event-type", "chunk")
+        + _encode_eventstream_header(":content-type", "application/json")
+        + _encode_eventstream_header(":message-type", "event")
+    )
+    payload = json.dumps(
+        {"bytes": base64.b64encode(data).decode("ascii")}
+    ).encode("utf-8")
+    total_len = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack("!II", total_len, len(headers))
+    prelude_crc = struct.pack("!I", zlib.crc32(prelude) & 0xFFFFFFFF)
+    body = prelude + prelude_crc + headers + payload
+    message_crc = struct.pack("!I", zlib.crc32(body) & 0xFFFFFFFF)
+    return body + message_crc
+
+
+class _RawEventStreamBody:
+    """HTTP-body stand-in backing a real ``botocore.eventstream.EventStream``."""
+
+    def __init__(self, frames: list[bytes]) -> None:
+        self._frames = frames
+        self.frames_yielded = 0
         self.closed = False
+
+    def stream(self) -> Iterator[bytes]:
+        for frame in self._frames:
+            self.frames_yielded += 1
+            yield frame
 
     def close(self) -> None:
         self.closed = True
 
-    def __iter__(self) -> _MockEventStream:
-        self._iter = iter(self._events)
-        return self
 
-    def __next__(self) -> dict[str, Any]:
-        return next(self._iter)
+class _AsyncRawEventStreamContent:
+    def __init__(self, frames: list[bytes]) -> None:
+        self._frames = frames
+        self.frames_yielded = 0
+
+    async def iter_chunks(self) -> AsyncIterator[tuple[bytes, bool]]:
+        for frame in self._frames:
+            self.frames_yielded += 1
+            yield frame, True
+
+
+class _AsyncRawEventStreamBody:
+    """HTTP-body stand-in backing a real ``aiobotocore.eventstream.AioEventStream``."""
+
+    def __init__(self, frames: list[bytes]) -> None:
+        self.content = _AsyncRawEventStreamContent(frames)
+        self.closed = False
+
+    @property
+    def frames_yielded(self) -> int:
+        return self.content.frames_yielded
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@contextmanager
+def _stub_agent_eventstream(
+    client: Any,
+    operation: str,
+    session_id: str,
+    chunks: list[bytes],
+    *,
+    asynchronous: bool = False,
+) -> Iterator[_RawEventStreamBody | _AsyncRawEventStreamBody]:
+    """Intercept ``before-send`` with raw binary frames so SDK parsing runs."""
+    frames = [_encode_eventstream_chunk(chunk) for chunk in chunks]
+    headers = {
+        "Content-Type": "application/vnd.amazon.eventstream",
+        "x-amzn-bedrock-agent-content-type": "application/json",
+        "x-amz-bedrock-agent-session-id": session_id,
+    }
+    raw_body: _RawEventStreamBody | _AsyncRawEventStreamBody
+    if asynchronous:
+        raw_body = _AsyncRawEventStreamBody(frames)
+        response_cls: type[AWSResponse | AioAWSResponse] = AioAWSResponse
+    else:
+        raw_body = _RawEventStreamBody(frames)
+        response_cls = AWSResponse
+
+    def _respond(request: Any, **_kwargs: Any) -> AWSResponse | AioAWSResponse:
+        return response_cls(request.url, 200, headers, raw_body)
+
+    event_name = f"before-send.bedrock-agent-runtime.{operation}"
+    client.meta.events.register(event_name, _respond)
+    try:
+        yield raw_body
+    finally:
+        client.meta.events.unregister(event_name, _respond)
 
 
 class _MockAsyncEventStream:
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self._events = events
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
 
     def __aiter__(self) -> _MockAsyncEventStream:
         self._iter = iter(self._events)
@@ -362,30 +458,12 @@ def test_invoke_agent_sync_early_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockEventStream(
-        [
-            {"chunk": {"bytes": b"part 1"}},
-            {"chunk": {"bytes": b"part 2"}},
-        ]
-    )
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-early-close",
-            "completion": mock_stream,
-        },
-        expected_params={
-            "agentId": "agent-12345",
-            "agentAliasId": "alias-12345",
-            "sessionId": "session-early-close",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-early-close",
+        [b"part 1", b"part 2"],
+    ) as raw_body:
         response = agent_client.invoke_agent(
             agentId="agent-12345",
             agentAliasId="alias-12345",
@@ -393,12 +471,15 @@ def test_invoke_agent_sync_early_close(
             inputText="Hi",
         )
         stream = response["completion"]
+        assert isinstance(stream, EventStream)
         first = next(iter(stream))
         assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
         assert span_exporter.get_finished_spans() == ()
         stream.close()
 
-    assert mock_stream.closed
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -782,32 +863,12 @@ def test_invoke_inline_agent_sync_early_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockEventStream(
-        [
-            {"chunk": {"bytes": b"part 1"}},
-            {"chunk": {"bytes": b"part 2"}},
-        ]
-    )
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-inline-early-close",
-            "completion": mock_stream,
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "session-inline-early-close",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-early-close",
+        [b"part 1", b"part 2"],
+    ) as raw_body:
         response = agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -817,12 +878,15 @@ def test_invoke_inline_agent_sync_early_close(
             inputText="Hi",
         )
         stream = response["completion"]
+        assert isinstance(stream, EventStream)
         first = next(iter(stream))
         assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
         assert span_exporter.get_finished_spans() == ()
         stream.close()
 
-    assert mock_stream.closed
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -1418,30 +1482,13 @@ async def test_async_invoke_agent_early_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockAsyncEventStream(
-        [
-            {"chunk": {"bytes": b"part 1"}},
-            {"chunk": {"bytes": b"part 2"}},
-        ]
-    )
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-early-close",
-            "completion": mock_stream,
-        },
-        expected_params={
-            "agentId": "async-agent-1",
-            "agentAliasId": "async-alias-1",
-            "sessionId": "async-session-early-close",
-            "inputText": "Hello async agent",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-early-close",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ) as raw_body:
         response = await async_agent_client.invoke_agent(
             agentId="async-agent-1",
             agentAliasId="async-alias-1",
@@ -1449,12 +1496,15 @@ async def test_async_invoke_agent_early_close(
             inputText="Hello async agent",
         )
         stream = response["completion"]
+        assert isinstance(stream, AioEventStream)
         first = await anext(aiter(stream))
         assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
         assert span_exporter.get_finished_spans() == ()
         stream.close()
 
-    assert mock_stream.closed
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -1856,32 +1906,13 @@ async def test_async_invoke_inline_agent_early_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockAsyncEventStream(
-        [
-            {"chunk": {"bytes": b"part 1"}},
-            {"chunk": {"bytes": b"part 2"}},
-        ]
-    )
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-inline-early-close",
-            "completion": mock_stream,
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "async-session-inline-early-close",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-early-close",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ) as raw_body:
         response = await async_agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -1891,12 +1922,15 @@ async def test_async_invoke_inline_agent_early_close(
             inputText="Hi",
         )
         stream = response["completion"]
+        assert isinstance(stream, AioEventStream)
         first = await anext(aiter(stream))
         assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
         assert span_exporter.get_finished_spans() == ()
         stream.close()
 
-    assert mock_stream.closed
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]

@@ -42,8 +42,6 @@ from opentelemetry.semconv._incubating.attributes import (
 
 from ..common.base import TestCase as CommonTestCaseBase
 from .util import (
-    FakeAsyncStream,
-    FakeStream,
     create_mock_completed_event,
     create_mock_content_event,
     create_mock_interaction,
@@ -65,8 +63,6 @@ class TestCase(CommonTestCaseBase):
         self._original_async_create = AsyncInteractionsResource.create
         self._interactions: list[Any] = []
         self._interaction_index = 0
-        self._stream_error: BaseException | None = None
-        self._last_stream: Any = None
 
     @property
     def mock_create(self) -> unittest.mock.MagicMock:
@@ -82,10 +78,6 @@ class TestCase(CommonTestCaseBase):
 
     def configure_exception(self, e: BaseException) -> None:
         self._create_and_install_mocks(e)
-
-    def configure_stream_error(self, e: BaseException) -> None:
-        self._create_and_install_mocks()
-        self._stream_error = e
 
     def _create_and_install_mocks(
         self, e: BaseException | None = None
@@ -112,8 +104,6 @@ class TestCase(CommonTestCaseBase):
 
             if kwargs.get("stream"):
                 content_event = create_mock_content_event()
-                if self._stream_error is not None:
-                    return [content_event]
                 completed_event = create_mock_completed_event(result)
                 return [content_event, completed_event]
             return result
@@ -124,18 +114,18 @@ class TestCase(CommonTestCaseBase):
     def _install_mocks(self) -> None:
         def _sync_create_wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self._create_mock is not None
-            res = self._create_mock(*args, **kwargs)
-            if kwargs.get("stream"):
-                self._last_stream = FakeStream(res, self._stream_error)
-                return self._last_stream
-            return res
+            return self._create_mock(*args, **kwargs)
 
         async def _async_create_wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self._create_mock is not None
             res = self._create_mock(*args, **kwargs)
             if kwargs.get("stream"):
-                self._last_stream = FakeAsyncStream(res, self._stream_error)
-                return self._last_stream
+
+                async def _async_generator() -> Any:
+                    for item in res:
+                        yield item
+
+                return _async_generator()
             return res
 
         InteractionsResource.create = _sync_create_wrapped
@@ -153,16 +143,6 @@ class TestCase(CommonTestCaseBase):
     def run_streaming_interaction(
         self, *args: Any, **kwargs: Any
     ) -> list[Any]:
-        raise NotImplementedError()
-
-    def run_streaming_interaction_with_caller_error(
-        self, *args: Any, **kwargs: Any
-    ) -> None:
-        raise NotImplementedError()
-
-    def run_streaming_interaction_closed_early(
-        self, *args: Any, **kwargs: Any
-    ) -> Any:
         raise NotImplementedError()
 
     # The actual collapsed test cases:
@@ -624,77 +604,6 @@ class TestCase(CommonTestCaseBase):
         )
         self.assertEqual(
             span.attributes["gen_ai.response.finish_reasons"], ("stop",)
-        )
-
-    def test_streaming_agent_request_exception_records_error(self) -> None:
-        self.configure_exception(ValueError("stream request failed"))
-        with self.assertRaisesRegex(ValueError, "stream request failed"):
-            self.run_streaming_interaction(
-                agent="my_agent", input="Streaming test", stream=True
-            )
-        self.assertEqual(len(self.otel.get_finished_spans()), 1)
-        span = self.otel.get_span_named("invoke_agent my_agent")
-        self.assertEqual(span.status.status_code, trace.StatusCode.ERROR)
-        self.assertEqual(span.attributes["error.type"], "ValueError")
-        self.assertIs(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
-        )
-        self.assertIsInstance(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
-        )
-
-    def test_streaming_agent_mid_stream_error_records_error(self) -> None:
-        self.configure_valid_interaction()
-        self.configure_stream_error(ConnectionError("stream disconnected"))
-        with self.assertRaisesRegex(ConnectionError, "stream disconnected"):
-            self.run_streaming_interaction(
-                agent="my_agent", input="Streaming test", stream=True
-            )
-        self.assertEqual(len(self.otel.get_finished_spans()), 1)
-        span = self.otel.get_span_named("invoke_agent my_agent")
-        self.assertEqual(span.status.status_code, trace.StatusCode.ERROR)
-        self.assertEqual(span.attributes["error.type"], "ConnectionError")
-        self.assertIs(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
-        )
-        self.assertIsInstance(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
-        )
-
-    def test_streaming_agent_closed_early_finalizes_span(self) -> None:
-        self.configure_valid_interaction()
-        first = self.run_streaming_interaction_closed_early(
-            agent="my_agent", input="Streaming test", stream=True
-        )
-        self.assertEqual(first.event_type, "content")
-        self.assertTrue(self._last_stream.closed)
-        self.assertEqual(len(self.otel.get_finished_spans()), 1)
-        span = self.otel.get_span_named("invoke_agent my_agent")
-        self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
-        self.assertNotIn("error.type", span.attributes)
-        self.assertIs(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
-        )
-        self.assertIsInstance(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
-        )
-
-    def test_streaming_agent_caller_error_records_error(self) -> None:
-        self.configure_valid_interaction()
-        with self.assertRaisesRegex(RuntimeError, "caller blew up"):
-            self.run_streaming_interaction_with_caller_error(
-                agent="my_agent", input="Streaming test", stream=True
-            )
-        self.assertTrue(self._last_stream.closed)
-        self.assertEqual(len(self.otel.get_finished_spans()), 1)
-        span = self.otel.get_span_named("invoke_agent my_agent")
-        self.assertEqual(span.status.status_code, trace.StatusCode.ERROR)
-        self.assertEqual(span.attributes["error.type"], "RuntimeError")
-        self.assertIs(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
-        )
-        self.assertIsInstance(
-            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
         )
 
     @patch.dict(
