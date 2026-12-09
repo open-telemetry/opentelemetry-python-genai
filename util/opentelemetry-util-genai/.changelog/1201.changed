@@ -1,1 +1,1 @@
-Make `BlobPart.content` optional (`bytes | None = None`), omitting `content` when unset during span, event, and upload serialization.
+Make `BlobPart.content` optional (`bytes | None = None`), omitting `content` when unset during span, event, and upload serialization. Existing `BlobPart(...)` calls still work, but readers of `part.content` (such as custom completion hooks) may now receive `None` for metadata-only blobs instead of `bytes` and need to handle `None` separately from `b""`.
