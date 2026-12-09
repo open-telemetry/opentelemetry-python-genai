@@ -25,6 +25,7 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 
@@ -619,46 +620,27 @@ async def test_composite_stream_attaches_each_context_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("asynchronous", [False, True])
-async def test_context_stream_early_close_records_interrupted_finish_reason(
-    tracer_provider, span_exporter, asynchronous: bool
+async def test_agent_stream_early_close_records_interrupted_finish_reason(
+    clients, span_exporter
 ) -> None:
-    from uuid import uuid4
+    async def produce(text: str) -> AsyncIterator[str]:
+        yield text
+        yield "rest"
 
-    from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
-        _InvocationManager,
+    # RunnableLambda.astream does not forward aclose() to its inner transform
+    # iterator, so neither end nor error callback fires and _RunScope.finish
+    # finalizes the open agent invocation.
+    stream = RunnableLambda(produce).astream(
+        "part", config={"metadata": {"agent_name": "streamer"}}
     )
-    from opentelemetry.util.genai.handler import TelemetryHandler
+    assert await anext(stream) == "part"
+    await stream.aclose()
 
-    handler = TelemetryHandler(tracer_provider=tracer_provider)
-    manager = _InvocationManager()
-    run_id = uuid4()
-    invocation = handler.invoke_local_agent(
-        agent_name="streamer", _attach_to_context=False
-    )
-    manager.add_invocation_state(run_id, None, invocation)
-    scope = _run_context._RunScope(invocations=manager, run_id=run_id)
-
-    if asynchronous:
-
-        async def _agen():
-            yield "part"
-            yield "rest"
-
-        stream = _run_context._AsyncContextStream(_agen(), scope)
-        assert await anext(stream) == "part"
-        await stream.aclose()
-    else:
-
-        def _gen():
-            yield "part"
-            yield "rest"
-
-        stream = _run_context._SyncContextStream(_gen(), scope)
-        assert next(stream) == "part"
-        stream.close()
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes["gen_ai.response.finish_reasons"] == (
-        "interrupted",
-    )
+    (span,) = _spans(span_exporter, _LC_SCOPE)
+    assert span.name == "invoke_agent streamer"
+    assert span.status.status_code == StatusCode.UNSET
+    assert error_attributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("interrupted",)
+    _assert_no_runs()

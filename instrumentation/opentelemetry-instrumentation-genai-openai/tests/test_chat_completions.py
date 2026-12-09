@@ -3,6 +3,7 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import json
 import logging
 import os
 
@@ -24,6 +25,7 @@ except ImportError:
     not_given = NOT_GIVEN
 
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -37,6 +39,8 @@ from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
+from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.util.genai.types import ContentCapturingMode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -2181,106 +2185,185 @@ def test_chat_completion_malformed_messages_reach_the_client(
     assert not trace.get_current_span().get_span_context().is_valid
 
 
-def test_chat_stream_wrapper_early_close_finish_reasons(
-    tracer_provider, span_exporter
-):
-    from openai.types.chat import ChatCompletionChunk
-    from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
+def _chat_stream_chunk(choices):
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": DEFAULT_MODEL,
+        "choices": [
+            {
+                "index": index,
+                "delta": {"content": content},
+                "finish_reason": finish_reason,
+            }
+            for index, content, finish_reason in choices
+        ],
+    }
 
-    from opentelemetry.instrumentation.genai.openai.chat_wrappers import (
-        ChatStreamWrapper,
+
+def _chat_sse_handler(chunks):
+    body = (
+        b"".join(f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks)
+        + b"data: [DONE]\n\n"
     )
-    from opentelemetry.util.genai.handler import TelemetryHandler
-
-    def _chunk(choices):
-        return ChatCompletionChunk(
-            id="chatcmpl-1",
-            choices=choices,
-            created=0,
-            model="gpt-4o-mini",
-            object="chat.completion.chunk",
-        )
-
-    def _stream(chunks):
-        yield from chunks
-
-    handler = TelemetryHandler(tracer_provider=tracer_provider)
-
-    # 1. Closed after 0 chunks (no content capture)
-    inv0 = handler.inference(
-        "openai", request_model="gpt-4o-mini", _attach_to_context=False
+    return lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body
     )
-    w0 = ChatStreamWrapper(_stream([]), inv0, capture_content=False)
-    w0.close()
 
-    # 2. Closed after partial chunk without finish_reason (no content capture)
-    inv1 = handler.inference(
-        "openai", request_model="gpt-4o-mini", _attach_to_context=False
-    )
-    w1 = ChatStreamWrapper(
-        _stream([_chunk([Choice(index=0, delta=ChoiceDelta(content="hi"))])]),
-        inv1,
-        capture_content=False,
-    )
-    next(w1)
-    w1.close()
 
-    # 3. Multi-choice: choice 0 finished with "stop", choice 1 still open
-    inv2 = handler.inference(
-        "openai", request_model="gpt-4o-mini", _attach_to_context=False
-    )
-    w2 = ChatStreamWrapper(
-        _stream(
-            [
-                _chunk(
-                    [
-                        Choice(
-                            index=0,
-                            delta=ChoiceDelta(content="done"),
-                            finish_reason="stop",
-                        ),
-                        Choice(index=1, delta=ChoiceDelta(content="part")),
-                    ]
-                )
-            ]
-        ),
-        inv2,
-        capture_content=False,
-    )
-    next(w2)
-    w2.close()
-
-    # 4. Closed after provider already reported "stop"
-    inv3 = handler.inference(
-        "openai", request_model="gpt-4o-mini", _attach_to_context=False
-    )
-    w3 = ChatStreamWrapper(
-        _stream(
-            [
-                _chunk(
-                    [
-                        Choice(
-                            index=0,
-                            delta=ChoiceDelta(content="done"),
-                            finish_reason="stop",
-                        )
-                    ]
-                )
-            ]
-        ),
-        inv3,
-        capture_content=False,
-    )
-    next(w3)
-    w3.close()
-
-    reasons = [
-        s.attributes["gen_ai.response.finish_reasons"]
-        for s in span_exporter.get_finished_spans()
-    ]
-    assert reasons == [
+_CHAT_EARLY_CLOSE_CASES = [
+    pytest.param(
+        [_chat_stream_chunk([(0, "hi", None)])],
+        0,
         ("interrupted",),
+        None,
+        id="zero_chunks",
+    ),
+    pytest.param(
+        [
+            _chat_stream_chunk([(0, "hi", None)]),
+            _chat_stream_chunk([(0, " there", "stop")]),
+        ],
+        1,
         ("interrupted",),
+        [("hi", "interrupted")],
+        id="partial_chunk",
+    ),
+    pytest.param(
+        [
+            _chat_stream_chunk([(0, "done", "stop"), (1, "part", None)]),
+            _chat_stream_chunk([(1, " rest", "stop")]),
+        ],
+        1,
         ("stop", "interrupted"),
+        [("done", "stop"), ("part", "interrupted")],
+        id="multi_choice",
+    ),
+    pytest.param(
+        [_chat_stream_chunk([(0, "done", "stop")])],
+        1,
         ("stop",),
-    ]
+        [("done", "stop")],
+        id="provider_finish_preserved",
+    ),
+]
+
+
+def _assert_chat_early_close_span(
+    span, content_capture, expected_reasons, expected_messages
+):
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+        == expected_reasons
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        if expected_messages is None:
+            assert (
+                GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+            )
+        else:
+            assert_messages_attribute(
+                span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+                [
+                    {
+                        "role": "assistant",
+                        "parts": [{"type": "text", "content": content}],
+                        "finish_reason": finish_reason,
+                    }
+                    for content, finish_reason in expected_messages
+                ],
+            )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize(
+    ("chunks", "read_count", "expected_reasons", "expected_messages"),
+    _CHAT_EARLY_CLOSE_CASES,
+)
+def test_chat_completion_stream_early_close_finish_reasons(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+    chunks,
+    read_count,
+    expected_reasons,
+    expected_messages,
+):
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = OpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(_chat_sse_handler(chunks))
+            ),
+        )
+        stream = client.chat.completions.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        )
+        for _ in range(read_count):
+            next(stream)
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    _assert_chat_early_close_span(
+        span, content_capture, expected_reasons, expected_messages
+    )
+
+
+def test_chat_completion_raw_response_stream_eof_without_finish_reason(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    chunks = [_chat_stream_chunk([(0, "hi", None)])]
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = OpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(_chat_sse_handler(chunks))
+            ),
+        )
+        raw = client.chat.completions.with_raw_response.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        )
+        assert len(list(raw.parse())) == 1
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("error",)
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_simple_expected_output_message("hi", finish_reason="error"),
+        )
+    else:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes

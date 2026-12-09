@@ -47,6 +47,8 @@ from .test_responses import (
     ResponseComputerToolCall,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
+    _httpx,
+    _non_terminal_responses_sse_handler,
     _supports_computer_call_response_output,
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
@@ -2069,3 +2071,64 @@ async def test_async_responses_parse_api_error(
         span.attributes[ErrorAttributes.ERROR_TYPE]
         == f"openai.{type(exc_info.value).__name__}"
     )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("raw_response", [False, True], ids=["direct", "raw"])
+@pytest.mark.parametrize(
+    ("operation", "drain", "expected_reasons"),
+    [
+        pytest.param("create", False, ("interrupted",), id="create_close"),
+        pytest.param("create", True, None, id="create_eof"),
+        pytest.param("retrieve", False, ("interrupted",), id="retrieve_close"),
+        pytest.param("retrieve", True, ("error",), id="retrieve_eof"),
+    ],
+)
+async def test_async_responses_stream_missing_terminal_event_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    raw_response,
+    operation,
+    drain,
+    expected_reasons,
+):
+    client = AsyncOpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.AsyncClient(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = (
+        client.responses.with_raw_response
+        if raw_response
+        else client.responses
+    )
+    if operation == "create":
+        result = await resource.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+    else:
+        result = await resource.retrieve("resp_stream_1", stream=True)
+    stream = result.parse() if raw_response else result
+
+    if drain:
+        assert len([event async for event in stream]) == 1
+    else:
+        await anext(stream)
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if expected_reasons is None:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+            == expected_reasons
+        )

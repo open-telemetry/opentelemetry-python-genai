@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from types import TracebackType
@@ -127,6 +127,8 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_capture_content: bool
     _self_exhausted: bool
     _self_response_telemetry_finalized: bool
+    # True while the SDK stream is producing an event.
+    _self_reading: bool
     # provided by the stream wrapper base class the mixin is combined with
     _execution_context: Callable[[], AbstractContextManager[None]]
 
@@ -138,6 +140,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
+        self._self_reading = False
 
     def _missing_finish_reason(self) -> str | None:
         return None if self._self_exhausted else "interrupted"
@@ -285,6 +288,25 @@ class ResponseStreamWrapper(
         self._self_is_response_stream_wrapper = True
         _ResponseStreamMixin.__init__(self, invocation, capture_content)
 
+    def _advance(
+        self, read: Callable[[], ResponseStreamEvent[TextFormatT]]
+    ) -> ResponseStreamEvent[TextFormatT]:
+        def tracked_read() -> ResponseStreamEvent[TextFormatT]:
+            self._self_reading = True
+            try:
+                return read()
+            finally:
+                self._self_reading = False
+
+        return super()._advance(tracked_read)
+
+    def _finalize_success(self) -> None:
+        # The SDK closes the HTTP response inside a read at EOF or before
+        # re-raising a mid-stream error, which runs the raw-response close
+        # hook. The read finalizes with its own outcome instead.
+        if not self._self_reading:
+            super()._finalize_success()
+
     @property
     def stream(self) -> ResponseStream[TextFormatT]:
         return self._self_stream
@@ -415,6 +437,23 @@ class AsyncResponseStreamWrapper(
         # so AsyncResponses.stream manager entry avoids wrapping twice.
         self._self_is_response_stream_wrapper = True
         _ResponseStreamMixin.__init__(self, invocation, capture_content)
+
+    async def _advance(
+        self, read: Callable[[], Awaitable[ResponseStreamEvent[TextFormatT]]]
+    ) -> ResponseStreamEvent[TextFormatT]:
+        async def tracked_read() -> ResponseStreamEvent[TextFormatT]:
+            self._self_reading = True
+            try:
+                return await read()
+            finally:
+                self._self_reading = False
+
+        return await super()._advance(tracked_read)
+
+    def _finalize_success(self) -> None:
+        # See ResponseStreamWrapper._finalize_success.
+        if not self._self_reading:
+            super()._finalize_success()
 
     async def __aenter__(self) -> AsyncResponseStreamWrapper[TextFormatT]:
         return self

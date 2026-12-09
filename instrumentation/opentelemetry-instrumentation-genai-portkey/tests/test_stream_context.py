@@ -226,33 +226,6 @@ async def test_stream_close_activates_invocation(
     ]
 
 
-def test_stream_early_close_without_finish_reason_records_interrupted(
-    tracer_provider, span_exporter
-) -> None:
-    from opentelemetry.util.genai.types import ContentCapturingMode
-
-    invocation = TelemetryHandler(
-        tracer_provider=tracer_provider,
-        content_capturing_mode=ContentCapturingMode.SPAN_ONLY,
-    ).inference(
-        "portkey", request_model="test-model", _attach_to_context=False
-    )
-    chunk = _chunk("Hello ", None)
-    underlying = _CloseAssertingStream([chunk], invocation)
-    stream = PortkeyStreamWrapper(underlying, invocation, True)
-    assert next(stream) is chunk
-    stream.close()
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes["gen_ai.response.finish_reasons"] == (
-        "interrupted",
-    )
-    assert (
-        span.attributes["gen_ai.output.messages"][0]["finish_reason"]
-        == "interrupted"
-    )
-
-
 def _record_provider_calls(client: Any) -> list[trace.SpanContext]:
     seen: list[trace.SpanContext] = []
     completions = client.chat.completions

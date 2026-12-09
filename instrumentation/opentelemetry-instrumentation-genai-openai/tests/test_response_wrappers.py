@@ -654,37 +654,3 @@ def test_fetch_stream_ignores_replayed_compaction(wrapper_type, stream):
 
     assert not hasattr(invocation, "conversation_compacted")
     assert calls == {"stop": 0, "fail": []}
-
-
-def test_response_stream_early_close_records_interrupted_finish_reason():
-    invocation, calls = _capturing_invocation()
-    wrapper = _make_stream_wrapper(_FakeSyncStream(), invocation=invocation)
-
-    wrapper.close()
-
-    assert calls == {"stop": 1, "fail": []}
-    assert invocation.finish_reasons == ["interrupted"]
-
-
-def test_fetch_stream_early_close_records_interrupted_finish_reason():
-    invocation, calls = _capturing_fetch_invocation()
-    wrapper = _make_fetch_stream_wrapper(
-        _FakeSyncStream(), invocation=invocation
-    )
-
-    wrapper.close()
-
-    assert calls == {"stop": 1, "fail": []}
-    assert invocation.finish_reasons == ["interrupted"]
-
-
-def test_fetch_stream_exhausted_without_final_status_records_error():
-    invocation, calls = _capturing_fetch_invocation()
-    wrapper = _make_fetch_stream_wrapper(
-        _FakeSyncStream(), invocation=invocation
-    )
-
-    list(wrapper)
-
-    assert calls == {"stop": 1, "fail": []}
-    assert invocation.finish_reasons == ["error"]

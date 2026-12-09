@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 
+import openai._base_client as base_client
 import pytest
 from openai import (
     APIConnectionError,
@@ -2202,3 +2203,87 @@ def test_responses_create_malformed_input_reaches_the_client(
         == "openai.APIConnectionError"
     )
     assert not trace.get_current_span().get_span_context().is_valid
+
+
+# Newer openai releases vendor httpx as httpx2.
+_httpx = getattr(base_client, "httpx2", None) or base_client.httpx
+
+
+def _non_terminal_responses_sse_handler(_request):
+    event = {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {
+            "id": "resp_stream_1",
+            "object": "response",
+            "created_at": 1,
+            "model": DEFAULT_MODEL,
+            "status": "in_progress",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    }
+    body = f"event: response.created\ndata: {json.dumps(event)}\n\n".encode()
+    return _httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body
+    )
+
+
+@pytest.mark.parametrize("raw_response", [False, True], ids=["direct", "raw"])
+@pytest.mark.parametrize(
+    ("operation", "drain", "expected_reasons"),
+    [
+        pytest.param("create", False, ("interrupted",), id="create_close"),
+        pytest.param("create", True, None, id="create_eof"),
+        pytest.param("retrieve", False, ("interrupted",), id="retrieve_close"),
+        pytest.param("retrieve", True, ("error",), id="retrieve_eof"),
+    ],
+)
+def test_responses_stream_missing_terminal_event_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    raw_response,
+    operation,
+    drain,
+    expected_reasons,
+):
+    client = OpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.Client(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = (
+        client.responses.with_raw_response
+        if raw_response
+        else client.responses
+    )
+    if operation == "create":
+        result = resource.create(model=DEFAULT_MODEL, input="hi", stream=True)
+    else:
+        result = resource.retrieve("resp_stream_1", stream=True)
+    stream = result.parse() if raw_response else result
+
+    if drain:
+        assert len(list(stream)) == 1
+    else:
+        next(stream)
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if expected_reasons is None:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+            == expected_reasons
+        )

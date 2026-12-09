@@ -14,6 +14,7 @@ from google.genai.types import (
     Content,
     ContentListUnion,
     ContentListUnionDict,
+    FinishReason,
     GenerateContentConfig,
     GenerateContentConfigOrDict,
     GenerateContentResponse,
@@ -637,25 +638,29 @@ def _finalize_generate_content_stream(
     *,
     exhausted: bool,
 ) -> None:
-    capture_content = telemetry_handler.should_capture_content()
-    merged = (
-        _merge_streamed_candidates(candidates)
-        if candidates and (capture_content or not exhausted)
-        else []
-    )
     if not exhausted:
-        if merged:
-            if any(not candidate.finish_reason for candidate in merged):
+        if candidates:
+            reasons_by_index: dict[int, FinishReason | None] = {}
+            for candidate in candidates:
+                index = candidate.index or 0
+                if candidate.finish_reason is not None:
+                    reasons_by_index[index] = candidate.finish_reason
+                elif index not in reasons_by_index:
+                    reasons_by_index[index] = None
+            ordered_reasons = [
+                reasons_by_index[index] for index in sorted(reasons_by_index)
+            ]
+            if any(not reason for reason in ordered_reasons):
                 invocation.finish_reasons = [
-                    candidate.finish_reason.value.lower()
-                    if candidate.finish_reason
-                    else "interrupted"
-                    for candidate in merged
+                    reason.value.lower() if reason else "interrupted"
+                    for reason in ordered_reasons
                 ]
         elif not invocation.finish_reasons:
             invocation.finish_reasons = ["interrupted"]
-    if capture_content and merged:
-        invocation.output_messages = to_output_messages(candidates=merged)
+    if telemetry_handler.should_capture_content() and candidates:
+        invocation.output_messages = to_output_messages(
+            candidates=_merge_streamed_candidates(candidates)
+        )
     invocation.stop()
 
 
