@@ -1,17 +1,11 @@
 name: Bump package version
 description: >
-  Run a version-bump or prepare-release script against a single package, then
-  open a pull request with the resulting changes. Dispatch is driven by the
-  `operation` input.
+  Bump the patch version of a single package on its backport branch, then
+  open a pull request with the resulting changes.
 
 inputs:
   package:
     description: Package name (e.g. opentelemetry-instrumentation-genai-openai)
-    required: true
-  operation:
-    description: >
-      One of "drop-dev" (drop the .dev suffix and run towncrier on main) or
-      "bump-patch" (bump the beta patch component on a backport branch).
     required: true
   otelbot-client-id:
     description: OTELBOT app client id used to open the pull request
@@ -23,43 +17,20 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Verify branch matches operation
+    - name: Verify backport branch
       shell: bash
       run: |
-        case "${INPUTS_OPERATION}" in
-          drop-dev)
-            if [[ "$GITHUB_REF_NAME" != "main" ]]; then
-              echo "operation '${INPUTS_OPERATION}' must run on main, got '$GITHUB_REF_NAME'"
-              exit 1
-            fi
-            ;;
-          bump-patch)
-            if [[ "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
-              echo "operation 'bump-patch' must run on a package-release/${INPUTS_PACKAGE}/v* backport branch, got '$GITHUB_REF_NAME'"
-              exit 1
-            fi
-            ;;
-          *)
-            echo "unknown operation: '${INPUTS_OPERATION}'"
-            exit 1
-            ;;
-        esac
+        if [[ "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
+          echo "Run on a package-release/${INPUTS_PACKAGE}/v* backport branch, got '$GITHUB_REF_NAME'"
+          exit 1
+        fi
       env:
-        INPUTS_OPERATION: ${{ inputs.operation }}
         INPUTS_PACKAGE: ${{ inputs.package }}
 
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-    - name: Run drop-dev
-      if: inputs.operation == 'drop-dev'
-      shell: bash
-      run: ./scripts/prepare_package_for_release.sh "${INPUTS_PACKAGE}"
-      env:
-        INPUTS_PACKAGE: ${{ inputs.package }}
-
-    - name: Run bump-patch
-      if: inputs.operation == 'bump-patch'
+    - name: Bump patch version
       shell: bash
       run: ./scripts/prepare_package_for_patch_release.sh "${INPUTS_PACKAGE}"
       env:
@@ -90,18 +61,9 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         PR_TOKEN: ${{ steps.otelbot-token.outputs.token }}
-        INPUTS_OPERATION: ${{ inputs.operation }}
       run: |
-        case "${INPUTS_OPERATION}" in
-          drop-dev)
-            title="Prepare release for ${PACKAGE_NAME} v${VERSION}"
-            branch="otelbot/prepare-${PACKAGE_NAME}-v${VERSION}"
-            ;;
-          bump-patch)
-            title="Prepare patch release for ${PACKAGE_NAME} v${VERSION}"
-            branch="otelbot/patch-${PACKAGE_NAME}-v${VERSION}"
-            ;;
-        esac
+        title="Prepare patch release for ${PACKAGE_NAME} v${VERSION}"
+        branch="otelbot/patch-${PACKAGE_NAME}-v${VERSION}"
 
         git commit -a -m "$title"
         gh auth setup-git
