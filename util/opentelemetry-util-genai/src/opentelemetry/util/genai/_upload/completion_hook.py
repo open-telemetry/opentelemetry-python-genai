@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mimetypes
 import posixpath
 import threading
 from collections import OrderedDict
@@ -15,6 +16,7 @@ from concurrent.futures import (
     ThreadPoolExecutor,
 )
 from contextlib import ExitStack
+from dataclasses import replace
 from time import time
 from typing import Any, Literal, cast
 
@@ -25,10 +27,12 @@ from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.trace import INVALID_SPAN, Span
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
+    BlobPart,
     InputMessage,
     MessagePart,
     OutputMessage,
     ToolDefinition,
+    UriPart,
     _convert_generic_parts,
 )
 from opentelemetry.util.genai.utils import (
@@ -40,7 +44,14 @@ from opentelemetry.util.types import AnyValue, AttributeValue
 _MESSAGE_INDEX_KEY = "index"
 _DEFAULT_MAX_QUEUE_SIZE = 20
 _DEFAULT_MIN_SIZE_BYTES = 0
+_DEFAULT_UPLOAD_PARTS = False
 _DEFAULT_FORMAT = "json"
+_DEFAULT_PART_CONTENT_TYPE = "application/octet-stream"
+_DEFAULT_PART_EXTENSION = ".bin"
+_PART_UPLOAD_ATTRIBUTES: tuple[str, ...] = (
+    gen_ai_attributes.GEN_AI_INPUT_MESSAGES,
+    gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES,
+)
 
 
 Format = Literal["json", "jsonl"]
@@ -88,6 +99,15 @@ def _hash_payload(payload: bytes) -> str:
     return hashlib.sha256(payload, usedforsecurity=False).hexdigest()
 
 
+def _part_extension(mime_type: str | None) -> str:
+    if not mime_type:
+        return _DEFAULT_PART_EXTENSION
+    media_type = mime_type.split(";", 1)[0].strip().lower()
+    if not media_type:
+        return _DEFAULT_PART_EXTENSION
+    return mimetypes.guess_extension(media_type) or _DEFAULT_PART_EXTENSION
+
+
 class UploadCompletionHook(CompletionHook):
     """A completion hook using ``fsspec`` to upload to external storage.
 
@@ -110,11 +130,13 @@ class UploadCompletionHook(CompletionHook):
         upload_format: Format = _DEFAULT_FORMAT,
         lru_cache_max_size: int = 1024,
         min_size_bytes: int = _DEFAULT_MIN_SIZE_BYTES,
+        upload_parts: bool = _DEFAULT_UPLOAD_PARTS,
     ) -> None:
         self._max_queue_size = max_queue_size
         if min_size_bytes < 0:
             raise ValueError(f"Invalid {min_size_bytes=}. Must be >= 0")
         self._min_size_bytes = min_size_bytes
+        self._upload_parts = upload_parts
         # fsspec.url_to_fs is poorly typed (returns tuple[Any, Unknown]).
         self._fs, base_path = fsspec.url_to_fs(base_path)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self._base_path: str = self._fs.unstrip_protocol(base_path)
@@ -177,7 +199,17 @@ class UploadCompletionHook(CompletionHook):
             self._base_path, f"{digest}_{suffix}.{self._format}"
         )
 
-    def _submit_upload(self, path: str, payload: bytes) -> bool:
+    def _build_part_path(self, payload: bytes, mime_type: str | None) -> str:
+        digest = _hash_payload(payload)
+        ext = _part_extension(mime_type)
+        # Keep part objects flat under _base_path so local fsspec filesystems
+        # do not fail on missing subdirectories, and omit the attribute suffix
+        # so identical blobs deduplicate across input and output messages.
+        return posixpath.join(self._base_path, f"{digest}_part{ext}")
+
+    def _submit_upload(
+        self, path: str, payload: bytes, *, content_type: str
+    ) -> bool:
         with self._cache_lock:
             if path in self.lru_dict:
                 self.lru_dict.move_to_end(path)
@@ -208,7 +240,9 @@ class UploadCompletionHook(CompletionHook):
                 self._semaphore.release()
 
         try:
-            fut = self._executor.submit(self._do_upload, path, payload)
+            fut = self._executor.submit(
+                self._do_upload, path, payload, content_type
+            )
             fut.add_done_callback(done)
         except RuntimeError:
             with self._cache_lock:
@@ -244,14 +278,70 @@ class UploadCompletionHook(CompletionHook):
         self._record_cached(path)
         return True
 
-    def _do_upload(self, path: str, payload: bytes) -> None:
+    def _do_upload(self, path: str, payload: bytes, content_type: str) -> None:
         if self._file_exists(path):
             return
-        with self._fs.open(
-            path, "wb", content_type=self._content_type
-        ) as file:
+        with self._fs.open(path, "wb", content_type=content_type) as file:
             file.write(payload)
         self._record_cached(path)
+
+    def _offload_blob_part(self, part: BlobPart) -> MessagePart:
+        content = part.content
+        if not content or len(content) < self._min_size_bytes:
+            return part
+        path = self._build_part_path(content, part.mime_type)
+        content_type = (
+            part.mime_type or ""
+        ).strip() or _DEFAULT_PART_CONTENT_TYPE
+        if not self._submit_upload(path, content, content_type=content_type):
+            return part
+        return UriPart(
+            mime_type=part.mime_type,
+            modality=part.modality,
+            uri=path,
+        )
+
+    def _offload_message(
+        self, message: InputMessage | OutputMessage
+    ) -> InputMessage | OutputMessage:
+        new_parts: list[MessagePart] | None = None
+        for idx, part in enumerate(message.parts):
+            if isinstance(part, BlobPart):
+                replacement = self._offload_blob_part(part)
+                if replacement is not part:
+                    if new_parts is None:
+                        new_parts = list(message.parts[:idx])
+                    new_parts.append(replacement)
+                    continue
+            if new_parts is not None:
+                new_parts.append(part)
+        if new_parts is None:
+            return message
+        # Shallow-copy so caller-owned message and parts objects stay untouched.
+        if isinstance(message, InputMessage):
+            return replace(message, parts=new_parts)
+        return replace(message, parts=new_parts)
+
+    def _offload_parts(self, attributes: dict[str, AttributeValue]) -> None:
+        for attr_key in _PART_UPLOAD_ATTRIBUTES:
+            value = attributes.get(attr_key)
+            if not isinstance(value, Sequence) or isinstance(
+                value, (str, bytes)
+            ):
+                continue
+            new_messages: list[AnyValue] | None = None
+            for idx, message in enumerate(value):
+                if isinstance(message, (InputMessage, OutputMessage)):
+                    updated = self._offload_message(message)
+                    if updated is not message:
+                        if new_messages is None:
+                            new_messages = list(value[:idx])
+                        new_messages.append(updated)
+                        continue
+                if new_messages is not None:
+                    new_messages.append(message)
+            if new_messages is not None:
+                attributes[attr_key] = new_messages
 
     def _upload_attributes(
         self, attributes: Mapping[str, object]
@@ -269,7 +359,9 @@ class UploadCompletionHook(CompletionHook):
             if payload is None or len(payload) < self._min_size_bytes:
                 continue
             path = self._build_ref_path(attr_key, payload)
-            if self._submit_upload(path, payload):
+            if self._submit_upload(
+                path, payload, content_type=self._content_type
+            ):
                 references[f"{attr_key}_ref"] = path
         return references
 
@@ -283,6 +375,8 @@ class UploadCompletionHook(CompletionHook):
     ) -> None:
         if not attributes:
             return
+        if self._upload_parts:
+            self._offload_parts(attributes)
         references = self._upload_attributes(attributes)
         if not references:
             return

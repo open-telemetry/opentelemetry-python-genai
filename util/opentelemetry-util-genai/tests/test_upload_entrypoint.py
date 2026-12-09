@@ -211,3 +211,46 @@ def test_parse_min_size_envvar(
             assert expect_warn in warnings[0].message
         else:
             assert not warnings
+
+
+@pytest.mark.parametrize(
+    "envvar_value,expect_enabled,expect_warn",
+    (
+        (None, False, None),
+        ("", False, None),
+        ("   ", False, None),
+        ("false", False, None),
+        ("FALSE", False, None),
+        ("true", True, None),
+        ("TrUe", True, None),
+        (" true ", True, None),
+        (
+            "1",
+            False,
+            "1 is not a valid boolean for OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS. Must be 'true' or 'false'. Defaulting to false.",
+        ),
+        (
+            "YES",
+            False,
+            "YES is not a valid boolean for OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS. Must be 'true' or 'false'. Defaulting to false.",
+        ),
+    ),
+)
+def test_parse_upload_parts_envvar(
+    envvar_value, expect_enabled, expect_warn, load_completion_hook, caplog
+):
+    with patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS": envvar_value}
+        if envvar_value is not None
+        else {},
+    ):
+        assert isinstance(hook := load_completion_hook(), UploadCompletionHook)
+        assert hook._upload_parts is expect_enabled
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        if expect_warn is not None:
+            assert warnings
+            assert expect_warn in warnings[0].message
+        else:
+            assert not warnings

@@ -15,6 +15,7 @@ from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT,
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE,
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE,
+    OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS,
 )
 
 _logger = logging.getLogger(__name__)
@@ -48,6 +49,24 @@ def _parse_int_envvar(
     return value
 
 
+def _parse_bool_envvar(name: str, default: bool) -> bool:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    normalized = raw.lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    _logger.warning(
+        "%s is not a valid boolean for %s. Must be 'true' or 'false'. Defaulting to %s.",
+        raw,
+        name,
+        str(default).lower(),
+    )
+    return default
+
+
 def upload_completion_hook() -> CompletionHook:
     base_path = environ.get(OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH)
     if not base_path:
@@ -64,6 +83,7 @@ def upload_completion_hook() -> CompletionHook:
             _DEFAULT_FORMAT,
             _DEFAULT_MAX_QUEUE_SIZE,
             _DEFAULT_MIN_SIZE_BYTES,
+            _DEFAULT_UPLOAD_PARTS,
             _FORMATS,
             UploadCompletionHook,
         )
@@ -86,6 +106,10 @@ def upload_completion_hook() -> CompletionHook:
         minimum=0,
         constraint="non-negative",
     )
+    environ_upload_parts = _parse_bool_envvar(
+        OTEL_INSTRUMENTATION_GENAI_UPLOAD_PARTS,
+        _DEFAULT_UPLOAD_PARTS,
+    )
 
     environ_format = environ.get(
         OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT, _DEFAULT_FORMAT
@@ -106,4 +130,5 @@ def upload_completion_hook() -> CompletionHook:
         max_queue_size=environ_max_queue_size,
         upload_format=environ_format,
         min_size_bytes=environ_min_size,
+        upload_parts=environ_upload_parts,
     )
