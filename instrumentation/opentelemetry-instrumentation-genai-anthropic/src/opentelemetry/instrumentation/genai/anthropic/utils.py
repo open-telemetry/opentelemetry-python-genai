@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from anthropic.types import (
@@ -120,12 +120,12 @@ def is_anthropic_async_stream(value: object) -> bool:
 @dataclass
 class StreamBlockState:
     type: str
-    text: str = ""
+    text_parts: list[str] = field(default_factory=list)
     tool_id: str | None = None
     tool_name: str = ""
     tool_input: dict[str, object] | None = None
-    input_json: str = ""
-    thinking: str = ""
+    input_json_parts: list[str] = field(default_factory=list)
+    thinking_parts: list[str] = field(default_factory=list)
 
 
 def normalize_finish_reason(stop_reason: str | None) -> str | None:
@@ -452,7 +452,8 @@ def create_stream_block_state(
     content_block: ContentBlock | BetaContentBlock,
 ) -> StreamBlockState:
     if content_block.type == "text":
-        return StreamBlockState(type="text", text=content_block.text)
+        parts = [content_block.text] if content_block.text else []
+        return StreamBlockState(type="text", text_parts=parts)
 
     if (
         content_block.type == "tool_use"
@@ -466,9 +467,8 @@ def create_stream_block_state(
         )
 
     if content_block.type == "thinking":
-        return StreamBlockState(
-            type="thinking", thinking=content_block.thinking
-        )
+        parts = [content_block.thinking] if content_block.thinking else []
+        return StreamBlockState(type="thinking", thinking_parts=parts)
 
     if content_block.type == "redacted_thinking":
         return StreamBlockState(type="redacted_thinking")
@@ -482,26 +482,30 @@ def update_stream_block_state(
 ) -> None:
     if delta.type == "text_delta":
         state.type = "text"
-        state.text += delta.text
+        if delta.text:
+            state.text_parts.append(delta.text)
     elif delta.type == "input_json_delta":
         state.type = "tool_use"
-        state.input_json += delta.partial_json
+        if delta.partial_json:
+            state.input_json_parts.append(delta.partial_json)
     elif delta.type == "thinking_delta":
         state.type = "thinking"
-        state.thinking += delta.thinking
+        if delta.thinking:
+            state.thinking_parts.append(delta.thinking)
 
 
 def stream_block_state_to_part(state: StreamBlockState) -> MessagePart | None:
     if state.type == "text":
-        return TextPart(content=state.text)
+        return TextPart(content="".join(state.text_parts))
 
     if state.type == "tool_use":
         arguments: str | dict[str, object] | None = state.tool_input
-        if state.input_json:
+        if state.input_json_parts:
+            input_json = "".join(state.input_json_parts)
             try:
-                arguments = json.loads(state.input_json)
+                arguments = json.loads(input_json)
             except ValueError:
-                arguments = state.input_json
+                arguments = input_json
         return ToolCallRequestPart(
             arguments=arguments,
             name=state.tool_name,
@@ -509,6 +513,6 @@ def stream_block_state_to_part(state: StreamBlockState) -> MessagePart | None:
         )
 
     if state.type in ("thinking", "redacted_thinking"):
-        return ReasoningPart(content=state.thinking)
+        return ReasoningPart(content="".join(state.thinking_parts))
 
     return None
