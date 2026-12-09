@@ -3284,6 +3284,28 @@ async def test_async_messages_create_unset_sentinel_keeps_extra_body_fallback(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    "temperature" not in _create_params,
+    reason="installed anthropic has no `temperature` parameter",
+)
+async def test_async_messages_create_records_whole_number_sampling_params_as_doubles(
+    span_exporter, async_anthropic_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_async_messages_create_basic.yaml"):
+        await async_anthropic_client.messages.create(
+            **_UNSET_BASE_KWARGS, temperature=0, top_p=1
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    temperature = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE]
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert temperature == 0.0
+    assert isinstance(temperature, float)
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
+
+
 def _client_recording_current_span() -> tuple[AsyncAnthropic, list[int]]:
     seen: list[int] = []
 
