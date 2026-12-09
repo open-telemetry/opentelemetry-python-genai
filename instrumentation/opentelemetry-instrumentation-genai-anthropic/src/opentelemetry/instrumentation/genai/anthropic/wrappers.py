@@ -452,7 +452,12 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         if chunk_type == "content_block_start":
             index = getattr(chunk, "index", None)
             content_block = getattr(chunk, "content_block", None)
-            if isinstance(index, int) and content_block is not None:
+            if (
+                isinstance(index, int)
+                and content_block is not None
+                and getattr(content_block, "type", None)
+                in ("tool_use", "server_tool_use")
+            ):
                 self._self_block_states[index] = create_stream_block_state(
                     content_block
                 )
