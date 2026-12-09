@@ -352,7 +352,10 @@ def set_system_fingerprint(
 def _get_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def get_value(v: Any):

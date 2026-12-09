@@ -797,3 +797,28 @@ def test_whole_number_sampling_params_are_recorded_as_doubles(
         value = span.attributes[attribute]
         assert value == expected
         assert isinstance(value, float), attribute
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sampling_param_too_large_for_double_is_dropped(
+    span_exporter, instrument_no_content, asynchronous
+):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=_CHAT_ANSWER)
+
+    kwargs = {
+        "model": DEFAULT_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 10**400,
+    }
+    if asynchronous:
+        asyncio.run(_async_client(handler).chat.completions.create(**kwargs))
+    else:
+        _client(handler).chat.completions.create(**kwargs)
+
+    assert len(requests) == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes
