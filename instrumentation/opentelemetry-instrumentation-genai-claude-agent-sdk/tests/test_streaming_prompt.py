@@ -53,6 +53,24 @@ def model_usage(input_tokens: int, output_tokens: int) -> dict[str, Any]:
     }
 
 
+def multi_model_usage() -> dict[str, Any]:
+    """One run split across two models, both with cache counters."""
+    return {
+        "claude-sonnet-4-5": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "cacheReadInputTokens": 1000,
+            "cacheCreationInputTokens": 300,
+        },
+        "claude-haiku-4-5": {
+            "inputTokens": 50,
+            "outputTokens": 10,
+            "cacheReadInputTokens": 200,
+            "cacheCreationInputTokens": 0,
+        },
+    }
+
+
 def two_turns(*, with_model_usage: bool) -> list[dict[str, Any]]:
     first: dict[str, Any] = {}
     second: dict[str, Any] = {}
@@ -165,6 +183,34 @@ def test_every_streamed_prompt_is_an_input_message(
     ]
 
 
+def block_prompt(*texts: str) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": text} for text in texts],
+        },
+    }
+
+
+def test_a_prompt_with_text_blocks_is_recorded(span_exporter, capture) -> None:
+    two = [block_prompt("Read /tmp/a.txt", "Then stop."), prompt("Now GO")]
+    run_prompts(two_turns(with_model_usage=False), two)
+
+    span = agent_spans(span_exporter)[0]
+    if not capture:
+        assert "gen_ai.input.messages" not in span.attributes
+        return
+    inputs = get_content_attribute(span.attributes, "gen_ai.input.messages")
+    assert [
+        part["content"] for message in inputs for part in message["parts"]
+    ] == [
+        "Read /tmp/a.txt",
+        "Then stop.",
+        "Now GO",
+    ]
+
+
 def test_tokens_sum_turns_without_model_usage(span_exporter, capture) -> None:
     run_prompts(
         two_turns(with_model_usage=False),
@@ -194,6 +240,73 @@ def test_model_usage_is_already_cumulative(span_exporter, capture) -> None:
     assert span.attributes["gen_ai.usage.input_tokens"] == 350
     assert span.attributes["gen_ai.usage.output_tokens"] == 62
     assert span.attributes["gen_ai.response.finish_reasons"] == ("length",)
+
+
+@pytest.mark.skipif(
+    not _reports_model_usage(),
+    reason="this claude-agent-sdk release does not report modelUsage",
+)
+def test_model_usage_aggregates_every_model_and_cache_counter(
+    span_exporter, capture
+) -> None:
+    messages = [
+        _message(),
+        assistant(
+            [{"type": "text", "text": "First."}], stop_reason="end_turn"
+        ),
+        result(usage=(20, 38), stop_reason="end_turn"),
+        assistant(
+            [{"type": "text", "text": "Second."}], stop_reason="end_turn"
+        ),
+        result(
+            usage=(30, 52),
+            stop_reason="end_turn",
+            model_usage=multi_model_usage(),
+        ),
+    ]
+    run_prompts(
+        messages,
+        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
+    )
+
+    span = agent_spans(span_exporter)[0]
+    # Both models and both cache counters are part of the run's total.
+    assert span.attributes["gen_ai.usage.input_tokens"] == 1750
+    assert span.attributes["gen_ai.usage.output_tokens"] == 50
+
+
+@pytest.mark.skipif(
+    not _reports_model_usage(),
+    reason="this claude-agent-sdk release does not report modelUsage",
+)
+def test_result_without_model_usage_falls_back_to_turn_totals(
+    span_exporter, capture
+) -> None:
+    """A later result that omits modelUsage must not leave a stale total."""
+    messages = [
+        _message(),
+        assistant(
+            [{"type": "text", "text": "First."}], stop_reason="end_turn"
+        ),
+        result(
+            usage=(20, 38),
+            stop_reason="end_turn",
+            model_usage=model_usage(2000, 300),
+        ),
+        assistant(
+            [{"type": "text", "text": "Second."}], stop_reason="end_turn"
+        ),
+        result(usage=(30, 52), stop_reason="end_turn"),
+    ]
+    run_prompts(
+        messages,
+        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
+    )
+
+    span = agent_spans(span_exporter)[0]
+    # The cumulative series ended on the last result, so the per-turn sums win.
+    assert span.attributes["gen_ai.usage.input_tokens"] == 50
+    assert span.attributes["gen_ai.usage.output_tokens"] == 90
 
 
 def test_inputs_are_recorded_as_prompts_are_consumed(span_exporter, capture):

@@ -386,10 +386,11 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
                 self._self_turn_output_tokens = (
                     self._self_turn_output_tokens or 0
                 ) + output
-        # ``model_usage`` only exists in newer SDK releases.
+        # ``model_usage`` only exists in newer SDK releases. It is a running
+        # total, so a result that omits it ends the cumulative series; keeping
+        # an earlier snapshot would under-report the turns that followed.
         model_usage = getattr(chunk, "model_usage", None)
-        if model_usage:
-            self._self_model_usage = dict(model_usage)
+        self._self_model_usage = dict(model_usage) if model_usage else None
         # ``stop_reason`` only exists in newer SDK releases.
         stop_reason = getattr(chunk, "stop_reason", None)
         if stop_reason:

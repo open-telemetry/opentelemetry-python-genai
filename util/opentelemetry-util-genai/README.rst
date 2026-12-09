@@ -360,9 +360,10 @@ The extractor must accept that shape and return the telemetry content.
 ``extract()`` logs snapshot or conversion errors and returns ``None``. Use
 ``snapshot()`` directly when no conversion is needed.
 
-Nested built-in dictionaries, lists, and tuples are supported. File objects
-pass through unchanged. Snapshots contain only the consumed portion of each
-iterator; async iterators and custom containers are not captured.
+Nested built-in dictionaries, lists, and tuples are supported, as are iterators
+and async iterators or async iterables. File objects pass through unchanged.
+Snapshots contain only the consumed portion of each iterator; other custom
+containers are not captured.
 
 
 Installation
