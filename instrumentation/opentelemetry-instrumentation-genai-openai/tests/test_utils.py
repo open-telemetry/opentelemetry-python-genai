@@ -996,3 +996,41 @@ def test_chat_invocation_records_max_tokens(
     assert (
         span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == expected
     )
+
+
+def test_chat_invocation_records_whole_number_sampling_params_as_doubles(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    # Integer values must still export as doubles (semconv type).
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+    )
+    invocation = create_chat_invocation(
+        handler,
+        {
+            "model": DEFAULT_MODEL,
+            "temperature": 1,
+            "top_p": 1,
+            "presence_penalty": 0,
+            "frequency_penalty": 1,
+        },
+        SimpleNamespace(),
+        capture_content=False,
+    )
+    invocation.stop()
+
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, expected in (
+        (GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_TOP_P, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY, 0.0),
+        (GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY, 1.0),
+    ):
+        value = span.attributes[attribute]
+        assert value == expected
+        assert isinstance(value, float), attribute
