@@ -623,6 +623,47 @@ def test_streaming_run_closed_after_a_later_run_reports_only_its_own_usage(
     assert attr(later, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
 
 
+def test_streaming_run_resumed_after_a_later_run_reports_only_its_own_usage(
+    instrument_with_content, span_exporter
+) -> None:
+    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=3)
+    stream = agent.run("First question", stream=True)
+    for step in stream:
+        if isinstance(step, ActionStep):
+            break
+    agent.run("Second question", reset=False, max_steps=1)
+    list(stream)
+
+    later, streamed = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    # The later run leaves the step count at 2, so the streamed run takes one
+    # more step and then the max-steps answer: three model calls of its own.
+    assert attr(streamed, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 9
+    assert attr(streamed, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 15
+    assert attr(later, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 6
+    assert attr(later, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 10
+
+
+def test_streaming_run_closed_mid_step_reports_the_step_appended_on_close(
+    instrument_with_content, span_exporter
+) -> None:
+    # smolagents appends the step it was running when the stream is closed,
+    # after the last chunk was read.
+    agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+    stream = agent.run("Test question", stream=True)
+    for _ in stream:
+        break
+    with pytest.raises(RuntimeError, match="generator ignored GeneratorExit"):
+        stream.close()
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+
+
 @pytest.mark.parametrize(
     ("stream", "stream_outputs"),
     [(False, False), (True, False), (True, True)],

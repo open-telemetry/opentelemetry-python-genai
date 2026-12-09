@@ -19,7 +19,8 @@ through ``invocation.stop()`` or ``invocation.fail(exc)``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from smolagents import AgentMaxStepsError
@@ -439,18 +440,18 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
         stream: Generator[_RunStreamChunk, None, None],
         invocation: LocalAgentInvocation,
         agent: MultiStepAgent,
-        run_start: int,
         *,
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_agent_invocation = invocation
         self._self_agent = agent
-        # The stream may be finalized after a later run on the same agent, so
-        # only the steps appended before the last chunk read belong to it.
-        self._self_steps = agent.memory.steps
-        self._self_run_start = run_start
-        self._self_run_end = len(self._self_steps)
+        # Another run on the same agent can append to its memory between two
+        # reads of this stream, or before it is closed, so only the steps
+        # appended while this stream runs belong to it.
+        self._self_run_steps: _MemorySteps = []
+        self._self_watched_steps: _MemorySteps | None = None
+        self._self_watched_from = 0
         self._self_capture_content = capture_content
         self._self_final_output: object = None
         self._self_saw_final = False
@@ -465,18 +466,32 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
         except BaseException:  # pylint: disable=broad-except
             pass
 
+    @contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        # Every read and every cleanup runs the generator here, so this is
+        # where the run appends its steps, including the step smolagents
+        # appends when the stream is closed mid-step.
+        self._self_watched_steps = self._self_agent.memory.steps
+        self._self_watched_from = len(self._self_watched_steps)
+        with super()._execution_context():
+            yield
+
+    def _collect_steps(self) -> None:
+        steps = self._self_watched_steps
+        if steps is not None:
+            self._self_run_steps.extend(steps[self._self_watched_from :])
+            self._self_watched_steps = None
+
     def _process_chunk(self, chunk: _RunStreamChunk) -> None:
-        self._self_run_end = len(self._self_steps)
+        self._collect_steps()
         if isinstance(chunk, FinalAnswerStep):
             self._self_final_output = chunk.output
             self._self_saw_final = True
             self._finalize_success()
 
     def _record_usage(self) -> None:
-        _record_run_usage(
-            self._self_agent_invocation,
-            self._self_steps[self._self_run_start : self._self_run_end],
-        )
+        self._collect_steps()
+        _record_run_usage(self._self_agent_invocation, self._self_run_steps)
 
     def _on_stream_end(self) -> None:
         try:
@@ -531,20 +546,21 @@ def _record_agent_run(
             agent.task or bound.get("task"), bound.get("images")
         )
 
-    run_start = _run_start(agent, prior_steps, prior_count)
     if bound.get("stream") and isinstance(result, Generator):
         return _AgentRunStreamWrapper(
             result,
             invocation,
             agent,
-            run_start,
             capture_content=capture_content,
         )
 
     # ``return_full_result`` can be set on the agent, so ``run(task)`` can
     # return ``RunResult``.
     output = result.output if isinstance(result, RunResult) else result
-    _record_run_usage(invocation, agent.memory.steps[run_start:])
+    _record_run_usage(
+        invocation,
+        agent.memory.steps[_run_start(agent, prior_steps, prior_count) :],
+    )
     _record_run_answer(
         invocation, agent, output, capture_content=capture_content
     )
