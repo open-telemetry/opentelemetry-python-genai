@@ -51,9 +51,30 @@ async def async_agent_client():
         yield client
 
 
+class _MockEventStream:
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        self._events = events
+        self._iter = iter(events)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __iter__(self) -> _MockEventStream:
+        self._iter = iter(self._events)
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        return next(self._iter)
+
+
 class _MockAsyncEventStream:
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self._events = events
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def __aiter__(self) -> _MockAsyncEventStream:
         self._iter = iter(self._events)
@@ -334,6 +355,62 @@ def test_invoke_agent_sync_caller_error_during_stream(
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+def test_invoke_agent_sync_early_close(
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    mock_stream = _MockEventStream(
+        [
+            {"chunk": {"bytes": b"part 1"}},
+            {"chunk": {"bytes": b"part 2"}},
+        ]
+    )
+    stubber = Stubber(agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "invoke_agent",
+        service_response={
+            "contentType": "application/json",
+            "sessionId": "session-early-close",
+            "completion": mock_stream,
+        },
+        expected_params={
+            "agentId": "agent-12345",
+            "agentAliasId": "alias-12345",
+            "sessionId": "session-early-close",
+            "inputText": "Hi",
+        },
+    )
+
+    with stubber:
+        response = agent_client.invoke_agent(
+            agentId="agent-12345",
+            agentAliasId="alias-12345",
+            sessionId="session-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        first = next(iter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert mock_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 # --- Sync invoke_inline_agent tests ---
@@ -698,6 +775,66 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+def test_invoke_inline_agent_sync_early_close(
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    mock_stream = _MockEventStream(
+        [
+            {"chunk": {"bytes": b"part 1"}},
+            {"chunk": {"bytes": b"part 2"}},
+        ]
+    )
+    stubber = Stubber(agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "invoke_inline_agent",
+        service_response={
+            "contentType": "application/json",
+            "sessionId": "session-inline-early-close",
+            "completion": mock_stream,
+        },
+        expected_params={
+            "foundationModel": "amazon.nova-micro-v1:0",
+            "instruction": (
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            "sessionId": "session-inline-early-close",
+            "inputText": "Hi",
+        },
+    )
+
+    with stubber:
+        response = agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction=(
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            sessionId="session-inline-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        first = next(iter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert mock_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
@@ -1276,6 +1413,63 @@ async def test_async_invoke_agent_caller_error_during_stream(
 
 
 @pytest.mark.asyncio
+async def test_async_invoke_agent_early_close(
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    mock_stream = _MockAsyncEventStream(
+        [
+            {"chunk": {"bytes": b"part 1"}},
+            {"chunk": {"bytes": b"part 2"}},
+        ]
+    )
+    stubber = Stubber(async_agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "invoke_agent",
+        service_response={
+            "contentType": "application/json",
+            "sessionId": "async-session-early-close",
+            "completion": mock_stream,
+        },
+        expected_params={
+            "agentId": "async-agent-1",
+            "agentAliasId": "async-alias-1",
+            "sessionId": "async-session-early-close",
+            "inputText": "Hello async agent",
+        },
+    )
+
+    with stubber:
+        response = await async_agent_client.invoke_agent(
+            agentId="async-agent-1",
+            agentAliasId="async-alias-1",
+            sessionId="async-session-early-close",
+            inputText="Hello async agent",
+        )
+        stream = response["completion"]
+        first = await anext(aiter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert mock_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
+
+
+@pytest.mark.asyncio
 async def test_async_invoke_inline_agent_with_content(
     async_agent_client,
     instrument_with_content,
@@ -1654,6 +1848,67 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_inline_agent_early_close(
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    mock_stream = _MockAsyncEventStream(
+        [
+            {"chunk": {"bytes": b"part 1"}},
+            {"chunk": {"bytes": b"part 2"}},
+        ]
+    )
+    stubber = Stubber(async_agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "invoke_inline_agent",
+        service_response={
+            "contentType": "application/json",
+            "sessionId": "async-session-inline-early-close",
+            "completion": mock_stream,
+        },
+        expected_params={
+            "foundationModel": "amazon.nova-micro-v1:0",
+            "instruction": (
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            "sessionId": "async-session-inline-early-close",
+            "inputText": "Hi",
+        },
+    )
+
+    with stubber:
+        response = await async_agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction=(
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            sessionId="async-session-inline-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        first = await anext(aiter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert mock_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 @pytest.mark.asyncio

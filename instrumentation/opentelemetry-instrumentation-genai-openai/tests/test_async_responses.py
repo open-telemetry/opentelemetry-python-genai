@@ -610,6 +610,212 @@ async def test_async_responses_retrieve_streaming(
     )
 
 
+ASYNC_RETRIEVE_STREAM_CASSETTE = (
+    "test_async_responses_retrieve_streaming[content_mode0].yaml"
+)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_streaming_no_content(
+    span_exporter,
+    log_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+):
+    """An async streamed replay omits content attributes when capture is disabled."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
+        stream = await async_openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        assert isinstance(stream, AsyncStream)
+        response = await _collect_completed_response(stream)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        response_model=response.model,
+        response_status="completed",
+        finish_reasons=("stop",),
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+        response_service_tier=response.service_tier,
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+    assert len(log_exporter.get_finished_logs()) == 0
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("accessor", ["raw", "streaming"])
+async def test_async_responses_retrieve_streaming_raw_accessor_closed_without_parsing(
+    span_exporter, async_openai_client, instrument_with_content, vcr, accessor
+):
+    """Closing an async streaming raw retrieve without parsing keeps the body unread."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
+        if accessor == "raw":
+            raw_response = (
+                await async_openai_client.responses.with_raw_response.retrieve(
+                    RETRIEVE_STREAM_RESPONSE_ID,
+                    stream=True,
+                    starting_after=RETRIEVE_STREAM_CURSOR,
+                )
+            )
+            assert not raw_response.http_response.is_stream_consumed
+            assert not raw_response.http_response.is_closed
+            assert span_exporter.get_finished_spans() == ()
+            await raw_response.http_response.aclose()
+        else:
+            async with (
+                async_openai_client.responses.with_streaming_response.retrieve(
+                    RETRIEVE_STREAM_RESPONSE_ID,
+                    stream=True,
+                    starting_after=RETRIEVE_STREAM_CURSOR,
+                )
+            ) as raw_response:
+                assert not raw_response.http_response.is_stream_consumed
+                assert not raw_response.http_response.is_closed
+                assert span_exporter.get_finished_spans() == ()
+
+    assert not raw_response.http_response.is_stream_consumed
+    assert raw_response.http_response.is_closed
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_streaming_early_close(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """Closing an async streamed retrieve before completion finalizes with request.stream=True."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
+        stream = await async_openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        first = await anext(aiter(stream))
+        assert first.type != "response.completed"
+        assert span_exporter.get_finished_spans() == ()
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_streaming_mid_stream_error(
+    span_exporter, async_openai_client, instrument_no_content, monkeypatch, vcr
+):
+    """A mid-stream error on async retrieve re-raises and keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    class ErrorInjectingStreamDelegate:
+        def __init__(self, inner):
+            self._inner = inner
+            self._count = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._count == 1:
+                raise ConnectionError(
+                    "connection reset during retrieve stream"
+                )
+            self._count += 1
+            return await self._inner.__anext__()
+
+        async def close(self):
+            return await self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
+        stream = await async_openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        monkeypatch.setattr(
+            stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+        )
+
+        with pytest.raises(
+            ConnectionError, match="connection reset during retrieve stream"
+        ):
+            async with stream:
+                async for _ in stream:
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_streaming_caller_exception(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """A caller exception during async streamed retrieve re-raises and keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
+        with pytest.raises(
+            ValueError, match="caller error during retrieve stream"
+        ):
+            async with await async_openai_client.responses.retrieve(
+                RETRIEVE_STREAM_RESPONSE_ID,
+                stream=True,
+                starting_after=RETRIEVE_STREAM_CURSOR,
+            ) as stream:
+                async for _ in stream:
+                    raise ValueError("caller error during retrieve stream")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+
+
 @pytest.mark.asyncio()
 async def test_async_responses_retrieve_raw_response(
     span_exporter, async_openai_client, instrument_no_content, vcr

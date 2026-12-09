@@ -35,7 +35,10 @@ class InteractionsAgentStreamingScenario(Scenario):
     """Streaming managed-agent interaction sets ``gen_ai.request.stream=true`` on the span only."""
 
     expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = (
+        "gen_ai.client.operation.duration",
+        "gen_ai.client.token.usage",
+    )
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
@@ -60,17 +63,18 @@ class InteractionsAgentStreamingScenario(Scenario):
             entry["metric"] for entry in report["samples"] if "metric" in entry
         ]
         metric_names = {metric["name"] for metric in metric_entries}
-        duration_metrics = [
-            metric
-            for metric in metric_entries
-            if metric["name"] == "gen_ai.client.operation.duration"
-        ]
-        assert duration_metrics, "expected gen_ai.client.operation.duration"
-        for duration_metric in duration_metrics:
-            assert duration_metric["data_points"]
-            for point in duration_metric["data_points"]:
-                attr_names = {attr["name"] for attr in point["attributes"]}
-                assert "gen_ai.request.stream" not in attr_names
+        for metric_name in self.expected_metrics:
+            matching_metrics = [
+                metric
+                for metric in metric_entries
+                if metric["name"] == metric_name
+            ]
+            assert matching_metrics, f"expected {metric_name}"
+            for metric in matching_metrics:
+                assert metric["data_points"]
+                for point in metric["data_points"]:
+                    attr_names = {attr["name"] for attr in point["attributes"]}
+                    assert "gen_ai.request.stream" not in attr_names
         assert (
             "gen_ai.client.operation.time_to_first_chunk" not in metric_names
         )

@@ -24,9 +24,6 @@ _INTERACTION_ID = (
     "v1_ChQ0Qzd5YW9ZSjhZbkswd19GZ2Q5URIUNEM3eWFvWUo4WW5LMHdfRmdkOVE"
 )
 _STREAM_BACKGROUND_MODEL = "gemini-3.8-flash"
-_STREAM_INTERACTION_ID = (
-    "v1_ChdsekN3YXZfYUhNVFhqTWNQa0lxb3lBWRIXbHpDd2F2X2FITVRYak1jUGtJcW95QVk"
-)
 _STREAM_CASSETTE = str(
     Path(__file__).resolve().parent.parent
     / "interactions"
@@ -115,6 +112,9 @@ class FetchResponseStreamingScenario(Scenario):
     expected_spans = {"fetch_response": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
 
+    def __init__(self) -> None:
+        self._interaction_id: str | None = None
+
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
 
@@ -133,7 +133,8 @@ class FetchResponseStreamingScenario(Scenario):
             "streaming fetch_response should set gen_ai.request.stream=true "
             f"on the span; saw {stream_value!r}"
         )
-        assert _attr(span, "gen_ai.response.id") == _STREAM_INTERACTION_ID
+        assert self._interaction_id is not None
+        assert _attr(span, "gen_ai.response.id") == self._interaction_id
         assert _attr(span, "gen_ai.response.status") == "completed"
         assert _part_types(_attr(span, "gen_ai.output.messages")) == ["text"]
         for name in (
@@ -175,6 +176,7 @@ class FetchResponseStreamingScenario(Scenario):
     ) -> None:
         from opentelemetry.test_util_genai.instrumentor import instrument
 
+        self._interaction_id = None
         with vcr.use_cassette(_STREAM_CASSETTE):
             client = Client(
                 api_key=os.getenv(
@@ -189,6 +191,7 @@ class FetchResponseStreamingScenario(Scenario):
                 input="Write a short guide on space exploration.",
                 background=True,
             )
+            self._interaction_id = created.id
             with instrument(
                 GoogleGenAiSdkInstrumentor(),
                 tracer_provider=tracer_provider,
