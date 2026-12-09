@@ -264,11 +264,16 @@ def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
 
 
-def _as_double(value: object) -> float | None:
+def _as_double(value: float | None) -> float | None:
     # The semantic conventions define temperature and top_p as doubles, so a
     # whole number such as 1 is recorded as 1.0.
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        try:
+            return float(value)
+        except OverflowError:
+            # An integer too large for a double is not a valid sampling value;
+            # drop the attribute and leave the call itself to Anthropic.
+            return None
     return None
 
 
