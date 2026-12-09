@@ -647,13 +647,34 @@ def normalize_output_tokens(
     provider: str | None = None,
 ) -> int:
     """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
+    total_tokens = usage_metadata.get("total_tokens")
     if isinstance(raw_usage, Mapping):
         candidates = raw_usage.get("candidates_token_count")
         thoughts = raw_usage.get("thoughts_token_count")
-        if _is_int(candidates) and _is_int(thoughts) and thoughts > 0:
+        raw_prompt = raw_usage.get("prompt_token_count")
+        raw_total = raw_usage.get("total_token_count")
+        if (
+            _is_int(candidates)
+            and _is_int(thoughts)
+            and thoughts > 0
+            and candidates == output_tokens
+            and (
+                not _is_int(raw_prompt)
+                or input_tokens is None
+                or raw_prompt == input_tokens
+            )
+            and (
+                not _is_int(raw_total)
+                or not _is_int(total_tokens)
+                or raw_total == total_tokens
+            )
+            and (
+                not _is_int(total_tokens)
+                or (input_tokens or 0) + candidates + thoughts <= total_tokens
+            )
+        ):
             return candidates + thoughts
 
-    total_tokens = usage_metadata.get("total_tokens")
     if (
         provider == GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
         and input_tokens is not None

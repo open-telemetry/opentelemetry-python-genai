@@ -3449,3 +3449,58 @@ def test_google_genai_does_not_double_count_reasoning_with_tool_use_prompt(
         },
         provider="gcp.gen_ai",
     ) == (10, 35)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("usage_metadata", "raw_usage", "expected_input", "expected_output"),
+    [
+        pytest.param(
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            {"candidates_token_count": 7, "thoughts_token_count": 3},
+            0,
+            0,
+            id="zero-totals",
+        ),
+        pytest.param(
+            {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            {"candidates_token_count": 0, "thoughts_token_count": 3},
+            0,
+            0,
+            id="zero-totals-zero-candidates",
+        ),
+        pytest.param(
+            {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+            {
+                "prompt_token_count": 10,
+                "candidates_token_count": 7,
+                "thoughts_token_count": 3,
+                "total_token_count": 10,
+            },
+            10,
+            20,
+            id="nonzero-mismatch",
+        ),
+    ],
+)
+async def test_same_generation_message_usage_precedes_raw_usage(
+    asynchronous: bool,
+    usage_metadata: dict[str, int],
+    raw_usage: dict[str, int],
+    expected_input: int,
+    expected_output: int,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="hi", usage_metadata=usage_metadata)],
+        generation_info={"usage_metadata": raw_usage},
+    )
+    if asynchronous:
+        await model.ainvoke("Hello")
+    else:
+        model.invoke("Hello")
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == expected_input
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == expected_output
