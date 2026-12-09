@@ -21,7 +21,7 @@ from smolagents import (
     OpenAIModel,
     ToolCallingAgent,
 )
-from smolagents.memory import ActionStep, FinalAnswerStep
+from smolagents.memory import ActionStep, FinalAnswerStep, ToolCall
 from smolagents.models import (
     ChatMessage,
     ChatMessageToolCall,
@@ -662,6 +662,27 @@ def test_streaming_run_closed_mid_step_reports_the_step_appended_on_close(
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+
+
+def test_caller_error_mid_step_reports_the_step_appended_on_close(
+    instrument_with_content, span_exporter, lifecycle
+) -> None:
+    agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+
+    with pytest.raises(ValueError, match="caller exploded"):
+        with agent.run("Test question", stream=True) as stream:
+            first = next(stream)
+            raise ValueError("caller exploded")
+
+    assert isinstance(first, ToolCall)
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert agent_span.status.status_code == StatusCode.ERROR
+    assert attr(agent_span, error_attributes.ERROR_TYPE) == "ValueError"
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
+    assert lifecycle.leaked == []
 
 
 @pytest.mark.parametrize(

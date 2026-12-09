@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
 from smolagents import AgentMaxStepsError
 from smolagents.agents import RunResult
@@ -50,6 +50,8 @@ from ._messages import (
 from .provider import resolve_provider
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     from smolagents.agents import MultiStepAgent
     from smolagents.memory import TaskStep
     from smolagents.models import (
@@ -465,6 +467,29 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
                     self._finalize_success()
         except BaseException:  # pylint: disable=broad-except
             pass
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]:
+        if exc_val is None:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        # smolagents appends the running step when the generator closes, so
+        # close it before failing the span. Closing mid-step raises because
+        # smolagents yields from ``finally``, and the caller's error wins.
+        with self._execution_context():
+            try:
+                self._self_stream.close()
+            except Exception:  # pylint: disable=broad-exception-caught
+                _logger.debug(
+                    "smolagents stream close error after caller exception",
+                    exc_info=True,
+                )
+            finally:
+                self._finalize_failure(exc_val)
+        return False
 
     @contextmanager
     def _execution_context(self) -> Iterator[None]:
