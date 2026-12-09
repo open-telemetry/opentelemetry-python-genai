@@ -138,7 +138,9 @@ checkpoint it paused at. Resuming the graph with ``Command(resume=...)`` emits
 ``gen_ai.agent.resumed`` naming that same checkpoint. If the graph was compiled
 with a checkpointer, every checkpoint the saver persists emits a
 ``gen_ai.agent.checkpointed`` event; LangGraph writes one checkpoint per
-superstep, so these are per-step records.
+superstep, so these are per-step records. Each one also carries the checkpoint
+it extends as ``gen_ai.agent.checkpoint.parent_id``, so a run that replays or
+resumes from an earlier checkpoint shows where it branched.
 
 No interrupt payload or graph state is recorded: the events carry only ids
 LangGraph itself produced. These event and attribute names are candidate

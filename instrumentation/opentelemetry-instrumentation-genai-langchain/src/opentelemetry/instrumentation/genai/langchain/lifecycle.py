@@ -41,6 +41,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "ATTR_CHECKPOINT_ID",
+    "ATTR_CHECKPOINT_PARENT_ID",
     "ATTR_PAUSE_ID",
     "ATTR_PAUSE_REASON",
     "ATTR_RESUMED_FROM_ID",
@@ -64,6 +65,7 @@ EVENT_AGENT_RESUMED = "gen_ai.agent.resumed"
 ATTR_PAUSE_ID = "gen_ai.agent.pause.id"
 ATTR_PAUSE_REASON = "gen_ai.agent.pause.reason"
 ATTR_CHECKPOINT_ID = "gen_ai.agent.checkpoint.id"
+ATTR_CHECKPOINT_PARENT_ID = "gen_ai.agent.checkpoint.parent_id"
 ATTR_RESUMED_FROM_TYPE = "gen_ai.agent.resumed_from.type"
 ATTR_RESUMED_FROM_ID = "gen_ai.agent.resumed_from.id"
 
@@ -85,7 +87,11 @@ _wrapped_lock = threading.Lock()
 
 class _Reporter(Protocol):
     def checkpoint_written(
-        self, thread_id: str, checkpoint_id: str, namespace: str
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        namespace: str,
+        parent_checkpoint_id: str | None = None,
     ) -> None: ...
 
 
@@ -168,7 +174,17 @@ class _CheckpointReporter:
         if not thread_id or not checkpoint_id:
             return
         namespace = _configurable_value(config, "checkpoint_ns", "") or ""
-        self._reporter.checkpoint_written(thread_id, checkpoint_id, namespace)
+        # LangGraph passes the config of the checkpoint being extended, so its
+        # id is the new checkpoint's parent. None when it extends no checkpoint.
+        parent_checkpoint_id = (
+            _configurable_value(config, "checkpoint_id") or None
+        )
+        self._reporter.checkpoint_written(
+            thread_id,
+            checkpoint_id,
+            namespace,
+            parent_checkpoint_id=parent_checkpoint_id,
+        )
 
 
 def _supports_tracking(checkpointer: Any) -> bool:

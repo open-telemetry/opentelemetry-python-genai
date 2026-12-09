@@ -53,7 +53,8 @@ Interception points
    methods LangGraph logs ``AttributeError`` on every interrupt and resume, so
    adding them also removes existing log noise.
 2. ``StateGraph.compile(checkpointer=...)``. The saver the compiled graph
-   retains is wrapped so every persisted checkpoint reports its id.
+   retains is wrapped so every persisted checkpoint reports its id, and the
+   id of the checkpoint it extends from the config LangGraph passes in.
    ``BaseCheckpointSaver.put`` is abstract and every saver overrides it, so the
    instance is patched rather than the base class. ``aput`` may delegate to
    ``put``, possibly on a worker thread, so a write is de-duplicated by holding

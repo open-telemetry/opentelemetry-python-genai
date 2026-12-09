@@ -26,6 +26,7 @@ from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
 )
 from opentelemetry.instrumentation.genai.langchain.lifecycle import (
     ATTR_CHECKPOINT_ID,
+    ATTR_CHECKPOINT_PARENT_ID,
     ATTR_PAUSE_ID,
     ATTR_RESUMED_FROM_ID,
     ATTR_RESUMED_FROM_TYPE,
@@ -1050,7 +1051,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         )
 
     def checkpoint_written(
-        self, thread_id: str, checkpoint_id: str, namespace: str = ""
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        namespace: str = "",
+        parent_checkpoint_id: str | None = None,
     ) -> None:
         """Emit a checkpointed event for one persisted checkpoint.
 
@@ -1064,9 +1069,12 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if not isinstance(workflow, WorkflowInvocation):
             return
 
+        attributes: dict[str, str] = {ATTR_CHECKPOINT_ID: checkpoint_id}
+        if parent_checkpoint_id is not None:
+            attributes[ATTR_CHECKPOINT_PARENT_ID] = parent_checkpoint_id
         workflow.emit_event(
             EVENT_AGENT_CHECKPOINTED,
-            {ATTR_CHECKPOINT_ID: checkpoint_id},
+            attributes,
             body="Agent execution checkpointed",
         )
 

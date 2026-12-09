@@ -78,6 +78,36 @@ def _events(log_exporter, event_name: str) -> list[Any]:
     ]
 
 
+def _stored_parents(saver, config) -> dict[str, str | None]:
+    """Map each checkpoint the saver persisted to the parent it stored."""
+    return {
+        saved.config["configurable"]["checkpoint_id"]: (
+            saved.parent_config["configurable"]["checkpoint_id"]
+            if saved.parent_config
+            else None
+        )
+        for saved in saver.list(config)
+    }
+
+
+def _assert_parents_match(log_exporter, stored_parents) -> None:
+    checkpointed = _events(log_exporter, CHECKPOINTED)
+    assert {
+        record.attributes["gen_ai.agent.checkpoint.id"]
+        for record in checkpointed
+    } == set(stored_parents)
+    for record in checkpointed:
+        parent = stored_parents[
+            record.attributes["gen_ai.agent.checkpoint.id"]
+        ]
+        if parent is None:
+            assert "gen_ai.agent.checkpoint.parent_id" not in record.attributes
+        else:
+            assert record.attributes["gen_ai.agent.checkpoint.parent_id"] == (
+                parent
+            )
+
+
 def _workflow_spans(span_exporter) -> list[Any]:
     return [
         span
@@ -167,6 +197,32 @@ def test_interrupt_and_resume_emit_correlated_lifecycle_events(
     assert paused_run.context.trace_id != resumed_run.context.trace_id
 
 
+def test_checkpointed_records_the_parent_so_forks_can_be_rebuilt(
+    start_instrumentation,
+    log_exporter,
+):
+    saver = InMemorySaver()
+    graph = _build_graph().compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "fork-test"}}
+
+    graph.invoke({"value": "new"}, config=config)
+    (paused,) = _events(log_exporter, PAUSED)
+    pause_config = {
+        "configurable": {
+            "thread_id": "fork-test",
+            "checkpoint_ns": "",
+            "checkpoint_id": paused.attributes["gen_ai.agent.checkpoint.id"],
+        }
+    }
+    # Two answers to the same pause, and a replay from it, each start a new
+    # branch at the pause checkpoint.
+    graph.invoke(Command(resume="approved"), config=config)
+    graph.invoke(Command(resume="rejected"), config=pause_config)
+    graph.invoke(None, config=pause_config)
+
+    _assert_parents_match(log_exporter, _stored_parents(saver, config))
+
+
 def test_graph_without_checkpointer_emits_no_durability_events(
     start_instrumentation,
     log_exporter,
@@ -204,7 +260,8 @@ def test_async_interrupt_and_resume_emit_lifecycle_events(
     start_instrumentation,
     log_exporter,
 ):
-    graph = _build_graph().compile(checkpointer=InMemorySaver())
+    saver = InMemorySaver()
+    graph = _build_graph().compile(checkpointer=saver)
     config = {"configurable": {"thread_id": "async-lifecycle-test"}}
 
     async def run() -> str:
@@ -227,6 +284,7 @@ def test_async_interrupt_and_resume_emit_lifecycle_events(
         resumed[0].attributes["gen_ai.agent.resumed_from.id"]
         == paused[0].attributes["gen_ai.agent.checkpoint.id"]
     )
+    _assert_parents_match(log_exporter, _stored_parents(saver, config))
 
 
 def test_uninstrument_restores_the_checkpointer(
@@ -255,10 +313,14 @@ class _RecordingSaver(InMemorySaver):
     def __init__(self) -> None:
         super().__init__()
         self.recorded: list[tuple[str, str]] = []
+        self.parents: dict[str, str | None] = {}
 
     def put(self, config, checkpoint, metadata, new_versions):
         result = super().put(config, checkpoint, metadata, new_versions)
         configurable = result["configurable"]
+        self.parents[str(configurable["checkpoint_id"])] = config.get(
+            "configurable", {}
+        ).get("checkpoint_id")
         self.recorded.append(
             (
                 str(config.get("configurable", {}).get("checkpoint_ns", "")),
@@ -315,6 +377,7 @@ def test_nested_subgraph_checkpoints_correlate_to_the_owning_workflow(
     assert _checkpoint_ids(log_exporter) == [
         checkpoint_id for _, checkpoint_id in saver.recorded
     ]
+    _assert_parents_match(log_exporter, saver.parents)
 
     # LangGraph classifies a subgraph's chain run as a plain chain, not a
     # workflow, so no child workflow span exists and the child namespace's
@@ -555,14 +618,20 @@ def test_nested_resume_reports_one_event_per_graph_level(
 
 class _StubReporter:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, str, str]] = []
+        self.calls: list[tuple[str, str, str, str | None]] = []
         self._lock = threading.Lock()
 
     def checkpoint_written(
-        self, thread_id: str, checkpoint_id: str, namespace: str
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        namespace: str,
+        parent_checkpoint_id: str | None = None,
     ) -> None:
         with self._lock:
-            self.calls.append((thread_id, checkpoint_id, namespace))
+            self.calls.append(
+                (thread_id, checkpoint_id, namespace, parent_checkpoint_id)
+            )
 
 
 class _FixedIdSaver:
@@ -598,10 +667,12 @@ def test_delegated_write_is_reported_once_by_the_outer_call():
     reporter = _StubReporter()
     _wrap_checkpointer(saver, reporter)
 
-    asyncio.run(saver.aput(_fixed_id_config(), {"id": "a"}, {}, {}))
+    config = _fixed_id_config()
+    config["configurable"]["checkpoint_id"] = "previous-ckpt"
+    asyncio.run(saver.aput(config, {"id": "a"}, {}, {}))
 
     assert saver.write_count == 1
-    assert reporter.calls == [("dedup", "fixed-ckpt", "")]
+    assert reporter.calls == [("dedup", "fixed-ckpt", "", "previous-ckpt")]
 
 
 def test_separate_writes_reusing_a_checkpoint_id_are_both_reported():
@@ -615,6 +686,18 @@ def test_separate_writes_reusing_a_checkpoint_id_are_both_reported():
     # Two distinct writes, so two events even though the id is identical.
     assert saver.write_count == 2
     assert len(reporter.calls) == 2
+
+
+def test_empty_checkpoint_id_is_not_reported_as_a_parent():
+    saver = _FixedIdSaver()
+    reporter = _StubReporter()
+    _wrap_checkpointer(saver, reporter)
+    config = _fixed_id_config()
+    config["configurable"]["checkpoint_id"] = ""
+
+    saver.put(config, {"id": "a"}, {}, {})
+
+    assert reporter.calls == [("dedup", "fixed-ckpt", "", None)]
 
 
 class _SequencedSaver:
@@ -679,7 +762,9 @@ def test_forced_interleaving_reports_each_write_exactly_once():
     # outer B enters, outer A returns, outer B returns. The delegation is
     # silent and neither independent write is dropped as a false duplicate.
     assert saver.write_count == 2
-    assert sorted(checkpoint_id for _, checkpoint_id, _ in reporter.calls) == [
+    assert sorted(
+        checkpoint_id for _, checkpoint_id, _, _ in reporter.calls
+    ) == [
         "ckpt-A",
         "ckpt-B",
     ]
