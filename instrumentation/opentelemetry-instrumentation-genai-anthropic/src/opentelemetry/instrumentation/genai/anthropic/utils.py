@@ -120,12 +120,12 @@ def is_anthropic_async_stream(value: object) -> bool:
 @dataclass
 class StreamBlockState:
     type: str
-    text_parts: list[str] = field(default_factory=list)
+    text_parts: list[str] = field(default_factory=list[str])
     tool_id: str | None = None
     tool_name: str = ""
     tool_input: dict[str, object] | None = None
-    input_json_parts: list[str] = field(default_factory=list)
-    thinking_parts: list[str] = field(default_factory=list)
+    input_json_parts: list[str] = field(default_factory=list[str])
+    thinking_parts: list[str] = field(default_factory=list[str])
 
 
 def normalize_finish_reason(stop_reason: str | None) -> str | None:
