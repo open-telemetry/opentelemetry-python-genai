@@ -130,17 +130,21 @@ async def test_query_handler_without_request_omits_conversation_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocks", [False, True])
 async def test_query_handler_captures_messages_in_span_only_mode(
     instrument_with_content,
     runner_module,
     span_exporter,
+    blocks,
 ):
     runner = runner_module.AgentRunner(agent_id="entry-agent")
     with patched_command_path(
         runner_module, fake_run_command_path("hello-output")
     ):
         await _drain(
-            runner.query_handler(user_command_msgs("/stop"), make_request())
+            runner.query_handler(
+                user_command_msgs("/stop", blocks=blocks), make_request()
+            )
         )
 
     (span,) = span_exporter.get_finished_spans()
@@ -332,6 +336,33 @@ async def test_partial_or_non_assistant_output_omits_finish_reason(
 
     (span,) = span_exporter.get_finished_spans()
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_agent_span_is_current_only_while_the_stream_runs(
+    instrument_no_content, runner_module, span_exporter
+) -> None:
+    seen = []
+
+    async def multi_chunk(
+        request: object, msgs: object, runner: object
+    ) -> AsyncIterator[tuple[object, bool]]:
+        del request, msgs, runner
+        for i in range(2):
+            seen.append(get_current_span().get_span_context())
+            yield assistant_reply(f"chunk-{i}"), i == 1
+
+    runner = runner_module.AgentRunner(agent_id="entry-agent")
+    with patched_command_path(runner_module, multi_chunk):
+        stream = runner.query_handler(user_command_msgs(), make_request())
+        assert not get_current_span().get_span_context().is_valid
+        await asyncio.create_task(anext(stream))
+        assert not get_current_span().get_span_context().is_valid
+        async for _ in stream:
+            assert not get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context, span.context]
 
 
 @pytest.mark.asyncio

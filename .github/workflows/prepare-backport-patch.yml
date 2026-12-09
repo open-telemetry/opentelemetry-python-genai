@@ -8,6 +8,7 @@ on:
         - opentelemetry-instrumentation-genai-agno
         - opentelemetry-instrumentation-genai-anthropic
         - opentelemetry-instrumentation-genai-bedrock
+        - opentelemetry-instrumentation-genai-claude-agent-sdk
         - opentelemetry-instrumentation-genai-dspy
         - opentelemetry-instrumentation-google-genai
         - opentelemetry-instrumentation-genai-langchain
@@ -27,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  UV_FROZEN: "true"
+  UV_LOCKED: "true"
 
 run-name: "Prepare backport patch: ${{ inputs.package }}"
 

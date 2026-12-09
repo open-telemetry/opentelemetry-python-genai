@@ -8,6 +8,7 @@ on:
         - opentelemetry-instrumentation-genai-agno
         - opentelemetry-instrumentation-genai-anthropic
         - opentelemetry-instrumentation-genai-bedrock
+        - opentelemetry-instrumentation-genai-claude-agent-sdk
         - opentelemetry-instrumentation-genai-dspy
         - opentelemetry-instrumentation-google-genai
         - opentelemetry-instrumentation-genai-langchain
@@ -40,7 +41,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: cncf-ubuntu-2-8-x86
+    runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write

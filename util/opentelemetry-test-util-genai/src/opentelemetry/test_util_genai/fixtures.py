@@ -53,8 +53,8 @@ from unittest.mock import patch
 import pytest
 
 from opentelemetry.context import attach, detach, get_current
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -285,11 +285,7 @@ def weaver_live_check() -> Iterator[Any]:
     with WeaverLiveCheck(
         registry=registry,
         policies_dir=policies,
-        extra_args=[
-            "--config",
-            str(weaver_config_file()),
-            "--advice-data",
-            advice_data,
-        ],
+        config=str(weaver_config_file()),
+        advice_data=advice_data,
     ) as weaver:
         yield weaver

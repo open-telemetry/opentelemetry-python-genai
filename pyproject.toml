@@ -37,18 +37,22 @@ package = false # https://docs.astral.sh/uv/reference/settings/#package
 required-version = ">=0.6.0"
 # crewai hard-pins the OpenTelemetry core stack to a narrow window
 # (opentelemetry-api/-sdk >=1.42,<1.43) that can't coexist with this
-# workspace's ~=1.45 floor. Override crewai's caps so the workspace lock
+# workspace's ~=1.46 floor. Override crewai's caps so the workspace lock
 # resolves against the versions the util packages require. This is the
 # lock-time analog of the conformance-only UV_OVERRIDE wired in tox.ini.
 override-dependencies = [
-  "opentelemetry-api ~= 1.45",
-  "opentelemetry-sdk ~= 1.45",
+  "opentelemetry-api ~= 1.46",
+  "opentelemetry-sdk ~= 1.46",
   # qwenpaw caps anyio<4.13, which is affected by GHSA-82r6-8w77-94w6.
   "anyio >= 4.14.2, < 5",
   # qwenpaw caps onnxruntime<1.24, which has no cp314 wheels. As a constraint this
   # breaks fresh resolves (`uv lock --upgrade`), so override it per Python version.
   "onnxruntime >= 1.24; python_version >= '3.14'",
   "onnxruntime < 1.24; python_version < '3.14'",
+  # weaviate-client caps grpcio<1.80, which has no cp315 wheels and conflicts
+  # with opentelemetry-exporter-otlp-proto-grpc>=1.46 on Python 3.15.
+  "grpcio >= 1.84.0, < 2; python_version >= '3.15'",
+  "grpcio < 1.80.0; python_version < '3.15'",
 ]
 
 # https://docs.astral.sh/uv/reference/settings/#sources
@@ -177,8 +181,20 @@ exclude = [
 
 [dependency-groups]
 dev = [
-    "tox",
-    "tox-uv>=1",
+    { include-group = "tox" },
+    { include-group = "towncrier" },
     "pre-commit",
+]
+build = [
+    "hatchling",
+]
+packaging = [
+    "packaging",
+]
+towncrier = [
     "towncrier",
+]
+tox = [
+    "tox",
+    "tox-uv>=1.30",
 ]
