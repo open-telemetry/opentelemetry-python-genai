@@ -133,23 +133,6 @@ class WorkflowInvocation(GenAIInvocation):
     def output_messages(self, value: Sequence[OutputMessage]) -> None:
         self._data.output_messages = value
 
-    def _get_messages_for_span(self) -> dict[str, AttributeValue]:
-        if not self._should_capture_content_on_span:
-            return {}
-        optional_attrs = (
-            (
-                GenAI.GEN_AI_INPUT_MESSAGES,
-                self.input_messages or None,
-            ),
-            (
-                GenAI.GEN_AI_OUTPUT_MESSAGES,
-                self.output_messages or None,
-            ),
-        )
-        return {
-            key: value for key, value in optional_attrs if value is not None
-        }
-
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {}
         if self._data.workflow_name is not None:
@@ -162,15 +145,17 @@ class WorkflowInvocation(GenAIInvocation):
             self._apply_error_attributes(error)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        attributes: dict[str, AttributeValue] = self._get_messages_for_span()
-        conv_id = self.conversation_id or self._data.conversation_id
-        if conv_id is not None:
-            attributes[GenAI.GEN_AI_CONVERSATION_ID] = conv_id
-        if self._data.workflow_name is not None:
-            attributes[GenAI.GEN_AI_WORKFLOW_NAME] = self._data.workflow_name
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
-        self._call_completion_hook(
+        base_attributes: dict[str, AttributeValue] = {}
+        if self.span.is_recording():
+            conv_id = self.conversation_id or self._data.conversation_id
+            if conv_id is not None:
+                base_attributes[GenAI.GEN_AI_CONVERSATION_ID] = conv_id
+            if self._data.workflow_name is not None:
+                base_attributes[GenAI.GEN_AI_WORKFLOW_NAME] = (
+                    self._data.workflow_name
+                )
+        self._apply_attributes_and_hook(
+            base_attributes,
             inputs=self.input_messages,
             outputs=self.output_messages,
         )

@@ -20,7 +20,6 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
-    get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
@@ -362,23 +361,10 @@ class FetchResponseInvocation(GenAIInvocation):
             self._enrich_from_context(ctx_data)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        attributes = self._get_attributes()
-        attributes.update(
-            get_content_attributes(
-                # A fetched response does not carry the original request's
-                # input messages.
-                input_messages=(),
-                output_messages=self.output_messages,
-                system_instruction=self.system_instruction,
-                tool_definitions=self.tool_definitions,
-                for_span=True,
-                content_capturing_mode=self._content_capturing_mode,
-            )
-        )
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
         self._record_client_metrics()
-        self._call_completion_hook(
+        # A fetched response does not carry the original request's input messages.
+        self._apply_attributes_and_hook(
+            self._get_attributes() if self.span.is_recording() else {},
             outputs=self.output_messages,
             system_instruction=self.system_instruction,
             tool_definitions=self.tool_definitions,

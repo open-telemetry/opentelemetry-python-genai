@@ -20,7 +20,6 @@ from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
-    get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
@@ -377,31 +376,20 @@ class AgentInvocation(GenAIInvocation, ABC):
         )
         return {k: v for k, v in optional_attrs if v is not None}
 
-    def _get_content_attributes_for_span(self) -> dict[str, AttributeValue]:
-        return get_content_attributes(
-            input_messages=self.input_messages,
-            output_messages=self.output_messages,
-            system_instruction=self.system_instruction,
-            tool_definitions=self.tool_definitions,
-            for_span=True,
-            content_capturing_mode=self._content_capturing_mode,
-        )
-
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
 
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        attributes: dict[str, AttributeValue] = {}
-        attributes.update(self._get_agent_attributes())
-        attributes.update(self._get_request_attributes())
-        attributes.update(self._get_response_attributes())
-        attributes.update(self._get_usage_attributes())
-        attributes.update(self._get_content_attributes_for_span())
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
-        self._call_completion_hook(
+        base_attributes: dict[str, AttributeValue] = {}
+        if self.span.is_recording():
+            base_attributes.update(self._get_agent_attributes())
+            base_attributes.update(self._get_request_attributes())
+            base_attributes.update(self._get_response_attributes())
+            base_attributes.update(self._get_usage_attributes())
+        self._apply_attributes_and_hook(
+            base_attributes,
             inputs=self.input_messages,
             outputs=self.output_messages,
             system_instruction=self.system_instruction,

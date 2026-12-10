@@ -25,8 +25,6 @@ from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
-    _is_active_completion_hook,
-    get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
@@ -199,8 +197,9 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
         ``gen_ai.client.inference.operation.details`` event, ``EVENT_ONLY`` mode
         captures content only when a completion hook is active.
         """
-        return self._should_capture_content_on_span or (
-            _is_active_completion_hook(self._completion_hook)
+        return (
+            self._should_capture_content_on_span
+            or self._is_completion_hook_enabled()
         )
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
@@ -214,34 +213,16 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
-        if self.span.is_recording():
-            attributes: dict[str, AttributeValue] = {}
-            attributes.update(self._get_attributes())
-            attributes.update(
-                get_content_attributes(
-                    input_messages=self.input_messages,
-                    output_messages=self.output_messages,
-                    system_instruction=self.system_instruction,
-                    tool_definitions=self.tool_definitions,
-                    for_span=True,
-                    content_capturing_mode=self._content_capturing_mode,
-                )
-            )
-            attributes.update(self.attributes)
-            span_attributes = {
-                k: v
-                for k, v in attributes.items()
-                if k not in self._start_attributes
-                or self._start_attributes[k] != v
-            }
-            if span_attributes:
-                self.span.set_attributes(span_attributes)
-        self._call_completion_hook(
+        base_attributes = (
+            self._get_attributes() if self.span.is_recording() else {}
+        )
+        self._apply_attributes_and_hook(
+            base_attributes,
             inputs=self.input_messages,
             outputs=self.output_messages,
             system_instruction=self.system_instruction,
             tool_definitions=self.tool_definitions,
-            log_record=None,
+            exclude_start_attributes="unchanged",
         )
 
 
