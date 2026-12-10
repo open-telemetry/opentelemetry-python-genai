@@ -351,3 +351,102 @@ def test_astream_metadata_only_omits_ttfc_and_tpoc(
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
         not in metrics
     )
+
+
+def test_stream_counts_non_empty_compaction_content_and_excludes_metadata(
+    span_exporter,
+    metric_reader,
+    start_instrumentation,
+    chat_openai_gpt_3_5_turbo_model,
+    monkeypatch,
+):
+    def fake_stream(self, messages, stop=None, run_manager=None, **kwargs):
+        # Empty compaction markers and opaque-only metadata are excluded.
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[{"type": "compaction", "content": None}]
+            )
+        )
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[
+                    {
+                        "type": "compaction",
+                        "id": "cmp_1",
+                        "encrypted_content": "opaque",
+                        "signature": "sig-only",
+                    }
+                ]
+            )
+        )
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[
+                    {
+                        "type": "compaction_delta",
+                        "content": "",
+                        "encrypted_content": "opaque",
+                    }
+                ]
+            )
+        )
+        # Qualifying output #1: compaction block with summary text.
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[
+                    {
+                        "type": "compaction",
+                        "content": "Summary of prior turns.",
+                    }
+                ]
+            )
+        )
+        # Interleaved empty compaction marker.
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[{"type": "compaction", "content": ""}]
+            )
+        )
+        # Qualifying output #2: compaction_delta block with summary text.
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=[
+                    {"type": "compaction_delta", "content": "More summary."}
+                ]
+            )
+        )
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="", response_metadata={"finish_reason": "stop"}
+            )
+        )
+
+    monkeypatch.setattr(ChatOpenAI, "_stream", fake_stream)
+    # start=100.0; only the 2 non-empty compaction chunks call
+    # record_stream_chunk() at 100.3 and 100.8; stop=101.2.
+    clock = iter([100.0, 100.3, 100.8, 101.2])
+    with patch("timeit.default_timer", side_effect=clock):
+        list(
+            chat_openai_gpt_3_5_turbo_model.stream(
+                [HumanMessage(content="Summarize")]
+            )
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[gen_ai_attributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.3)
+
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.3)
+
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.5)

@@ -889,8 +889,9 @@ def _has_non_empty_payload(value: object) -> bool:
         return bool(value)
     if isinstance(value, Mapping):
         return any(_has_non_empty_payload(item) for item in value.values())
-    if isinstance(value, Iterable):
-        return any(_has_non_empty_payload(item) for item in value)
+    # Pydantic models iterate over (field_name, value) pairs, so inspect dumped
+    # values before the generic Iterable branch to avoid treating field names as
+    # output.
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
         dumped = model_dump(exclude_none=True)
@@ -898,6 +899,8 @@ def _has_non_empty_payload(value: object) -> bool:
             return any(
                 _has_non_empty_payload(item) for item in dumped.values()
             )
+    if isinstance(value, Iterable):
+        return any(_has_non_empty_payload(item) for item in value)
     return True
 
 

@@ -264,6 +264,11 @@ def _has_anthropic_chunk_output(
             return bool(delta.thinking)
         if delta.type == "input_json_delta":
             return bool(delta.partial_json)
+        if delta.type == "compaction_delta":
+            # Older SDK versions deserialize unknown compaction variants
+            # without a default `content` attribute when the field is omitted.
+            content = getattr(delta, "content", None)
+            return isinstance(content, str) and bool(content)
         return False
     if chunk.type == "content_block_start":
         block = chunk.content_block
@@ -273,6 +278,9 @@ def _has_anthropic_chunk_output(
             return bool(block.thinking)
         if block.type == "redacted_thinking":
             return bool(block.data)
+        if block.type == "compaction":
+            content = getattr(block, "content", None)
+            return isinstance(content, str) and bool(content)
         if (
             block.type == "tool_use"
             or block.type == "server_tool_use"

@@ -1456,3 +1456,102 @@ def test_async_model_stream_metadata_only_omits_ttfc_and_tpoc(
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
         not in points
     )
+
+
+def test_model_stream_counts_reference_backed_media_and_excludes_bare_ids(
+    instrument_agno, span_exporter, metric_reader
+) -> None:
+    from types import SimpleNamespace
+
+    from agno.media import File, Image
+    from agno.models.base import MessageData
+    from agno.models.message import Message
+
+    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
+
+    responses = [
+        ModelResponse(files=[File.model_construct(id="file-bare")]),
+        ModelResponse(files=[File(external={"mime_type": "application/pdf"})]),
+        ModelResponse(files=[File(external={"uri": ""})]),
+        ModelResponse(
+            files=[File(external=SimpleNamespace(uri="gs://bucket/doc.pdf"))]
+        ),
+        ModelResponse(files=[File(external={"url": "https://example.com/a"})]),
+        ModelResponse(files=[File(external={"id": "file-ext-1"})]),
+        ModelResponse(files=[File(external={"name": "files/ext-2"})]),
+    ]
+    expected_tpoc_count = 3
+    expected_tpoc_sum = 0.3
+
+    try:
+        from agno.media.reference import MediaReference
+    except ImportError:
+        MediaReference = None
+
+    if MediaReference is not None:
+        responses.extend(
+            [
+                ModelResponse(
+                    images=[
+                        Image(
+                            media_reference=MediaReference(
+                                media_id="m0",
+                                storage_key="k0",
+                                storage_backend="s3",
+                            )
+                        )
+                    ]
+                ),
+                ModelResponse(
+                    images=[
+                        Image(
+                            media_reference=MediaReference(
+                                media_id="m1",
+                                storage_key="k1",
+                                storage_backend="s3",
+                                url="https://example.com/img.png",
+                            )
+                        )
+                    ]
+                ),
+            ]
+        )
+        expected_tpoc_count = 4
+        expected_tpoc_sum = 0.5
+
+    model = MockModel(id="mock-model")
+    model.invoke_stream = lambda *args, **kwargs: iter(responses)
+    model.parse_provider_response_delta = lambda delta, response_data=None: (
+        delta
+    )
+
+    # start=100.0; chunks at +0.1 each -> qualifying outputs at idx 3 (100.4),
+    # 4 (100.5), 5 (100.6), 6 (100.7), and (when MediaReference exists) idx 8
+    # (100.9); stop=102.0.
+    clock = iter(
+        [100.0 + 0.1 * i for i in range(len(responses) + 1)] + [102.0]
+    )
+    with patch("timeit.default_timer", side_effect=clock):
+        stream = model.process_response_stream(
+            messages=[Message(role="user", content="Hi")],
+            assistant_message=Message(role="assistant"),
+            stream_data=MessageData(),
+        )
+        assert len(list(stream)) == len(responses)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.4)
+
+    points = _agno_metric_points(metric_reader)
+    (ttfc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.4)
+    (tpoc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ]
+    assert tpoc.count == expected_tpoc_count
+    assert tpoc.sum == pytest.approx(expected_tpoc_sum)

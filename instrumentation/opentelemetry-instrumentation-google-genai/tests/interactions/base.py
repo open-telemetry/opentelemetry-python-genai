@@ -779,6 +779,194 @@ class TestCase(CommonTestCaseBase):
             [],
         )
 
+    def test_streaming_tool_search_call_excludes_empty_sdk_arguments(
+        self,
+    ) -> None:
+        try:
+            from google.genai._gaos.types.interactions import (
+                ToolSearchCallStepArguments,
+            )
+        except ImportError:
+            ToolSearchCallStepArguments = None
+
+        if ToolSearchCallStepArguments is not None:
+            events: list[dict[str, Any]] = [
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": "stream-ts-1",
+                        "model": "gemini-2.5-flash",
+                        "status": "in_progress",
+                    },
+                },
+                {
+                    "event_type": "step.start",
+                    "index": 0,
+                    "step": {
+                        "type": "tool_search_call",
+                        "id": "ts-1",
+                        "arguments": {},
+                    },
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "tool_search_call",
+                        "arguments": {"function_names": []},
+                    },
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "tool_search_call",
+                        "arguments": {"function_names": ["lookup"]},
+                    },
+                },
+                {
+                    "event_type": "step.start",
+                    "index": 1,
+                    "step": {
+                        "type": "tool_search_call",
+                        "id": "ts-2",
+                        "arguments": {"function_names": []},
+                    },
+                },
+                {
+                    "event_type": "step.start",
+                    "index": 2,
+                    "step": {
+                        "type": "tool_search_call",
+                        "id": "ts-3",
+                        "arguments": {"function_names": ["search"]},
+                    },
+                },
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": "stream-ts-1",
+                        "model": "gemini-2.5-flash",
+                        "status": "completed",
+                    },
+                },
+            ]
+            self.configure_sse_response(events)
+        else:
+            # Older SDK versions (including 2.8.0 and 3.0.0) predate
+            # ToolSearchCallStepArguments, so feed a real SDK-parsed Pydantic
+            # argument model through the tool_search_call path to exercise the
+            # model-before-Iterable check.
+            try:
+                from google.genai._gaos.types.interactions import (
+                    GoogleSearchCallArguments,
+                )
+            except ImportError:
+                from google.genai._interactions.types.google_search_call_arguments import (
+                    GoogleSearchCallArguments,
+                )
+
+            interaction = create_mock_interaction(
+                interaction_id="stream-ts-1",
+                model_name="gemini-2.5-flash",
+                output_text="",
+                input_tokens=5,
+                output_tokens=2,
+            )
+            stream_events = [
+                create_mock_step_event("interaction.created"),
+                create_mock_step_event(
+                    "step.start",
+                    0,
+                    step={
+                        "type": "tool_search_call",
+                        "id": "ts-1",
+                        "arguments": GoogleSearchCallArguments.model_validate(
+                            {}
+                        ),
+                    },
+                ),
+                create_mock_step_event(
+                    "step.delta",
+                    0,
+                    delta={
+                        "type": "tool_search_call",
+                        "arguments": GoogleSearchCallArguments.model_validate(
+                            {"queries": []}
+                        ),
+                    },
+                ),
+                create_mock_step_event(
+                    "step.delta",
+                    0,
+                    delta={
+                        "type": "tool_search_call",
+                        "arguments": GoogleSearchCallArguments.model_validate(
+                            {"queries": ["lookup"]}
+                        ),
+                    },
+                ),
+                create_mock_step_event(
+                    "step.start",
+                    1,
+                    step={
+                        "type": "tool_search_call",
+                        "id": "ts-2",
+                        "arguments": GoogleSearchCallArguments.model_validate(
+                            {"queries": []}
+                        ),
+                    },
+                ),
+                create_mock_step_event(
+                    "step.start",
+                    2,
+                    step={
+                        "type": "tool_search_call",
+                        "id": "ts-3",
+                        "arguments": GoogleSearchCallArguments.model_validate(
+                            {"queries": ["search"]}
+                        ),
+                    },
+                ),
+                create_mock_completed_event(interaction),
+            ]
+            self.mock_create.side_effect = lambda *args, **kwargs: (
+                stream_events
+            )
+
+        # start=100.0; 7 events at +0.1 each -> qualifying outputs at idx 3
+        # (100.4) and idx 5 (100.6); stop=102.0.
+        clock = iter([100.0 + 0.1 * i for i in range(8)] + [102.0])
+        with patch("timeit.default_timer", side_effect=clock):
+            received = self.run_streaming_interaction(
+                model="gemini-2.5-flash", input="Hi", stream=True
+            )
+        self.assertEqual(len(received), 7)
+        if ToolSearchCallStepArguments is not None:
+            self.assertIsInstance(
+                received[1].step.arguments, ToolSearchCallStepArguments
+            )
+            self.assertIsInstance(
+                received[2].delta.arguments, ToolSearchCallStepArguments
+            )
+
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertAlmostEqual(
+            span.attributes["gen_ai.response.time_to_first_chunk"],
+            0.4,
+            places=6,
+        )
+        (ttfc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_to_first_chunk"
+        )[0].data.data_points
+        self.assertEqual(ttfc.count, 1)
+        self.assertAlmostEqual(ttfc.sum, 0.4, places=6)
+        (tpoc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_per_output_chunk"
+        )[0].data.data_points
+        self.assertEqual(tpoc.count, 1)
+        self.assertAlmostEqual(tpoc.sum, 0.2, places=6)
+
     def test_generates_agent_span(self) -> None:
         self.configure_valid_interaction()
         self.run_interaction(agent="my_agent", input="Does this work?")

@@ -385,3 +385,173 @@ async def test_async_messages_stream_metadata_only_omits_ttfc_and_tpoc(
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
         not in metrics
     )
+
+
+def test_beta_messages_stream_compaction_counts_non_empty_content(
+    span_exporter, metric_reader, instrument_no_content
+):
+    chunks = [
+        MESSAGE_START,
+        sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "compaction",
+                    "content": None,
+                    "encrypted_content": "opaque",
+                },
+            },
+        ),
+        sse(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "compaction_delta",
+                    "content": "",
+                    "encrypted_content": "opaque",
+                },
+            },
+        ),
+        sse(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "compaction_delta",
+                    "encrypted_content": "opaque",
+                },
+            },
+        ),
+        sse(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "compaction_delta",
+                    "content": "Summary of earlier turns.",
+                    "encrypted_content": "opaque",
+                },
+            },
+        ),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "compaction",
+                    "content": "Initial summary.",
+                },
+            },
+        ),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "compaction", "stop_sequence": None},
+                "usage": {"output_tokens": 5},
+            },
+        ),
+        sse("message_stop", {"type": "message_stop"}),
+    ]
+    # start=100.0; 10 SSE events at +0.1 each -> qualifying outputs at idx 4
+    # (100.5) and idx 6 (100.7); stop=102.0.
+    clock = iter([100.0 + 0.1 * i for i in range(11)] + [102.0])
+    with _make_sync_sse_client(chunks) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            with client.beta.messages.create(
+                model=MODEL, max_tokens=100, messages=MESSAGES, stream=True
+            ) as stream:
+                for _ in stream:
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.5)
+
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.5)
+
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.2)
+
+
+def test_beta_messages_stream_empty_compaction_omits_ttfc_and_tpoc(
+    span_exporter, metric_reader, instrument_no_content
+):
+    chunks = [
+        MESSAGE_START,
+        sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "compaction",
+                    "content": None,
+                    "encrypted_content": "opaque",
+                    "signature": "sig-only",
+                },
+            },
+        ),
+        sse(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "compaction_delta",
+                    "content": None,
+                    "encrypted_content": "opaque",
+                },
+            },
+        ),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "compaction", "stop_sequence": None},
+                "usage": {"output_tokens": 0},
+            },
+        ),
+        sse("message_stop", {"type": "message_stop"}),
+    ]
+    with _make_sync_sse_client(chunks) as client:
+        with client.beta.messages.create(
+            model=MODEL, max_tokens=100, messages=MESSAGES, stream=True
+        ) as stream:
+            for _ in stream:
+                pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    metrics = _metrics_by_name(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in metrics
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in metrics
+    )

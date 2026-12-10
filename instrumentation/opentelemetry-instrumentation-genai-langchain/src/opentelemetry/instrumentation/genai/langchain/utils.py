@@ -68,8 +68,6 @@ _METADATA_ONLY_BLOCK_TYPES = frozenset(
         "citation",
         "citations",
         "citations_delta",
-        "compaction",
-        "compaction_delta",
     }
 )
 
@@ -125,6 +123,8 @@ def _content_block_has_output(block: Any) -> bool:
         )
     if block_type == "redacted_thinking":
         return bool(block_map.get("data"))
+    if block_type in ("compaction", "compaction_delta"):
+        return _content_has_output(block_map.get("content"))
     if block_type in (
         "tool_use",
         "server_tool_use",

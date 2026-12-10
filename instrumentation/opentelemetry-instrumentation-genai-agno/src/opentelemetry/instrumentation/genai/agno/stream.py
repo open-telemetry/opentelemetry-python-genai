@@ -352,7 +352,20 @@ _AGNO_ASSISTANT_RESPONSE_EVENT = "AssistantResponse"
 def _media_has_payload(item: _AgnoMedia) -> bool:
     if item.content or item.url or item.filepath:
         return True
-    return bool(getattr(item, "transcript", None))
+    if getattr(item, "transcript", None):
+        return True
+    media_ref = getattr(item, "media_reference", None)
+    if media_ref is not None and _get_property_value(media_ref, "url"):
+        return True
+    external = getattr(item, "external", None)
+    if external is not None and (
+        _get_property_value(external, "uri")
+        or _get_property_value(external, "url")
+        or _get_property_value(external, "id")
+        or _get_property_value(external, "name")
+    ):
+        return True
+    return False
 
 
 def _agno_tool_calls_have_output(
