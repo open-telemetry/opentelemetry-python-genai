@@ -742,6 +742,9 @@ class TestCase(CommonTestCaseBase):
         with self.assertRaises(ConnectionError):
             self.run_streaming_fetch("abc-123", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(span.attributes["error.type"], "ConnectionError")
 
     def test_caller_side_error_records_error_and_closes_stream(self) -> None:
@@ -749,6 +752,9 @@ class TestCase(CommonTestCaseBase):
         with self.assertRaises(RuntimeError):
             self.run_streaming_fetch_with_caller_error("abc-123", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(span.attributes["error.type"], "RuntimeError")
         self.assertTrue(self._last_stream.closed)
 
@@ -758,6 +764,9 @@ class TestCase(CommonTestCaseBase):
         with self.assertRaises(OSError):
             self.run_streaming_fetch_closed_early("abc-123", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(span.attributes["error.type"], "OSError")
 
     def test_malformed_stream_event_does_not_raise(self) -> None:
@@ -780,6 +789,9 @@ class TestCase(CommonTestCaseBase):
         events = self.run_streaming_fetch("abc-123", stream=True)
         self.assertEqual(len(events), 2)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertEqual(span.attributes["error.type"], "service_unavailable")
         # No completion event arrived, so nothing is known about the response.
         self.assertNotIn("gen_ai.response.status", span.attributes)
@@ -812,6 +824,9 @@ class TestCase(CommonTestCaseBase):
         self.configure_delta_events()
         self.run_streaming_fetch("abc-123", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertNotIn(
             GenAIAttributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
         )
@@ -1021,5 +1036,8 @@ class TestCase(CommonTestCaseBase):
         self.run_streaming_fetch_closed_early("closed-early", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
         self.assertEqual(span.attributes["gen_ai.response.id"], "closed-early")
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
         self.assertNotIn("error.type", span.attributes)
         self.assertTrue(self._last_stream.closed)

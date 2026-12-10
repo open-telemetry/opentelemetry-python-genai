@@ -325,6 +325,7 @@ def test_invoke_agent_sync_no_content(
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_AGENT_ID) == "agent-12345"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
 
 
 def test_invoke_agent_sync_error(
@@ -406,6 +407,7 @@ def test_invoke_agent_sync_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -450,6 +452,7 @@ def test_invoke_agent_sync_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
@@ -721,6 +724,7 @@ def test_invoke_inline_agent_sync_no_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-inline-no-content"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -810,6 +814,7 @@ def test_invoke_inline_agent_sync_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -855,6 +860,7 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
@@ -1348,6 +1354,7 @@ async def test_async_invoke_agent_no_content(
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_AGENT_ID) == "async-agent-1"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
@@ -1426,6 +1433,7 @@ async def test_async_invoke_agent_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -1473,6 +1481,7 @@ async def test_async_invoke_agent_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
@@ -1762,6 +1771,7 @@ async def test_async_invoke_inline_agent_no_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-inline-no-content"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -1849,6 +1859,7 @@ async def test_async_invoke_inline_agent_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -1897,6 +1908,7 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
