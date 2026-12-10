@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,21 +17,15 @@ from agents.tracing.span_data import (
     ResponseSpanData,
 )
 
-from opentelemetry.context import Context
 from opentelemetry.instrumentation.genai.openai_agents.processor import (
     GenAIRunHooks,
     GenAITracingProcessor,
 )
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.sdk.trace.sampling import Decision, SamplingResult
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.trace import Link, SpanKind, StatusCode
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
@@ -41,7 +34,6 @@ from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
     ToolInvocation,
 )
-from opentelemetry.util.types import Attributes, AttributeValue
 
 
 class _Span:
@@ -568,121 +560,3 @@ def test_state_uses_weakref_so_dropped_spans_are_collected() -> None:
 
     assert len(processor._invocations) == 0
     assert not processor._agent_spans
-
-
-def _make_sampling_processor() -> tuple[
-    list[tuple[str, dict[str, AttributeValue]]],
-    InMemorySpanExporter,
-    GenAITracingProcessor,
-]:
-    captured_spans: list[tuple[str, dict[str, AttributeValue]]] = []
-
-    class _CapturingSampler:
-        def should_sample(
-            self,
-            parent_context: Context | None,
-            trace_id: int,
-            name: str,
-            kind: SpanKind | None = None,
-            attributes: Attributes = None,
-            links: Sequence[Link] | None = None,
-        ) -> SamplingResult:
-            captured_spans.append((name, dict(attributes or {})))
-            return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
-
-        def get_description(self) -> str:
-            return "_CapturingSampler"
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider(sampler=_CapturingSampler())
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    handler = TelemetryHandler(tracer_provider=provider)
-    return (
-        captured_spans,
-        exporter,
-        GenAITracingProcessor(handler, provider="openai"),
-    )
-
-
-@pytest.mark.parametrize("via_intermediate", [False, True])
-def test_function_span_under_agent_sets_agent_name_at_span_start(
-    via_intermediate: bool,
-) -> None:
-    captured_spans, exporter, processor = _make_sampling_processor()
-
-    agent_span = _Span(AgentSpanData(name="weather_specialist"))
-    processor.on_span_start(agent_span)
-    parent_id = agent_span.span_id
-    intermediate = None
-    if via_intermediate:
-        intermediate = _Span(
-            HandoffSpanData(
-                from_agent="triage", to_agent="weather_specialist"
-            ),
-            parent_id=agent_span.span_id,
-        )
-        processor.on_span_start(intermediate)
-        parent_id = intermediate.span_id
-
-    fn_span = _Span(
-        FunctionSpanData(name="get_weather", input=None, output=None),
-        parent_id=parent_id,
-    )
-    processor.on_span_start(fn_span)
-    processor.on_span_end(fn_span)
-    if intermediate is not None:
-        processor.on_span_end(intermediate)
-    processor.on_span_end(agent_span)
-
-    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
-    assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
-    assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
-
-    tool_span = next(
-        s
-        for s in exporter.get_finished_spans()
-        if s.name == "execute_tool get_weather"
-    )
-    assert tool_span.attributes is not None
-    assert (
-        tool_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
-    )
-    assert isinstance(tool_span.attributes[GenAI.GEN_AI_AGENT_NAME], str)
-
-
-@pytest.mark.parametrize("nested_under_named_agent", [False, True])
-def test_function_span_under_unnamed_agent_omits_agent_name(
-    nested_under_named_agent: bool,
-) -> None:
-    captured_spans, exporter, processor = _make_sampling_processor()
-
-    outer = None
-    parent_id = None
-    if nested_under_named_agent:
-        outer = _Span(AgentSpanData(name="outer_agent"))
-        processor.on_span_start(outer)
-        parent_id = outer.span_id
-
-    unnamed = _Span(AgentSpanData(name=""), parent_id=parent_id)
-    processor.on_span_start(unnamed)
-
-    fn_span = _Span(
-        FunctionSpanData(name="get_weather", input=None, output=None),
-        parent_id=unnamed.span_id,
-    )
-    processor.on_span_start(fn_span)
-    processor.on_span_end(fn_span)
-    processor.on_span_end(unnamed)
-    if outer is not None:
-        processor.on_span_end(outer)
-
-    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
-    assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
-
-    tool_span = next(
-        s
-        for s in exporter.get_finished_spans()
-        if s.name == "execute_tool get_weather"
-    )
-    assert tool_span.attributes is not None
-    assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes

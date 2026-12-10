@@ -130,10 +130,15 @@ class OrchestrationScenario(Scenario):
             attr["value"]
             for entry in report["samples"]
             if "span" in entry
+            and any(
+                attr["name"] == "gen_ai.operation.name"
+                and attr["value"] == "invoke_agent"
+                for attr in entry["span"]["attributes"]
+            )
             for attr in entry["span"]["attributes"]
             if attr["name"] == "gen_ai.agent.name"
         }
-        assert len(agent_names) >= 2, (
+        assert agent_names == {"triage", "weather_specialist"}, (
             "Triage and specialist must each surface their own gen_ai.agent.name; "
             f"saw {sorted(agent_names)}"
         )

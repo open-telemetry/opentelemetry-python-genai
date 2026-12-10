@@ -143,16 +143,10 @@ def test_multi_turn_conversation(span_exporter, instrument_with_content):
     assert roles == ["user", "assistant", "user"]
 
 
-@pytest.mark.skipif(
-    not _SUPPORTS_RAW_API,
-    reason="cassette recorded via the DashScope raw API, which this"
-    " qwen-agent version does not support",
-)
-@pytest.mark.vcr()
-def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
-    """A tool-calling agent run nests execute_tool spans."""
+def _register_weather_tool() -> str:
+    tool_name = "get_current_weather_test"
 
-    @register_tool("get_current_weather_test", allow_overwrite=True)
+    @register_tool(tool_name, allow_overwrite=True)
     class _GetCurrentWeatherTool(BaseTool):
         description = "Get the current weather for a given city."
         parameters = [
@@ -177,10 +171,23 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
             )
             return f"The weather in {city} is sunny and 22 degrees Celsius."
 
+    return tool_name
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="cassette recorded via the DashScope raw API, which this"
+    " qwen-agent version does not support",
+)
+@pytest.mark.vcr()
+def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
+    """A tool-calling agent run nests execute_tool spans."""
+    tool_name = _register_weather_tool()
+
     bot = Assistant(
         llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
         name="WeatherAgent",
-        function_list=["get_current_weather_test"],
+        function_list=[tool_name],
     )
     list(
         bot.run(
@@ -197,19 +204,14 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
     assert len(agent_spans) == 1
     agent_span = agent_spans[0]
 
-    tool_spans = _spans_named(
-        span_exporter, "execute_tool get_current_weather_test"
-    )
+    tool_spans = _spans_named(span_exporter, f"execute_tool {tool_name}")
     # The recorded run has the model requesting the tool twice before
     # producing the final answer.
     assert len(tool_spans) == 2
     tool_span = tool_spans[0]
     tool_attrs = dict(tool_span.attributes or {})
     assert tool_attrs[GenAIAttributes.GEN_AI_OPERATION_NAME] == "execute_tool"
-    assert (
-        tool_attrs[GenAIAttributes.GEN_AI_TOOL_NAME]
-        == "get_current_weather_test"
-    )
+    assert tool_attrs[GenAIAttributes.GEN_AI_TOOL_NAME] == tool_name
     assert tool_attrs[GenAIAttributes.GEN_AI_TOOL_TYPE] == "function"
     assert tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "WeatherAgent"
     assert isinstance(tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
@@ -228,6 +230,48 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
     # The tool span is nested (transitively) under the invoke_agent span.
     assert tool_span.context.trace_id == agent_span.context.trace_id
     assert tool_span.parent is not None
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="cassette recorded via the DashScope raw API, which this"
+    " qwen-agent version does not support",
+)
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_agent_run_with_tool_call")
+def test_unnamed_agent_run_with_tool_call_omits_agent_name(
+    span_exporter, instrument_no_content
+):
+    """An unnamed Assistant omits gen_ai.agent.name on execute_tool spans."""
+    tool_name = _register_weather_tool()
+
+    bot = Assistant(
+        llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+        function_list=[tool_name],
+    )
+    assert bot.name is None
+    list(
+        bot.run(
+            [
+                {
+                    "role": "user",
+                    "content": "What is the weather in Beijing right now?",
+                }
+            ]
+        )
+    )
+
+    agent_spans = _spans_named(span_exporter, "invoke_agent Assistant")
+    assert len(agent_spans) == 1
+    agent_span = agent_spans[0]
+
+    tool_spans = _spans_named(span_exporter, f"execute_tool {tool_name}")
+    assert len(tool_spans) == 2
+    for tool_span in tool_spans:
+        tool_attrs = dict(tool_span.attributes or {})
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in tool_attrs
+        assert tool_span.context.trace_id == agent_span.context.trace_id
+        assert tool_span.parent is not None
 
 
 def test_agent_run_error(span_exporter, instrument_no_content):
