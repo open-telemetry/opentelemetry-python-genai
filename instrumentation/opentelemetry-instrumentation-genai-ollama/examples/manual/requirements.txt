@@ -1,7 +1,7 @@
-ollama~=0.6.4
+ollama~=0.6.5
 
-opentelemetry-sdk~=1.46.0
-opentelemetry-exporter-otlp-proto-grpc~=1.46.0
+opentelemetry-sdk~=1.46.1
+opentelemetry-exporter-otlp-proto-grpc~=1.46.1
 opentelemetry-instrumentation-genai-ollama~=1.0b0
 
 # Uncomment to enable the upload completion hook (pulls in fsspec).
