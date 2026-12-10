@@ -4,7 +4,9 @@
 
 # pylint: disable=no-name-in-module
 import hashlib
+import json
 import logging
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1163,3 +1165,521 @@ class TestUploadCompletionHookIntegration(TestBase):
         self.assertNotIn(
             "gen_ai.retrieval.documents_ref", empty_ret_span.attributes
         )
+
+    def test_upload_parts_across_capture_modes_and_does_not_mutate_caller(
+        self,
+    ) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\nhello-png"
+        pdf_bytes = b"%PDF-1.7 hello-pdf"
+        png_uri = (
+            f"memory://{hashlib.sha256(png_bytes, usedforsecurity=False).hexdigest()}"
+            "_part.png"
+        )
+        pdf_uri = (
+            f"memory://{hashlib.sha256(pdf_bytes, usedforsecurity=False).hexdigest()}"
+            "_part.pdf"
+        )
+
+        for mode, expect_span, expect_event in (
+            (types.ContentCapturingMode.NO_CONTENT, False, False),
+            (types.ContentCapturingMode.SPAN_ONLY, True, False),
+            (types.ContentCapturingMode.EVENT_ONLY, False, True),
+            (types.ContentCapturingMode.SPAN_AND_EVENT, True, True),
+        ):
+            with self.subTest(mode=mode):
+                self.memory_exporter.clear()
+                fsspec.filesystem("memory").store.clear()
+                hook = UploadCompletionHook(base_path=BASE_PATH)
+                self.addCleanup(hook.shutdown)
+                log_exporter = InMemoryLogRecordExporter()
+                logger_provider = LoggerProvider()
+                logger_provider.add_log_record_processor(
+                    SimpleLogRecordProcessor(log_exporter)
+                )
+                handler = TelemetryHandler(
+                    tracer_provider=self.tracer_provider,
+                    logger_provider=logger_provider,
+                    completion_hook=hook,
+                    content_capturing_mode=mode,
+                )
+
+                in_blob = types.BlobPart(
+                    mime_type="image/png",
+                    modality=types.Modality.IMAGE,
+                    content=png_bytes,
+                )
+                in_msg = types.InputMessage(
+                    role="user",
+                    name="alice",
+                    parts=[types.TextPart(content="describe"), in_blob],
+                )
+                in_list = [in_msg]
+                out_blob = types.BlobPart(
+                    mime_type="application/pdf",
+                    modality=types.Modality.DOCUMENT,
+                    content=pdf_bytes,
+                )
+                out_msg = types.OutputMessage(
+                    role="assistant",
+                    finish_reason="stop",
+                    name="bot",
+                    parts=[out_blob],
+                )
+                out_list = [out_msg]
+
+                inv = handler.inference("openai", request_model="gpt-4o")
+                inv.input_messages = in_list
+                inv.output_messages = out_list
+                inv.stop()
+                hook.shutdown()
+
+                # Caller objects must remain untouched.
+                self.assertIs(in_list[0], in_msg)
+                self.assertIs(in_msg.parts[1], in_blob)
+                self.assertIs(out_list[0], out_msg)
+                self.assertIs(out_msg.parts[0], out_blob)
+
+                # Raw binary bytes uploaded without base64 encoding.
+                with fsspec.open(png_uri, "rb") as file:
+                    self.assertEqual(file.read(), png_bytes)
+                with fsspec.open(pdf_uri, "rb") as file:
+                    self.assertEqual(file.read(), pdf_bytes)
+
+                span_attrs = self.get_finished_spans()[0].attributes
+                event_attrs = log_exporter.get_finished_logs()[
+                    0
+                ].log_record.attributes
+                expected_in_part = {
+                    "mime_type": "image/png",
+                    "modality": "image",
+                    "type": "uri",
+                    "uri": png_uri,
+                }
+                expected_out_part = {
+                    "mime_type": "application/pdf",
+                    "modality": "document",
+                    "type": "uri",
+                    "uri": pdf_uri,
+                }
+
+                # Uploaded JSON references the UriParts and preserves message metadata.
+                with fsspec.open(
+                    span_attrs["gen_ai.input.messages_ref"],
+                    "r",
+                    encoding="utf-8",
+                ) as file:
+                    uploaded_in = json.load(file)
+                self.assertEqual(uploaded_in[0]["name"], "alice")
+                self.assertEqual(
+                    uploaded_in[0]["parts"],
+                    [
+                        {"content": "describe", "type": "text"},
+                        expected_in_part,
+                    ],
+                )
+                with fsspec.open(
+                    span_attrs["gen_ai.output.messages_ref"],
+                    "r",
+                    encoding="utf-8",
+                ) as file:
+                    uploaded_out = json.load(file)
+                self.assertEqual(uploaded_out[0]["name"], "bot")
+                self.assertEqual(uploaded_out[0]["finish_reason"], "stop")
+                self.assertEqual(uploaded_out[0]["parts"], [expected_out_part])
+
+                for attrs, expected in (
+                    (span_attrs, expect_span),
+                    (event_attrs, expect_event),
+                ):
+                    self.assertIn("gen_ai.input.messages_ref", attrs)
+                    self.assertIn("gen_ai.output.messages_ref", attrs)
+                    if expected:
+                        self.assertEqual(
+                            attrs["gen_ai.input.messages"][0]["parts"][1],
+                            expected_in_part,
+                        )
+                        self.assertEqual(
+                            attrs["gen_ai.output.messages"][0]["parts"][0],
+                            expected_out_part,
+                        )
+                    else:
+                        self.assertNotIn("gen_ai.input.messages", attrs)
+                        self.assertNotIn("gen_ai.output.messages", attrs)
+
+    def test_upload_parts_mime_extension_and_content_type(self) -> None:
+        cases = (
+            ("image/png; charset=binary", ".png", "image/png; charset=binary"),
+            (
+                "application/x-unknown-custom",
+                ".bin",
+                "application/x-unknown-custom",
+            ),
+            (None, ".bin", "application/octet-stream"),
+            ("   ", ".bin", "application/octet-stream"),
+        )
+        for idx, (mime_type, expect_ext, expect_ct) in enumerate(cases):
+            with self.subTest(mime_type=mime_type):
+                fsspec.filesystem("memory").store.clear()
+                hook = UploadCompletionHook(base_path=BASE_PATH)
+                self.addCleanup(hook.shutdown)
+                recorded_opens: dict[str, str | None] = {}
+                orig_open = hook._fs.open
+
+                def spy_open(path, mode="rb", **kwargs):
+                    recorded_opens[path] = kwargs.get("content_type")
+                    return orig_open(path, mode, **kwargs)
+
+                payload = f"blob-{idx}".encode()
+                digest = hashlib.sha256(
+                    payload, usedforsecurity=False
+                ).hexdigest()
+                expected_uri = f"memory://{digest}_part{expect_ext}"
+                attrs: dict[str, Any] = {
+                    "gen_ai.input.messages": [
+                        types.InputMessage(
+                            role="user",
+                            parts=[
+                                types.BlobPart(
+                                    mime_type=mime_type,
+                                    modality=types.Modality.IMAGE,
+                                    content=payload,
+                                )
+                            ],
+                        )
+                    ]
+                }
+                with patch.object(hook._fs, "open", side_effect=spy_open):
+                    tracer = self.tracer_provider.get_tracer(__name__)
+                    with tracer.start_as_current_span("chat") as span:
+                        hook.on_content(attributes=attrs, span=span)
+                    hook.shutdown()
+
+                part = attrs["gen_ai.input.messages"][0].parts[0]
+                self.assertIsInstance(part, types.UriPart)
+                self.assertEqual(part.uri, expected_uri)
+                self.assertEqual(part.mime_type, mime_type)
+                self.assertEqual(part.modality, types.Modality.IMAGE)
+                self.assertEqual(recorded_opens[expected_uri], expect_ct)
+
+    def test_upload_parts_reuses_min_size_threshold(self) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH, min_size_bytes=512)
+        self.addCleanup(hook.shutdown)
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            completion_hook=hook,
+            content_capturing_mode=types.ContentCapturingMode.SPAN_ONLY,
+        )
+
+        large_bytes = b"x" * 600
+        small_bytes = b"tiny"
+        large_uri = (
+            f"memory://{hashlib.sha256(large_bytes, usedforsecurity=False).hexdigest()}"
+            "_part.png"
+        )
+
+        inv = handler.inference("openai")
+        inv.input_messages = [
+            types.InputMessage(
+                role="user",
+                parts=[
+                    types.BlobPart(
+                        mime_type="image/png",
+                        modality=types.Modality.IMAGE,
+                        content=large_bytes,
+                    ),
+                    types.BlobPart(
+                        mime_type="image/png",
+                        modality=types.Modality.IMAGE,
+                        content=small_bytes,
+                    ),
+                ],
+            )
+        ]
+        inv.stop()
+        hook.shutdown()
+
+        # Large blob offloaded; small blob stays inline; resulting compact JSON
+        # is under 512 bytes so the whole-attribute upload is skipped.
+        with fsspec.open(large_uri, "rb") as file:
+            self.assertEqual(file.read(), large_bytes)
+        span_attrs = self.get_finished_spans()[0].attributes
+        self.assertNotIn("gen_ai.input.messages_ref", span_attrs)
+        parts = span_attrs["gen_ai.input.messages"][0]["parts"]
+        self.assertEqual(parts[0]["type"], "uri")
+        self.assertEqual(parts[0]["uri"], large_uri)
+        self.assertEqual(parts[1]["type"], "blob")
+        self.assertEqual(parts[1]["content"], small_bytes)
+
+    def test_upload_parts_skips_empty_none_and_non_blob_parts(self) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH)
+        self.addCleanup(hook.shutdown)
+        messages = [
+            types.InputMessage(
+                role="user",
+                parts=[
+                    types.TextPart(content="hello"),
+                    types.BlobPart(
+                        mime_type="image/png",
+                        modality=types.Modality.IMAGE,
+                        content=b"",
+                    ),
+                    types.BlobPart(
+                        mime_type="image/png",
+                        modality=types.Modality.IMAGE,
+                        content=None,
+                    ),
+                    types.UriPart(
+                        mime_type="image/png",
+                        modality=types.Modality.IMAGE,
+                        uri="file:///tmp/local.png",
+                    ),
+                    types.FilePart(
+                        mime_type="application/pdf",
+                        modality=types.Modality.DOCUMENT,
+                        file_id="file_123",
+                    ),
+                ],
+            )
+        ]
+        sys_blob = types.BlobPart(
+            mime_type="image/png",
+            modality=types.Modality.IMAGE,
+            content=b"system-bytes",
+        )
+        attrs: dict[str, Any] = {
+            "gen_ai.input.messages": messages,
+            "gen_ai.system_instructions": [sys_blob],
+        }
+        tracer = self.tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("chat") as span:
+            hook.on_content(attributes=attrs, span=span)
+        hook.shutdown()
+
+        # No replacements made, so original lists and objects are preserved.
+        self.assertIs(attrs["gen_ai.input.messages"], messages)
+        self.assertIs(attrs["gen_ai.system_instructions"][0], sys_blob)
+        store_keys = list(fsspec.filesystem("memory").store.keys())
+        self.assertFalse(any("_part." in k for k in store_keys))
+
+    def test_upload_parts_deduplicates_across_output_and_input_turns(
+        self,
+    ) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH)
+        self.addCleanup(hook.shutdown)
+        img_bytes = b"\x89PNG\r\n\x1a\nshared-image"
+        part_uri = (
+            f"memory://{hashlib.sha256(img_bytes, usedforsecurity=False).hexdigest()}"
+            "_part.png"
+        )
+        part_writes = 0
+        orig_open = hook._fs.open
+
+        def count_open(path, mode="rb", **kwargs):
+            nonlocal part_writes
+            if path == part_uri and "w" in mode:
+                part_writes += 1
+            return orig_open(path, mode, **kwargs)
+
+        tracer = self.tracer_provider.get_tracer(__name__)
+        with patch.object(hook._fs, "open", side_effect=count_open):
+            attrs1: dict[str, Any] = {
+                "gen_ai.output.messages": [
+                    types.OutputMessage(
+                        role="assistant",
+                        parts=[
+                            types.BlobPart(
+                                mime_type="image/png",
+                                modality=types.Modality.IMAGE,
+                                content=img_bytes,
+                            )
+                        ],
+                    )
+                ]
+            }
+            attrs2: dict[str, Any] = {
+                "gen_ai.input.messages": [
+                    types.InputMessage(
+                        role="user",
+                        parts=[
+                            types.TextPart(content="turn 2"),
+                            types.BlobPart(
+                                mime_type="image/png",
+                                modality=types.Modality.IMAGE,
+                                content=img_bytes,
+                            ),
+                        ],
+                    )
+                ]
+            }
+            with tracer.start_as_current_span("turn1") as span1:
+                hook.on_content(attributes=attrs1, span=span1)
+            with tracer.start_as_current_span("turn2") as span2:
+                hook.on_content(attributes=attrs2, span=span2)
+            hook.shutdown()
+
+        self.assertEqual(part_writes, 1)
+        self.assertEqual(
+            attrs1["gen_ai.output.messages"][0].parts[0].uri, part_uri
+        )
+        self.assertEqual(
+            attrs2["gen_ai.input.messages"][0].parts[1].uri, part_uri
+        )
+
+    def test_upload_parts_coalesces_concurrent_identical_blobs(self) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH, max_queue_size=4)
+        self.addCleanup(hook.shutdown)
+        img_bytes = b"\x89PNG\r\n\x1a\nconcurrent-image"
+        part_uri = (
+            f"memory://{hashlib.sha256(img_bytes, usedforsecurity=False).hexdigest()}"
+            "_part.png"
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        part_writes = 0
+        lock = threading.Lock()
+        orig_open = hook._fs.open
+
+        def blocking_open(path, mode="rb", **kwargs):
+            nonlocal part_writes
+            if path == part_uri and "w" in mode:
+                with lock:
+                    part_writes += 1
+                entered.set()
+                release.wait(timeout=5)
+            return orig_open(path, mode, **kwargs)
+
+        def make_attrs() -> dict[str, Any]:
+            return {
+                "gen_ai.input.messages": [
+                    types.InputMessage(
+                        role="user",
+                        parts=[
+                            types.BlobPart(
+                                mime_type="image/png",
+                                modality=types.Modality.IMAGE,
+                                content=img_bytes,
+                            )
+                        ],
+                    )
+                ]
+            }
+
+        attrs1 = make_attrs()
+        attrs2 = make_attrs()
+        tracer = self.tracer_provider.get_tracer(__name__)
+        with patch.object(hook._fs, "open", side_effect=blocking_open):
+            try:
+                with tracer.start_as_current_span("c1") as span1:
+                    hook.on_content(attributes=attrs1, span=span1)
+                self.assertTrue(entered.wait(timeout=5))
+                with tracer.start_as_current_span("c2") as span2:
+                    hook.on_content(attributes=attrs2, span=span2)
+            finally:
+                release.set()
+            hook.shutdown()
+
+        self.assertEqual(part_writes, 1)
+        self.assertEqual(
+            attrs1["gen_ai.input.messages"][0].parts[0].uri, part_uri
+        )
+        self.assertEqual(
+            attrs2["gen_ai.input.messages"][0].parts[0].uri, part_uri
+        )
+
+    def test_upload_parts_keeps_blob_on_full_queue_and_after_shutdown(
+        self,
+    ) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH, max_queue_size=1)
+        self.addCleanup(hook.shutdown)
+        blob = types.BlobPart(
+            mime_type="image/png",
+            modality=types.Modality.IMAGE,
+            content=b"\x89PNG\r\n\x1a\ndropped",
+        )
+        tracer = self.tracer_provider.get_tracer(__name__)
+
+        # Exhaust semaphore so submission drops synchronously.
+        self.assertTrue(hook._semaphore.acquire(blocking=False))
+        try:
+            attrs_full: dict[str, Any] = {
+                "gen_ai.input.messages": [
+                    types.InputMessage(role="user", parts=[blob])
+                ]
+            }
+            with tracer.start_as_current_span("full") as span:
+                hook.on_content(attributes=attrs_full, span=span)
+        finally:
+            hook._semaphore.release()
+        self.assertIs(attrs_full["gen_ai.input.messages"][0].parts[0], blob)
+
+        hook.shutdown()
+        attrs_closed: dict[str, Any] = {
+            "gen_ai.input.messages": [
+                types.InputMessage(role="user", parts=[blob])
+            ]
+        }
+        with tracer.start_as_current_span("closed") as span:
+            hook.on_content(attributes=attrs_closed, span=span)
+        self.assertIs(attrs_closed["gen_ai.input.messages"][0].parts[0], blob)
+
+    def test_upload_parts_on_local_filesystem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hook = UploadCompletionHook(base_path=tmpdir)
+            self.addCleanup(hook.shutdown)
+            png_bytes = b"\x89PNG\r\n\x1a\nlocal-file"
+            attrs: dict[str, Any] = {
+                "gen_ai.input.messages": [
+                    types.InputMessage(
+                        role="user",
+                        parts=[
+                            types.BlobPart(
+                                mime_type="image/png",
+                                modality=types.Modality.IMAGE,
+                                content=png_bytes,
+                            )
+                        ],
+                    )
+                ]
+            }
+            tracer = self.tracer_provider.get_tracer(__name__)
+            with tracer.start_as_current_span("local") as span:
+                hook.on_content(attributes=attrs, span=span)
+            hook.shutdown()
+
+            part = attrs["gen_ai.input.messages"][0].parts[0]
+            self.assertIsInstance(part, types.UriPart)
+            self.assertTrue(part.uri.endswith("_part.png"))
+            with fsspec.open(part.uri, "rb") as file:
+                self.assertEqual(file.read(), png_bytes)
+
+    def test_upload_parts_via_legacy_on_completion(self) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH)
+        self.addCleanup(hook.shutdown)
+        png_bytes = b"\x89PNG\r\n\x1a\nlegacy"
+        blob = types.BlobPart(
+            mime_type="image/png",
+            modality=types.Modality.IMAGE,
+            content=png_bytes,
+        )
+        inputs = [types.InputMessage(role="user", parts=[blob])]
+        log_record = LogRecord()
+
+        hook.on_completion(
+            inputs=inputs,
+            outputs=[],
+            system_instruction=[],
+            log_record=log_record,
+        )
+        hook.shutdown()
+
+        self.assertIs(inputs[0].parts[0], blob)
+        with fsspec.open(
+            log_record.attributes["gen_ai.input.messages_ref"],
+            "r",
+            encoding="utf-8",
+        ) as file:
+            uploaded = json.load(file)
+        part_uri = uploaded[0]["parts"][0]["uri"]
+        self.assertEqual(uploaded[0]["parts"][0]["type"], "uri")
+        with fsspec.open(part_uri, "rb") as file:
+            self.assertEqual(file.read(), png_bytes)

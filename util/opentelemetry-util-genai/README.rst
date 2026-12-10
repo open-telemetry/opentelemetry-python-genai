@@ -248,7 +248,12 @@ Completion Hook / Upload
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``). Required when using the ``upload`` hook.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT``: Format for uploaded data -- ``json`` (default) or ``jsonl``.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE``: Maximum number of concurrent uploads to queue (default: ``20``).
-- ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE``: Minimum serialized payload size in bytes required to upload an attribute (default: ``0``, upload all non-empty attributes). Smaller payloads are skipped and no ``*_ref`` attribute is recorded (under ``NO_CONTENT``, skipped payloads are not recorded anywhere).
+- ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE``: Minimum payload size in bytes required to upload an attribute (serialized UTF-8 bytes) or an inline ``BlobPart`` (raw bytes). Defaults to ``0`` (upload all non-empty payloads). Smaller payloads are skipped (for attributes, no ``*_ref`` is recorded and under ``NO_CONTENT`` they are not recorded anywhere; for ``BlobPart`` entries, they remain inline in the message).
+
+When the ``upload`` hook is active, inline ``BlobPart`` payloads in ``gen_ai.input.messages`` and
+``gen_ai.output.messages`` meeting ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE`` are uploaded as
+separate raw binary objects and replaced with ``UriPart`` entries before whole-attribute upload and
+inline recording.
 
 
 Span Attributes
