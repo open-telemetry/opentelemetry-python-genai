@@ -2485,11 +2485,62 @@ def test_agent_continue_run_unresolved_tool_has_none_response(
     assert messages[0]["parts"][0]["response"] is None
 
 
+def _run_dict_inputs(
+    runs: list[tuple[Any, dict[str, Any]]],
+    *,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    def _fake_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="ack")
+
+    async def _fake_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="ack")
+
+    if stream:
+        patch_target = (
+            "agno.models.base.Model.aresponse_stream"
+            if use_async
+            else "agno.models.base.Model.response_stream"
+        )
+        patch_kwargs: dict[str, Any] = {
+            "side_effect": _fake_astream if use_async else _fake_stream
+        }
+    else:
+        patch_target = (
+            "agno.models.base.Model.aresponse"
+            if use_async
+            else "agno.models.base.Model.response"
+        )
+        patch_kwargs = {"return_value": ModelResponse(content="ack")}
+
+    with patch(patch_target, **patch_kwargs):
+        if use_async:
+
+            async def _run_async() -> None:
+                for runner, payload in runs:
+                    if stream:
+                        async for _ in runner.arun(payload, stream=True):
+                            pass
+                    else:
+                        await runner.arun(payload)
+
+            asyncio.run(_run_async())
+        else:
+            for runner, payload in runs:
+                if stream:
+                    list(runner.run(payload, stream=True))
+                else:
+                    runner.run(payload)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("use_async", [False, True])
 def test_dict_input_with_content_key_preserves_full_payload(
     instrument_agno_content_capture,
     span_exporter,
     use_async: bool,
+    stream: bool,
 ) -> None:
     """Test non-Message dict inputs serialize in full while Agent/Team message dicts extract content."""
     from agno.workflow.workflow import Workflow
@@ -2499,12 +2550,6 @@ def test_dict_input_with_content_key_preserves_full_payload(
     nested_content_dict = {"role": "user", "content": {"body": "urgent"}}
     workflow_role_dict = {"role": "admin", "content": "urgent", "order_id": 42}
     message_dict = {"role": "user", "content": "hello message"}
-    mock_output = ModelResponse(content="ack")
-    patch_target = (
-        "agno.models.base.Model.aresponse"
-        if use_async
-        else "agno.models.base.Model.response"
-    )
 
     agent = Agent(name="dict-agent", model=MockModel(id="mock-model"))
     team = Team(
@@ -2516,28 +2561,19 @@ def test_dict_input_with_content_key_preserves_full_payload(
         name="dict-workflow",
         steps=[lambda step_input: "done"],
     )
-
-    with patch(patch_target, return_value=mock_output):
-        if use_async:
-
-            async def _run_async() -> None:
-                await agent.arun(data_dict)
-                await agent.arun(non_str_role_dict)
-                await agent.arun(nested_content_dict)
-                await agent.arun(message_dict)
-                await team.arun(data_dict)
-                await workflow.arun(data_dict)
-                await workflow.arun(workflow_role_dict)
-
-            asyncio.run(_run_async())
-        else:
-            agent.run(data_dict)
-            agent.run(non_str_role_dict)
-            agent.run(nested_content_dict)
-            agent.run(message_dict)
-            team.run(data_dict)
-            workflow.run(data_dict)
-            workflow.run(workflow_role_dict)
+    _run_dict_inputs(
+        [
+            (agent, data_dict),
+            (agent, non_str_role_dict),
+            (agent, nested_content_dict),
+            (agent, message_dict),
+            (team, data_dict),
+            (workflow, data_dict),
+            (workflow, workflow_role_dict),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 7
@@ -2569,21 +2605,18 @@ def test_dict_input_with_content_key_preserves_full_payload(
     assert msg_input[0]["parts"][0]["content"] == "hello message"
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("use_async", [False, True])
 def test_dict_input_omitted_when_content_capture_disabled(
     instrument_agno,
     span_exporter,
     use_async: bool,
+    stream: bool,
 ) -> None:
     """Test dict input content is omitted when content capture is disabled."""
     from agno.workflow.workflow import Workflow
 
     payload = {"order_id": 42, "content": "secret"}
-    patch_target = (
-        "agno.models.base.Model.aresponse"
-        if use_async
-        else "agno.models.base.Model.response"
-    )
     agent = Agent(name="dict-agent-nc", model=MockModel(id="mock-model"))
     team = Team(
         name="dict-team-nc",
@@ -2594,20 +2627,11 @@ def test_dict_input_omitted_when_content_capture_disabled(
         name="dict-workflow-nc",
         steps=[lambda step_input: "done"],
     )
-
-    with patch(patch_target, return_value=ModelResponse(content="ack")):
-        if use_async:
-
-            async def _run_async() -> None:
-                await agent.arun(payload)
-                await team.arun(payload)
-                await workflow.arun(payload)
-
-            asyncio.run(_run_async())
-        else:
-            agent.run(payload)
-            team.run(payload)
-            workflow.run(payload)
+    _run_dict_inputs(
+        [(agent, payload), (team, payload), (workflow, payload)],
+        use_async=use_async,
+        stream=stream,
+    )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 3
