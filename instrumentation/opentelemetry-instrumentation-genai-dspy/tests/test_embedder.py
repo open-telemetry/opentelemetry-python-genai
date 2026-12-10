@@ -144,15 +144,10 @@ async def test_async_embedder_custom_callable(
     assert attrs.get(GenAI.GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 3
 
 
-def test_sync_embedder_hosted_model(
+def _configure_sync_hosted_embedder(
     mock_server: MockServer,
-    tracer_provider: TracerProvider,
-    logger_provider: LoggerProvider,
-    meter_provider: MeterProvider,
-    span_exporter: InMemorySpanExporter,
-    metric_reader: InMemoryMetricReader,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[str, str, int, str, tuple[int, int]]:
     if _USES_LITELLM_EMBEDDER:
 
         def _fake_embedding(
@@ -180,17 +175,38 @@ def test_sync_embedder_hosted_model(
             fake_litellm,
             raising=False,
         )
-        api_base = "https://api.example.com:8443/v1"
-        expected_address = "api.example.com"
-        expected_port = 8443
-        expected_response_model = "text-embedding-3-small-2024"
-        expected_tokens = (6, 3)
-    else:
-        api_base = mock_server.url
-        expected_address = "127.0.0.1"
-        expected_port = mock_server.port
-        expected_response_model = "text-embedding-3-small"
-        expected_tokens = (16, 8)
+        return (
+            "https://api.example.com:8443/v1",
+            "api.example.com",
+            8443,
+            "text-embedding-3-small-2024",
+            (6, 3),
+        )
+    return (
+        mock_server.url,
+        "127.0.0.1",
+        mock_server.port,
+        "text-embedding-3-small",
+        (16, 8),
+    )
+
+
+def test_sync_embedder_hosted_model(
+    mock_server: MockServer,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        api_base,
+        expected_address,
+        expected_port,
+        expected_response_model,
+        expected_tokens,
+    ) = _configure_sync_hosted_embedder(mock_server, monkeypatch)
 
     with instrument(
         DSPyInstrumentor(),
@@ -699,40 +715,13 @@ async def test_embedder_nested_hosted_batches_preserve_separate_spans(
     monkeypatch: pytest.MonkeyPatch,
     use_async: bool,
 ) -> None:
-    if _USES_LITELLM_EMBEDDER:
-
-        def _fake_embedding(
-            model: str, input: list[str], **kwargs: Any
-        ) -> SimpleNamespace:
-            return SimpleNamespace(
-                model="text-embedding-3-small-2024",
-                data=[{"embedding": [0.1, 0.2, 0.3, 0.4, 0.5]} for _ in input],
-                usage=SimpleNamespace(prompt_tokens=len(input) * 3),
-            )
-
-        fake_litellm = SimpleNamespace(
-            cache=None,
-            embedding=MagicMock(side_effect=_fake_embedding),
-        )
-        monkeypatch.setattr(
-            dspy.clients.embedding,
-            "_get_litellm",
-            lambda: fake_litellm,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            dspy.clients.embedding,
-            "litellm",
-            fake_litellm,
-            raising=False,
-        )
-        api_base = "https://api.example.com:8443/v1"
-        expected_response_model = "text-embedding-3-small-2024"
-        expected_tokens = (6, 3)
-    else:
-        api_base = mock_server.url
-        expected_response_model = "text-embedding-3-small"
-        expected_tokens = (16, 8)
+    (
+        api_base,
+        _expected_address,
+        _expected_port,
+        expected_response_model,
+        expected_tokens,
+    ) = _configure_sync_hosted_embedder(mock_server, monkeypatch)
 
     with instrument(
         DSPyInstrumentor(),

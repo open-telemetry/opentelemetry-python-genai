@@ -19,7 +19,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from wrapt import (
     BoundFunctionWrapper,
@@ -647,10 +647,18 @@ def _lm_finalize() -> Callable[..., Any]:
     return traced_method
 
 
+@runtime_checkable
+class _ProviderDataResponse(Protocol):
+    """Structural protocol for DSPy 3.4+ responses carrying raw provider metadata."""
+
+    @property
+    def provider_data(self) -> object: ...
+
+
 def _extract_provider_usage(
-    response: object,
+    response: _ProviderDataResponse,
 ) -> Mapping[str, object] | None:
-    provider_data = getattr(response, "provider_data", None)
+    provider_data = response.provider_data
     if not is_mapping(provider_data):
         return None
     raw_usage = provider_data.get("usage")
@@ -684,7 +692,9 @@ def _extract_provider_usages(
     raw_usages: list[Mapping[str, object]] = []
     for response in responses:
         usage = getattr(response, "usage", None)
-        if not _has_usage_tokens(usage):
+        if not _has_usage_tokens(usage) or not isinstance(
+            response, _ProviderDataResponse
+        ):
             continue
         raw_usage = _extract_provider_usage(response)
         if raw_usage is not None:
@@ -710,7 +720,11 @@ def _set_lm_invocation_response(
         if resp_id:
             invocation.response_id = resp_id
 
-        provider_usage = _extract_provider_usage(result)
+        provider_usage = (
+            _extract_provider_usage(result)
+            if isinstance(result, _ProviderDataResponse)
+            else None
+        )
         if history_entry is not None and history_entry.usage is not None:
             apply_usage_to_invocation(
                 invocation,
@@ -766,7 +780,7 @@ def _set_lm_invocation_response(
         provider_usage = None
         if resp_seq is not None:
             provider_usage = _extract_provider_usages(resp_seq)
-        elif resp_obj is not None:
+        elif isinstance(resp_obj, _ProviderDataResponse):
             provider_usage = _extract_provider_usage(resp_obj)
 
         if entry.usage is not None:
