@@ -2613,3 +2613,54 @@ def test_dict_input_omitted_when_content_capture_disabled(
     assert len(spans) == 3
     for span in spans:
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_with_iterator_content_not_consumed(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test dict input with generator content is not exhausted before Agno runs."""
+    blocks = [
+        {"type": "text", "text": "hello"},
+        {"type": "text", "text": "world"},
+    ]
+    received_content: list[Any] = []
+    agent = Agent(name="iter-dict-agent", model=MockModel(id="mock-model"))
+
+    if use_async:
+
+        async def _fake_aresponse(
+            messages: Any, *_args: Any, **_kwargs: Any
+        ) -> ModelResponse:
+            user_msgs = [m for m in messages if m.role == "user"]
+            received_content.append(user_msgs[-1].content)
+            return ModelResponse(content="ack")
+
+        async def _run_async() -> None:
+            await agent.arun(
+                {"role": "user", "content": (part for part in blocks)}
+            )
+
+        with patch(
+            "agno.models.base.Model.aresponse", side_effect=_fake_aresponse
+        ):
+            asyncio.run(_run_async())
+    else:
+
+        def _fake_response(
+            messages: Any, *_args: Any, **_kwargs: Any
+        ) -> ModelResponse:
+            user_msgs = [m for m in messages if m.role == "user"]
+            received_content.append(user_msgs[-1].content)
+            return ModelResponse(content="ack")
+
+        with patch(
+            "agno.models.base.Model.response", side_effect=_fake_response
+        ):
+            agent.run({"role": "user", "content": (part for part in blocks)})
+
+    assert received_content == [blocks]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "invoke_agent iter-dict-agent"

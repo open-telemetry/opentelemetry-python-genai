@@ -701,7 +701,9 @@ def _extract_input_content(
             from agno.models.message import Message
 
             try:
-                message = Message.model_validate(typed_mapping)
+                # strict=True avoids coercing/consuming iterator-valued list
+                # fields before Agno processes the input.
+                message = Message.model_validate(typed_mapping, strict=True)
             except Exception:
                 pass
             else:
