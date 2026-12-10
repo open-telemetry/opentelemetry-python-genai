@@ -1,0 +1,1 @@
+Pass ``gen_ai.prompt.variables`` on inference, ``gen_ai.tool.call.arguments`` and ``gen_ai.tool.call.result`` on tool, and ``gen_ai.retrieval.query.text`` and ``gen_ai.retrieval.documents`` on retrieval invocations to ``CompletionHook.on_content()``.

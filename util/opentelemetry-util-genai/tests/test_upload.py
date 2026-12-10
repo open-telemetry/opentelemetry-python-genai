@@ -1066,3 +1066,100 @@ class TestUploadCompletionHookIntegration(TestBase):
         self.assertNotIn("gen_ai.input.messages", span_attrs)
         self.assertNotIn("gen_ai.input.messages", event_attrs)
         self.assert_fsspec_equal(expected_uri, EXPECTED_INPUTS_JSON)
+
+    def test_uploads_prompt_variables_tool_and_retrieval_via_handler(
+        self,
+    ) -> None:
+        log_exporter = InMemoryLogRecordExporter()
+        logger_provider = LoggerProvider()
+        logger_provider.add_log_record_processor(
+            SimpleLogRecordProcessor(log_exporter)
+        )
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            logger_provider=logger_provider,
+            completion_hook=self.hook,
+            content_capturing_mode=types.ContentCapturingMode.NO_CONTENT,
+        )
+
+        inf = handler.inference("openai", request_model="gpt-4o")
+        inf.prompt_variables = {"city": "Paris", "lang": "fr"}
+        inf.stop()
+
+        tool = handler.tool("count_items")
+        tool.arguments = {"bucket": "a"}
+        tool.tool_result = 0
+        tool.stop()
+
+        ret = handler.retrieval(data_source_id="ds-1")
+        ret.query_text = "capital of France"
+        ret.documents = [
+            types.RetrievalDocument(id="d1", score=float("nan")),
+            types.RetrievalDocument(id="d2", score=0.9),
+        ]
+        ret.stop()
+
+        empty_ret = handler.retrieval(data_source_id="ds-2")
+        empty_ret.documents = []
+        empty_ret.stop()
+
+        self.hook.shutdown()
+
+        inf_span, tool_span, ret_span, empty_ret_span = (
+            self.get_finished_spans()
+        )
+        inf_event = log_exporter.get_finished_logs()[0].log_record.attributes
+
+        expected_vars = '{"city":"Paris","lang":"fr"}\n'
+        vars_uri = (
+            f"memory://{_sha256_hex(expected_vars)}_prompt_variables.json"
+        )
+        self.assertEqual(
+            inf_span.attributes["gen_ai.prompt.variables_ref"], vars_uri
+        )
+        self.assertEqual(inf_event["gen_ai.prompt.variables_ref"], vars_uri)
+        self.assertNotIn("gen_ai.prompt.variables", inf_span.attributes)
+        self.assertNotIn("gen_ai.prompt.variables", inf_event)
+        self.assert_fsspec_equal(vars_uri, expected_vars)
+
+        expected_args = '{"bucket":"a"}\n'
+        expected_result = "0\n"
+        args_uri = (
+            f"memory://{_sha256_hex(expected_args)}_tool_call_arguments.json"
+        )
+        result_uri = (
+            f"memory://{_sha256_hex(expected_result)}_tool_call_result.json"
+        )
+        self.assertEqual(
+            tool_span.attributes["gen_ai.tool.call.arguments_ref"], args_uri
+        )
+        self.assertEqual(
+            tool_span.attributes["gen_ai.tool.call.result_ref"], result_uri
+        )
+        self.assertNotIn("gen_ai.tool.call.arguments", tool_span.attributes)
+        self.assertNotIn("gen_ai.tool.call.result", tool_span.attributes)
+        self.assert_fsspec_equal(args_uri, expected_args)
+        self.assert_fsspec_equal(result_uri, expected_result)
+
+        expected_query = '"capital of France"\n'
+        expected_docs = '[{"id":"d1"},{"id":"d2","score":0.9}]\n'
+        query_uri = (
+            f"memory://{_sha256_hex(expected_query)}_retrieval_query_text.json"
+        )
+        docs_uri = (
+            f"memory://{_sha256_hex(expected_docs)}_retrieval_documents.json"
+        )
+        self.assertEqual(
+            ret_span.attributes["gen_ai.retrieval.query.text_ref"], query_uri
+        )
+        self.assertEqual(
+            ret_span.attributes["gen_ai.retrieval.documents_ref"], docs_uri
+        )
+        self.assertNotIn("gen_ai.retrieval.query.text", ret_span.attributes)
+        self.assertNotIn("gen_ai.retrieval.documents", ret_span.attributes)
+        self.assert_fsspec_equal(query_uri, expected_query)
+        self.assert_fsspec_equal(docs_uri, expected_docs)
+
+        self.assertNotIn(
+            "gen_ai.retrieval.documents_ref", empty_ret_span.attributes
+        )

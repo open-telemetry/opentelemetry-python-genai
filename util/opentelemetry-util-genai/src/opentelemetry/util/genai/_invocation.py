@@ -70,7 +70,6 @@ __all__ = [
     "ContextData",
     "ContextToken",
     "GenAIInvocation",
-    "_build_content_attributes",
     "_is_active_completion_hook",
     "_is_completion_hook_enabled",
     "_resolve_suppressed_content_and_hook",
@@ -233,6 +232,9 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
     _exception_event_name: ClassVar[str | None] = None
     """Name of the event emitted when the operation fails with an exception, if any."""
 
+    _supports_legacy_completion_hook: ClassVar[bool] = True
+    """Whether deprecated ``on_completion``-only hooks can receive this operation's content."""
+
     def __init__(
         self,
         # Individual components instead of TelemetryHandler to avoid a circular
@@ -330,6 +332,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         self._finished: bool = False
 
     def _is_completion_hook_enabled(self) -> bool:
+        if not self._supports_legacy_completion_hook and not _uses_on_content(
+            self._completion_hook
+        ):
+            return False
         return _is_completion_hook_enabled(
             self._completion_hook,
             operation_name=self._operation_name,
@@ -574,17 +580,25 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         | list[MessagePart]
         | None = None,
         tool_definitions: list[ToolDefinition] | None = None,
+        prompt_variables: Mapping[str, object] | None = None,
+        build_content_attributes: Callable[[], dict[str, AttributeValue]]
+        | None = None,
         log_record: LogRecord | None = None,
     ) -> None:
         """Invoke the completion hook for suppressed invocations."""
         if not self._is_completion_hook_enabled():
             return
         if _uses_on_content(self._completion_hook):
-            content_attrs = _build_content_attributes(
-                input_messages=inputs or (),
-                output_messages=outputs or (),
-                system_instruction=system_instruction or (),
-                tool_definitions=tool_definitions,
+            content_attrs = (
+                build_content_attributes()
+                if build_content_attributes is not None
+                else _build_content_attributes(
+                    input_messages=inputs or (),
+                    output_messages=outputs or (),
+                    system_instruction=system_instruction or (),
+                    tool_definitions=tool_definitions,
+                    prompt_variables=prompt_variables,
+                )
             )
             self._call_content_hook(content_attrs)
             return
@@ -606,7 +620,9 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         | list[MessagePart]
         | None = None,
         tool_definitions: list[ToolDefinition] | None = None,
-        extra_content_attributes: Mapping[str, AttributeValue] | None = None,
+        prompt_variables: Mapping[str, object] | None = None,
+        build_content_attributes: Callable[[], dict[str, AttributeValue]]
+        | None = None,
         exclude_start_attributes: Literal[
             "none", "keys", "unchanged"
         ] = "none",
@@ -629,16 +645,19 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             self._completion_hook
         )
 
-        content_attrs: dict[str, AttributeValue] = (
-            _build_content_attributes(
-                input_messages=inputs or (),
-                output_messages=outputs or (),
-                system_instruction=system_instruction or (),
-                tool_definitions=tool_definitions,
+        content_attrs: dict[str, AttributeValue] = {}
+        if capture_on_span or capture_on_event or use_on_content:
+            content_attrs = (
+                build_content_attributes()
+                if build_content_attributes is not None
+                else _build_content_attributes(
+                    input_messages=inputs or (),
+                    output_messages=outputs or (),
+                    system_instruction=system_instruction or (),
+                    tool_definitions=tool_definitions,
+                    prompt_variables=prompt_variables,
+                )
             )
-            if (capture_on_span or capture_on_event or use_on_content)
-            else {}
-        )
 
         if use_on_content:
             if is_recording:
@@ -668,10 +687,6 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
                     for k, v in content_attrs.items()
                     if v is not None and k not in self.attributes
                 }
-                if extra_content_attributes:
-                    for k, v in extra_content_attributes.items():
-                        if k not in self.attributes:
-                            final_content.setdefault(k, v)
                 if capture_on_span and final_content:
                     span_content = self._filter_span_attributes(
                         final_content, exclude_start_attributes
@@ -701,8 +716,6 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             span_attrs: dict[str, AttributeValue] = dict(base_attributes)
             if capture_on_span:
                 span_attrs.update(content_attrs)
-                if extra_content_attributes:
-                    span_attrs.update(extra_content_attributes)
             span_attrs.update(self.attributes)
             span_attrs = self._filter_span_attributes(
                 span_attrs, exclude_start_attributes
@@ -718,8 +731,6 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             }
             if capture_on_event:
                 legacy_event_attrs.update(content_attrs)
-                if extra_content_attributes:
-                    legacy_event_attrs.update(extra_content_attributes)
             legacy_event_attrs.update(self.attributes)
             if hook_enabled:
                 # Legacy hooks run before emission and may mutate the content models.
