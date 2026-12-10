@@ -147,45 +147,27 @@ def test_uninstrument_stops_tracing_cached_async_accessors(
     assert len(span_exporter.get_finished_spans()) == 0
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("accessor, beta", _CASES)
-def test_reinstrument_routes_cached_accessors_to_new_provider(
-    span_exporter,
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    accessor,
-    beta,
-    asynchronous,
-):
+def _client(asynchronous):
     if asynchronous:
-        client = anthropic.AsyncAnthropic(
+        return anthropic.AsyncAnthropic(
             api_key="x",
             max_retries=0,
             http_client=httpx.AsyncClient(transport=_transport()),
         )
+    return anthropic.Anthropic(
+        api_key="x",
+        max_retries=0,
+        http_client=httpx.Client(transport=_transport()),
+    )
 
-        def call():
-            asyncio.run(_async_call(client, accessor, beta))
 
-    else:
-        client = anthropic.Anthropic(
-            api_key="x",
-            max_retries=0,
-            http_client=httpx.Client(transport=_transport()),
-        )
-
-        def call():
-            _call(client, accessor, beta)
-
-    providers = {
-        "logger_provider": logger_provider,
-        "meter_provider": meter_provider,
-    }
+def _assert_reinstrument_uses_new_provider(
+    first_call, call, span_exporter, tracer_provider, **providers
+):
     with instrument(
         AnthropicInstrumentor(), tracer_provider=tracer_provider, **providers
     ):
-        call()
+        first_call()
     span_exporter.clear()
 
     new_exporter = InMemorySpanExporter()
@@ -199,6 +181,35 @@ def test_reinstrument_routes_cached_accessors_to_new_provider(
     assert len(span_exporter.get_finished_spans()) == 0
     assert len(new_exporter.get_finished_spans()) == 1
     new_provider.shutdown()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("accessor, beta", _CASES)
+def test_reinstrument_routes_cached_accessors_to_new_provider(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    accessor,
+    beta,
+    asynchronous,
+):
+    client = _client(asynchronous)
+
+    def call():
+        if asynchronous:
+            asyncio.run(_async_call(client, accessor, beta))
+        else:
+            _call(client, accessor, beta)
+
+    _assert_reinstrument_uses_new_provider(
+        call,
+        call,
+        span_exporter,
+        tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    )
 
 
 class Greeting(BaseModel):
@@ -295,3 +306,37 @@ def test_uninstrument_stops_tracing_retained_async_methods(
     span_exporter.clear()
     asyncio.run(_async_call_retained(method, name))
     assert len(span_exporter.get_finished_spans()) == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("name, beta", _METHODS)
+def test_reinstrument_routes_retained_methods_to_new_provider(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    name,
+    beta,
+    asynchronous,
+):
+    client = _client(asynchronous)
+    retained = {}
+
+    def call():
+        if asynchronous:
+            asyncio.run(_async_call_retained(retained["method"], name))
+        else:
+            _call_retained(retained["method"], name)
+
+    def first_call():
+        retained["method"] = getattr(_messages(client, beta), name)
+        call()
+
+    _assert_reinstrument_uses_new_provider(
+        first_call,
+        call,
+        span_exporter,
+        tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    )
