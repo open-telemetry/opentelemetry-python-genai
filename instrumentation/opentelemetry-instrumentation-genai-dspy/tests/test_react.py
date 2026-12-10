@@ -110,14 +110,13 @@ class InvalidToolPredict:
 
 def assert_agent_finish_reason(
     span_exporter: InMemorySpanExporter,
-    agent_name: str,
     finish_reason: str,
     content_capture: str,
 ) -> None:
     agent_spans = [
         s
         for s in span_exporter.get_finished_spans()
-        if s.name == f"invoke_agent {agent_name}"
+        if s.name == "invoke_agent"
     ]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code == StatusCode.UNSET
@@ -155,10 +154,10 @@ def test_react_sync_execution(
         assert res.answer == "4"
 
     spans = span_exporter.get_finished_spans()
-    # Expect 1 execute_tool add, 1 invoke_agent dspy.ReAct (finish sentinel skipped)
+    # Expect 1 execute_tool add, 1 invoke_agent (finish sentinel skipped)
     assert len(spans) == 2
 
-    agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReAct"]
+    agent_spans = [s for s in spans if s.name == "invoke_agent"]
     tool_spans = [s for s in spans if s.name.startswith("execute_tool")]
 
     assert len(agent_spans) == 1
@@ -167,7 +166,7 @@ def test_react_sync_execution(
 
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"
-    assert agent_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
+    assert GenAI.GEN_AI_AGENT_NAME not in agent_attrs
 
     # Verify input messages
     input_msgs = agent_attrs.get(GenAI.GEN_AI_INPUT_MESSAGES)
@@ -191,8 +190,7 @@ def test_react_sync_execution(
     assert tool_spans[0].parent is not None
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
     tool_attrs = tool_spans[0].attributes or {}
-    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
-    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_attrs
 
 
 @pytest.mark.anyio
@@ -223,7 +221,7 @@ async def test_react_async_execution(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 2
 
-    agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReAct"]
+    agent_spans = [s for s in spans if s.name == "invoke_agent"]
     assert len(agent_spans) == 1
     agent_span = agent_spans[0]
 
@@ -232,12 +230,11 @@ async def test_react_async_execution(
     assert tool_spans[0].name == "execute_tool multiply"
     assert not any(s.name == "execute_tool finish" for s in spans)
     tool_attrs = tool_spans[0].attributes or {}
-    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
-    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_attrs
 
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"
-    assert agent_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
+    assert GenAI.GEN_AI_AGENT_NAME not in agent_attrs
 
 
 def test_react_no_content_capture(
@@ -272,14 +269,14 @@ def test_react_no_content_capture(
         mock_output_extract.assert_not_called()
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReAct"]
+    agent_spans = [s for s in spans if s.name == "invoke_agent"]
     assert len(agent_spans) == 1
     agent_span = agent_spans[0]
 
     attrs = agent_span.attributes or {}
     assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
     assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
-    assert attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReAct"
+    assert GenAI.GEN_AI_AGENT_NAME not in attrs
 
 
 def test_react_error_handling(
@@ -310,7 +307,7 @@ def test_react_error_handling(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_agent dspy.ReAct"
+    assert span.name == "invoke_agent"
     assert span.status.status_code == StatusCode.ERROR
     attrs = span.attributes or {}
     assert attrs.get(error_attributes.ERROR_TYPE) == "RuntimeError"
@@ -347,7 +344,7 @@ async def test_react_async_error_handling(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_agent dspy.ReAct"
+    assert span.name == "invoke_agent"
     assert span.status.status_code == StatusCode.ERROR
     attrs = span.attributes or {}
     assert attrs.get(error_attributes.ERROR_TYPE) == "RuntimeError"
@@ -394,9 +391,7 @@ def test_react_finish_reasons(
         res = react(question="What is 2 + 2?", **call_kwargs)
         assert res.answer == "4"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReAct", finish_reason, content_capture
-    )
+    assert_agent_finish_reason(span_exporter, finish_reason, content_capture)
 
 
 @pytest.mark.anyio
@@ -434,9 +429,7 @@ async def test_react_async_finish_reasons(
         res = await react.aforward(question="What is 3 * 5?")
         assert res.answer == "15"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReAct", finish_reason, content_capture
-    )
+    assert_agent_finish_reason(span_exporter, finish_reason, content_capture)
 
 
 def test_react_finish_reason_when_loop_ends_early(
@@ -460,9 +453,7 @@ def test_react_finish_reason_when_loop_ends_early(
         res = react(question="What is 2 + 2?")
         assert res.answer == "4"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReAct", "error", "SPAN_ONLY"
-    )
+    assert_agent_finish_reason(span_exporter, "error", "SPAN_ONLY")
 
 
 @pytest.mark.anyio
@@ -489,9 +480,7 @@ async def test_react_async_finish_reason_when_loop_ends_early(
         res = await react.aforward(question="What is 3 * 5?")
         assert res.answer == "15"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReAct", "error", "SPAN_ONLY"
-    )
+    assert_agent_finish_reason(span_exporter, "error", "SPAN_ONLY")
 
 
 @pytest.mark.parametrize(

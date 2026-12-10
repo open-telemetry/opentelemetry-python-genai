@@ -158,10 +158,10 @@ def test_react_v2_sync_execution(
         assert res.answer == "4"
 
     spans = span_exporter.get_finished_spans()
-    # Expect 1 execute_tool add, 1 invoke_agent dspy.ReActV2 (submit sentinel skipped)
+    # Expect 1 execute_tool add, 1 invoke_agent (submit sentinel skipped)
     assert len(spans) == 2
 
-    agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReActV2"]
+    agent_spans = [s for s in spans if s.name == "invoke_agent"]
     tool_spans = [s for s in spans if s.name.startswith("execute_tool")]
 
     assert len(agent_spans) == 1
@@ -170,7 +170,7 @@ def test_react_v2_sync_execution(
 
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"
-    assert agent_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReActV2"
+    assert GenAI.GEN_AI_AGENT_NAME not in agent_attrs
 
     # Verify input messages
     input_msgs = agent_attrs.get(GenAI.GEN_AI_INPUT_MESSAGES)
@@ -194,8 +194,7 @@ def test_react_v2_sync_execution(
     assert tool_spans[0].parent is not None
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
     tool_attrs = tool_spans[0].attributes or {}
-    assert tool_attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReActV2"
-    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_attrs
 
 
 def test_react_v2_no_content_capture(
@@ -218,14 +217,14 @@ def test_react_v2_no_content_capture(
         assert res.answer == "4"
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReActV2"]
+    agent_spans = [s for s in spans if s.name == "invoke_agent"]
     assert len(agent_spans) == 1
     agent_span = agent_spans[0]
 
     attrs = agent_span.attributes or {}
     assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
     assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
-    assert attrs.get(GenAI.GEN_AI_AGENT_NAME) == "dspy.ReActV2"
+    assert GenAI.GEN_AI_AGENT_NAME not in attrs
 
 
 def test_react_v2_error_handling(
@@ -255,7 +254,7 @@ def test_react_v2_error_handling(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.name == "invoke_agent dspy.ReActV2"
+    assert span.name == "invoke_agent"
     assert span.status.status_code == StatusCode.ERROR
     attrs = span.attributes or {}
     assert attrs.get(error_attributes.ERROR_TYPE) == "RuntimeError"
@@ -289,7 +288,7 @@ def test_react_v2_missing_tolerated(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 2
-    assert any(s.name == "invoke_agent dspy.ReAct" for s in spans)
+    assert any(s.name == "invoke_agent" for s in spans)
     assert any(s.name == "execute_tool add" for s in spans)
 
 
@@ -321,9 +320,7 @@ def test_react_v2_finish_reasons(
         res = react_v2(question="What is 2 + 2?", **call_kwargs)
         assert res.answer == "4"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReActV2", finish_reason, content_capture
-    )
+    assert_agent_finish_reason(span_exporter, finish_reason, content_capture)
 
 
 @pytest.mark.skipif(
@@ -361,9 +358,7 @@ async def test_react_v2_async_finish_reasons(
         res = await react_v2.aforward(question="What is 2 + 2?")
         assert res.answer == "4"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReActV2", finish_reason, content_capture
-    )
+    assert_agent_finish_reason(span_exporter, finish_reason, content_capture)
 
 
 def test_react_v2_finish_reason_when_loop_ends_early(
@@ -386,9 +381,7 @@ def test_react_v2_finish_reason_when_loop_ends_early(
         assert res.answer == "4"
         assert res.termination_reason == "forced_submit"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReActV2", "error", "SPAN_ONLY"
-    )
+    assert_agent_finish_reason(span_exporter, "error", "SPAN_ONLY")
 
 
 @pytest.mark.skipif(
@@ -416,9 +409,7 @@ async def test_react_v2_async_finish_reason_when_loop_ends_early(
         assert res.answer == "4"
         assert res.termination_reason == "forced_submit"
 
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReActV2", "error", "SPAN_ONLY"
-    )
+    assert_agent_finish_reason(span_exporter, "error", "SPAN_ONLY")
 
 
 @pytest.mark.parametrize(
@@ -478,15 +469,13 @@ def test_react_v2_finish_reason_when_forced_submit_fails(
             assert res.termination_reason == termination_reason
 
     if not _FORCED_SUBMIT_FAILURE_RAISES:
-        assert_agent_finish_reason(
-            span_exporter, "dspy.ReActV2", finish_reason, "NO_CONTENT"
-        )
+        assert_agent_finish_reason(span_exporter, finish_reason, "NO_CONTENT")
         return
 
     agent_spans = [
         s
         for s in span_exporter.get_finished_spans()
-        if s.name == "invoke_agent dspy.ReActV2"
+        if s.name == "invoke_agent"
     ]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code == StatusCode.ERROR
