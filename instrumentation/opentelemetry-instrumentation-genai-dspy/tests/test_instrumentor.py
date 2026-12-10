@@ -16,7 +16,7 @@ from tests.test_react import MockExtract, MockSyncPredict, add
 from tests.test_react_v2 import MockSyncPredictV2
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 

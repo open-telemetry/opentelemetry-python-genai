@@ -14,7 +14,7 @@ from qwen_agent.tools.base import BaseTool, register_tool
 from opentelemetry.instrumentation.genai.qwen_agent import (
     QwenAgentInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
