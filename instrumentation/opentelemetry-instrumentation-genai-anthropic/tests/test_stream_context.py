@@ -16,7 +16,12 @@ try:
     import httpx2 as _http_lib
 except ImportError:
     import httpx as _http_lib
-from anthropic import Anthropic, AsyncAnthropic, NotFoundError
+from anthropic import (
+    Anthropic,
+    APIConnectionError,
+    AsyncAnthropic,
+    NotFoundError,
+)
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.anthropic import (
@@ -34,6 +39,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from ._sse_transport import (
     CHUNKS,
     FAIL_AFTER_START,
+    READ_ERRORS,
     TEXT,
     AsyncObservedSSE,
     ObservedSSE,
@@ -422,6 +428,12 @@ async def test_async_messages_raw_body_iterator_closed_early_keeps_caller_span_c
     assert chat.status.status_code is not trace.StatusCode.ERROR
 
 
+def _assert_connection_dropped(err: BaseException) -> None:
+    cause = err.__cause__ if isinstance(err, APIConnectionError) else err
+    assert isinstance(cause, ConnectionError)
+    assert "connection dropped" in str(cause)
+
+
 @pytest.mark.parametrize("method", ["iter_raw", "iter_bytes"])
 def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
     tracer_provider, span_exporter, instrument_no_content, caplog, method
@@ -431,12 +443,13 @@ def test_sync_messages_raw_body_iteration_error_keeps_caller_span_current(
     client = observed_client(seen, FAIL_AFTER_START)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(ConnectionError, match="connection dropped"):
+        with pytest.raises(READ_ERRORS) as exc_info:
             with client.messages.with_streaming_response.create(
                 model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
             ) as raw_response:
                 for _ in getattr(raw_response.http_response, method)():
                     assert _is_current(caller)
+        _assert_connection_dropped(exc_info.value)
         assert _is_current(caller)
     client.close()
 
@@ -455,12 +468,13 @@ async def test_async_messages_raw_body_iteration_error_keeps_caller_span_current
     client = async_observed_client(seen, FAIL_AFTER_START)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(ConnectionError, match="connection dropped"):
+        with pytest.raises(READ_ERRORS) as exc_info:
             async with client.messages.with_streaming_response.create(
                 model=_MODEL, max_tokens=100, messages=_MESSAGES, stream=True
             ) as raw_response:
                 async for _ in getattr(raw_response.http_response, method)():
                     assert _is_current(caller)
+        _assert_connection_dropped(exc_info.value)
         assert _is_current(caller)
     await client.close()
 

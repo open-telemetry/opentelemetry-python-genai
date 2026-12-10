@@ -19,18 +19,19 @@
      Such a pin silently overrides the derived floor and can drift from the declared bound; remove it.
    - Missing coverage: a package with an oldest tox factor (a tests/requirements.latest.txt) but no
      tests/requirements.oldest.txt at all, so its declared floors are never exercised.
-   - Workspace dependency floors and local installs:
-     - If a workspace dependency floor in pyproject.toml is from a previous release cycle,
-       it resolves and tests from PyPI; it must NOT be installed from local paths in
-       oldest requirements.
-     - If a workspace dependency floor matches the current workspace cycle (either .dev or finalized),
-       tests/requirements.oldest.txt must install it locally so tests can run against
-       the local development version.
+   - Local installs: `opentelemetry-util-genai` is pinned to the current minor (see 4), so
+     tests/requirements.oldest.txt must install it from the workspace. Local installs are only
+     allowed for workspace packages; released versions of those pin an older util-genai minor.
 
 3. Latest dependency pinning invariant:
    Target library dependencies in tests/requirements.latest.txt must have upper bounds or pins
    (e.g., `~= major.minor` or `== major.minor.patch`) to prevent newly released major versions from
    breaking test runs unexpectedly.
+
+4. util-genai pin invariant:
+   Instrumentation packages pin `opentelemetry-util-genai` to the current util minor
+   (e.g. `>= 1.4b0.dev, <1.5`) so util can change its API between minors.
+   `version_utils.py bump --release` / `--dev` / `--major` moves the pin.
 """
 
 from __future__ import annotations
@@ -48,7 +49,13 @@ scripts_dir = Path(__file__).resolve().parent
 if str(scripts_dir) not in sys.path:
     sys.path.insert(0, str(scripts_dir))
 
-from version_utils import get_version_file_path, get_version_from_file
+from version_utils import (
+    UTIL_GENAI,
+    get_version_file_path,
+    get_version_from_file,
+    parse_major_minor,
+    util_genai_specifier,
+)
 
 
 def get_declared_requirements(pyproject: dict) -> list[Requirement]:
@@ -156,170 +163,75 @@ def parse_local_workspace_lines(
     return local_pkgs
 
 
-def check_workspace_dependencies(
+def check_oldest_local_installs(
     pkg_dir: Path,
     pyproject: dict,
-    oldest_path: Path | None,
+    oldest_path: Path,
     repo_root: Path,
     workspace_packages: dict[str, tuple[Path, str]],
 ) -> list[str]:
-    """Verify declared workspace dependency floors match PyPI release state or current .dev version."""
+    """Verify oldest requirements install util-genai locally and only install workspace packages locally."""
+    if not oldest_path.exists():
+        return []
+
+    local_pkgs = parse_local_workspace_lines(
+        oldest_path, repo_root, workspace_packages
+    )
     errors: list[str] = []
 
-    local_pkgs = (
-        parse_local_workspace_lines(oldest_path, repo_root, workspace_packages)
-        if oldest_path and oldest_path.exists()
-        else {}
-    )
-    valid_locals: set[str] = set()
-    reported_locals: set[str] = set()
-
-    declared_reqs = get_declared_requirements(pyproject)
-    pkg_name = canonicalize_name(pyproject.get("project", {}).get("name", ""))
-
-    for req in declared_reqs:
-        canonical_name = canonicalize_name(req.name)
-        if (
-            canonical_name not in workspace_packages
-            or canonical_name == pkg_name
-        ):
-            continue
-
-        target_dir, current_version_str = workspace_packages[canonical_name]
-        try:
-            current_version = Version(current_version_str)
-        except Exception:
-            continue
-
-        lower_bound_str: str | None = None
-        for spec in req.specifier:
-            if spec.operator in (">=", "==", "~="):
-                lower_bound_str = spec.version
-                break
-
-        if lower_bound_str is None:
-            errors.append(
-                f"{pkg_dir.name}: workspace dependency '{req.name}' is missing a lower bound (e.g. '>= {current_version_str}')."
-            )
-            continue
-
-        try:
-            floor_version = Version(lower_bound_str)
-        except Exception:
-            errors.append(
-                f"{pkg_dir.name}: invalid version specifier '{lower_bound_str}' for workspace dependency '{req.name}'."
-            )
-            continue
-
-        floor_target = Version(floor_version.public.split(".dev")[0])
-        current_target = Version(current_version.public.split(".dev")[0])
-
-        # Floor is from a previous cycle, published on PyPI (e.g. 1.0b0, 1.1b0, 1.1b0.dev)
-        if floor_target < current_target:
-            if canonical_name in local_pkgs:
-                reported_locals.add(canonical_name)
-                errors.append(
-                    f"{pkg_dir.name}: '{req.name}' declared floor is '{lower_bound_str}' (released version on PyPI), "
-                    f"but tests/requirements.oldest.txt installs it locally with '{local_pkgs[canonical_name]}'. "
-                    f"Remove the local/editable install so tests run against the declared floor from PyPI."
-                )
-        # Floor targets the current unreleased workspace cycle (e.g. 1.2b0.dev or 1.2b0)
-        elif floor_target == current_target:
-            if canonical_name not in local_pkgs:
-                errors.append(
-                    f"{pkg_dir.name}: declared floor for '{req.name}' is unreleased '{lower_bound_str}', "
-                    f"but tests/requirements.oldest.txt is missing a local/editable install (-e). "
-                    f"Add local/editable install to tests/requirements.oldest.txt while under development."
-                )
-            else:
-                valid_locals.add(canonical_name)
-        # Floor is higher than current workspace version
-        else:
-            errors.append(
-                f"{pkg_dir.name}: declared floor '{lower_bound_str}' for '{req.name}' exceeds "
-                f"current workspace version '{current_version_str}'."
-            )
+    if UTIL_GENAI in declared_dep_names(pyproject) and (
+        UTIL_GENAI not in local_pkgs
+    ):
+        errors.append(
+            f"{pkg_dir.name}: tests/requirements.oldest.txt must install {UTIL_GENAI} "
+            f"from the workspace (-e util/{UTIL_GENAI})."
+        )
 
     for name, line in local_pkgs.items():
-        if name not in valid_locals and name not in reported_locals:
+        if name not in workspace_packages:
             errors.append(
                 f"{pkg_dir.name}: '{line}' in tests/requirements.oldest.txt is not permitted. "
-                f"Local/editable installs in oldest requirements are only allowed for workspace dependencies whose floor targets the current unreleased version."
+                f"Local/editable installs in oldest requirements are only allowed for workspace packages."
             )
 
     return errors
 
 
-def _release_target(version: Version) -> Version:
-    return Version(version.public.split(".dev")[0])
+def check_util_genai_pin(
+    pkg_dir: Path,
+    pyproject: dict,
+    workspace_packages: dict[str, tuple[Path, str]],
+) -> list[str]:
+    """Verify an instrumentation pins util-genai to the current util minor."""
+    if pkg_dir.parent.name != "instrumentation" or (
+        UTIL_GENAI not in workspace_packages
+    ):
+        return []
 
+    util_version = workspace_packages[UTIL_GENAI][1]
+    major, minor = parse_major_minor(util_version)
+    expected = util_genai_specifier(util_version)
 
-def strip_released_local_installs(repo_root: Path) -> list[Path]:
-    """Drop oldest-requirements local installs of workspace deps whose floor is already released.
-
-    Returns the modified requirements files.
-    """
-    workspace_packages = get_workspace_packages(repo_root)
-    workspace_dirs = _workspace_dirs(workspace_packages)
-    modified: list[Path] = []
-
-    for pkg_dir, _ in workspace_packages.values():
-        oldest_path = pkg_dir / "tests" / "requirements.oldest.txt"
-        if not oldest_path.is_file():
+    errors: list[str] = []
+    for req in get_declared_requirements(pyproject):
+        if canonicalize_name(req.name) != UTIL_GENAI:
             continue
-
-        pyproject = tomllib.loads(
-            (pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
-        )
-
-        released: set[str] = set()
-        for req in get_declared_requirements(pyproject):
-            name = canonicalize_name(req.name)
-            if name not in workspace_packages:
-                continue
-            floor = next(
-                (
-                    spec.version
-                    for spec in req.specifier
-                    if spec.operator in (">=", "==", "~=")
-                ),
-                None,
+        specs = {s.operator: s.version for s in req.specifier}
+        floor = specs.get(">=")
+        upper = specs.get("<")
+        if (
+            len(req.specifier) != 2
+            or floor is None
+            or upper is None
+            or Version(floor).release[:2] != (major, minor)
+            or Version(floor) > Version(util_version)
+            or Version(upper) != Version(f"{major}.{minor + 1}")
+        ):
+            errors.append(
+                f"{pkg_dir.name}: '{req}' must pin {UTIL_GENAI} to the current minor, "
+                f"e.g. '{UTIL_GENAI} {expected}'."
             )
-            if floor is None:
-                continue
-            try:
-                floor_target = _release_target(Version(floor))
-                current_target = _release_target(
-                    Version(workspace_packages[name][1])
-                )
-            except Exception:
-                continue
-            if floor_target < current_target:
-                released.add(name)
-
-        if not released:
-            continue
-
-        lines = oldest_path.read_text(encoding="utf-8").splitlines(
-            keepends=True
-        )
-        kept = []
-        for raw in lines:
-            line = raw.split("#", 1)[0].strip()
-            if line and (
-                _match_local_package(
-                    line, oldest_path, repo_root, workspace_dirs
-                )
-                in released
-            ):
-                continue
-            kept.append(raw)
-
-        if len(kept) != len(lines):
-            oldest_path.write_text("".join(kept), encoding="utf-8")
-            modified.append(oldest_path)
-
-    return modified
+    return errors
 
 
 def declared_dep_names(pyproject: dict) -> set[str]:
@@ -546,16 +458,20 @@ def main() -> int:
         # Check 3: target dependencies in requirements.latest.txt are pinned / upper-bounded
         errors.extend(check_latest_requirements(pkg_dir, pyproject))
 
-        # Check 4: workspace dependencies floor and editable install validation
-        oldest = pkg_dir / "tests" / "requirements.oldest.txt"
+        # Check 4: oldest requirements install util-genai and other workspace packages locally
         errors.extend(
-            check_workspace_dependencies(
+            check_oldest_local_installs(
                 pkg_dir,
                 pyproject,
-                oldest,
+                pkg_dir / "tests" / "requirements.oldest.txt",
                 repo_root,
                 workspace_packages,
             )
+        )
+
+        # Check 5: instrumentations pin util-genai to the current minor
+        errors.extend(
+            check_util_genai_pin(pkg_dir, pyproject, workspace_packages)
         )
 
     if errors:
