@@ -129,6 +129,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_response_telemetry_finalized: bool
     # provided by the stream wrapper base class the mixin is combined with
     _execution_context: Callable[[], AbstractContextManager[None]]
+    _finalize_success: Callable[[], None]
 
     def __init__(
         self,
@@ -223,7 +224,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         # the finalizer in the same context as the wrapper's own close.
         return finalize_on_close(
             response,
-            lambda: self._stop(None),
+            self._finalize_success,
             execution_context=self._execution_context,
         )
 
@@ -454,7 +455,7 @@ class AsyncResponseStreamWrapper(
         # See _ResponseStreamMixin.response.
         return finalize_on_aclose(
             response,
-            lambda: self._stop(None),
+            self._finalize_success,
             execution_context=self._execution_context,
         )
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -42,9 +43,12 @@ from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_responses import (
+    RETRIEVE_CANCELLED_RESPONSE_ID,
     SERVER_COMPACTION_STREAM_CASSETTE,
     ComputerCallOutput,
     ResponseComputerToolCall,
+    _assert_completed_stream_span,
+    _completed_responses_sse_body,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
     _httpx,
@@ -564,6 +568,32 @@ async def test_async_responses_retrieve_failed_generation_is_not_a_fetch_error(
         response_model=response.model,
         response_status="failed",
         finish_reasons=("error",),
+        response_service_tier=response.service_tier,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_cancelled(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """A cancelled stored response reports ``interrupted`` with unset status."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("test_responses_retrieve_cancelled.yaml"):
+        response = await async_openai_client.responses.retrieve(
+            RETRIEVE_CANCELLED_RESPONSE_ID
+        )
+
+    assert response.status == "cancelled"
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=response.id,
+        response_model=response.model,
+        response_status="cancelled",
+        finish_reasons=("interrupted",),
         response_service_tier=response.service_tier,
     )
     assert span.status.status_code is StatusCode.UNSET
@@ -2194,3 +2224,59 @@ async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
         assert span.attributes[
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
         ] == ("interrupted",)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_response_aclose_during_pending_read_preserves_terminal_event(
+    span_exporter, instrument_no_content
+):
+    """Closing ``stream.response`` during a read defers to the read's event."""
+    _skip_if_not_latest()
+
+    class _PendingReadAsyncStream(_httpx.AsyncByteStream):
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.closed = False
+
+        async def __aiter__(self):
+            self.started.set()
+            await self.release.wait()
+            yield self._body
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    byte_stream = _PendingReadAsyncStream(_completed_responses_sse_body())
+    async with _httpx.AsyncClient(
+        transport=_httpx.MockTransport(
+            lambda _request: _httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=byte_stream,
+            )
+        )
+    ) as http_client:
+        client = AsyncOpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=http_client,
+        )
+        stream = await client.responses.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+        read_task = asyncio.create_task(anext(stream))
+        try:
+            await byte_stream.started.wait()
+            await stream.response.aclose()
+            assert byte_stream.closed
+            assert not span_exporter.get_finished_spans()
+        finally:
+            byte_stream.release.set()
+            if not read_task.done():
+                await asyncio.gather(read_task, return_exceptions=True)
+        event = await read_task
+
+    _assert_completed_stream_span(span_exporter, event)
