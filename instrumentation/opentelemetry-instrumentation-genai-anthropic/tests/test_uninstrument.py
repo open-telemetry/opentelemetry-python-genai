@@ -81,6 +81,7 @@ _CASES = [
     ("with_raw_response", False),
     ("with_streaming_response", False),
     ("with_raw_response", True),
+    ("with_streaming_response", True),
 ]
 
 
