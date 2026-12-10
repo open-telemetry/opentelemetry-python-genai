@@ -47,6 +47,9 @@ _GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID: Final = (
 )
 _GEN_AI_CONVERSATION_COMPACTED: Final = "gen_ai.conversation.compacted"
 _GEN_AI_PROMPT_VERSION: Final = "gen_ai.prompt.version"
+# Provisional attribute proposed in
+# https://github.com/open-telemetry/semantic-conventions-genai/pull/789.
+_GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
@@ -82,6 +85,7 @@ class InferenceData(ContextData):
     request_temperature: float | None = None
     request_top_k: int | None = None
     request_top_p: float | None = None
+    response_cached: bool | None = None
     response_finish_reasons: list[str] | None = None
     response_id: str | None = None
     response_model: str | None = None
@@ -318,6 +322,21 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.conversation_compacted = value
 
     @property
+    def response_cached(self) -> bool | None:
+        """Whether the response was served from a client-side or framework cache.
+
+        When ``True``, records ``gen_ai.response.cached = True`` on the span
+        and event, omits token usage attributes, and suppresses
+        ``gen_ai.client.*`` metrics so cached hits do not skew latency or
+        double-count tokens.
+        """
+        return self.data.response_cached
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self.data.response_cached = value
+
+    @property
     def prompt_name(self) -> str | None:
         return self.data.prompt_name
 
@@ -406,6 +425,11 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 context=self._span_context,
             )
 
+    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
+        if self.data.response_cached:
+            return {}
+        return super()._get_token_usage_attributes()
+
     def _get_attributes(self) -> dict[str, AttributeValue]:
         attrs = self._get_common_attributes()
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
@@ -453,6 +477,10 @@ class InferenceInvocation(_BaseInferenceInvocation):
             (
                 GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
                 self.data.response_time_to_first_chunk,
+            ),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self.data.response_cached else None,
             ),
         )
         attrs.update({k: v for k, v in optional_attrs if v is not None})
@@ -545,7 +573,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
             k: v for k, v in attributes.items() if k not in start_keys
         }
         self.span.set_attributes(span_attributes)
-        self._record_client_metrics()
+        if not self.data.response_cached:
+            self._record_client_metrics()
         log_record = self._maybe_create_event()
         self._call_completion_hook(
             inputs=self.input_messages,
