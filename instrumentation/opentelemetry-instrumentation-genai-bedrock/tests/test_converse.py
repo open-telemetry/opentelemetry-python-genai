@@ -7,6 +7,7 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_content_block,
@@ -612,29 +613,44 @@ def test_extract_converse_request_guardrail_and_prompt_variables(
         }
 
 
-def test_extract_converse_request_prompt_variables_no_content(
-    tracer_provider,
+def test_converse_prompt_variables_no_content(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    log_exporter,
 ) -> None:
-    handler = TelemetryHandler(tracer_provider=tracer_provider)
-    with handler.inference(provider="aws.bedrock") as invocation:
-        extract_converse_request(
-            {
-                "guardrailConfig": {
-                    "guardrailIdentifier": "sgi5gkybzqak",
-                },
-                "promptVariables": {
-                    "user_name": {"text": "Alice"},
-                },
-            },
-            invocation,
-            capture_content=False,
-        )
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "guardrailConfig": {
+            "guardrailIdentifier": "sgi5gkybzqak",
+            "guardrailVersion": "1",
+        },
+        "promptVariables": {"user_name": {"text": "Alice"}},
+    }
+    response = {
+        "output": {
+            "message": {"role": "assistant", "content": [{"text": "Hi"}]}
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response("converse", response, params)
+        bedrock_client.converse(**params)
 
-        assert (
-            invocation.attributes.get(AwsAttributes.AWS_BEDROCK_GUARDRAIL_ID)
-            == "sgi5gkybzqak"
-        )
-        assert invocation.prompt_variables is None
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    assert attrs[AwsAttributes.AWS_BEDROCK_GUARDRAIL_ID] == "sgi5gkybzqak"
+    assert "gen_ai.prompt.variables" not in attrs
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in attrs)
+    (log,) = log_exporter.get_finished_logs()
+    event_attrs = log.log_record.attributes or {}
+    assert "gen_ai.prompt.variables" not in event_attrs
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in event_attrs
+    )
 
 
 @pytest.mark.parametrize(
@@ -706,6 +722,46 @@ def test_converse_prompt_variables_capture_modes(
         assert "gen_ai.prompt.variables" not in event_attrs
 
 
+def test_converse_records_whole_number_sampling_params_as_doubles(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    # Integer temperature/topP must still export as doubles (semconv type).
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "inferenceConfig": {"temperature": 0, "topP": 1},
+    }
+    response = {
+        "output": {
+            "message": {"role": "assistant", "content": [{"text": "Hi"}]}
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response("converse", response, params)
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            bedrock_client.converse(**params)
+
+    (span,) = span_exporter.get_finished_spans()
+    temperature = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE]
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert temperature == 0.0
+    assert isinstance(temperature, float)
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
+
+
 def test_extract_converse_request_system_instruction(tracer_provider) -> None:
     handler = TelemetryHandler(tracer_provider=tracer_provider)
     with handler.inference(provider="aws.bedrock") as invocation:
@@ -744,3 +800,40 @@ def test_extract_converse_request_system_instruction_drops_non_text(
         assert invocation.system_instruction == [
             TextPart(content="Be concise"),
         ]
+
+
+_MESSAGES = [{"role": "user", "content": [{"text": "Say this is a test"}]}]
+_INFERENCE_CONFIG = {
+    "maxTokens": 10,
+    "temperature": 0.8,
+    "topP": 1,
+    "stopSequences": ["|"],
+}
+
+
+def _record_current_span_on_send(client, operation: str) -> list[int]:
+    seen: list[int] = []
+
+    def hook(**_kwargs) -> None:
+        seen.append(trace.get_current_span().get_span_context().span_id)
+
+    client.meta.events.register(
+        f"before-send.bedrock-runtime.{operation}", hook
+    )
+    return seen
+
+
+def test_converse_span_is_current_only_during_the_request(
+    bedrock_client, instrument_no_content, span_exporter, vcr
+) -> None:
+    seen = _record_current_span_on_send(bedrock_client, "Converse")
+    with vcr.use_cassette("test_converse_with_content.yaml"):
+        bedrock_client.converse(
+            messages=_MESSAGES,
+            modelId="amazon.nova-micro-v1:0",
+            inferenceConfig=_INFERENCE_CONFIG,
+        )
+        assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]

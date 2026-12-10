@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, fields
 from types import TracebackType
 from typing import Any, ClassVar, Final, Self, TypeAlias, cast
 
-from opentelemetry._logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.context import (
     Context,
     attach,
@@ -20,6 +19,7 @@ from opentelemetry.context import (
     get_current,
     set_value,
 )
+from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -50,6 +50,7 @@ from opentelemetry.util.genai.types import (
     OutputMessage,
     SystemInstructionPart,
     ToolDefinition,
+    _convert_generic_parts,
 )
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,
@@ -67,6 +68,7 @@ __all__ = [
     "ContextData",
     "ContextToken",
     "GenAIInvocation",
+    "_is_active_completion_hook",
     "_resolve_suppressed_content_and_hook",
     "get_content_attributes",
 ]
@@ -285,6 +287,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         # scopes, where detaching it would restore contexts out of order.
         self._with_token: ContextToken | None = None
         self._monotonic_start_s: float = timeit.default_timer()
+        self._end_time_ns: int | None = None
         self._finished: bool = False
 
     @property
@@ -342,9 +345,12 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         """Make this invocation's span the current span inside the block.
 
         Restores the previous context on exit. An exception escaping the block
-        fails the invocation; leaving the block normally does not stop it. Does
-        not change the context once the invocation has finished, while it is
-        attached on creation, or when it does not own a span.
+        fails the invocation, except ``StopIteration`` and
+        ``StopAsyncIteration``: they pass through untouched, so code that raises
+        them inside the block must stop or fail the invocation itself. Leaving
+        the block normally does not stop it. Does not change the context once
+        the invocation has finished, while it is attached on creation, or when
+        it does not own a span.
         """
         token = (
             attach(self.context)
@@ -353,9 +359,9 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         )
         try:
             yield
-        # Stream wrappers read inside this block: end of iteration and
-        # generator close are not failures.
-        except (StopIteration, StopAsyncIteration, GeneratorExit):
+        # Stream wrappers read inside this block: end of iteration is not a
+        # failure, and the wrapper finishes the invocation itself.
+        except (StopIteration, StopAsyncIteration):
             raise
         except BaseException as error:
             self.fail(error)
@@ -484,7 +490,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
                 self._emit_exception_event(error)
         finally:
             self._detach()
-            self.span.end()
+            if self._end_time_ns is not None:
+                self.span.end(end_time=self._end_time_ns)
+            else:
+                self.span.end()
             if self._context_key is not None:
                 self._span_context = set_value(
                     self._context_key, None, context=self._span_context
@@ -603,27 +612,21 @@ def get_content_attributes(
     optional_attrs = (
         (
             GenAI.GEN_AI_INPUT_MESSAGES,
-            object_to_any_value(list(input_messages))
-            if input_messages
-            else None,
+            input_messages or None,
         ),
         (
             GenAI.GEN_AI_OUTPUT_MESSAGES,
-            object_to_any_value(list(output_messages))
-            if output_messages
-            else None,
+            output_messages or None,
         ),
         (
             GenAI.GEN_AI_SYSTEM_INSTRUCTIONS,
-            object_to_any_value(list(system_instruction))
+            _convert_generic_parts(system_instruction)
             if system_instruction
             else None,
         ),
         (
             GenAI.GEN_AI_TOOL_DEFINITIONS,
-            object_to_any_value(list(tool_definitions))
-            if tool_definitions
-            else None,
+            tool_definitions or None,
         ),
         (
             _GEN_AI_PROMPT_VARIABLES,

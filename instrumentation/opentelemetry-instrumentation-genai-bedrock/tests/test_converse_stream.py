@@ -10,6 +10,7 @@ from botocore.eventstream import EventStream
 from botocore.exceptions import ClientError, EventStreamError
 from botocore.stub import Stubber
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.stream import (
     BedrockConverseStreamWrapper,
@@ -71,7 +72,10 @@ def test_converse_stream_with_content(
     assert GenAIAttributes.GEN_AI_RESPONSE_ID not in span.attributes
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 1.0
+    # The request sends "topP": 1; the semconv type is double.
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
         "|",
     )
@@ -506,6 +510,45 @@ def test_stream_wrapper_skips_redacted_reasoning(tracer_provider) -> None:
     parts = invocation.output_messages[0].parts
     assert [part.type for part in parts] == ["text"]
     assert getattr(parts[0], "content") == "Here is the result."
+
+
+_MESSAGES = [{"role": "user", "content": [{"text": "Say this is a test"}]}]
+_INFERENCE_CONFIG = {
+    "maxTokens": 10,
+    "temperature": 0.8,
+    "topP": 1,
+    "stopSequences": ["|"],
+}
+
+
+def _record_current_span_on_send(client, operation: str) -> list[int]:
+    seen: list[int] = []
+
+    def hook(**_kwargs) -> None:
+        seen.append(trace.get_current_span().get_span_context().span_id)
+
+    client.meta.events.register(
+        f"before-send.bedrock-runtime.{operation}", hook
+    )
+    return seen
+
+
+def test_converse_stream_span_is_not_current_between_reads(
+    bedrock_client, instrument_no_content, span_exporter, vcr
+) -> None:
+    seen = _record_current_span_on_send(bedrock_client, "ConverseStream")
+    with vcr.use_cassette("test_converse_stream_with_content.yaml"):
+        response = bedrock_client.converse_stream(
+            messages=_MESSAGES,
+            modelId="amazon.nova-micro-v1:0",
+            inferenceConfig=_INFERENCE_CONFIG,
+        )
+        assert not trace.get_current_span().get_span_context().is_valid
+        for _ in response["stream"]:
+            assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
 
 
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])

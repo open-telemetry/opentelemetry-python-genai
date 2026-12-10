@@ -62,7 +62,7 @@ Check out the `manual example <examples/manual>`_ for more details.
 Instrumenting all clients
 *************************
 
-When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, the Responses API, and embeddings.
+When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, legacy completions (``client.completions.create(...)``, reported as ``text_completion``), the Responses API, and embeddings.
 You can also optionally capture prompts and completions as log events.
 
 Fetching a stored response with ``client.responses.retrieve(...)`` performs no
@@ -113,6 +113,19 @@ are not captured by default. To capture message content, set the environment var
 - ``event_only`` - capture content on *event* attributes.
 - ``span_and_event`` - capture content on both *span* and *event* attributes.
 - ``no_content`` - do not capture content (the default).
+
+Alternatively, content capture can be configured programmatically by passing a
+``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
+The supplied mode takes precedence over the environment variable. Omit it or
+pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
+
+.. code-block:: python
+
+    from opentelemetry.util.genai.types import ContentCapturingMode
+
+    OpenAIInstrumentor().instrument(
+        content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
+    )
 
 Uploading prompts and completions
 *********************************

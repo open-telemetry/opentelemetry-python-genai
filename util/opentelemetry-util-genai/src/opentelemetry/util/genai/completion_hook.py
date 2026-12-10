@@ -16,7 +16,7 @@ import logging
 from os import environ
 from typing import Any, Protocol, runtime_checkable
 
-from opentelemetry._logs import LogRecord
+from opentelemetry.logs import LogRecord
 from opentelemetry.trace import Span
 from opentelemetry.util._importlib_metadata import (
     entry_points,  # pyright: ignore[reportUnknownVariableType]

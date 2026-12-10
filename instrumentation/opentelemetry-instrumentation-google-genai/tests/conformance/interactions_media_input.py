@@ -1,17 +1,15 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: google-genai interactions with inline document input."""
+"""Conformance scenario: google-genai interactions with inline and URI media inputs."""
 
 from __future__ import annotations
 
-import base64
 import os
 from typing import Any
 
 from google.genai import Client
 from google.genai.interactions import (
-    DocumentContent,
     TextContent,
     UserInputStep,
 )
@@ -19,28 +17,19 @@ from google.genai.interactions import (
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import (
-    ExpectedViolation,
-    Scenario,
-)
+from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-_MINIMAL_PDF = (
-    b"%PDF-1.4\n"
-    b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-    b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
-    b"3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj\n"
-    b"4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
-    b"5 0 obj<</Length 44>>stream\nBT /F1 12 Tf 20 100 Td (City: Paris) Tj ET\nendstream\nendobj\n"
-    b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n0000000111 00000 n \n0000000232 00000 n \n0000000297 00000 n \n"
-    b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n391\n%%EOF\n"
+from ..interactions.util import (
+    sample_media_expected_parts,
+    sample_media_sdk_items,
 )
-_MINIMAL_PDF_B64 = base64.b64encode(_MINIMAL_PDF).decode("ascii")
-_PROMPT = "What city is named in this PDF? Reply with the city name only."
+
+_PROMPT = "Reply with OK if you received all attachments."
 
 
 def _attr(span: dict[str, Any], name: str) -> Any:
@@ -50,17 +39,11 @@ def _attr(span: dict[str, Any], name: str) -> Any:
     return None
 
 
-class InteractionsDocumentInputScenario(Scenario):
-    expected_spans = {"interactions.create": 1}
+class InteractionsMediaInputScenario(Scenario):
+    expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.operation.duration",
         "gen_ai.client.token.usage",
-    )
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_operation_name_unknown",
-            message_substring="interactions.create",
-        ),
     )
 
     def run(
@@ -83,9 +66,7 @@ class InteractionsDocumentInputScenario(Scenario):
             meter_provider=meter_provider,
             content_capture="SPAN_ONLY",
         ):
-            with vcr.use_cassette(
-                "interactions_document_input_conformance.yaml"
-            ):
+            with vcr.use_cassette("interactions_media_input_conformance.yaml"):
                 client = Client(api_key=api_key, vertexai=False)
                 client.interactions.create(
                     model="gemini-2.5-flash",
@@ -94,11 +75,7 @@ class InteractionsDocumentInputScenario(Scenario):
                             type="user_input",
                             content=[
                                 TextContent(type="text", text=_PROMPT),
-                                DocumentContent(
-                                    type="document",
-                                    mime_type="application/pdf",
-                                    data=_MINIMAL_PDF_B64,
-                                ),
+                                *sample_media_sdk_items(),
                             ],
                         )
                     ],
@@ -110,22 +87,15 @@ class InteractionsDocumentInputScenario(Scenario):
             entry["span"]
             for entry in report["samples"]
             if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name")
-            == "interactions.create"
+            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
         ]
         assert len(spans) == 1
-        input_messages = _attr(spans[0], "gen_ai.input.messages")
-        assert input_messages == [
+        assert _attr(spans[0], "gen_ai.input.messages") == [
             {
                 "role": "user",
                 "parts": [
                     {"type": "text", "content": _PROMPT},
-                    {
-                        "type": "blob",
-                        "modality": "document",
-                        "mime_type": "application/pdf",
-                        "content": _MINIMAL_PDF,
-                    },
+                    *sample_media_expected_parts(),
                 ],
             }
         ]
