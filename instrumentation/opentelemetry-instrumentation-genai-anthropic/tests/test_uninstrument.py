@@ -12,6 +12,11 @@ from anthropic.resources.messages import Messages
 from pydantic import BaseModel
 
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 from ._sse_transport import CHUNKS
@@ -140,6 +145,60 @@ def test_uninstrument_stops_tracing_cached_async_accessors(
     span_exporter.clear()
     asyncio.run(_async_call(client, accessor, beta))
     assert len(span_exporter.get_finished_spans()) == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("accessor, beta", _CASES)
+def test_reinstrument_routes_cached_accessors_to_new_provider(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    accessor,
+    beta,
+    asynchronous,
+):
+    if asynchronous:
+        client = anthropic.AsyncAnthropic(
+            api_key="x",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=_transport()),
+        )
+
+        def call():
+            asyncio.run(_async_call(client, accessor, beta))
+
+    else:
+        client = anthropic.Anthropic(
+            api_key="x",
+            max_retries=0,
+            http_client=httpx.Client(transport=_transport()),
+        )
+
+        def call():
+            _call(client, accessor, beta)
+
+    providers = {
+        "logger_provider": logger_provider,
+        "meter_provider": meter_provider,
+    }
+    with instrument(
+        AnthropicInstrumentor(), tracer_provider=tracer_provider, **providers
+    ):
+        call()
+    span_exporter.clear()
+
+    new_exporter = InMemorySpanExporter()
+    new_provider = TracerProvider()
+    new_provider.add_span_processor(SimpleSpanProcessor(new_exporter))
+    with instrument(
+        AnthropicInstrumentor(), tracer_provider=new_provider, **providers
+    ):
+        call()
+
+    assert len(span_exporter.get_finished_spans()) == 0
+    assert len(new_exporter.get_finished_spans()) == 1
+    new_provider.shutdown()
 
 
 class Greeting(BaseModel):

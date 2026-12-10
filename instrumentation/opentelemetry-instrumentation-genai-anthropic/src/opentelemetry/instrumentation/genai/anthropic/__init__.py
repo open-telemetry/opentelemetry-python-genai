@@ -115,6 +115,12 @@ class AnthropicInstrumentor(BaseInstrumentor):
     optionally capture message content as events.
     """
 
+    # Class-level, since BaseInstrumentor is a singleton whose __init__ re-runs
+    # on every AnthropicInstrumentor() call.
+    _wrappers: dict[
+        Callable[[TelemetryHandler], Callable[..., Any]], Callable[..., Any]
+    ] = {}
+
     def __init__(self) -> None:
         super().__init__()
         self._tracer = None
@@ -124,12 +130,14 @@ class AnthropicInstrumentor(BaseInstrumentor):
         self._beta_messages_supported = _is_beta_messages_supported()
         self._beta_parse_supported = _is_beta_parse_supported()
 
-    def _active(self, wrapper: Callable[..., Any]) -> Callable[..., Any]:
-        """Pass calls through after uninstrument().
+    def _active(
+        self, factory: Callable[[TelemetryHandler], Callable[..., Any]]
+    ) -> Callable[..., Any]:
+        """Look up the current wrapper for ``factory`` at call time.
 
         The SDK caches ``with_raw_response`` and ``with_streaming_response``
-        per client together with the wrapped method, so the wrapper can
-        outlive ``uninstrument()``.
+        per client together with the wrapped method, so a patched method can
+        outlive ``uninstrument()`` and see a later ``instrument()``.
         """
 
         def wrapped_if_active(
@@ -138,7 +146,8 @@ class AnthropicInstrumentor(BaseInstrumentor):
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            if not self._is_instrumented_by_opentelemetry:
+            wrapper = self._wrappers.get(factory)
+            if wrapper is None:
                 return wrapped(*args, **kwargs)
             return wrapper(wrapped, instance, args, kwargs)
 
@@ -176,26 +185,35 @@ class AnthropicInstrumentor(BaseInstrumentor):
             instrumentation_scope_version=__version__,
             content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
+        self._wrappers = {
+            factory: factory(handler)
+            for factory in (
+                messages_create,
+                async_messages_create,
+                messages_stream,
+                async_messages_stream,
+            )
+        }
 
         wrap_function_wrapper(
             "anthropic.resources.messages",
             "Messages.create",
-            self._active(messages_create(handler)),
+            self._active(messages_create),
         )
         wrap_function_wrapper(
             "anthropic.resources.messages",
             "AsyncMessages.create",
-            self._active(async_messages_create(handler)),
+            self._active(async_messages_create),
         )
         wrap_function_wrapper(
             "anthropic.resources.messages",
             "Messages.stream",
-            self._active(messages_stream(handler)),
+            self._active(messages_stream),
         )
         wrap_function_wrapper(
             "anthropic.resources.messages",
             "AsyncMessages.stream",
-            self._active(async_messages_stream(handler)),
+            self._active(async_messages_stream),
         )
         wrap_function_wrapper(
             "anthropic._response",
@@ -212,33 +230,33 @@ class AnthropicInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "anthropic.resources.beta.messages",
                 "Messages.create",
-                self._active(messages_create(handler)),
+                self._active(messages_create),
             )
             wrap_function_wrapper(
                 "anthropic.resources.beta.messages",
                 "AsyncMessages.create",
-                self._active(async_messages_create(handler)),
+                self._active(async_messages_create),
             )
             wrap_function_wrapper(
                 "anthropic.resources.beta.messages",
                 "Messages.stream",
-                self._active(messages_stream(handler)),
+                self._active(messages_stream),
             )
             wrap_function_wrapper(
                 "anthropic.resources.beta.messages",
                 "AsyncMessages.stream",
-                self._active(async_messages_stream(handler)),
+                self._active(async_messages_stream),
             )
             if self._beta_parse_supported:
                 wrap_function_wrapper(
                     "anthropic.resources.beta.messages",
                     "Messages.parse",
-                    self._active(messages_create(handler)),
+                    self._active(messages_create),
                 )
                 wrap_function_wrapper(
                     "anthropic.resources.beta.messages",
                     "AsyncMessages.parse",
-                    self._active(async_messages_create(handler)),
+                    self._active(async_messages_create),
                 )
 
         # parse() wraps create() internally in the Anthropic SDK and returns a
@@ -249,12 +267,12 @@ class AnthropicInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "anthropic.resources.messages",
                 "Messages.parse",
-                self._active(messages_create(handler)),
+                self._active(messages_create),
             )
             wrap_function_wrapper(
                 "anthropic.resources.messages",
                 "AsyncMessages.parse",
-                self._active(async_messages_create(handler)),
+                self._active(async_messages_create),
             )
 
     def _uninstrument(self, **kwargs: Any) -> None:
@@ -262,6 +280,8 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
         This removes all patches applied during instrumentation.
         """
+        self._wrappers = {}
+
         from anthropic._response import (  # pylint: disable=import-outside-toplevel
             AsyncResponseContextManager,
             ResponseContextManager,
