@@ -3,9 +3,13 @@
 
 """Test configuration for DSPy instrumentation."""
 
+import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import pytest
+from werkzeug.serving import make_server
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -14,6 +18,21 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 pytest_plugins = ["opentelemetry.test_util_genai.fixtures"]
+
+
+@contextmanager
+def run_wsgi_server(wsgi_app: Any) -> Iterator[str]:
+    """Run a threaded local WSGI server and yield its base URL."""
+    server = make_server("127.0.0.1", 0, wsgi_app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
 
 
 @pytest.fixture

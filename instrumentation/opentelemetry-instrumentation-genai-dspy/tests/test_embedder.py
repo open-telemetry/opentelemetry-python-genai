@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import importlib.util
-import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +16,7 @@ import dspy
 import dspy.clients.embedding
 import pytest
 from genai_mock_server import app as genai_mock_app
-from werkzeug.serving import make_server
+from tests.conftest import run_wsgi_server
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -307,16 +306,8 @@ async def test_async_embedder_hosted_model(
 
 @pytest.fixture
 def _mistral_mock_server_url() -> Iterator[str]:
-    server = make_server("127.0.0.1", 0, genai_mock_app, threaded=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/mistral/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
+    with run_wsgi_server(genai_mock_app) as base_url:
+        yield f"{base_url}/mistral/v1"
 
 
 @pytest.mark.skipif(
