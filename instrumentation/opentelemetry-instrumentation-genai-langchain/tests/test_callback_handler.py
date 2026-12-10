@@ -1227,7 +1227,8 @@ async def test_chat_message_usage_precedes_fallbacks(
             "token_usage": {
                 "prompt_tokens": 11,
                 "completion_tokens": 7,
-                "output_token_details": {"reasoning": 3},
+                "input_token_details": {"audio": 4},
+                "output_token_details": {"reasoning": 3, "audio": 6},
             }
         },
     )
@@ -1236,6 +1237,8 @@ async def test_chat_message_usage_precedes_fallbacks(
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 0
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
     assert GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS not in attrs
+    assert "gen_ai.usage.audio.input_tokens" not in attrs
+    assert "gen_ai.usage.audio.output_tokens" not in attrs
 
 
 @pytest.mark.asyncio

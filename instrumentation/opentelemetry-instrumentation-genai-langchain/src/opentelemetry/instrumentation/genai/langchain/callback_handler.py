@@ -277,10 +277,10 @@ def _apply_token_details(
     )
     llm_invocation.thinking_tokens = token_details.get("reasoning_tokens")
     llm_invocation.set_input_tokens(
-        modality_tokens(usage_metadata, "input_token_details")
+        modality_tokens(usage_metadata, "input_token_details") or ()
     )
     llm_invocation.set_output_tokens(
-        modality_tokens(usage_metadata, "output_token_details")
+        modality_tokens(usage_metadata, "output_token_details") or ()
     )
     return token_details
 
