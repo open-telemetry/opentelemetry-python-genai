@@ -15,7 +15,7 @@
 # Oldest test-only dependency pins.
 #
 # The package's own declared deps (google-genai via the instruments extra, wrapt, opentelemetry-api,
-# opentelemetry-instrumentation, opentelemetry-semantic-conventions, opentelemetry-util-genai)
+# opentelemetry-instrumentation, opentelemetry-semantic-conventions)
 # are resolved to their pyproject.toml floors by UV_RESOLUTION=lowest-direct on the oldest tox
 # factor, so they are NOT pinned here — pyproject.toml is the single source of truth. The
 # OpenTelemetry SDK and test utilities come transitively from opentelemetry-test-util-genai, which
@@ -25,6 +25,5 @@
 
 fsspec==2026.6.0
 
-# Drop this once opentelemetry-util-genai 1.4b0 is published.
 -e util/opentelemetry-util-genai[wrapt]
 
