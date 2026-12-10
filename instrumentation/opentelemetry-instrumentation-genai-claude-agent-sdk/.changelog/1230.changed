@@ -1,0 +1,1 @@
+Document the environment variables that turn on Claude Code's built-in tracing, and note that SDK MCP tools get no span on either side.
