@@ -29,12 +29,20 @@ from opentelemetry.util.genai.stream import (
     finalize_on_aclose,
     finalize_on_close,
 )
+from opentelemetry.util.genai.types import MessagePart, OutputMessage
 
 from .messages_extractors import (
     get_input_messages,
     get_system_instruction,
     get_tool_definitions,
     set_invocation_response_attributes,
+)
+from .utils import (
+    StreamBlockState,
+    _convert_content_block_to_part,
+    create_stream_block_state,
+    stream_block_state_to_part,
+    update_stream_block_state,
 )
 
 _logger = logging.getLogger(__name__)
@@ -127,6 +135,8 @@ _accumulation_disabled = False
 class _ReadScope(Protocol):
     def _execution_context(self) -> AbstractContextManager[None]: ...
 
+    def _finalize_success(self) -> None: ...
+
     def _finalize_failure(self, error: BaseException) -> None: ...
 
 
@@ -149,7 +159,8 @@ def _scope_sdk_events(
     """Read ``MessageStream``'s own event iterator under the invocation.
 
     ``text_stream``, ``until_done()`` and ``get_final_*()`` drain that iterator
-    on the SDK object directly, bypassing the wrapper's scoped reads.
+    on the SDK object directly, bypassing the wrapper's scoped reads, so the
+    invocation also ends here once the iterator is exhausted.
     """
     try:
         events = stream._iterator
@@ -163,6 +174,7 @@ def _scope_sdk_events(
                 try:
                     event = next(events)
                 except StopIteration:
+                    wrapper._finalize_success()
                     return
                 except BaseException as error:
                     # Before ``activate()`` fails it, so partial output is kept.
@@ -188,6 +200,7 @@ def _ascope_sdk_events(
                 try:
                     event = await anext(events)
                 except StopAsyncIteration:
+                    wrapper._finalize_success()
                     return
                 except BaseException as error:
                     wrapper._finalize_failure(error)
@@ -244,33 +257,83 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
     _self_json_bufs: dict[int, bytes]
     _self_is_beta: bool
     _self_beta_accumulation_disabled: bool
+    _self_block_states: dict[int, StreamBlockState]
+    _self_seen_message_stop: bool
+    _self_stop_reason: str | None
+
+    def _is_incomplete_response(self) -> bool:
+        stop_reason = self._self_stop_reason
+        if stop_reason is None and self._self_message is not None:
+            stop_reason = self._self_message.stop_reason
+        return (
+            self._self_message is not None
+            and not self._self_seen_message_stop
+            and stop_reason is None
+        )
+
+    def _partial_output_messages(self) -> list[OutputMessage] | None:
+        indices: dict[int, MessagePart | None] = {
+            index: stream_block_state_to_part(state)
+            for index, state in self._self_block_states.items()
+        }
+        if self._self_message is not None:
+            content = self._self_message.content
+            last_index = len(content) - 1
+            for index, block in enumerate(content):
+                # Earlier blocks are complete. The last tool block may hold a
+                # partial parse of unfinished JSON, so only text/thinking are
+                # taken from it.
+                if index < last_index or block.type in (
+                    "text",
+                    "thinking",
+                    "redacted_thinking",
+                ):
+                    indices[index] = _convert_content_block_to_part(block)
+
+        parts = [
+            part for _, part in sorted(indices.items()) if part is not None
+        ]
+        if not parts:
+            return None
+
+        return [
+            OutputMessage(
+                role="assistant",
+                parts=parts,
+                finish_reason="error",
+            )
+        ]
+
+    def _prepare_finish(self) -> None:
+        # text_stream and the get_final_* helpers bypass _process_chunk, so the
+        # snapshot can be the only record of the response.
+        self._adopt_sdk_snapshot()
+        incomplete_response = self._is_incomplete_response()
+        _set_response_attributes(
+            self._self_invocation,
+            self._self_message,
+            self._self_capture_content and not incomplete_response,
+        )
+        if incomplete_response:
+            self._self_invocation.finish_reasons = ["error"]
+            if (
+                self._self_capture_content
+                and (output_messages := self._partial_output_messages())
+                is not None
+            ):
+                self._self_invocation.output_messages = output_messages
 
     def _stop(self) -> None:
         if self._self_message_telemetry_finalized:
             return
-        # text_stream and the get_final_* helpers bypass _process_chunk, so the
-        # snapshot can be the only record of the response.
-        self._adopt_sdk_snapshot()
-        _set_response_attributes(
-            self._self_invocation,
-            self._self_message,
-            self._self_capture_content,
-        )
+        self._prepare_finish()
         self._self_invocation.stop()
         self._self_message_telemetry_finalized = True
 
     def _fail(self, exc: BaseException) -> None:
         if self._self_message_telemetry_finalized:
             return
-        self._adopt_sdk_snapshot()
-        message = self._self_message
-        if message is not None:
-            capture_content = self._self_capture_content and bool(
-                message.content
-            )
-            _set_response_attributes(
-                self._self_invocation, message, capture_content
-            )
+        self._prepare_finish()
         self._self_invocation.fail(exc)
         self._self_message_telemetry_finalized = True
 
@@ -313,6 +376,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
     ) -> None:
         """Accumulate a final message snapshot from a streaming chunk."""
         global _accumulation_disabled
+        self._track_partial_response(chunk)
         if self._adopt_sdk_snapshot():
             return
         stream = cast(_StreamWrapperWithStream, self).stream
@@ -375,6 +439,58 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 exc_info=True,
             )
 
+    def _track_partial_response(
+        self,
+        chunk: (
+            RawMessageStreamEvent
+            | BetaRawMessageStreamEvent
+            | ParsedMessageStreamEvent[ResponseFormatT]
+            | ParsedBetaMessageStreamEvent[ResponseFormatT]
+        ),
+    ) -> None:
+        chunk_type = getattr(chunk, "type", None)
+        if not self._self_capture_content and chunk_type in (
+            "content_block_start",
+            "content_block_delta",
+        ):
+            return
+        if chunk_type == "content_block_start":
+            index = getattr(chunk, "index", None)
+            content_block = getattr(chunk, "content_block", None)
+            if (
+                isinstance(index, int)
+                and content_block is not None
+                and getattr(content_block, "type", None)
+                in ("tool_use", "server_tool_use")
+            ):
+                self._self_block_states[index] = create_stream_block_state(
+                    content_block
+                )
+            return
+
+        if chunk_type == "content_block_delta":
+            index = getattr(chunk, "index", None)
+            delta = getattr(chunk, "delta", None)
+            state = (
+                self._self_block_states.get(index)
+                if isinstance(index, int)
+                else None
+            )
+            if state is not None and delta is not None:
+                update_stream_block_state(state, delta)
+            return
+
+        if chunk_type == "message_delta":
+            delta = getattr(chunk, "delta", None)
+            if delta is not None:
+                stop_reason = getattr(delta, "stop_reason", None)
+                if isinstance(stop_reason, str):
+                    self._self_stop_reason = stop_reason
+            return
+
+        if chunk_type == "message_stop":
+            self._self_seen_message_stop = True
+
 
 class MessagesStreamWrapper(
     _MessagesStreamMixin[ResponseFormatT],
@@ -403,6 +519,9 @@ class MessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_block_states = {}
+        self._self_seen_message_stop = False
+        self._self_stop_reason = None
         self._self_is_beta = is_beta
         self._self_beta_accumulation_disabled = False
 
@@ -463,6 +582,9 @@ class AsyncMessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_block_states = {}
+        self._self_seen_message_stop = False
+        self._self_stop_reason = None
         self._self_is_beta = is_beta
         self._self_beta_accumulation_disabled = False
 
