@@ -4972,7 +4972,7 @@ dependencies = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-instrumentation" },
     { name = "opentelemetry-semantic-conventions" },
-    { name = "opentelemetry-util-genai" },
+    { name = "opentelemetry-util-genai", extra = ["wrapt"] },
 ]
 
 [package.optional-dependencies]
@@ -4982,11 +4982,11 @@ instruments = [
 
 [package.metadata]
 requires-dist = [
-    { name = "crewai", marker = "extra == 'instruments'", specifier = ">=1.10.1,<2" },
+    { name = "crewai", marker = "extra == 'instruments'", specifier = ">=1.11.0,<2" },
     { name = "opentelemetry-api", specifier = "~=1.46" },
     { name = "opentelemetry-instrumentation", specifier = ">=0.64b0,<1" },
     { name = "opentelemetry-semantic-conventions", specifier = ">=0.64b0,<1" },
-    { name = "opentelemetry-util-genai", editable = "util/opentelemetry-util-genai" },
+    { name = "opentelemetry-util-genai", extras = ["wrapt"], editable = "util/opentelemetry-util-genai" },
 ]
 provides-extras = ["instruments"]
 

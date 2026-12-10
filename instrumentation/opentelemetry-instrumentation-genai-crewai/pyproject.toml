@@ -27,12 +27,13 @@ dependencies = [
   "opentelemetry-api ~= 1.46",
   "opentelemetry-instrumentation >= 0.64b0, <1",
   "opentelemetry-semantic-conventions >= 0.64b0, <1",
-  "opentelemetry-util-genai >= 1.4b0.dev, <1.5",
+  "opentelemetry-util-genai[wrapt] >= 1.4b0.dev, <1.5",
 ]
 
 [project.optional-dependencies]
 instruments = [
-  "crewai >= 1.10.1, < 2",
+  # Floor rationale in src/opentelemetry/instrumentation/genai/crewai/package.py
+  "crewai >= 1.11.0, < 2",
 ]
 
 [project.entry-points.opentelemetry_instrumentor]
