@@ -60,37 +60,51 @@ def _messages(client, beta):
     return client.beta.messages if beta else client.messages
 
 
-def _call(client, accessor, beta):
+def _call(client, accessor, beta, stream):
     messages = _messages(client, beta)
+    kwargs = {**_KW, "stream": True} if stream else _KW
     if accessor == "with_raw_response":
-        messages.with_raw_response.create(**_KW).parse()
+        parsed = messages.with_raw_response.create(**kwargs).parse()
+        if stream:
+            list(parsed)
     else:
-        with messages.with_streaming_response.create(**_KW) as response:
-            response.parse()
+        with messages.with_streaming_response.create(**kwargs) as response:
+            parsed = response.parse()
+            if stream:
+                list(parsed)
 
 
-async def _async_call(client, accessor, beta):
+async def _async_call(client, accessor, beta, stream):
     messages = _messages(client, beta)
+    kwargs = {**_KW, "stream": True} if stream else _KW
     if accessor == "with_raw_response":
-        raw = await messages.with_raw_response.create(**_KW)
+        raw = await messages.with_raw_response.create(**kwargs)
         # parse() is synchronous in older SDKs and a coroutine in newer ones.
         parsed = raw.parse()
         if inspect.isawaitable(parsed):
-            await parsed
+            parsed = await parsed
+        if stream:
+            async for _ in parsed:
+                pass
     else:
-        async with messages.with_streaming_response.create(**_KW) as response:
-            await response.parse()
+        async with messages.with_streaming_response.create(
+            **kwargs
+        ) as response:
+            parsed = await response.parse()
+            if stream:
+                async for _ in parsed:
+                    pass
 
 
 _CASES = [
-    ("with_raw_response", False),
-    ("with_streaming_response", False),
-    ("with_raw_response", True),
-    ("with_streaming_response", True),
+    (accessor, beta, stream)
+    for accessor in ("with_raw_response", "with_streaming_response")
+    for beta in (False, True)
+    for stream in (False, True)
 ]
 
 
-@pytest.mark.parametrize("accessor, beta", _CASES)
+@pytest.mark.parametrize("accessor, beta, stream", _CASES)
 def test_uninstrument_stops_tracing_cached_accessors(
     span_exporter,
     tracer_provider,
@@ -98,6 +112,7 @@ def test_uninstrument_stops_tracing_cached_accessors(
     meter_provider,
     accessor,
     beta,
+    stream,
 ):
     client = anthropic.Anthropic(
         api_key="x",
@@ -111,15 +126,15 @@ def test_uninstrument_stops_tracing_cached_accessors(
         meter_provider=meter_provider,
     ):
         # The SDK caches the accessor, along with the wrapped create.
-        _call(client, accessor, beta)
+        _call(client, accessor, beta, stream)
         assert len(span_exporter.get_finished_spans()) == 1
 
     span_exporter.clear()
-    _call(client, accessor, beta)
+    _call(client, accessor, beta, stream)
     assert len(span_exporter.get_finished_spans()) == 0
 
 
-@pytest.mark.parametrize("accessor, beta", _CASES)
+@pytest.mark.parametrize("accessor, beta, stream", _CASES)
 def test_uninstrument_stops_tracing_cached_async_accessors(
     span_exporter,
     tracer_provider,
@@ -127,6 +142,7 @@ def test_uninstrument_stops_tracing_cached_async_accessors(
     meter_provider,
     accessor,
     beta,
+    stream,
 ):
     client = anthropic.AsyncAnthropic(
         api_key="x",
@@ -139,11 +155,11 @@ def test_uninstrument_stops_tracing_cached_async_accessors(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        asyncio.run(_async_call(client, accessor, beta))
+        asyncio.run(_async_call(client, accessor, beta, stream))
         assert len(span_exporter.get_finished_spans()) == 1
 
     span_exporter.clear()
-    asyncio.run(_async_call(client, accessor, beta))
+    asyncio.run(_async_call(client, accessor, beta, stream))
     assert len(span_exporter.get_finished_spans()) == 0
 
 
@@ -184,7 +200,7 @@ def _assert_reinstrument_uses_new_provider(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("accessor, beta", _CASES)
+@pytest.mark.parametrize("accessor, beta, stream", _CASES)
 def test_reinstrument_routes_cached_accessors_to_new_provider(
     span_exporter,
     tracer_provider,
@@ -192,15 +208,16 @@ def test_reinstrument_routes_cached_accessors_to_new_provider(
     meter_provider,
     accessor,
     beta,
+    stream,
     asynchronous,
 ):
     client = _client(asynchronous)
 
     def call():
         if asynchronous:
-            asyncio.run(_async_call(client, accessor, beta))
+            asyncio.run(_async_call(client, accessor, beta, stream))
         else:
-            _call(client, accessor, beta)
+            _call(client, accessor, beta, stream)
 
     _assert_reinstrument_uses_new_provider(
         call,
