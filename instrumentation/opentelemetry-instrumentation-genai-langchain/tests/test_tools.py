@@ -14,7 +14,7 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langchain_core.tools import Tool, tool
+from langchain_core.tools import StructuredTool, Tool, ToolException, tool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from tests._api import FakeChatModel as _ToolChatModel
 from tests._api import invoke as _invoke
@@ -28,6 +28,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
 )
 from opentelemetry.instrumentation.genai.langchain.version import __version__
 from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -596,6 +597,124 @@ async def test_tool_error(
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes is not None
     assert span.attributes[error_attributes.ERROR_TYPE] == error_type.__name__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_handle_tool_error_result_sets_error_status_and_keeps_result(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    log_exporter: InMemoryLogRecordExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    def _get_forecast(location: str) -> str:
+        """Get the weather forecast for a location."""
+        raise ToolException(f"Forecast is not available for {location}")
+
+    get_forecast = StructuredTool.from_function(
+        _get_forecast, name="get_forecast", handle_tool_error=True
+    )
+    tool_call = {
+        "type": "tool_call",
+        "name": "get_forecast",
+        "id": "call_forecast",
+        "args": {"location": "Seattle"},
+    }
+
+    result = await _invoke(get_forecast, tool_call, asynchronous)
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+
+    span = _tool_span(span_exporter, "get_forecast")
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    attrs = span.attributes
+    assert attrs is not None
+    assert (
+        attrs[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert isinstance(attrs[error_attributes.ERROR_TYPE], str)
+    assert attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_ID] == "call_forecast"
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert (
+            attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
+            == "Forecast is not available for Seattle"
+        )
+    else:
+        assert gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT not in attrs
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        tool_metric.data.data_points[0].attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert [
+        log
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name == "gen_ai.execute_tool.exception"
+    ] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_direct_error_tool_message_and_non_tool_message_status(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    @tool
+    def return_error_message() -> ToolMessage:
+        """Return an error ToolMessage directly."""
+        return ToolMessage(
+            content="quota exceeded",
+            tool_call_id="call_quota",
+            status="error",
+        )
+
+    class _CustomStatusResult:
+        status = "error"
+
+    @tool
+    def return_custom_object() -> object:
+        """Return a non-ToolMessage object that happens to have status='error'."""
+        return _CustomStatusResult()
+
+    await _invoke(return_error_message, {}, asynchronous)
+    await _invoke(return_custom_object, {}, asynchronous)
+
+    error_span = _tool_span(span_exporter, "return_error_message")
+    assert error_span.status.status_code is StatusCode.ERROR
+    assert error_span.attributes is not None
+    assert (
+        error_span.attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert (
+            error_span.attributes[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
+            == "quota exceeded"
+        )
+    else:
+        assert (
+            gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT
+            not in error_span.attributes
+        )
+
+    custom_span = _tool_span(span_exporter, "return_custom_object")
+    assert custom_span.status.status_code is StatusCode.UNSET
+    assert custom_span.attributes is not None
+    assert error_attributes.ERROR_TYPE not in custom_span.attributes
 
 
 @pytest.mark.asyncio

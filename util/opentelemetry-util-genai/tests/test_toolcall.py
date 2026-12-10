@@ -9,7 +9,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -22,6 +28,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import (
     SpanKind,
+    StatusCode,
     get_current_span,
     set_span_in_context,
 )
@@ -38,6 +45,7 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.types import (
     CompactionPart,
+    Error,
     InputMessage,
     ServerToolCall,
     ServerToolCallPart,
@@ -767,3 +775,69 @@ def test_nested_tool_inside_local_agent_not_suppressed():
     assert agent_span.parent is not None
     assert inner_tool_span.parent.span_id == agent_span.context.span_id
     assert agent_span.parent.span_id == outer_tool_span.context.span_id
+
+
+@pytest.mark.parametrize("capture_mode", ["NO_CONTENT", "SPAN_ONLY"])
+def test_tool_result_error_records_status_metric_and_result_without_exception_event(
+    capture_mode: str,
+):
+    span_exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    log_exporter = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(
+        SimpleLogRecordProcessor(log_exporter)
+    )
+
+    with patch.dict(
+        os.environ,
+        {OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: capture_mode},
+    ):
+        handler = TelemetryHandler(
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+        )
+        inv = handler.tool("get_forecast", tool_type="function")
+        if inv.should_capture_content:
+            inv.tool_result = "Forecast unavailable"
+        inv.fail(
+            Error(
+                type=error_attributes.ErrorTypeValues.OTHER.value,
+                message=None,
+            )
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    assert span.attributes is not None
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert isinstance(span.attributes[error_attributes.ERROR_TYPE], str)
+    if capture_mode == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAI.GEN_AI_TOOL_CALL_RESULT]
+            == "Forecast unavailable"
+        )
+    else:
+        assert GenAI.GEN_AI_TOOL_CALL_RESULT not in span.attributes
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        tool_metric.data.data_points[0].attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert log_exporter.get_finished_logs() == ()

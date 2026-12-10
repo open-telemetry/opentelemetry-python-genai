@@ -16,12 +16,14 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.tools import StructuredTool, ToolException
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
@@ -141,3 +143,83 @@ class ToolCallingScenario(Scenario):
                         )
 
                     llm_with_tools.invoke(messages)
+
+
+class ToolResultErrorScenario(Scenario):
+    """LangChain ``StructuredTool(handle_tool_error=True)`` returning error ``ToolMessage``."""
+
+    expected_spans = {"execute_tool": 1}
+    expected_metrics = ("gen_ai.execute_tool.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        def _get_forecast(location: str) -> str:
+            """Get the weather forecast for a location."""
+            raise ToolException(f"Forecast is not available for {location}")
+
+        get_forecast = StructuredTool.from_function(
+            _get_forecast, name="get_forecast", handle_tool_error=True
+        )
+        with instrument(
+            LangChainInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            get_forecast.invoke(
+                {
+                    "type": "tool_call",
+                    "name": "get_forecast",
+                    "id": "call_forecast",
+                    "args": {"location": "Seattle"},
+                }
+            )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        tool_spans = [
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and any(
+                attr["name"] == "gen_ai.operation.name"
+                and attr["value"] == "execute_tool"
+                for attr in entry["span"]["attributes"]
+            )
+        ]
+        assert len(tool_spans) == 1
+        tool_attrs = {
+            attr["name"]: attr["value"] for attr in tool_spans[0]["attributes"]
+        }
+        assert tool_attrs["error.type"] == "_OTHER"
+        assert (
+            tool_attrs["gen_ai.tool.call.result"]
+            == "Forecast is not available for Seattle"
+        )
+
+        metrics = {
+            entry["metric"]["name"]: entry["metric"]
+            for entry in report["samples"]
+            if "metric" in entry
+        }
+        (point,) = metrics["gen_ai.execute_tool.duration"]["data_points"]
+        metric_attrs = {
+            attr["name"]: attr["value"] for attr in point["attributes"]
+        }
+        assert metric_attrs["error.type"] == "_OTHER"
+
+        exception_logs = [
+            entry["log"]
+            for entry in report["samples"]
+            if "log" in entry
+            and entry["log"].get("event_name")
+            == "gen_ai.execute_tool.exception"
+        ]
+        assert exception_logs == []

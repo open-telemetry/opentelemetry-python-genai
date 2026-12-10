@@ -62,8 +62,8 @@ class ToolInvocation(GenAIInvocation):
     - gen_ai.tool.type: Type classification - "function", "extension", or "datastore" (Recommended if available)
     - gen_ai.tool.description: Tool description (Recommended if available)
     - gen_ai.tool.call.arguments: Parameters passed to tool (Opt-In, may contain sensitive data)
-    - gen_ai.tool.call.result: Result returned by tool (Opt-In, may contain sensitive data)
-    - error.type: Error type if operation failed (Conditionally Required)
+    - gen_ai.tool.call.result: Result returned by the tool call, including error results (Opt-In, may contain sensitive data)
+    - error.type: Error type if the tool call failed or its result indicates an error (Conditionally Required)
     """
 
     _exception_event_name = "gen_ai.execute_tool.exception"

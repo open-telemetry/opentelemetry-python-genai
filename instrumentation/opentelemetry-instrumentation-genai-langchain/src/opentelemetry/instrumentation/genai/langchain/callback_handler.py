@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGenerationChunk,
     GenerationChunk,
@@ -45,6 +45,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     response_fields_from_generation,
     to_input_messages,
 )
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     InferenceInvocation,
@@ -54,6 +55,7 @@ from opentelemetry.util.genai.invocation import (
     WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import (
+    Error,
     InputMessage,
     OutputMessage,
     RetrievalDocument,
@@ -926,7 +928,14 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             tool_invocation.tool_result = object_to_any_value(
                 getattr(output, "content", output)
             )
-        tool_invocation.stop()
+        if isinstance(output, ToolMessage) and output.status == "error":
+            # ToolMessage carries no structured error code; keep message=None
+            # so tool result content is not leaked when content capture is off.
+            tool_invocation.fail(
+                Error(type=ErrorTypeValues.OTHER.value, message=None)
+            )
+        else:
+            tool_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_error(
