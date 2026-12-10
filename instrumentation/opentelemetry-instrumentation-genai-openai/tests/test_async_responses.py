@@ -2139,12 +2139,14 @@ async def test_async_responses_stream_missing_terminal_event_finish_reasons(
 
 @pytest.mark.asyncio()
 @pytest.mark.parametrize("operation", ["create", "retrieve"])
-@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed"]
+)
 async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
     span_exporter,
     instrument_no_content,
     operation,
-    consume,
+    read_mode,
 ):
     client = AsyncOpenAI(
         api_key="x",
@@ -2162,8 +2164,20 @@ async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
     else:
         raw = await resource.retrieve("resp_stream_1", stream=True)
 
-    if consume:
+    if read_mode == "consumed":
         assert await raw.http_response.aread()
+    elif read_mode == "full_raw":
+        assert b"".join(
+            [chunk async for chunk in raw.http_response.aiter_raw()]
+        )
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.aiter_raw()
+        try:
+            assert await anext(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            await raw.http_response.aclose()
+        finally:
+            await raw_iter.aclose()
     else:
         await raw.http_response.aclose()
         assert not raw.http_response.is_stream_consumed
@@ -2171,7 +2185,7 @@ async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    if consume:
+    if read_mode in ("consumed", "full_raw"):
         assert (
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
             not in span.attributes

@@ -2207,25 +2207,24 @@ def _chat_stream_chunk(choices):
 
 
 class _ChatByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self, body: bytes) -> None:
-        self._body = body
+    def __init__(self, parts: list[bytes]) -> None:
+        self._parts = parts
 
     def __iter__(self):
-        yield self._body
+        yield from self._parts
 
     async def __aiter__(self):
-        yield self._body
+        for part in self._parts:
+            yield part
 
 
 def _chat_sse_handler(chunks):
-    body = (
-        b"".join(f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks)
-        + b"data: [DONE]\n\n"
-    )
+    parts = [f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks]
+    parts.append(b"data: [DONE]\n\n")
     return lambda _request: httpx.Response(
         200,
         headers={"content-type": "text/event-stream"},
-        stream=_ChatByteStream(body),
+        stream=_ChatByteStream(parts),
     )
 
 
@@ -2389,10 +2388,15 @@ def test_chat_completion_raw_response_stream_eof_without_finish_reason(
 @pytest.mark.parametrize(
     "streaming_response", [False, True], ids=["raw", "streaming"]
 )
+@pytest.mark.parametrize(
+    "read_mode",
+    ["unread", "partial_raw", "partial_bytes", "full_raw", "read"],
+)
 def test_chat_completion_raw_response_stream_closed_without_parse(
     span_exporter,
     instrument_no_content,
     streaming_response,
+    read_mode,
 ):
     chunks = [_chat_stream_chunk([(0, "hi", None)])]
     client = OpenAI(
@@ -2403,20 +2407,56 @@ def test_chat_completion_raw_response_stream_closed_without_parse(
             transport=httpx.MockTransport(_chat_sse_handler(chunks))
         ),
     )
-    if streaming_response:
-        with client.chat.completions.with_streaming_response.create(
-            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
-        ) as raw:
-            pass
-    else:
-        raw = client.chat.completions.with_raw_response.create(
-            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
-        )
-        raw.http_response.close()
 
-    assert not raw.http_response.is_stream_consumed
+    def _consume(raw):
+        if read_mode == "unread":
+            return None
+        if read_mode == "partial_raw":
+            raw_iter = raw.http_response.iter_raw()
+            assert next(raw_iter)
+            return raw_iter
+        if read_mode == "partial_bytes":
+            bytes_iter = raw.http_response.iter_bytes()
+            assert next(bytes_iter)
+            return bytes_iter
+        if read_mode == "full_raw":
+            assert b"".join(raw.http_response.iter_raw())
+            return None
+        assert raw.http_response.read()
+        return None
+
+    open_iter = None
+    try:
+        if streaming_response:
+            with client.chat.completions.with_streaming_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            ) as raw:
+                open_iter = _consume(raw)
+        else:
+            raw = client.chat.completions.with_raw_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            )
+            open_iter = _consume(raw)
+            raw.http_response.close()
+    finally:
+        if open_iter is not None:
+            open_iter.close()
+
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "interrupted",
-    )
+    if read_mode == "unread":
+        assert not raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    elif read_mode in ("partial_raw", "partial_bytes"):
+        assert raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    else:
+        assert raw.http_response.is_stream_consumed
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )

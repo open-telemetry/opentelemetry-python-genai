@@ -128,19 +128,25 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     # True once iteration terminates via StopIteration / StopAsyncIteration,
     # distinguishing natural stream exhaustion from an early caller close.
     _self_exhausted: bool
-    # True while the underlying stream is producing a chunk so re-entrant close
-    # hooks triggered by SDK EOF/error cleanup defer to _advance's outcome.
+    # True while the underlying stream is producing a chunk so re-entrant or
+    # concurrent closes defer to _advance's outcome.
     _self_reading: bool
+    _self_close_pending: bool
 
     def _finalize_success(self) -> None:
-        if self._self_finalized or self._self_reading:
+        if self._self_finalized:
             return
+        if self._self_reading:
+            self._self_close_pending = True
+            return
+        self._self_close_pending = False
         self._self_finalized = True
         self._on_stream_end()
 
     def _finalize_failure(self, error: BaseException) -> None:
         if self._self_finalized:
             return
+        self._self_close_pending = False
         self._self_finalized = True
         self._on_stream_error(error)
 
@@ -207,6 +213,7 @@ class SyncStreamWrapper(
         self._self_finalized = False
         self._self_exhausted = False
         self._self_reading = False
+        self._self_close_pending = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -310,11 +317,13 @@ class SyncStreamWrapper(
             invocation = self._self_invocation
             if not isinstance(invocation, InferenceInvocation):
                 self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
+            else:
+                chunk_at = timeit.default_timer()
+                self._process_chunk(chunk)
+                # Record after _process_chunk so response.model is on the metrics.
+                invocation._on_stream_chunk(chunk_at)
+            if self._self_close_pending:
+                self._finalize_success()
             return chunk
 
 
@@ -349,6 +358,7 @@ class AsyncStreamWrapper(
         self._self_finalized = False
         self._self_exhausted = False
         self._self_reading = False
+        self._self_close_pending = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -537,11 +547,13 @@ class AsyncStreamWrapper(
             invocation = self._self_invocation
             if not isinstance(invocation, InferenceInvocation):
                 self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
+            else:
+                chunk_at = timeit.default_timer()
+                self._process_chunk(chunk)
+                # Record after _process_chunk so response.model is on the metrics.
+                invocation._on_stream_chunk(chunk_at)
+            if self._self_close_pending:
+                self._finalize_success()
             return chunk
 
 

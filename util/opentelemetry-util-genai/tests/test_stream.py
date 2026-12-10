@@ -2717,14 +2717,21 @@ def test_sync_stream_wrapper_defers_reentrant_close_during_read() -> None:
         def __init__(self, stream):
             super().__init__(stream)
             self._self_exhausted_at_end: list[bool] = []
+            self._self_processed_at_end: list[list[Any]] = []
 
         def _on_stream_end(self):
             self._self_exhausted_at_end.append(self._self_exhausted)
+            self._self_processed_at_end.append(list(self._self_processed))
             super()._on_stream_end()
 
     class _ReentrantCloseStream:
-        def __init__(self, error: BaseException | None = None):
+        def __init__(
+            self,
+            error: BaseException | None = None,
+            buffered_chunk: str | None = None,
+        ):
             self._error = error
+            self._buffered_chunk = buffered_chunk
             self._yielded = False
             self.wrapper: _RecordingWrapper | None = None
 
@@ -2737,6 +2744,9 @@ def test_sync_stream_wrapper_defers_reentrant_close_during_read() -> None:
                 return "a"
             assert self.wrapper is not None
             self.wrapper.close()
+            if self._buffered_chunk is not None:
+                chunk, self._buffered_chunk = self._buffered_chunk, None
+                return chunk
             if self._error is not None:
                 raise self._error
             raise StopIteration
@@ -2761,6 +2771,21 @@ def test_sync_stream_wrapper_defers_reentrant_close_during_read() -> None:
     assert raised.value is boom
     assert err_wrapper._self_stop_count == 0
     assert err_wrapper._self_failures == [boom]
+
+    buffered_stream = _ReentrantCloseStream(buffered_chunk="b")
+    buffered_wrapper = _RecordingWrapper(buffered_stream)
+    buffered_stream.wrapper = buffered_wrapper
+    assert next(buffered_wrapper) == "a"
+    assert next(buffered_wrapper) == "b"
+    assert buffered_wrapper._self_stop_count == 1
+    assert buffered_wrapper._self_exhausted_at_end == [False]
+    assert buffered_wrapper._self_processed_at_end == [["a", "b"]]
+    assert buffered_wrapper._self_failures == []
+    failures = buffered_wrapper._self_failures
+    buffered_stream.wrapper = None
+    del buffered_wrapper
+    gc.collect()
+    assert failures == []
 
 
 @pytest.mark.asyncio
@@ -2812,6 +2837,106 @@ async def test_async_stream_wrapper_defers_reentrant_close_during_read() -> (
     assert await anext(err_wrapper) == "a"
     with pytest.raises(ConnectionError) as raised:
         await anext(err_wrapper)
+    assert raised.value is boom
+    assert err_wrapper._self_stop_count == 0
+    assert err_wrapper._self_failures == [boom]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_invocation", [False, True])
+async def test_async_stream_wrapper_concurrent_close_during_pending_read(
+    with_invocation: bool,
+) -> None:
+    class _RecordingAsyncWrapper(_TestAsyncStreamWrapper):
+        def __init__(self, stream, invocation=None):
+            super().__init__(stream, invocation=invocation)
+            self._self_exhausted_at_end: list[bool] = []
+            self._self_processed_at_end: list[list[Any]] = []
+
+        def _on_stream_end(self):
+            self._self_exhausted_at_end.append(self._self_exhausted)
+            self._self_processed_at_end.append(list(self._self_processed))
+            super()._on_stream_end()
+
+    class _PendingReadAsyncStream:
+        def __init__(self, outcome: str | BaseException | None):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self._outcome = outcome
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.started.set()
+            await self.release.wait()
+            if isinstance(self._outcome, BaseException):
+                raise self._outcome
+            if self._outcome is None:
+                raise StopAsyncIteration
+            return self._outcome
+
+        async def close(self):
+            pass
+
+    def _make_invocation():
+        if not with_invocation:
+            return None, None
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        invocation = TelemetryHandler(tracer_provider=provider).inference(
+            "prov", request_model="model", _attach_to_context=False
+        )
+        invocation.chunk_times = []
+        invocation._on_stream_chunk = invocation.chunk_times.append
+        return invocation, exporter
+
+    # Pending read yields a buffered chunk after close() finishes in another task.
+    chunk_stream = _PendingReadAsyncStream("buffered")
+    invocation, exporter = _make_invocation()
+    chunk_wrapper = _RecordingAsyncWrapper(chunk_stream, invocation=invocation)
+    read_task = asyncio.create_task(anext(chunk_wrapper))
+    await chunk_stream.started.wait()
+    await chunk_wrapper.close()
+    assert chunk_wrapper._self_stop_count == 0
+    chunk_stream.release.set()
+    assert await read_task == "buffered"
+    assert chunk_wrapper._self_stop_count == 1
+    assert chunk_wrapper._self_exhausted_at_end == [False]
+    assert chunk_wrapper._self_processed_at_end == [["buffered"]]
+    assert chunk_wrapper._self_failures == []
+    if invocation is not None and exporter is not None:
+        assert len(invocation.chunk_times) == 1
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.UNSET
+    failures = chunk_wrapper._self_failures
+    del chunk_wrapper
+    gc.collect()
+    assert failures == []
+
+    # Pending read hits EOF after close() finishes: preserves exhausted=True.
+    eof_stream = _PendingReadAsyncStream(None)
+    eof_wrapper = _RecordingAsyncWrapper(eof_stream)
+    read_task = asyncio.create_task(anext(eof_wrapper))
+    await eof_stream.started.wait()
+    await eof_wrapper.close()
+    eof_stream.release.set()
+    with pytest.raises(StopAsyncIteration):
+        await read_task
+    assert eof_wrapper._self_stop_count == 1
+    assert eof_wrapper._self_exhausted_at_end == [True]
+
+    # Pending read raises an error after close() finishes: preserves error.
+    boom = ConnectionError("dropped")
+    err_stream = _PendingReadAsyncStream(boom)
+    err_wrapper = _RecordingAsyncWrapper(err_stream)
+    read_task = asyncio.create_task(anext(err_wrapper))
+    await err_stream.started.wait()
+    await err_wrapper.close()
+    err_stream.release.set()
+    with pytest.raises(ConnectionError) as raised:
+        await read_task
     assert raised.value is boom
     assert err_wrapper._self_stop_count == 0
     assert err_wrapper._self_failures == [boom]

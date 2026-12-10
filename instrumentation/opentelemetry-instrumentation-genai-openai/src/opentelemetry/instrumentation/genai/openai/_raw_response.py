@@ -8,7 +8,14 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterator,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -239,16 +246,77 @@ class StreamWrapperFactory(Protocol):
     ) -> object: ...
 
 
+class _RawBodyState:
+    __slots__ = ("exhausted", "failed")
+
+    def __init__(self, *, exhausted: bool) -> None:
+        self.exhausted = exhausted
+        self.failed = False
+
+
+class _TrackingByteStream(ObjectProxy):
+    """Transparent proxy tracking whether an HTTP byte stream reaches EOF."""
+
+    def __init__(self, stream: object, state: _RawBodyState) -> None:
+        super().__init__(stream)
+        self._self_state = state
+
+    def __iter__(self) -> Iterator[bytes]:
+        iterator = iter(self.__wrapped__)
+        try:
+            while True:
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    self._self_state.exhausted = True
+                    return
+                except BaseException:
+                    self._self_state.failed = True
+                    raise
+                yield chunk
+        finally:
+            if isinstance(iterator, Generator):
+                iterator.close()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        iterator = aiter(self.__wrapped__)
+        try:
+            while True:
+                try:
+                    chunk = await anext(iterator)
+                except StopAsyncIteration:
+                    self._self_state.exhausted = True
+                    return
+                except BaseException:
+                    self._self_state.failed = True
+                    raise
+                yield chunk
+        finally:
+            if isinstance(iterator, AsyncGenerator):
+                await iterator.aclose()
+
+
+def _track_raw_body(http_response: _http_lib.Response) -> _RawBodyState:
+    # httpx/httpx2 set is_stream_consumed when iteration starts, not at EOF;
+    # observe EOF on the stream before iter_raw/aiter_raw/aiter_bytes calls close.
+    state = _RawBodyState(exhausted=bool(http_response.is_stream_consumed))
+    stream = getattr(http_response, "stream", None)
+    if not state.exhausted and stream is not None:
+        http_response.stream = _TrackingByteStream(stream, state)
+    return state
+
+
 def _stop_inside(
     invocation: _StreamingInvocation,
-    http_response: _http_lib.Response,
+    body_state: _RawBodyState,
 ) -> None:
     # A response closed without parse() ends the span inside it, as a parsed
     # stream's cleanup does. Leave finish_reasons unset when the caller already
-    # consumed the raw HTTP body directly.
+    # exhausted the raw HTTP body or when reading it failed.
     with invocation.activate():
         if (
-            not http_response.is_stream_consumed
+            not body_state.exhausted
+            and not body_state.failed
             and not invocation.finish_reasons
         ):
             invocation.finish_reasons = ["interrupted"]
@@ -272,11 +340,10 @@ def wrap_stream_result(
         if served_model:
             if hasattr(invocation, "response_model_name"):
                 setattr(invocation, "response_model_name", served_model)
+        body_state = _track_raw_body(result.http_response)
         return RawResponseStreamProxy(
             result,
             lambda stream: wrapper_cls(stream, invocation, capture_content),
-            finalize=functools.partial(
-                _stop_inside, invocation, result.http_response
-            ),
+            finalize=functools.partial(_stop_inside, invocation, body_state),
         )
     return wrapper_cls(result, invocation, capture_content)

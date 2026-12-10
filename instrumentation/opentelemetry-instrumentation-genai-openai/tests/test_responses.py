@@ -2214,13 +2214,15 @@ _httpx = getattr(base_client, "httpx2", None) or base_client.httpx
 
 class _ResponsesByteStream(_httpx.SyncByteStream, _httpx.AsyncByteStream):
     def __init__(self, body: bytes) -> None:
-        self._body = body
+        mid = len(body) // 2
+        self._parts = [body[:mid], body[mid:]]
 
     def __iter__(self):
-        yield self._body
+        yield from self._parts
 
     async def __aiter__(self):
-        yield self._body
+        for part in self._parts:
+            yield part
 
 
 def _non_terminal_responses_sse_handler(_request):
@@ -2306,12 +2308,14 @@ def test_responses_stream_missing_terminal_event_finish_reasons(
 
 
 @pytest.mark.parametrize("operation", ["create", "retrieve"])
-@pytest.mark.parametrize("consume", [False, True], ids=["closed", "consumed"])
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed"]
+)
 def test_responses_raw_response_stream_unparsed_finish_reasons(
     span_exporter,
     instrument_no_content,
     operation,
-    consume,
+    read_mode,
 ):
     client = OpenAI(
         api_key="x",
@@ -2327,8 +2331,18 @@ def test_responses_raw_response_stream_unparsed_finish_reasons(
     else:
         raw = resource.retrieve("resp_stream_1", stream=True)
 
-    if consume:
+    if read_mode == "consumed":
         assert raw.http_response.read()
+    elif read_mode == "full_raw":
+        assert b"".join(raw.http_response.iter_raw())
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.iter_raw()
+        try:
+            assert next(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            raw.http_response.close()
+        finally:
+            raw_iter.close()
     else:
         raw.http_response.close()
         assert not raw.http_response.is_stream_consumed
@@ -2336,7 +2350,7 @@ def test_responses_raw_response_stream_unparsed_finish_reasons(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    if consume:
+    if read_mode in ("consumed", "full_raw"):
         assert (
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
             not in span.attributes

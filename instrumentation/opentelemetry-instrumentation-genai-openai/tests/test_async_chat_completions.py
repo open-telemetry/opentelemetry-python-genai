@@ -2024,10 +2024,15 @@ async def test_async_chat_completion_raw_response_stream_eof_without_finish_reas
 @pytest.mark.parametrize(
     "streaming_response", [False, True], ids=["raw", "streaming"]
 )
+@pytest.mark.parametrize(
+    "read_mode",
+    ["unread", "partial_raw", "partial_bytes", "full_raw", "read"],
+)
 async def test_async_chat_completion_raw_response_stream_closed_without_parse(
     span_exporter,
     instrument_no_content,
     streaming_response,
+    read_mode,
 ):
     chunks = [_chat_stream_chunk([(0, "hi", None)])]
     client = AsyncOpenAI(
@@ -2038,20 +2043,58 @@ async def test_async_chat_completion_raw_response_stream_closed_without_parse(
             transport=httpx.MockTransport(_chat_sse_handler(chunks))
         ),
     )
-    if streaming_response:
-        async with client.chat.completions.with_streaming_response.create(
-            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
-        ) as raw:
-            pass
-    else:
-        raw = await client.chat.completions.with_raw_response.create(
-            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
-        )
-        await raw.http_response.aclose()
 
-    assert not raw.http_response.is_stream_consumed
+    async def _consume(raw):
+        if read_mode == "unread":
+            return None
+        if read_mode == "partial_raw":
+            raw_iter = raw.http_response.aiter_raw()
+            assert await anext(raw_iter)
+            return raw_iter
+        if read_mode == "partial_bytes":
+            bytes_iter = raw.http_response.aiter_bytes()
+            assert await anext(bytes_iter)
+            return bytes_iter
+        if read_mode == "full_raw":
+            assert b"".join(
+                [chunk async for chunk in raw.http_response.aiter_raw()]
+            )
+            return None
+        assert await raw.http_response.aread()
+        return None
+
+    open_iter = None
+    try:
+        if streaming_response:
+            async with client.chat.completions.with_streaming_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            ) as raw:
+                open_iter = await _consume(raw)
+        else:
+            raw = await client.chat.completions.with_raw_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            )
+            open_iter = await _consume(raw)
+            await raw.http_response.aclose()
+    finally:
+        if open_iter is not None:
+            await open_iter.aclose()
+
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "interrupted",
-    )
+    if read_mode == "unread":
+        assert not raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    elif read_mode in ("partial_raw", "partial_bytes"):
+        assert raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    else:
+        assert raw.http_response.is_stream_consumed
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
