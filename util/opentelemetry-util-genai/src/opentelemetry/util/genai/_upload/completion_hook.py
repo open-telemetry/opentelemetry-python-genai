@@ -5,22 +5,18 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import posixpath
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
 )
 from contextlib import ExitStack
-from dataclasses import dataclass
-from functools import partial
 from time import time
-from typing import Any, Final, Literal
-from uuid import uuid4
+from typing import Any, Literal, cast
 
 import fsspec
 
@@ -32,30 +28,17 @@ from opentelemetry.util.genai.types import (
     InputMessage,
     MessagePart,
     OutputMessage,
-    TextPart,
     ToolDefinition,
 )
 from opentelemetry.util.genai.utils import (
-    gen_ai_json_dump,
+    gen_ai_json_dumps,
     object_to_any_value,
 )
-
-GEN_AI_INPUT_MESSAGES_REF: Final = (
-    gen_ai_attributes.GEN_AI_INPUT_MESSAGES + "_ref"
-)
-GEN_AI_OUTPUT_MESSAGES_REF: Final = (
-    gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES + "_ref"
-)
-GEN_AI_SYSTEM_INSTRUCTIONS_REF: Final = (
-    gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS + "_ref"
-)
-
-# TODO: Migrate to gen_ai_attributes constant once available in semconv package
-GEN_AI_TOOL_DEFINITIONS = "gen_ai.tool.definitions"
-GEN_AI_TOOL_DEFINITIONS_REF: Final = GEN_AI_TOOL_DEFINITIONS + "_ref"
+from opentelemetry.util.types import AnyValue
 
 _MESSAGE_INDEX_KEY = "index"
 _DEFAULT_MAX_QUEUE_SIZE = 20
+_DEFAULT_MIN_SIZE_BYTES = 0
 _DEFAULT_FORMAT = "json"
 
 
@@ -65,66 +48,47 @@ _FORMATS: tuple[Format, ...] = ("json", "jsonl")
 _logger = logging.getLogger(__name__)
 
 
-@dataclass
-class Completion:
-    inputs: list[InputMessage] | None
-    outputs: list[OutputMessage] | None
-    system_instruction: list[MessagePart] | None
-    tool_definitions: list[ToolDefinition] | None
+def _is_empty_value(value: AnyValue) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, (str, bytes, Sequence, Mapping)):
+        return len(value) == 0
+    return False
 
 
-@dataclass
-class CompletionRefs:
-    inputs_ref: str
-    outputs_ref: str
-    system_instruction_ref: str
-    tool_definitions_ref: str
-
-
-JsonEncodeable = list[dict[str, Any]]
-
-# mapping of upload path and whether the contents were hashed to the filename to function computing upload data dict
-UploadData = dict[tuple[str, bool], Callable[[], JsonEncodeable]]
-
-
-def is_message_part_list_hashable(
-    message_parts: Sequence[MessagePart] | None,
-) -> bool:
-    return bool(message_parts) and all(
-        isinstance(x, TextPart) for x in message_parts
+def _serialize_payload(value: object, upload_format: Format) -> bytes | None:
+    converted = object_to_any_value(value)
+    if _is_empty_value(converted):
+        return None
+    if (
+        upload_format == "jsonl"
+        and isinstance(converted, list)
+        and all(isinstance(item, dict) for item in converted)
+    ):
+        # Include an index per line for streaming JSONL readers.
+        lines = [
+            gen_ai_json_dumps(
+                {**cast("dict[str, AnyValue]", item), _MESSAGE_INDEX_KEY: idx},
+                sort_keys=True,
+            )
+            for idx, item in enumerate(converted)
+        ]
+        return ("\n".join(lines) + "\n").encode("utf-8")
+    return (gen_ai_json_dumps(converted, sort_keys=True) + "\n").encode(
+        "utf-8"
     )
 
 
-def hash_tool_definitions(
-    tool_definitions: list[ToolDefinition] | None,
-) -> str | None:
-    if not tool_definitions:
-        return None
-    try:
-        # Hash the same representation that gets uploaded, so two definitions
-        # share a file name only if they produce the same file contents.
-        tool_dicts = [
-            converted
-            for t in tool_definitions
-            if isinstance(converted := object_to_any_value(t), dict)
-        ]
+def _attribute_suffix(attr_key: str) -> str:
+    return attr_key.removeprefix("gen_ai.").replace(".", "_")
 
-        encoded_tools = json.dumps(
-            tool_dicts,
-            sort_keys=True,
-        ).encode("utf-8")
 
-        return hashlib.sha256(
-            encoded_tools,
-            usedforsecurity=False,
-        ).hexdigest()
-
-    except (TypeError, AttributeError):
-        return None
+def _hash_payload(payload: bytes) -> str:
+    return hashlib.sha256(payload, usedforsecurity=False).hexdigest()
 
 
 class UploadCompletionHook(CompletionHook):
-    """An completion hook using ``fsspec`` to upload to external storage
+    """A completion hook using ``fsspec`` to upload to external storage.
 
     This function can be used as the
     :func:`~opentelemetry.util.genai.completion_hook.load_completion_hook` implementation by
@@ -144,19 +108,26 @@ class UploadCompletionHook(CompletionHook):
         max_queue_size: int = _DEFAULT_MAX_QUEUE_SIZE,
         upload_format: Format = _DEFAULT_FORMAT,
         lru_cache_max_size: int = 1024,
+        min_size_bytes: int = _DEFAULT_MIN_SIZE_BYTES,
     ) -> None:
         self._max_queue_size = max_queue_size
+        if min_size_bytes < 0:
+            raise ValueError(f"Invalid {min_size_bytes=}. Must be >= 0")
+        self._min_size_bytes = min_size_bytes
         # fsspec.url_to_fs is poorly typed (returns tuple[Any, Unknown]).
         self._fs, base_path = fsspec.url_to_fs(base_path)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self._base_path = self._fs.unstrip_protocol(base_path)
+        self._base_path: str = self._fs.unstrip_protocol(base_path)
+        self._cache_lock = threading.Lock()
         self.lru_dict: OrderedDict[str, bool] = OrderedDict()
         self.lru_cache_max_size = lru_cache_max_size
+        self._in_flight: set[str] = set()
+        self._exists_error_logged = False
 
         if upload_format not in _FORMATS:
             raise ValueError(
                 f"Invalid {upload_format=}. Must be one of {_FORMATS}"
             )
-        self._format = upload_format
+        self._format: Format = upload_format
         self._content_type = (
             "application/json"
             if self._format == "json"
@@ -168,15 +139,15 @@ class UploadCompletionHook(CompletionHook):
         )
         try:
             with self._fs.open(
-                test_path, "w", content_type=self._content_type
+                test_path, "wb", content_type=self._content_type
             ) as file:
-                file.write("\n")
+                file.write(b"\n")
         except Exception as exception:  # pylint: disable=broad-exception-caught
             raise ValueError(
                 f"Failed to write file to the following path, upload is not working: {test_path}.\n Got error: {exception}"
             )
-        # Try to delete the file.. But we don't explicitly ask people to grant the GCS delete IAM permission in our
-        # docs, so if delete fails just leave the file..
+        # Try to delete the probe file; ignore failures since delete IAM
+        # permissions are not required to use the upload hook.
         try:
             self._fs.rm_file(test_path)
         except Exception:  # pylint: disable=broad-exception-caught
@@ -189,124 +160,117 @@ class UploadCompletionHook(CompletionHook):
         )
         self._semaphore = threading.BoundedSemaphore(self._max_queue_size)
 
-    def _submit_all(self, upload_data: UploadData) -> None:
+    def _record_cached(self, path: str) -> None:
+        if self.lru_cache_max_size <= 0:
+            return
+        with self._cache_lock:
+            self.lru_dict[path] = True
+            self.lru_dict.move_to_end(path)
+            while len(self.lru_dict) > self.lru_cache_max_size:
+                self.lru_dict.popitem(last=False)
+
+    def _build_ref_path(self, attr_key: str, payload: bytes) -> str:
+        digest = _hash_payload(payload)
+        suffix = _attribute_suffix(attr_key)
+        return posixpath.join(
+            self._base_path, f"{digest}_{suffix}.{self._format}"
+        )
+
+    def _submit_upload(self, path: str, payload: bytes) -> bool:
+        with self._cache_lock:
+            if path in self.lru_dict:
+                self.lru_dict.move_to_end(path)
+                return True
+            if path in self._in_flight:
+                return True
+            # Acquire non-blocking under the lock so concurrent identical
+            # payloads coalesce into a single queued upload.
+            acquired = self._semaphore.acquire(blocking=False)  # pylint: disable=consider-using-with
+            if acquired:
+                self._in_flight.add(path)
+
+        if not acquired:
+            _logger.warning(
+                "upload queue is full, dropping upload %s",
+                path,
+            )
+            return False
+
         def done(future: Future[None]) -> None:
             try:
                 future.result()
             except Exception:  # pylint: disable=broad-except
                 _logger.exception("uploader failed")
             finally:
+                with self._cache_lock:
+                    self._in_flight.discard(path)
                 self._semaphore.release()
 
-        for (
-            path,
-            contents_hashed_to_filename,
-        ), json_encodeable in upload_data.items():
-            if contents_hashed_to_filename and path in self.lru_dict:
-                self.lru_dict.move_to_end(path)
-                continue
-            # could not acquire, drop data
-            if not self._semaphore.acquire(blocking=False):  # pylint: disable=consider-using-with
-                _logger.warning(
-                    "upload queue is full, dropping upload %s",
-                    path,
-                )
-                continue
-
-            try:
-                fut = self._executor.submit(
-                    self._do_upload,
-                    path,
-                    contents_hashed_to_filename,
-                    json_encodeable,
-                )
-                fut.add_done_callback(done)
-            except RuntimeError:
-                _logger.info(
-                    "attempting to upload file after UploadCompletionHook.shutdown() was already called"
-                )
-                self._semaphore.release()
-
-    def _calculate_ref_path(
-        self,
-        system_instruction: Sequence[MessagePart],
-        tool_definitions: list[ToolDefinition] | None = None,
-    ) -> CompletionRefs:
-        # TODO: experimental with using the trace_id and span_id, or fetching
-        # gen_ai.response.id from the active span.
-        system_instruction_hash = None
-        if is_message_part_list_hashable(system_instruction):
-            # Get a hash of the text.
-            system_instruction_hash = hashlib.sha256(
-                "\n".join(
-                    x.content
-                    for x in system_instruction
-                    if isinstance(x, TextPart)
-                ).encode("utf-8"),
-                usedforsecurity=False,
-            ).hexdigest()
-
-        tool_definitions_hash = hash_tool_definitions(tool_definitions)
-
-        uuid_str = str(uuid4())
-        return CompletionRefs(
-            inputs_ref=posixpath.join(
-                self._base_path, f"{uuid_str}_inputs.{self._format}"
-            ),
-            outputs_ref=posixpath.join(
-                self._base_path, f"{uuid_str}_outputs.{self._format}"
-            ),
-            system_instruction_ref=posixpath.join(
-                self._base_path,
-                f"{system_instruction_hash or uuid_str}_system_instruction.{self._format}",
-            ),
-            tool_definitions_ref=posixpath.join(
-                self._base_path,
-                f"{tool_definitions_hash or uuid_str}_tool.definitions.{self._format}",
-            ),
-        )
-
-    def _file_exists(self, path: str) -> bool:
-        if path in self.lru_dict:
-            self.lru_dict.move_to_end(path)
-            return True
-        # https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.exists
-        file_exists = self._fs.exists(path)
-        # don't cache this because soon the file will exist..
-        if not file_exists:
+        try:
+            fut = self._executor.submit(self._do_upload, path, payload)
+            fut.add_done_callback(done)
+        except RuntimeError:
+            with self._cache_lock:
+                self._in_flight.discard(path)
+            self._semaphore.release()
+            _logger.info(
+                "attempting to upload file after UploadCompletionHook.shutdown() was already called"
+            )
             return False
-        self.lru_dict[path] = True
-        if len(self.lru_dict) > self.lru_cache_max_size:
-            self.lru_dict.popitem(last=False)
         return True
 
-    def _do_upload(
-        self,
-        path: str,
-        contents_hashed_to_filename: bool,
-        json_encodeable: Callable[[], JsonEncodeable],
-    ) -> None:
-        if contents_hashed_to_filename and self._file_exists(path):
+    def _file_exists(self, path: str) -> bool:
+        with self._cache_lock:
+            if path in self.lru_dict:
+                self.lru_dict.move_to_end(path)
+                return True
+        try:
+            # https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.exists
+            file_exists = bool(self._fs.exists(path))
+        except Exception as ex:  # pylint: disable=broad-except
+            with self._cache_lock:
+                should_warn = not self._exists_error_logged
+                self._exists_error_logged = True
+            log_fn = _logger.warning if should_warn else _logger.debug
+            log_fn(
+                "Failed to check if %s exists; proceeding with upload: %s",
+                path,
+                ex,
+            )
+            return False
+        if not file_exists:
+            return False
+        self._record_cached(path)
+        return True
+
+    def _do_upload(self, path: str, payload: bytes) -> None:
+        if self._file_exists(path):
             return
-        if self._format == "json":
-            # output as a single line with the json messages array
-            message_lines = [json_encodeable()]
-        else:
-            # output as one line per message in the array
-            message_lines = json_encodeable()
-            # add an index for streaming readers of jsonl
-            for message_idx, line in enumerate(message_lines):
-                line[_MESSAGE_INDEX_KEY] = message_idx
+        with self._fs.open(
+            path, "wb", content_type=self._content_type
+        ) as file:
+            file.write(payload)
+        self._record_cached(path)
 
-        with self._fs.open(path, "w", content_type=self._content_type) as file:
-            for message in message_lines:
-                gen_ai_json_dump(message, file)
-                file.write("\n")
-
-        if contents_hashed_to_filename:
-            self.lru_dict[path] = True
-            if len(self.lru_dict) > self.lru_cache_max_size:
-                self.lru_dict.popitem(last=False)
+    def _upload_attributes(
+        self, attributes: Mapping[str, object]
+    ) -> dict[str, str]:
+        references: dict[str, str] = {}
+        for attr_key, value in attributes.items():
+            try:
+                payload = _serialize_payload(value, self._format)
+            except Exception:  # pylint: disable=broad-except
+                _logger.exception(
+                    "Failed to serialize %s for upload; skipping",
+                    attr_key,
+                )
+                continue
+            if payload is None or len(payload) < self._min_size_bytes:
+                continue
+            path = self._build_ref_path(attr_key, payload)
+            if self._submit_upload(path, payload):
+                references[f"{attr_key}_ref"] = path
+        return references
 
     def on_completion(
         self,
@@ -319,73 +283,25 @@ class UploadCompletionHook(CompletionHook):
         log_record: LogRecord | None = None,
         **kwargs: Any,
     ) -> None:
-        if not any([inputs, outputs, system_instruction, tool_definitions]):
+        attributes: dict[str, object] = {}
+        if inputs:
+            attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES] = inputs
+        if outputs:
+            attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES] = outputs
+        if system_instruction:
+            attributes[gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS] = (
+                system_instruction
+            )
+        if tool_definitions:
+            attributes[gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS] = (
+                tool_definitions
+            )
+        if not attributes:
             return
-        # An empty list will not be uploaded.
-        completion = Completion(
-            inputs=inputs or None,
-            outputs=outputs or None,
-            system_instruction=system_instruction or None,
-            tool_definitions=tool_definitions or None,
-        )
-        # generate the paths to upload to
-        ref_names = self._calculate_ref_path(
-            system_instruction, tool_definitions
-        )
 
-        def to_dict(
-            dataclass_list: list[InputMessage]
-            | list[OutputMessage]
-            | list[MessagePart]
-            | list[ToolDefinition],
-        ) -> JsonEncodeable:
-            return [
-                converted
-                for dc in dataclass_list
-                if isinstance(converted := object_to_any_value(dc), dict)
-            ]
-
-        references = [
-            (ref_name, ref, ref_attr, contents_hashed_to_filename)
-            for ref_name, ref, ref_attr, contents_hashed_to_filename in [
-                (
-                    ref_names.inputs_ref,
-                    completion.inputs,
-                    GEN_AI_INPUT_MESSAGES_REF,
-                    False,
-                ),
-                (
-                    ref_names.outputs_ref,
-                    completion.outputs,
-                    GEN_AI_OUTPUT_MESSAGES_REF,
-                    False,
-                ),
-                (
-                    ref_names.system_instruction_ref,
-                    completion.system_instruction,
-                    GEN_AI_SYSTEM_INSTRUCTIONS_REF,
-                    is_message_part_list_hashable(
-                        completion.system_instruction
-                    ),
-                ),
-                (
-                    ref_names.tool_definitions_ref,
-                    completion.tool_definitions,
-                    GEN_AI_TOOL_DEFINITIONS_REF,
-                    bool(completion.tool_definitions),
-                ),
-            ]
-            if ref  # Filter out empty input/output/sys instruction/tool defs
-        ]
-        self._submit_all(
-            {
-                (ref_name, contents_hashed_to_filename): partial(to_dict, ref)
-                for ref_name, ref, _, contents_hashed_to_filename in references
-            }
-        )
-
-        # stamp the refs on telemetry
-        references = {ref_attr: name for name, _, ref_attr, _ in references}
+        references = self._upload_attributes(attributes)
+        if not references:
+            return
         if span:
             span.set_attributes(references)
         if log_record:
