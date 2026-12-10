@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry.instrumentation.genai.ollama.utils import (
     apply_final_chunk,
+    get,
     output_message,
     tool_call_requests,
 )
@@ -23,6 +25,39 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Generator
 
     from ollama import ChatResponse
+
+
+def _has_ollama_chunk_output(chunk: Any) -> bool:
+    message = get(chunk, "message")
+    if message is None:
+        return False
+    content = get(message, "content")
+    if isinstance(content, str) and content:
+        return True
+    thinking = get(message, "thinking")
+    if isinstance(thinking, str) and thinking:
+        return True
+    images = get(message, "images")
+    if (
+        images
+        and isinstance(images, Iterable)
+        and not isinstance(images, (str, bytes, bytearray))
+        and any(cast(Iterable[Any], images))
+    ):
+        return True
+    tool_calls = get(message, "tool_calls")
+    if (
+        tool_calls
+        and isinstance(tool_calls, Iterable)
+        and not isinstance(tool_calls, (str, bytes, bytearray))
+    ):
+        for tool_call in cast(Iterable[Any], tool_calls):
+            function = get(tool_call, "function")
+            if function is not None and (
+                get(function, "name") or get(function, "arguments")
+            ):
+                return True
+    return False
 
 
 class _ChatStreamMixin:
@@ -64,6 +99,9 @@ class _ChatStreamMixin:
                 "prompt_eval_count": chunk.prompt_eval_count,
                 "eval_count": chunk.eval_count,
             }
+
+    def _is_output_chunk(self, chunk: Any) -> bool:
+        return _has_ollama_chunk_output(chunk)
 
     def _record_response(self) -> None:
         invocation = self._self_invocation

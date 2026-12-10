@@ -80,6 +80,11 @@ class _CompletionStreamMixin:
             if self._self_capture_content:
                 buffer.append_text_content(choice.text)
 
+    def _is_output_chunk(self, chunk: Completion) -> bool:
+        return isinstance(chunk, Completion) and any(
+            bool(choice.text) for choice in chunk.choices
+        )
+
     def _on_stream_end(self) -> None:
         self._finalize(None)
 

@@ -360,21 +360,23 @@ class InferenceInvocation(_BaseInferenceInvocation):
         )
 
     def record_stream_chunk(self) -> None:
-        """Mark the request as streamed and record one output chunk arriving."""
+        """Mark the request as streamed and record one qualifying output chunk."""
         if self._finished:
             return
         self._request_stream = True
         self._on_stream_chunk(timeit.default_timer())
 
     def _on_stream_chunk(self, chunk_at: float) -> None:
-        """Record streaming timing for one output chunk as it arrives.
+        """Record streaming timing for one qualifying output chunk as it arrives.
 
-        The first chunk's delta from the invocation start is the
-        time-to-first-chunk; each later chunk's delta from the previous one is
-        the inter-chunk gap.
+        The first qualifying output chunk's delta from the invocation start is
+        the time-to-first-chunk; each later qualifying chunk's delta from the
+        previous one is the inter-chunk gap.
 
         Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md#metric-gen_aiclientoperationtime_to_first_chunk
         """
+        if self._finished:
+            return
         last_chunk_at = (
             self._stream_last_chunk_at
             if self._stream_last_chunk_at is not None

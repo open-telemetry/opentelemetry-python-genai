@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from contextvars import ContextVar
 from types import TracebackType
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
@@ -63,6 +64,45 @@ def _register_entered_chat_stream(
     entered = _entered_chat_streams.get()
     if entered is not None:
         entered.append(stream_wrapper)
+
+
+def _has_audio_output(audio: object) -> bool:
+    if isinstance(audio, Mapping):
+        return bool(audio.get("data") or audio.get("transcript"))
+    return bool(
+        getattr(audio, "data", None) or getattr(audio, "transcript", None)
+    )
+
+
+def _has_chat_delta_output(chunk: ChatCompletionChunk) -> bool:
+    if not isinstance(chunk, ChatCompletionChunk) or not chunk.choices:
+        return False
+    for choice in chunk.choices:
+        delta = choice.delta
+        if delta is None:
+            continue
+        if delta.content:
+            return True
+        refusal = getattr(delta, "refusal", None)
+        if isinstance(refusal, str) and refusal:
+            return True
+        for attr in ("reasoning_content", "reasoning"):
+            reasoning = getattr(delta, attr, None)
+            if isinstance(reasoning, str) and reasoning:
+                return True
+        audio = getattr(delta, "audio", None)
+        if audio is not None and _has_audio_output(audio):
+            return True
+        function_call = delta.function_call
+        if function_call is not None and (
+            function_call.name or function_call.arguments
+        ):
+            return True
+        for tool_call in delta.tool_calls or ():
+            function = tool_call.function
+            if function is not None and (function.name or function.arguments):
+                return True
+    return False
 
 
 class _ChatStreamMixin:
@@ -146,6 +186,9 @@ class _ChatStreamMixin:
         usage: CompletionUsage | None = chunk.usage
         if usage is not None:
             self._self_usage = usage
+
+    def _is_output_chunk(self, chunk: ChatCompletionChunk) -> bool:
+        return _has_chat_delta_output(chunk)
 
     def _set_output_messages(self) -> None:
         if not self._self_capture_content:  # optimization

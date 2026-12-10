@@ -1003,6 +1003,241 @@ def test_sync_wrapper_records_chunk_metrics_for_inference_invocation():
     assert _CHUNK_METRICS <= _metric_names(reader)
 
 
+def _metric_points(reader):
+    data = reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        metric.name: list(metric.data.data_points)
+        for resource_metrics in data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+    }
+
+
+def _handler_with_span_and_metric_exporters():
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reader = InMemoryMetricReader()
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    return handler, exporter, reader
+
+
+class _FilteringSyncWrapper(SyncStreamWrapper):
+    def __init__(self, stream, invocation):
+        super().__init__(stream, invocation=invocation)
+        self._self_processed = []
+
+    def _process_chunk(self, chunk):
+        self._self_processed.append(chunk)
+        if chunk.get("model"):
+            self._self_invocation.response_model_name = chunk["model"]
+
+    def _is_output_chunk(self, chunk) -> bool:
+        return bool(chunk.get("text"))
+
+    def _on_stream_end(self):
+        self._self_invocation.stop()
+
+    def _on_stream_error(self, error):
+        self._self_invocation.fail(error)
+
+
+class _FilteringAsyncWrapper(AsyncStreamWrapper):
+    def __init__(self, stream, invocation):
+        super().__init__(stream, invocation=invocation)
+        self._self_processed = []
+
+    def _process_chunk(self, chunk):
+        self._self_processed.append(chunk)
+        if chunk.get("model"):
+            self._self_invocation.response_model_name = chunk["model"]
+
+    def _is_output_chunk(self, chunk) -> bool:
+        return bool(chunk.get("text"))
+
+    def _on_stream_end(self):
+        self._self_invocation.stop()
+
+    def _on_stream_error(self, error):
+        self._self_invocation.fail(error)
+
+
+def test_sync_wrapper_excludes_metadata_chunks_from_ttfc_and_tpoc():
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+    chunks = [
+        {"model": "served-model"},
+        {"text": ""},
+        {"text": "Hello"},
+        {"usage": {"input": 1}},
+        {"text": " world"},
+        {"finish_reason": "stop"},
+    ]
+    # start=100.0; chunks at 100.1, 100.2, 100.5 (output 1), 100.8 (meta),
+    # 101.2 (output 2), 101.5 (meta); stop=102.0.
+    times = iter([100.0, 100.1, 100.2, 100.5, 100.8, 101.2, 101.5, 102.0])
+    with patch("timeit.default_timer", side_effect=times):
+        invocation = handler.inference(
+            "prov", request_model="req-model", _attach_to_context=False
+        )
+        wrapper = _FilteringSyncWrapper(
+            _FakeSyncStream(chunks=chunks), invocation
+        )
+        assert list(wrapper) == chunks
+
+    assert wrapper._self_processed == chunks
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.stream"] is True
+    assert span.attributes[
+        "gen_ai.response.time_to_first_chunk"
+    ] == pytest.approx(0.5)
+
+    points = _metric_points(reader)
+    (ttfc,) = points["gen_ai.client.operation.time_to_first_chunk"]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.5)
+    assert ttfc.attributes["gen_ai.response.model"] == "served-model"
+
+    (tpoc,) = points["gen_ai.client.operation.time_per_output_chunk"]
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.7)
+
+
+def test_async_wrapper_excludes_metadata_chunks_from_ttfc_and_tpoc():
+    async def exercise():
+        handler, exporter, reader = _handler_with_span_and_metric_exporters()
+        chunks = [
+            {"model": "served-model"},
+            {"text": "Hello"},
+            {"usage": {"input": 1}},
+            {"text": " world"},
+            {"finish_reason": "stop"},
+        ]
+        times = iter([200.0, 200.1, 200.4, 200.6, 201.0, 201.3, 201.5])
+        with patch("timeit.default_timer", side_effect=times):
+            invocation = handler.inference(
+                "prov", request_model="req-model", _attach_to_context=False
+            )
+            wrapper = _FilteringAsyncWrapper(
+                _FakeAsyncStream(chunks=chunks), invocation
+            )
+            assert [chunk async for chunk in wrapper] == chunks
+
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes["gen_ai.request.stream"] is True
+        assert span.attributes[
+            "gen_ai.response.time_to_first_chunk"
+        ] == pytest.approx(0.4)
+
+        points = _metric_points(reader)
+        (ttfc,) = points["gen_ai.client.operation.time_to_first_chunk"]
+        assert ttfc.count == 1
+        assert ttfc.sum == pytest.approx(0.4)
+        assert ttfc.attributes["gen_ai.response.model"] == "served-model"
+
+        (tpoc,) = points["gen_ai.client.operation.time_per_output_chunk"]
+        assert tpoc.count == 1
+        assert tpoc.sum == pytest.approx(0.6)
+
+    asyncio.run(exercise())
+
+
+def test_sync_wrapper_omits_ttfc_and_tpoc_when_only_metadata_chunks_arrive():
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+    chunks = [
+        {"model": "served-model"},
+        {"text": ""},
+        {"finish_reason": "stop"},
+    ]
+    invocation = handler.inference(
+        "prov", request_model="req-model", _attach_to_context=False
+    )
+    wrapper = _FilteringSyncWrapper(_FakeSyncStream(chunks=chunks), invocation)
+    assert list(wrapper) == chunks
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.stream"] is True
+    assert "gen_ai.response.time_to_first_chunk" not in span.attributes
+
+    points = _metric_points(reader)
+    assert "gen_ai.client.operation.time_to_first_chunk" not in points
+    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+
+
+def test_async_wrapper_omits_ttfc_and_tpoc_when_only_metadata_chunks_arrive():
+    async def exercise():
+        handler, exporter, reader = _handler_with_span_and_metric_exporters()
+        chunks = [{"model": "served-model"}, {"finish_reason": "stop"}]
+        invocation = handler.inference(
+            "prov", request_model="req-model", _attach_to_context=False
+        )
+        wrapper = _FilteringAsyncWrapper(
+            _FakeAsyncStream(chunks=chunks), invocation
+        )
+        assert [chunk async for chunk in wrapper] == chunks
+
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes["gen_ai.request.stream"] is True
+        assert "gen_ai.response.time_to_first_chunk" not in span.attributes
+
+        points = _metric_points(reader)
+        assert "gen_ai.client.operation.time_to_first_chunk" not in points
+        assert "gen_ai.client.operation.time_per_output_chunk" not in points
+
+    asyncio.run(exercise())
+
+
+def test_sync_wrapper_single_output_chunk_with_metadata_omits_tpoc():
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+    chunks = [
+        {"model": "served-model"},
+        {"text": "only"},
+        {"finish_reason": "stop"},
+    ]
+    invocation = handler.inference(
+        "prov", request_model="req-model", _attach_to_context=False
+    )
+    wrapper = _FilteringSyncWrapper(_FakeSyncStream(chunks=chunks), invocation)
+    assert list(wrapper) == chunks
+
+    (span,) = exporter.get_finished_spans()
+    assert "gen_ai.response.time_to_first_chunk" in span.attributes
+
+    points = _metric_points(reader)
+    assert "gen_ai.client.operation.time_to_first_chunk" in points
+    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+
+
+def test_sync_wrapper_skips_chunk_timing_when_process_chunk_finishes_invocation():
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+
+    class _EarlyStopWrapper(SyncStreamWrapper):
+        def _process_chunk(self, chunk):
+            self._self_invocation.stop()
+
+        def _on_stream_end(self):
+            pass
+
+        def _on_stream_error(self, error):
+            pass
+
+    invocation = handler.inference(
+        "prov", request_model="req-model", _attach_to_context=False
+    )
+    wrapper = _EarlyStopWrapper(_FakeSyncStream(chunks=["end"]), invocation)
+    assert list(wrapper) == ["end"]
+
+    (span,) = exporter.get_finished_spans()
+    assert "gen_ai.response.time_to_first_chunk" not in span.attributes
+    points = _metric_points(reader)
+    assert "gen_ai.client.operation.time_to_first_chunk" not in points
+    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+
+
 def test_async_wrapper_without_invocation_skips_timing():
     async def exercise():
         stream = _FakeAsyncStream(chunks=["a", "b"])

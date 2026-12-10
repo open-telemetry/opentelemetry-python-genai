@@ -243,6 +243,54 @@ class MessageWrapper:
         return self._message
 
 
+def _has_anthropic_chunk_output(
+    chunk: (
+        RawMessageStreamEvent
+        | BetaRawMessageStreamEvent
+        | ParsedMessageStreamEvent[ResponseFormatT]
+        | ParsedBetaMessageStreamEvent[ResponseFormatT]
+    ),
+) -> bool:
+    if getattr(chunk, "type", None) not in (
+        "content_block_delta",
+        "content_block_start",
+    ):
+        return False
+    if chunk.type == "content_block_delta":
+        delta = chunk.delta
+        if delta.type == "text_delta":
+            return bool(delta.text)
+        if delta.type == "thinking_delta":
+            return bool(delta.thinking)
+        if delta.type == "input_json_delta":
+            return bool(delta.partial_json)
+        if delta.type == "compaction_delta":
+            # Older SDK versions deserialize unknown compaction variants
+            # without a default `content` attribute when the field is omitted.
+            content = getattr(delta, "content", None)
+            return isinstance(content, str) and bool(content)
+        return False
+    if chunk.type == "content_block_start":
+        block = chunk.content_block
+        if block.type == "text":
+            return bool(block.text)
+        if block.type == "thinking":
+            return bool(block.thinking)
+        if block.type == "redacted_thinking":
+            return bool(block.data)
+        if block.type == "compaction":
+            content = getattr(block, "content", None)
+            return isinstance(content, str) and bool(content)
+        if (
+            block.type == "tool_use"
+            or block.type == "server_tool_use"
+            or block.type == "mcp_tool_use"
+        ):
+            return bool(block.name or block.input)
+        return False
+    return False
+
+
 class _MessagesStreamMixin(Generic[ResponseFormatT]):
     _self_invocation: InferenceInvocation
     _self_message: (
@@ -364,6 +412,17 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             return False
         self._self_message = snapshot
         return True
+
+    def _is_output_chunk(
+        self,
+        chunk: (
+            RawMessageStreamEvent
+            | BetaRawMessageStreamEvent
+            | ParsedMessageStreamEvent[ResponseFormatT]
+            | ParsedBetaMessageStreamEvent[ResponseFormatT]
+        ),
+    ) -> bool:
+        return _has_anthropic_chunk_output(chunk)
 
     def _process_chunk(
         self,

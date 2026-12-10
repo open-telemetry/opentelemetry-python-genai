@@ -85,6 +85,122 @@ def _build_stream_parts(
     return parts
 
 
+def _has_converse_chunk_output(chunk: dict[str, Any]) -> bool:
+    cb_start = chunk.get("contentBlockStart")
+    if _is_dict(cb_start):
+        start = cb_start.get("start")
+        if _is_dict(start):
+            tool_use = start.get("toolUse")
+            if _is_dict(tool_use) and tool_use.get("name"):
+                return True
+        return False
+
+    cb_delta = chunk.get("contentBlockDelta")
+    if _is_dict(cb_delta):
+        delta = cb_delta.get("delta")
+        if not _is_dict(delta):
+            return False
+        text = delta.get("text")
+        if isinstance(text, str) and text:
+            return True
+        tool_use = delta.get("toolUse")
+        if _is_dict(tool_use) and tool_use.get("input"):
+            return True
+        rc = delta.get("reasoningContent")
+        if _is_dict(rc) and (rc.get("text") or rc.get("redactedContent")):
+            return True
+        image = delta.get("image")
+        if _is_dict(image) and image.get("source"):
+            return True
+        return False
+
+    return False
+
+
+def _has_invoke_model_chunk_output(chunk_data: dict[str, Any]) -> bool:
+    if "contentBlockStart" in chunk_data or "contentBlockDelta" in chunk_data:
+        return _has_converse_chunk_output(chunk_data)
+
+    msg_type = chunk_data.get("type")
+    if msg_type == "content_block_start":
+        cb = chunk_data.get("content_block")
+        if not _is_dict(cb):
+            return False
+        cb_type = cb.get("type")
+        if cb_type == "text":
+            return bool(cb.get("text"))
+        if cb_type == "thinking":
+            return bool(cb.get("thinking"))
+        if cb_type == "redacted_thinking":
+            return bool(cb.get("data"))
+        if cb_type in ("tool_use", "server_tool_use", "mcp_tool_use"):
+            return bool(cb.get("name") or cb.get("input"))
+        return False
+
+    if msg_type == "content_block_delta":
+        delta = chunk_data.get("delta")
+        if not _is_dict(delta):
+            return False
+        delta_type = delta.get("type")
+        if delta_type == "text_delta":
+            return bool(delta.get("text"))
+        if delta_type == "thinking_delta":
+            return bool(delta.get("thinking"))
+        if delta_type == "input_json_delta":
+            return bool(delta.get("partial_json"))
+        if delta_type is None:
+            return isinstance(delta.get("text"), str) and bool(delta["text"])
+        return False
+
+    if msg_type is not None:
+        return False
+
+    for field in ("completion", "outputText", "generation", "text"):
+        val = chunk_data.get(field)
+        if isinstance(val, str) and val:
+            return True
+
+    outputs = chunk_data.get("outputs")
+    if _is_list(outputs):
+        for out in outputs:
+            if (
+                _is_dict(out)
+                and isinstance(out.get("text"), str)
+                and out["text"]
+            ):
+                return True
+
+    choices = chunk_data.get("choices")
+    if _is_list(choices):
+        for choice in choices:
+            if not _is_dict(choice):
+                continue
+            if isinstance(choice.get("text"), str) and choice["text"]:
+                return True
+            delta = choice.get("delta")
+            if not _is_dict(delta):
+                continue
+            for field in (
+                "content",
+                "refusal",
+                "reasoning_content",
+                "reasoning",
+            ):
+                val = delta.get(field)
+                if isinstance(val, str) and val:
+                    return True
+            tool_calls = delta.get("tool_calls")
+            if _is_list(tool_calls):
+                for tc in tool_calls:
+                    fn = tc.get("function") if _is_dict(tc) else None
+                    if _is_dict(fn) and (
+                        fn.get("name") or fn.get("arguments")
+                    ):
+                        return True
+
+    return False
+
+
 class _BedrockConverseStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
@@ -185,6 +301,9 @@ class _BedrockConverseStreamMixin:
                     usage["cacheWriteInputTokens"]
                 )
 
+    def _is_output_chunk(self, chunk: dict[str, Any]) -> bool:
+        return _has_converse_chunk_output(chunk)
+
     def _on_stream_end(self) -> None:
         finish_reason = map_finish_reason(self._self_stop_reason)
         if finish_reason:
@@ -273,6 +392,7 @@ class _BedrockInvokeModelStreamMixin:
     _self_reasoning_blocks: dict[int, str]
     _self_tool_blocks: dict[int, dict[str, Any]]
     _self_all_block_indices: list[int]
+    _self_chunk_has_output: bool
 
     def _init_invoke_model_stream(
         self,
@@ -293,8 +413,10 @@ class _BedrockInvokeModelStreamMixin:
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
         self._self_all_block_indices = []
+        self._self_chunk_has_output = False
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
+        self._self_chunk_has_output = False
         raw_bytes = (
             chunk.get("chunk", {}).get("bytes")
             if _is_dict(chunk.get("chunk"))
@@ -306,6 +428,10 @@ class _BedrockInvokeModelStreamMixin:
         chunk_data = _parse_body(raw_bytes)
         if not _is_dict(chunk_data):
             return
+
+        self._self_chunk_has_output = _has_invoke_model_chunk_output(
+            chunk_data
+        )
 
         # 1. Check amazon-bedrock-invocationMetrics
         metrics = chunk_data.get("amazon-bedrock-invocationMetrics")
@@ -461,6 +587,9 @@ class _BedrockInvokeModelStreamMixin:
                 self._self_accumulated_text.append(chunk_data["text"])
             if chunk_data.get("is_finished"):
                 self._self_stop_reason = "COMPLETE"
+
+    def _is_output_chunk(self, chunk: dict[str, Any]) -> bool:
+        return self._self_chunk_has_output
 
     def _on_stream_end(self) -> None:
         finish_reason = map_finish_reason(self._self_stop_reason)

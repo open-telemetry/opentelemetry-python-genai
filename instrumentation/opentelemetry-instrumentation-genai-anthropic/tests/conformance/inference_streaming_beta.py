@@ -3,9 +3,9 @@
 
 """Conformance scenario: anthropic streaming chat beta (inference).
 
-Exercises the streaming messages path so the streaming timing metrics
-(time-to-first-chunk and time-per-output-chunk) are emitted and validated in
-addition to the duration and token usage metrics.
+Exercises the streaming messages path so streaming span attributes and
+time-to-first-chunk are emitted and validated in addition to the duration and
+token usage metrics.
 """
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class InferenceBetaStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
+    # The recorded beta cassette emits a single text_delta, so TPOC is omitted.
     expected_metrics = (
         "gen_ai.client.operation.duration",
         "gen_ai.client.token.usage",
         "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:
@@ -48,6 +48,14 @@ class InferenceBetaStreamingScenario(Scenario):
         assert stream_values == [True], (
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
+        )
+        tpoc_count = report["statistics"]["seen_registry_metrics"].get(
+            "gen_ai.client.operation.time_per_output_chunk", 0
+        )
+        assert tpoc_count == 0, (
+            "single-output stream should not emit "
+            "gen_ai.client.operation.time_per_output_chunk; "
+            f"saw {tpoc_count} observation(s)"
         )
 
     def run(

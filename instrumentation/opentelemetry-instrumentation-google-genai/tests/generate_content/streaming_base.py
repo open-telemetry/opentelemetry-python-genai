@@ -4,6 +4,7 @@
 import unittest
 from unittest.mock import patch
 
+from google.genai import types as genai_types
 from google.genai.types import (
     GenerateContentConfig,
     GenerateContentResponseUsageMetadata,
@@ -342,6 +343,122 @@ class StreamingTestCase(TestCase):
         self.otel.assert_has_metrics_data_named(
             "gen_ai.client.operation.time_per_output_chunk"
         )
+
+    def test_streaming_excludes_metadata_chunks_from_ttfc_and_tpoc(self):
+        self.configure_valid_response(part=Part(text=""))
+        self.configure_valid_response(
+            part=Part(thought=True, thought_signature=b"sig-only")
+        )
+        self.configure_valid_response(text="First")
+        self.configure_valid_response(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_token_count=3, candidates_token_count=1
+            ),
+            candidates=[],
+        )
+        self.configure_valid_response(text=" second")
+
+        # start=100.0; 5 chunks at 100.1..100.5 -> qualifying outputs at idx 2
+        # (100.3) and idx 4 (100.5); stop=101.0.
+        clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 101.0])
+        with patch("timeit.default_timer", side_effect=clock):
+            self.generate_content(model="gemini-2.0-flash", contents="Hi")
+
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertIs(span.attributes["gen_ai.request.stream"], True)
+        self.assertAlmostEqual(
+            span.attributes["gen_ai.response.time_to_first_chunk"],
+            0.3,
+            places=6,
+        )
+        (ttfc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_to_first_chunk"
+        )[0].data.data_points
+        self.assertEqual(ttfc.count, 1)
+        self.assertAlmostEqual(ttfc.sum, 0.3, places=6)
+        (tpoc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_per_output_chunk"
+        )[0].data.data_points
+        self.assertEqual(tpoc.count, 1)
+        self.assertAlmostEqual(tpoc.sum, 0.2, places=6)
+
+    def test_streaming_metadata_only_omits_ttfc_and_tpoc(self):
+        self.configure_valid_response(part=Part(text=""))
+        self.configure_valid_response(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_token_count=3, candidates_token_count=0
+            ),
+            candidates=[],
+        )
+
+        self.generate_content(model="gemini-2.0-flash", contents="Hi")
+
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertIs(span.attributes["gen_ai.request.stream"], True)
+        self.assertNotIn(
+            "gen_ai.response.time_to_first_chunk", span.attributes
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.time_to_first_chunk"
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.operation.time_per_output_chunk"
+            ),
+            [],
+        )
+
+    def test_streaming_server_tool_call_counts_as_output(self):
+        tool_call_cls = getattr(genai_types, "ToolCall", None)
+        tool_type_enum = getattr(genai_types, "ToolType", None)
+        if tool_call_cls is None or tool_type_enum is None:
+            self.skipTest("google.genai.types.ToolCall not available")
+
+        self.configure_valid_response(part=Part(text=""))
+        self.configure_valid_response(
+            part=Part(
+                tool_call=tool_call_cls(
+                    id="tc-0",
+                    tool_type=tool_type_enum.TOOL_TYPE_UNSPECIFIED,
+                )
+            )
+        )
+        self.configure_valid_response(
+            part=Part(
+                tool_call=tool_call_cls(
+                    id="tc-1",
+                    tool_type=tool_type_enum.GOOGLE_SEARCH_WEB,
+                    args={"queries": ["otel"]},
+                )
+            )
+        )
+        self.configure_valid_response(text="Found it")
+
+        # start=100.0; 4 chunks at 100.1..100.4 -> qualifying outputs at idx 2
+        # (100.3) and idx 3 (100.4); stop=101.0.
+        clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 101.0])
+        with patch("timeit.default_timer", side_effect=clock):
+            self.generate_content(model="gemini-2.0-flash", contents="Hi")
+
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertAlmostEqual(
+            span.attributes["gen_ai.response.time_to_first_chunk"],
+            0.3,
+            places=6,
+        )
+        (ttfc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_to_first_chunk"
+        )[0].data.data_points
+        self.assertEqual(ttfc.count, 1)
+        self.assertAlmostEqual(ttfc.sum, 0.3, places=6)
+        (tpoc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.operation.time_per_output_chunk"
+        )[0].data.data_points
+        self.assertEqual(tpoc.count, 1)
+        self.assertAlmostEqual(tpoc.sum, 0.1, places=6)
 
     def test_log_has_extra_genai_attributes(self):
         self.configure_valid_response(text="Yep, it works!")

@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.stub import Stubber
 
+from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.patch import (
     _handle_invoke_model,
 )
@@ -23,9 +24,11 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 
@@ -776,3 +779,165 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
+
+
+def _invoke_metric_points(metric_reader):
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        metric.name: list(metric.data.data_points)
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+def test_invoke_model_stream_excludes_metadata_events_from_ttfc_and_tpoc(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    metric_reader,
+    content_capture,
+) -> None:
+    request_body = json.dumps(
+        {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 50,
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+    )
+    payloads = [
+        {
+            "type": "message_start",
+            "message": {"role": "assistant", "usage": {"input_tokens": 10}},
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig-only"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Step 1"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "text", "text": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "Hello"},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5},
+        },
+        {"type": "message_stop"},
+    ]
+    events = [{"chunk": {"bytes": json.dumps(p).encode()}} for p in payloads]
+    # start=100.0; 9 events at +0.1 each -> qualifying outputs at idx 3 (100.4)
+    # and idx 6 (100.7); stop=102.0.
+    clock = iter([100.0 + 0.1 * i for i in range(10)] + [102.0])
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "invoke_model_with_response_stream",
+            {"contentType": "application/json", "body": iter(events)},
+            {
+                "modelId": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                "body": request_body,
+            },
+        )
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture,
+        ):
+            with patch("timeit.default_timer", side_effect=clock):
+                response = bedrock_client.invoke_model_with_response_stream(
+                    modelId="anthropic.claude-3-5-sonnet-20241022-v2:0",
+                    body=request_body,
+                )
+                assert list(response["body"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.4)
+
+    points = _invoke_metric_points(metric_reader)
+    (ttfc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.4)
+    (tpoc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ]
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.3)
+
+
+def test_invoke_model_stream_metadata_only_omits_ttfc_and_tpoc(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    metric_reader,
+) -> None:
+    request_body = json.dumps({"prompt": "Hi"})
+    payloads = [
+        {"generation": "", "stop_reason": None},
+        {
+            "generation": "",
+            "stop_reason": "stop",
+            "amazon-bedrock-invocationMetrics": {
+                "inputTokenCount": 3,
+                "outputTokenCount": 0,
+            },
+        },
+    ]
+    events = [{"chunk": {"bytes": json.dumps(p).encode()}} for p in payloads]
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "invoke_model_with_response_stream",
+            {"contentType": "application/json", "body": iter(events)},
+            {"modelId": "meta.llama3-8b-instruct-v1:0", "body": request_body},
+        )
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId="meta.llama3-8b-instruct-v1:0", body=request_body
+        )
+        assert list(response["body"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    points = _invoke_metric_points(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in points
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in points
+    )

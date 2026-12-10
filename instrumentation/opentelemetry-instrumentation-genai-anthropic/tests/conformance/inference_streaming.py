@@ -72,7 +72,7 @@ class InferenceStreamingScenario(Scenario):
                 content_capture="SPAN_ONLY",
             ):
                 with vcr.use_cassette(
-                    "test_sync_messages_create_streaming.yaml"
+                    "test_sync_messages_create_streaming_iteration.yaml"
                 ):
                     with Anthropic().messages.create(
                         model="claude-sonnet-5-5",
@@ -80,7 +80,7 @@ class InferenceStreamingScenario(Scenario):
                         messages=[
                             {
                                 "role": "user",
-                                "content": "Say hello in one word.",
+                                "content": "Say hi.",
                             }
                         ],
                         stream=True,

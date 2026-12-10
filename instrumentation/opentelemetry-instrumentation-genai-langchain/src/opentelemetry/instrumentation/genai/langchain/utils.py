@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     ChatMessage,
     FunctionMessage,
@@ -60,12 +61,220 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
 }
 
 
+_METADATA_ONLY_BLOCK_TYPES = frozenset(
+    {
+        "signature",
+        "signature_delta",
+        "citation",
+        "citations",
+        "citations_delta",
+    }
+)
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any] | None:
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, Any], value)
+    return None
+
+
+def _reasoning_summary_has_text(summary: Any) -> bool:
+    if isinstance(summary, str):
+        return bool(summary)
+    if isinstance(summary, list):
+        for item in cast(list[Any], summary):
+            if isinstance(item, str) and item:
+                return True
+            item_map = _as_mapping(item)
+            if item_map is not None and item_map.get("text"):
+                return True
+    return False
+
+
+def _content_block_has_output(block: Any) -> bool:
+    if isinstance(block, str):
+        return bool(block)
+    block_map = _as_mapping(block)
+    if block_map is None:
+        return False
+    block_type = block_map.get("type")
+    if block_type in _METADATA_ONLY_BLOCK_TYPES:
+        return False
+    if (
+        block_type in ("text", "text_delta", "output_text")
+        or block_type is None
+    ):
+        return bool(block_map.get("text"))
+    if block_type == "refusal":
+        return bool(block_map.get("refusal") or block_map.get("text"))
+    if block_type in (
+        "thinking",
+        "thinking_delta",
+        "reasoning",
+        "reasoning_content",
+    ):
+        return bool(
+            block_map.get("thinking")
+            or block_map.get("reasoning")
+            or block_map.get("text")
+            or block_map.get("encrypted_content")
+            or block_map.get("data")
+            or _reasoning_summary_has_text(block_map.get("summary"))
+        )
+    if block_type == "redacted_thinking":
+        return bool(block_map.get("data"))
+    if block_type in ("compaction", "compaction_delta"):
+        return _content_has_output(block_map.get("content"))
+    if block_type in (
+        "tool_use",
+        "server_tool_use",
+        "tool_call",
+        "tool_call_chunk",
+        "input_json_delta",
+    ):
+        return bool(
+            block_map.get("name")
+            or block_map.get("input")
+            or block_map.get("args")
+            or block_map.get("partial_json")
+        )
+    if block_type in ("audio", "output_audio"):
+        return bool(
+            block_map.get("data")
+            or block_map.get("transcript")
+            or block_map.get("base64")
+            or block_map.get("url")
+        )
+    if block_type in ("image", "image_url", "output_image"):
+        image_url = block_map.get("image_url")
+        image_url_map = _as_mapping(image_url)
+        has_image_url = (
+            bool(image_url_map.get("url"))
+            if image_url_map is not None
+            else bool(image_url)
+        )
+        return bool(
+            block_map.get("data")
+            or block_map.get("base64")
+            or block_map.get("url")
+            or has_image_url
+        )
+    if block_type == "non_standard":
+        value_map = _as_mapping(block_map.get("value"))
+        return value_map is not None and _content_block_has_output(value_map)
+    return bool(
+        block_map.get("text")
+        or block_map.get("refusal")
+        or block_map.get("thinking")
+        or block_map.get("reasoning")
+        or block_map.get("data")
+        or block_map.get("transcript")
+        or block_map.get("partial_json")
+        or block_map.get("base64")
+        or block_map.get("url")
+    )
+
+
+def _content_has_output(content: Any) -> bool:
+    if isinstance(content, str):
+        return bool(content)
+    if isinstance(content, list):
+        return any(
+            _content_block_has_output(item)
+            for item in cast(list[Any], content)
+        )
+    return False
+
+
+def _tool_calls_have_output(calls: Any) -> bool:
+    if not isinstance(calls, list):
+        return False
+    for call in cast(list[Any], calls):
+        call_map = _as_mapping(call)
+        if call_map is not None:
+            if (
+                call_map.get("name")
+                or call_map.get("args")
+                or call_map.get("arguments")
+            ):
+                return True
+            fn_map = _as_mapping(call_map.get("function"))
+            if fn_map is not None and (
+                fn_map.get("name") or fn_map.get("arguments")
+            ):
+                return True
+        else:
+            if (
+                getattr(call, "name", None)
+                or getattr(call, "args", None)
+                or getattr(call, "arguments", None)
+            ):
+                return True
+            fn = getattr(call, "function", None)
+            if fn is not None and (
+                getattr(fn, "name", None) or getattr(fn, "arguments", None)
+            ):
+                return True
+    return False
+
+
+def is_output_stream_chunk(
+    token: str | list[str | dict[str, Any]],
+    chunk: GenerationChunk | ChatGenerationChunk | None,
+) -> bool:
+    """Whether an ``on_llm_new_token`` callback carries new, non-empty output."""
+    if _content_has_output(token):
+        return True
+    if chunk is None:
+        return False
+    if chunk.text:
+        return True
+    if not isinstance(chunk, ChatGenerationChunk):
+        return False
+    message = chunk.message
+    if _content_has_output(message.content):
+        return True
+    if isinstance(message, AIMessageChunk) and (
+        _tool_calls_have_output(message.tool_call_chunks)
+        or _tool_calls_have_output(message.tool_calls)
+        or _tool_calls_have_output(message.invalid_tool_calls)
+    ):
+        return True
+    additional_kwargs = message.additional_kwargs
+    if additional_kwargs:
+        for field in ("refusal", "reasoning_content"):
+            val = additional_kwargs.get(field)
+            if isinstance(val, str) and val:
+                return True
+        reasoning = additional_kwargs.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            return True
+        reasoning_map = _as_mapping(reasoning)
+        if reasoning_map is not None and _content_block_has_output(
+            {"type": "reasoning", **reasoning_map}
+        ):
+            return True
+        audio = _as_mapping(additional_kwargs.get("audio"))
+        if audio is not None and (
+            audio.get("data") or audio.get("transcript")
+        ):
+            return True
+        function_call = _as_mapping(additional_kwargs.get("function_call"))
+        if function_call is not None and (
+            function_call.get("name") or function_call.get("arguments")
+        ):
+            return True
+        if _tool_calls_have_output(additional_kwargs.get("tool_calls")):
+            return True
+    return False
+
+
 def is_stream_end_marker(
     token: str | list[str | dict[str, Any]],
     chunk: GenerationChunk | ChatGenerationChunk | None,
 ) -> bool:
     """Whether an ``on_llm_new_token`` call carries LangChain's end-of-stream marker."""
-    if token:
+    if is_output_stream_chunk(token, chunk):
         return False
     message = getattr(chunk, "message", None)
     return getattr(message, "chunk_position", None) == "last"

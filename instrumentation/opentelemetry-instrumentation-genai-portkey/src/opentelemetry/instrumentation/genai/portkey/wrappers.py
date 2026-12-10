@@ -82,6 +82,67 @@ class ChoiceBuffer:
                 buffer.append_arguments(str(args))
 
 
+def _has_portkey_chunk_output(chunk: Any) -> bool:
+    choices = get_property_value(chunk, "choices")
+    if (
+        choices is None
+        or not isinstance(choices, Iterable)
+        or isinstance(choices, (str, bytes, bytearray))
+    ):
+        return False
+    for choice in cast(Iterable[Any], choices):
+        text = get_property_value(choice, "text")
+        if isinstance(text, str) and text:
+            return True
+        delta = get_property_value(choice, "delta")
+        if delta is None:
+            continue
+        for field in ("content", "refusal", "reasoning_content", "reasoning"):
+            val = get_property_value(delta, field)
+            if isinstance(val, str) and val:
+                return True
+        content_blocks = get_property_value(delta, "content_blocks")
+        if (
+            content_blocks is not None
+            and isinstance(content_blocks, Iterable)
+            and not isinstance(content_blocks, (str, bytes, bytearray))
+        ):
+            for block in cast(Iterable[Any], content_blocks):
+                block_delta = get_property_value(block, "delta")
+                if block_delta is None:
+                    continue
+                for field in ("text", "thinking", "partial_json", "data"):
+                    val = get_property_value(block_delta, field)
+                    if isinstance(val, str) and val:
+                        return True
+        audio = get_property_value(delta, "audio")
+        if audio is not None and (
+            get_property_value(audio, "data")
+            or get_property_value(audio, "transcript")
+        ):
+            return True
+        function_call = get_property_value(delta, "function_call")
+        if function_call is not None and (
+            get_property_value(function_call, "name")
+            or get_property_value(function_call, "arguments")
+        ):
+            return True
+        tool_calls = get_property_value(delta, "tool_calls")
+        if (
+            tool_calls is not None
+            and isinstance(tool_calls, Iterable)
+            and not isinstance(tool_calls, (str, bytes, bytearray))
+        ):
+            for tool_call in cast(Iterable[Any], tool_calls):
+                function = get_property_value(tool_call, "function")
+                if function is not None and (
+                    get_property_value(function, "name")
+                    or get_property_value(function, "arguments")
+                ):
+                    return True
+    return False
+
+
 class _PortkeyStreamMixin:
     """Stream processing hooks shared by sync and async wrappers."""
 
@@ -141,6 +202,9 @@ class _PortkeyStreamMixin:
                     self._self_choice_buffers[idx].append_text_content(
                         str(text)
                     )
+
+    def _is_output_chunk(self, chunk: Any) -> bool:
+        return _has_portkey_chunk_output(chunk)
 
     def _set_output_messages(self) -> None:
         if not self._self_capture_content:

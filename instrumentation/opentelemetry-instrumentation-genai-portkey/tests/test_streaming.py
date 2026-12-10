@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from portkey_ai import Portkey
@@ -24,6 +24,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
@@ -773,3 +774,212 @@ async def test_async_streaming_request_failure_records_span(
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
         )
+
+
+def _portkey_metric_points(metric_reader):
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        metric.name: list(metric.data.data_points)
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+def test_sync_streaming_excludes_metadata_chunks_from_ttfc_and_tpoc(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    metric_reader,
+):
+    chunks = [
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(role="assistant", content=""),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id="call_1",
+                                type="function",
+                                function=None,
+                            )
+                        ]
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(content="Hello"),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(audio={"id": "audio-1"}),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                function=SimpleNamespace(
+                                    name="lookup", arguments=""
+                                ),
+                            )
+                        ]
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
+        ),
+    ]
+    # start=100.0; 6 chunks at 100.1..100.6 -> outputs at idx 2 (100.3) and
+    # idx 4 (100.5); stop=101.0.
+    clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 100.6, 101.0])
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        p = Portkey(api_key="test_pk", provider="openai")
+        _setup_mock_stream(p, _MockSyncStream(chunks))
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = p.chat.completions.create(
+                messages=[{"role": "user", "content": "Hi"}],
+                model="gpt-4o",
+                stream=True,
+            )
+            assert len(list(stream)) == len(chunks)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.3)
+
+    points = _portkey_metric_points(metric_reader)
+    (ttfc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.3)
+    (tpoc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ]
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.2)
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey,
+    reason="AsyncPortkey not available in this version of portkey-ai",
+)
+@pytest.mark.asyncio
+async def test_async_streaming_metadata_only_omits_ttfc_and_tpoc(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    metric_reader,
+):
+    chunks = [
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    delta=SimpleNamespace(role="assistant", content=""),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            id="c1",
+            model="gpt-4o",
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=0),
+        ),
+    ]
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        ap = AsyncPortkey(api_key="test_pk", provider="openai")
+        _setup_async_mock_stream(ap, _MockAsyncStream(chunks))
+        stream = await ap.chat.completions.create(
+            messages=[{"role": "user", "content": "Hi"}],
+            model="gpt-4o",
+            stream=True,
+        )
+        assert len([c async for c in stream]) == 2
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    points = _portkey_metric_points(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in points
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in points
+    )

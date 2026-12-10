@@ -14,18 +14,31 @@ from opentelemetry.instrumentation.genai.portkey import PortkeyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
 class InferenceStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
+    # The recorded cassette contains a single non-empty content chunk followed
+    # by an empty finish chunk, so time_per_output_chunk is not emitted.
     expected_metrics = (
         "gen_ai.client.operation.duration",
         "gen_ai.client.token.usage",
         "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        tpoc_count = report["statistics"]["seen_registry_metrics"].get(
+            "gen_ai.client.operation.time_per_output_chunk", 0
+        )
+        assert tpoc_count == 0, (
+            "single-output stream should not emit "
+            "gen_ai.client.operation.time_per_output_chunk; "
+            f"saw {tpoc_count} observation(s)"
+        )
 
     def run(
         self,
