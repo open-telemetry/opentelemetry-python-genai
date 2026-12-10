@@ -1,0 +1,1 @@
+Require `opentelemetry-util-genai` from the same minor release, e.g. `>= 1.4b0, <1.5`.
