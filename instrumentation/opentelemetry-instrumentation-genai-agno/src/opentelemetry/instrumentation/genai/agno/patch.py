@@ -697,12 +697,16 @@ def _extract_input_content(
         return ""
     if isinstance(input_val, Mapping):
         typed_mapping = cast(Mapping[str, Any], input_val)
-        if treat_message_dict and isinstance(typed_mapping.get("role"), str):
-            content = typed_mapping.get("content")
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                return format_content(cast(list[Any], content))
+        if treat_message_dict:
+            from agno.models.message import Message
+
+            try:
+                message = Message.model_validate(typed_mapping)
+            except Exception:
+                pass
+            else:
+                if message.content is not None:
+                    return format_content(message.content)
         return format_content(typed_mapping)
     content = _get_property_value(input_val, "content")
     if content is not None:
