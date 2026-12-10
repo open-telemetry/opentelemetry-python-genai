@@ -131,10 +131,6 @@ class FetchResponseInvocation(GenAIInvocation):
             for k, v in (
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
                 (GenAI.GEN_AI_RESPONSE_ID, response_id),
-                (
-                    GenAI.GEN_AI_REQUEST_STREAM,
-                    True if request_stream else None,
-                ),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
             )

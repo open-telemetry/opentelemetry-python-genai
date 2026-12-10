@@ -123,11 +123,13 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         self.assertEqual(invocation.response_id, RESPONSE_ID)
         invocation.stop()
 
-    def test_request_stream_is_set_at_span_creation(self) -> None:
+    def test_request_stream_set_at_creation(self) -> None:
         invocation = self._fetch_response(request_stream=True)
 
-        self.assertIs(
-            invocation.span.attributes[GenAI.GEN_AI_REQUEST_STREAM], True
+        self.assertIs(invocation.request_stream, True)
+        # gen_ai.request.stream is not sampling-relevant on fetch_response.
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM, invocation.span.attributes
         )
         invocation.stop()
         attrs = self._get_finished_spans()[0].attributes
@@ -139,6 +141,17 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         self.assertNotIn(
             GenAI.GEN_AI_REQUEST_STREAM, metric_points[0].attributes
         )
+
+    def test_request_stream_set_at_creation_recorded_on_fail(self) -> None:
+        invocation = self._fetch_response(request_stream=True)
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM, invocation.span.attributes
+        )
+        invocation.fail(ValueError("boom"))
+
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertIs(attrs[GenAI.GEN_AI_REQUEST_STREAM], True)
+        self.assertIsInstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
 
     def test_request_stream_set_after_construction_lands_on_span(self) -> None:
         invocation = self._fetch_response()
