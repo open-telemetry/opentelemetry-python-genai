@@ -12,7 +12,7 @@ from typing import Any
 from tests.harness import patched_runtime_agent, runtime_request
 
 from opentelemetry.instrumentation.genai.qwenpaw import QwenPawInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.semconv._incubating.attributes import (
