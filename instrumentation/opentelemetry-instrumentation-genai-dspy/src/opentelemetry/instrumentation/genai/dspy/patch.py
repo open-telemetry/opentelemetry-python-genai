@@ -684,7 +684,7 @@ def _extract_provider_usages(
     raw_usages: list[Mapping[str, object]] = []
     for response in responses:
         usage = getattr(response, "usage", None)
-        if usage is not None and not _has_usage_tokens(usage):
+        if not _has_usage_tokens(usage):
             continue
         raw_usage = _extract_provider_usage(response)
         if raw_usage is not None:
