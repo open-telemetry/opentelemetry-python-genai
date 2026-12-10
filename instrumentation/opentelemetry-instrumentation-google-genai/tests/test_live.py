@@ -5369,7 +5369,7 @@ async def test_live_ensure_active_generation_fails_invocation_on_context_error(
         patch("google.genai.live.ws_connect", _make_fake_ws_connect(fake_ws)),
         patch.object(
             live_module,
-            "_extract_tool_definitions",
+            "_ActiveGeneration",
             side_effect=RuntimeError("boom"),
         ),
     ):
@@ -6066,3 +6066,414 @@ async def test_live_deferred_sends_isolate_post_send_mutations(
                 },
             },
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_mode", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_live_connect_isolates_post_connect_config_mutations(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    capture_mode: str,
+):
+    from google import genai
+
+    ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Hello."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    sys_part = genai_types.Part(text="Original instruction")
+    sys_content = genai_types.Content(parts=[sys_part])
+    has_json_schema_field = (
+        "parameters_json_schema"
+        in genai_types.FunctionDeclaration.model_fields
+    )
+    schema_props: dict[str, Any] = {"city": {"type": "string"}}
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": schema_props,
+    }
+    if has_json_schema_field:
+        fn_decl = genai_types.FunctionDeclaration(
+            name="get_weather",
+            description="Original description",
+            parameters_json_schema=schema,
+        )
+    else:
+        fn_decl = genai_types.FunctionDeclaration(
+            name="get_weather",
+            description="Original description",
+        )
+    tool = genai_types.Tool(function_declarations=[fn_decl])
+    tools_list = [tool]
+    config = genai_types.LiveConnectConfig(
+        response_modalities=[genai_types.Modality.TEXT],
+        system_instruction=sys_content,
+        tools=tools_list,
+    )
+
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)),
+        patch.object(
+            live_module,
+            "_extract_system_instruction",
+            wraps=live_module._extract_system_instruction,
+        ) as spy_extract_sys,
+        patch.object(
+            live_module,
+            "_extract_tool_definitions",
+            wraps=live_module._extract_tool_definitions,
+        ) as spy_extract_tools,
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=capture_mode,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+                config=config,
+            ) as session:
+                # Mutate nested objects after connect yields but before first reply.
+                sys_part.text = "Mutated instruction"
+                sys_content.parts = []
+                schema_props["city"]["type"] = "integer"
+                schema_props["extra"] = {"type": "boolean"}
+                fn_decl.name = "mutated_weather"
+                fn_decl.description = "Mutated description"
+                tool.function_declarations = []
+                tools_list.clear()
+
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    if capture_mode == "NO_CONTENT":
+        spy_extract_sys.assert_not_called()
+        spy_extract_tools.assert_not_called()
+        assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        assert GenAI.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+    else:
+        assert span.attributes[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"type": "text", "content": "Original instruction"},
+        )
+        expected_tool: dict[str, Any] = {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Original description",
+        }
+        if has_json_schema_field:
+            expected_tool["parameters"] = {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            }
+        assert span.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS] == (
+            expected_tool,
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_send_isolates_in_flight_mutations_and_discards_on_failure(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+    fail_next_send = False
+
+    class _GatedSendWebSocket(_FakeWebSocket):
+        async def send(self, payload: str | bytes) -> None:
+            nonlocal fail_next_send
+            raw = (
+                payload.decode("utf-8")
+                if isinstance(payload, bytes)
+                else str(payload)
+            )
+            frame = json.loads(raw)
+            if "setup" not in frame:
+                send_entered.set()
+                await release_send.wait()
+                if fail_next_send:
+                    fail_next_send = False
+                    raise RuntimeError("send failed")
+            await super().send(payload)
+
+    async def _run_with_in_flight_mutation(coro, mutate_fn):
+        send_entered.clear()
+        release_send.clear()
+        task = asyncio.create_task(coro)
+        await send_entered.wait()
+        mutate_fn()
+        release_send.set()
+        await task
+
+    has_context_update = hasattr(
+        genai_types, "LiveClientContextUpdate"
+    ) and hasattr(genai_live.AsyncSession, "send_context_update")
+
+    ws = _GatedSendWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Done."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                # 1. send_tool_response mutated while blocked in ws.send.
+                nested_items = ["alpha", "beta"]
+                resp_payload: dict[str, Any] = {
+                    "status": "original",
+                    "nested": {"items": nested_items},
+                }
+                fn_resp = genai_types.FunctionResponse(
+                    id="call-1",
+                    name="lookup",
+                    response=resp_payload,
+                )
+                dict_vals = [1, 2]
+                dict_resp: dict[str, Any] = {
+                    "id": "call-dict",
+                    "name": "dict_fn",
+                    "response": {"vals": dict_vals},
+                }
+                fr_list: list[Any] = [fn_resp, dict_resp]
+
+                def _mutate_tool_resp() -> None:
+                    fr_list.clear()
+                    fn_resp.id = "mutated-id"
+                    fn_resp.name = "mutated-name"
+                    if fn_resp.response is not None:
+                        fn_resp.response["status"] = "mutated"
+                    resp_payload["status"] = "mutated"
+                    nested_items.append("mutated")
+                    dict_resp["id"] = "mutated-dict-id"
+                    dict_vals.append(99)
+
+                await _run_with_in_flight_mutation(
+                    session.send_tool_response(function_responses=fr_list),
+                    _mutate_tool_resp,
+                )
+
+                # 2. Legacy session.send mutated while blocked in ws.send.
+                legacy_tags = ["v1"]
+                legacy_payload: dict[str, Any] = {
+                    "source": "legacy",
+                    "tags": legacy_tags,
+                }
+                legacy_fr = genai_types.FunctionResponse(
+                    id="call-2",
+                    name="legacy_fn",
+                    response=legacy_payload,
+                )
+
+                def _mutate_legacy() -> None:
+                    legacy_fr.id = "mutated-legacy-id"
+                    if legacy_fr.response is not None:
+                        legacy_fr.response["source"] = "mutated"
+                    legacy_payload["source"] = "mutated"
+                    legacy_tags.append("mutated")
+
+                await _run_with_in_flight_mutation(
+                    session.send(input=legacy_fr),
+                    _mutate_legacy,
+                )
+
+                # 3. send_context_update mutated while blocked in ws.send.
+                if has_context_update:
+                    sys_part = genai_types.Part(text="Original instruction")
+                    sys_content = genai_types.Content(parts=[sys_part])
+                    schema_props: dict[str, Any] = {"city": {"type": "string"}}
+                    schema: dict[str, Any] = {
+                        "type": "object",
+                        "properties": schema_props,
+                    }
+                    fn_decl = genai_types.FunctionDeclaration(
+                        name="get_weather",
+                        description="Original description",
+                        parameters_json_schema=schema,
+                    )
+                    tool = genai_types.Tool(function_declarations=[fn_decl])
+                    tools_list = [tool]
+
+                    def _mutate_ctx() -> None:
+                        sys_part.text = "Mutated instruction"
+                        sys_content.parts = []
+                        schema_props["city"]["type"] = "integer"
+                        fn_decl.name = "mutated_weather"
+                        fn_decl.description = "Mutated description"
+                        tools_list.clear()
+
+                    await _run_with_in_flight_mutation(
+                        session.send_context_update(
+                            system_instruction=sys_content,
+                            tools=tools_list,
+                        ),
+                        _mutate_ctx,
+                    )
+
+                # 4. Rejected (validation error) and failed (transport error)
+                # sends must not apply their pre-built snapshots, and a
+                # top-level iterator input must not be consumed before the SDK.
+                with pytest.raises(ValueError):
+                    await session.send_tool_response(
+                        function_responses=genai_types.FunctionResponse(
+                            name="missing_id",
+                            response={"rejected": True},
+                        )
+                    )
+
+                consumed = False
+
+                def _gen_responses():
+                    nonlocal consumed
+                    consumed = True
+                    yield genai_types.FunctionResponse(
+                        id="gen-1", name="gen_fn", response={}
+                    )
+
+                gen_input: Any = _gen_responses()
+                with pytest.raises(ValueError):
+                    await session.send_tool_response(
+                        function_responses=gen_input
+                    )
+                assert not consumed
+
+                fail_next_send = True
+                with pytest.raises(RuntimeError, match="send failed"):
+                    await _run_with_in_flight_mutation(
+                        session.send_tool_response(
+                            function_responses=genai_types.FunctionResponse(
+                                id="call-failed",
+                                name="fail_fn",
+                                response={"failed": True},
+                            )
+                        ),
+                        lambda: None,
+                    )
+
+                if has_context_update:
+                    fail_next_send = True
+                    with pytest.raises(RuntimeError, match="send failed"):
+                        await _run_with_in_flight_mutation(
+                            session.send_context_update(
+                                system_instruction="Rejected instruction"
+                            ),
+                            lambda: None,
+                        )
+
+                async for _ in session.receive():
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": {
+                        "status": "original",
+                        "nested": {"items": ("alpha", "beta")},
+                    },
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-dict",
+                    "response": {"vals": (1, 2)},
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": {
+                        "source": "legacy",
+                        "tags": ("v1",),
+                    },
+                },
+            ),
+        },
+    )
+    if has_context_update:
+        assert span.attributes[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"type": "text", "content": "Original instruction"},
+        )
+        assert span.attributes[GenAI.GEN_AI_TOOL_DEFINITIONS] == (
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Original description",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_fake_live_websocket_raises_on_exhaustion():
+    from google import genai
+
+    ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Unfinished turn"}],
+                    },
+                }
+            },
+        ]
+    )
+
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        client = genai.Client(api_key="test-key", vertexai=False)
+        async with client.aio.live.connect(
+            model="gemini-2.5-flash-native-audio-preview-12-2025",
+        ) as session:
+            received = []
+            with pytest.raises(AssertionError, match="exhausted"):
+                async for msg in session.receive():
+                    received.append(msg)
+
+    assert len(received) == 1
