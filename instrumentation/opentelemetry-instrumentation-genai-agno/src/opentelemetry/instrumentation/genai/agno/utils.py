@@ -506,7 +506,8 @@ _KNOWN_PROVIDERS: dict[str, str] = {
     "llama_cpp": "llama_cpp",
     "lmstudio": "lmstudio",
     "minimax": "minimax",
-    "moonshot": "moonshot",
+    # The semantic conventions register Moonshot AI as "moonshot_ai".
+    "moonshot": "moonshot_ai",
     "openrouter": "openrouter",
     "sambanova": "sambanova",
     "azureaifoundry": GenAiProviderNameValues.AZURE_AI_INFERENCE.value,
@@ -789,7 +790,7 @@ _MODEL_CLASS_NAME_TO_PROVIDER: dict[str, str] = {
     "Cloudflare": "cloudflare",
     "AIMLAPI": "aimlapi",
     "MiniMax": "minimax",
-    "MoonShot": "moonshot",
+    "MoonShot": "moonshot_ai",
     "InternLM": "internlm",
     "Siliconflow": "siliconflow",
     "LlamaCpp": "llama_cpp",
