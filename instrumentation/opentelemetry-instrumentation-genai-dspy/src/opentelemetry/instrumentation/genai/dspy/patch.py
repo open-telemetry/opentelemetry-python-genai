@@ -10,9 +10,11 @@ import urllib.parse
 from collections.abc import (
     Awaitable,
     Callable,
+    Iterator,
     Mapping,
     Sequence,
 )
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -84,6 +86,18 @@ _COMPUTE_EMBEDDINGS = "_compute_embeddings"
 _ACOMPUTE_EMBEDDINGS = "_acompute_embeddings"
 _GET_LITELLM = "_get_litellm"
 
+_LM_EXECUTION_MODULE = "dspy.clients.execution"
+_LM_LEGACY_SYNC_COMPLETIONS: tuple[str, ...] = (
+    "litellm_completion",
+    "litellm_text_completion",
+    "litellm_responses_completion",
+)
+_LM_LEGACY_ASYNC_COMPLETIONS: tuple[str, ...] = (
+    "alitellm_completion",
+    "alitellm_text_completion",
+    "alitellm_responses_completion",
+)
+
 
 @dataclass(slots=True)
 class _LMHistoryMetadata:
@@ -93,6 +107,34 @@ class _LMHistoryMetadata:
     response_model: str | None = None
 
 
+@dataclass(slots=True)
+class _DeferredLMInvocation:
+    handler: TelemetryHandler
+    instance: LM
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    wrapped: Callable[..., Any]
+    stack: ExitStack
+    invocation: InferenceInvocation | None = None
+
+    def ensure_started(self) -> InferenceInvocation:
+        if self.invocation is None:
+            invocation = _start_lm_invocation(
+                self.handler,
+                self.instance,
+                self.args,
+                self.kwargs,
+                self.wrapped,
+            )
+            self.stack.enter_context(invocation)
+            self.invocation = invocation
+        return self.invocation
+
+
+_lm_execution_finalize_patched: bool = False
+_lm_execution_engine_patched: bool = False
+_lm_legacy_patched_completions: tuple[str, ...] = ()
+
 _in_retrieval_invocation: ContextVar[bool] = ContextVar(
     "_in_retrieval_invocation", default=False
 )
@@ -101,6 +143,9 @@ _active_embedding_invocation: ContextVar[EmbeddingInvocation | None] = (
 )
 _current_lm_history_entry: ContextVar[_LMHistoryMetadata | None] = ContextVar(
     "_current_lm_history_entry", default=None
+)
+_pending_lm_invocation: ContextVar[_DeferredLMInvocation | None] = ContextVar(
+    "_pending_lm_invocation", default=None
 )
 
 if TYPE_CHECKING:
@@ -342,6 +387,12 @@ def patch_dspy(handler: TelemetryHandler) -> None:
         pass
 
     if hasattr(dspy, "LM"):
+        global _lm_execution_finalize_patched
+        global _lm_execution_engine_patched, _lm_legacy_patched_completions
+        _lm_execution_finalize_patched = False
+        _lm_execution_engine_patched = False
+        _lm_legacy_patched_completions = ()
+
         lm_module = dspy.LM.__module__
         lm_name = dspy.LM.__name__
         _wrap_function(
@@ -367,19 +418,42 @@ def patch_dspy(handler: TelemetryHandler) -> None:
                 _lm_process_response(),
             )
         try:
-            import_module("dspy.clients.execution")
-
-            _wrap_function(
-                "dspy.clients.execution",
-                "finalize",
-                _lm_finalize(),
-            )
+            execution_mod = import_module(_LM_EXECUTION_MODULE)
+            if hasattr(execution_mod, "finalize"):
+                _wrap_function(
+                    _LM_EXECUTION_MODULE,
+                    "finalize",
+                    _lm_finalize(),
+                )
+                _lm_execution_finalize_patched = True
+            if hasattr(execution_mod, "_engine"):
+                _wrap_function(
+                    _LM_EXECUTION_MODULE,
+                    "_engine",
+                    _lm_start_deferred(),
+                )
+                _lm_execution_engine_patched = True
         except (ImportError, AttributeError):
             pass
+
+        if not _lm_execution_engine_patched:
+            lm_mod = import_module(lm_module)
+            patched_names: list[str] = []
+            for fn_name in _LM_LEGACY_SYNC_COMPLETIONS:
+                if hasattr(lm_mod, fn_name):
+                    _wrap_function(lm_module, fn_name, _lm_start_deferred())
+                    patched_names.append(fn_name)
+            for fn_name in _LM_LEGACY_ASYNC_COMPLETIONS:
+                if hasattr(lm_mod, fn_name):
+                    _wrap_function(lm_module, fn_name, _lm_astart_deferred())
+                    patched_names.append(fn_name)
+            _lm_legacy_patched_completions = tuple(patched_names)
 
 
 def unpatch_dspy() -> None:
     """Remove patches from DSPy classes."""
+    global _lm_execution_finalize_patched
+    global _lm_execution_engine_patched, _lm_legacy_patched_completions
     import dspy
     import dspy.predict.react
 
@@ -426,9 +500,38 @@ def unpatch_dspy() -> None:
             unwrap(dspy.LM, "update_history")
         if hasattr(dspy.LM, "_process_lm_response"):
             unwrap(dspy.LM, "_process_lm_response")
-        dspy_execution = sys.modules.get("dspy.clients.execution")
-        if dspy_execution is not None and hasattr(dspy_execution, "finalize"):
-            unwrap(dspy_execution, "finalize")
+        dspy_execution = sys.modules.get(_LM_EXECUTION_MODULE)
+        if dspy_execution is not None:
+            if _lm_execution_finalize_patched and hasattr(
+                dspy_execution, "finalize"
+            ):
+                unwrap(dspy_execution, "finalize")
+            if _lm_execution_engine_patched and hasattr(
+                dspy_execution, "_engine"
+            ):
+                unwrap(dspy_execution, "_engine")
+        lm_mod = sys.modules.get(dspy.LM.__module__)
+        if lm_mod is not None and _lm_legacy_patched_completions:
+            for fn_name in _lm_legacy_patched_completions:
+                if hasattr(lm_mod, fn_name):
+                    unwrap(lm_mod, fn_name)
+    _lm_execution_finalize_patched = False
+    _lm_execution_engine_patched = False
+    _lm_legacy_patched_completions = ()
+
+
+def _find_lm_request(
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> LMRequestProtocol | None:
+    for candidate in (
+        kwargs.get("request"),
+        args[0] if args else None,
+        kwargs.get("prompt"),
+    ):
+        if isinstance(candidate, LMRequestProtocol):
+            return candidate
+    return None
 
 
 def _start_lm_invocation(
@@ -438,15 +541,7 @@ def _start_lm_invocation(
     kwargs: dict[str, Any],
     wrapped: Callable[..., Any],
 ) -> InferenceInvocation:
-    req_obj: LMRequestProtocol | None = None
-    for candidate in (
-        kwargs.get("request"),
-        args[0] if args else None,
-        kwargs.get("prompt"),
-    ):
-        if isinstance(candidate, LMRequestProtocol):
-            req_obj = candidate
-            break
+    req_obj = _find_lm_request(args, kwargs)
 
     req_model = req_obj.model if req_obj is not None else None
     provider = resolve_provider(instance, model=req_model)
@@ -669,6 +764,168 @@ def _set_lm_invocation_response(
         )
 
 
+def _lm_start_deferred() -> Callable[..., Any]:
+    # Wraps post-cache hooks (_engine on DSPy 3.4+, litellm_*completion on 3.3)
+    # so cache hits return without starting a span.
+    def traced_method(
+        wrapped: Callable[..., Any],
+        instance: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        pending = _pending_lm_invocation.get()
+        if pending is not None:
+            pending.ensure_started()
+        return wrapped(*args, **kwargs)
+
+    return traced_method
+
+
+def _lm_astart_deferred() -> Callable[..., Any]:
+    async def traced_method(
+        wrapped: Callable[..., Awaitable[Any]],
+        instance: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        pending = _pending_lm_invocation.get()
+        if pending is not None:
+            pending.ensure_started()
+        return await wrapped(*args, **kwargs)
+
+    return traced_method
+
+
+def _extract_cache_enabled(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Mapping):
+        enabled = cast(Mapping[str, object], value).get("enabled")
+        return bool(enabled) if enabled is not None else None
+    enabled = getattr(value, "enabled", None)
+    if enabled is not None:
+        return bool(enabled)
+    return None
+
+
+def _resolve_lm_cache_enabled(
+    instance: LM,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> bool:
+    if _lm_execution_engine_patched:
+        if not getattr(instance, "_cache_responses", True):
+            return False
+        if "cache" in kwargs:
+            return bool(kwargs["cache"])
+        return bool(instance.cache)
+
+    req_obj = _find_lm_request(args, kwargs)
+    if "cache" in kwargs:
+        cache_arg = kwargs["cache"]
+        override = _extract_cache_enabled(cache_arg)
+        if req_obj is not None:
+            return override if override is not None else bool(instance.cache)
+        return override if override is not None else bool(cache_arg)
+
+    if req_obj is not None:
+        req_config = getattr(req_obj, "config", None)
+        req_cache = getattr(req_config, "cache", None)
+        req_cache_enabled = _extract_cache_enabled(req_cache)
+        if req_cache_enabled is not None:
+            return req_cache_enabled
+
+    return bool(instance.cache)
+
+
+def _is_dspy_cache_active() -> bool:
+    import dspy
+    from dspy.clients.cache import Cache
+
+    cache: object = getattr(dspy, "cache", None)
+    if cache is None:
+        return False
+    cache_dict: object = getattr(cache, "__dict__", None)
+    has_instance_get = isinstance(cache_dict, dict) and "get" in cache_dict
+    if not has_instance_get and getattr(type(cache), "get", None) is Cache.get:
+        return bool(
+            getattr(cache, "enable_memory_cache", False)
+            or getattr(cache, "enable_disk_cache", False)
+        )
+    return callable(getattr(cache, "get", None))
+
+
+def _can_defer_lm_invocation(
+    instance: LM,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    wrapped: Callable[..., Any],
+    *,
+    asynchronous: bool,
+) -> bool:
+    if not _lm_execution_engine_patched and not _lm_legacy_patched_completions:
+        return False
+    if not str(getattr(wrapped, "__module__", "")).startswith("dspy."):
+        return False
+    if not _resolve_lm_cache_enabled(instance, args, kwargs):
+        return False
+    if not _is_dspy_cache_active():
+        return False
+    import dspy
+
+    method_name = "aforward" if asynchronous else "forward"
+    return method_name not in vars(instance) and getattr(
+        type(instance), method_name, None
+    ) is getattr(dspy.LM, method_name, None)
+
+
+def _finalize_lm_invocation(
+    handler: TelemetryHandler,
+    pending: _DeferredLMInvocation,
+    result: object,
+) -> None:
+    if pending.invocation is not None:
+        _set_lm_invocation_response(
+            handler,
+            pending.invocation,
+            result,
+            history_entry=_current_lm_history_entry.get(),
+        )
+
+
+@contextmanager
+def _lm_invocation_scope(
+    handler: TelemetryHandler,
+    instance: LM,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    wrapped: Callable[..., Any],
+    *,
+    asynchronous: bool,
+) -> Iterator[_DeferredLMInvocation]:
+    with ExitStack() as stack:
+        pending = _DeferredLMInvocation(
+            handler=handler,
+            instance=instance,
+            args=args,
+            kwargs=kwargs,
+            wrapped=wrapped,
+            stack=stack,
+        )
+        pending_token = _pending_lm_invocation.set(pending)
+        # Isolate per-call history metadata from concurrent calls on the shared LM instance.
+        history_token = _current_lm_history_entry.set(None)
+        try:
+            if not _can_defer_lm_invocation(
+                instance, args, kwargs, wrapped, asynchronous=asynchronous
+            ):
+                pending.ensure_started()
+            yield pending
+        finally:
+            _current_lm_history_entry.reset(history_token)
+            _pending_lm_invocation.reset(pending_token)
+
+
 def _lm_call(handler: TelemetryHandler) -> Callable[..., Any]:
     def traced_method(
         wrapped: Callable[..., Any],
@@ -676,24 +933,12 @@ def _lm_call(handler: TelemetryHandler) -> Callable[..., Any]:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        invocation = _start_lm_invocation(
-            handler, instance, args, kwargs, wrapped
-        )
-        # Isolate per-call history metadata from concurrent calls on the shared LM instance.
-        token = _current_lm_history_entry.set(None)
-        try:
-            with invocation:
-                result = wrapped(*args, **kwargs)
-                history_entry = _current_lm_history_entry.get()
-                _set_lm_invocation_response(
-                    handler,
-                    invocation,
-                    result,
-                    history_entry=history_entry,
-                )
-                return result
-        finally:
-            _current_lm_history_entry.reset(token)
+        with _lm_invocation_scope(
+            handler, instance, args, kwargs, wrapped, asynchronous=False
+        ) as pending:
+            result = wrapped(*args, **kwargs)
+            _finalize_lm_invocation(handler, pending, result)
+            return result
 
     return traced_method
 
@@ -705,24 +950,12 @@ def _lm_acall(handler: TelemetryHandler) -> Callable[..., Any]:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        invocation = _start_lm_invocation(
-            handler, instance, args, kwargs, wrapped
-        )
-        # Isolate per-call history metadata from concurrent calls on the shared LM instance.
-        token = _current_lm_history_entry.set(None)
-        try:
-            with invocation:
-                result = await wrapped(*args, **kwargs)
-                history_entry = _current_lm_history_entry.get()
-                _set_lm_invocation_response(
-                    handler,
-                    invocation,
-                    result,
-                    history_entry=history_entry,
-                )
-                return result
-        finally:
-            _current_lm_history_entry.reset(token)
+        with _lm_invocation_scope(
+            handler, instance, args, kwargs, wrapped, asynchronous=True
+        ) as pending:
+            result = await wrapped(*args, **kwargs)
+            _finalize_lm_invocation(handler, pending, result)
+            return result
 
     return traced_method
 
