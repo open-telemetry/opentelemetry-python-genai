@@ -32,16 +32,16 @@ This instrumentation emits telemetry using the latest GenAI semantic
 conventions and does not capture prompt or completion content by default.
 Behavior is controlled via environment variables:
 
-- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` - enable capture of
+- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` - enable capture of
     prompts, completions, tool arguments, and return values. Supported values
     are ``span_only``, ``event_only``, and ``span_and_event``.
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` together with
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` together with
   ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH=<fsspec-uri>`` - upload
   prompts and completions to an ``fsspec``-compatible destination
   (local filesystem, ``gs://``, ``s3://``, etc.) and record reference URIs as
   ``gen_ai.input.messages.ref`` / ``gen_ai.output.messages.ref`` attributes.
   Inline content is not captured unless
-  ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` is also set.
+  ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` is also set.
 
 See the `opentelemetry-util-genai README
 <https://github.com/open-telemetry/opentelemetry-python-contrib/blob/main/util/opentelemetry-util-genai/README.rst>`_
@@ -52,7 +52,7 @@ A custom ``CompletionHook`` implementation can also be passed programmatically::
     OpenAIInstrumentor().instrument(completion_hook=my_hook)
 
 When provided, this takes precedence over the hook resolved from
-``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK``.
+``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK``.
 
 API
 ---

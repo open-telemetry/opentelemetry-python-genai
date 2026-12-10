@@ -28,5 +28,5 @@ Run
 
     opentelemetry-instrument python agent.py
 
-Set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`` to capture
+Set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`` to capture
 prompt and completion content on spans.

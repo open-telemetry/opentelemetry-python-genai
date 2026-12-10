@@ -273,7 +273,7 @@ or `uv run tox -e py312-test-instrumentation-genai-<lib>` fails.
 
 | Asset | Required content | Status |
 |---|---|---|
-| `README.rst` | install snippet, usage snippet importing from `opentelemetry.instrumentation.genai.<lib>`, pointer to `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` and the util-genai README, pointers to `tests/conformance/` and minimal usage examples | |
+| `README.rst` | install snippet, usage snippet importing from `opentelemetry.instrumentation.genai.<lib>`, pointer to `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` and the util-genai README, pointers to `tests/conformance/` and minimal usage examples | |
 | `src/opentelemetry/instrumentation/genai/<lib>/__init__.py` module docstring | usage example using the new module path; configuration section listing the env vars users actually need | |
 
 Render only rows that are missing/wrong/stale (e.g. README still imports

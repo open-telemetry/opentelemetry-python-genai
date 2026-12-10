@@ -184,22 +184,149 @@ class TestDeprecatedMessagePartNames(unittest.TestCase):
 
 
 class TestShouldCaptureContent(unittest.TestCase):
-    def test_get_content_capturing_mode(self):  # pylint: disable=no-self-use
+    def test_get_content_capturing_mode(self):
         for content_capture, expected_content_capturing in [
             ("NO_CONTENT", ContentCapturingMode.NO_CONTENT),
             ("EVENT_ONLY", ContentCapturingMode.EVENT_ONLY),
             ("SPAN_ONLY", ContentCapturingMode.SPAN_ONLY),
             ("SPAN_AND_EVENT", ContentCapturingMode.SPAN_AND_EVENT),
+            ("span_only", ContentCapturingMode.SPAN_ONLY),
+            ("  event_only  ", ContentCapturingMode.EVENT_ONLY),
             ("", ContentCapturingMode.NO_CONTENT),
+            ("   ", ContentCapturingMode.NO_CONTENT),
         ]:
-            with patch.dict(
-                os.environ,
-                {
-                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": content_capture,
-                },
+            with (
+                self.subTest(content_capture=content_capture),
+                patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": content_capture,
+                    },
+                    clear=True,
+                ),
+                self.assertNoLogs(
+                    "opentelemetry.util.genai.utils", level="WARNING"
+                ),
             ):
                 assert (
                     get_content_capturing_mode() == expected_content_capturing
+                )
+
+    def test_get_content_capturing_mode_unset(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            self.assertNoLogs(
+                "opentelemetry.util.genai.utils", level="WARNING"
+            ),
+        ):
+            assert (
+                get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
+            )
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "INVALID_VALUE",
+        },
+        clear=True,
+    )
+    def test_get_content_capturing_mode_with_invalid_envvar_value(self):
+        with self.assertLogs(
+            "opentelemetry.util.genai.utils", level="WARNING"
+        ) as cm:
+            assert (
+                get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
+            )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(
+            "INVALID_VALUE is not a valid option for "
+            "`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`",
+            cm.output[0],
+        )
+
+    def test_get_content_capturing_mode_deprecated_fallback(self):
+        for env, expected in [
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "NO_CONTENT",
+                },
+                ContentCapturingMode.NO_CONTENT,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
+                },
+                ContentCapturingMode.EVENT_ONLY,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
+                },
+                ContentCapturingMode.SPAN_ONLY,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
+                },
+                ContentCapturingMode.SPAN_AND_EVENT,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": " span_only ",
+                },
+                ContentCapturingMode.SPAN_ONLY,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "",
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
+                },
+                ContentCapturingMode.SPAN_ONLY,
+            ),
+            (
+                {
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "   ",
+                    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "EVENT_ONLY",
+                },
+                ContentCapturingMode.EVENT_ONLY,
+            ),
+        ]:
+            with (
+                self.subTest(env=env),
+                patch.dict(os.environ, env, clear=True),
+                self.assertLogs(
+                    "opentelemetry.util.genai.utils", level="WARNING"
+                ) as cm,
+            ):
+                assert get_content_capturing_mode() == expected
+            self.assertEqual(len(cm.output), 1)
+            self.assertIn(
+                "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+                cm.output[0],
+            )
+            self.assertIn("deprecated", cm.output[0])
+            self.assertIn(
+                "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", cm.output[0]
+            )
+
+    def test_get_content_capturing_mode_deprecated_empty_does_not_warn(self):
+        for empty in ("", "   "):
+            with (
+                self.subTest(empty=empty),
+                patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": empty,
+                    },
+                    clear=True,
+                ),
+                self.assertNoLogs(
+                    "opentelemetry.util.genai.utils", level="WARNING"
+                ),
+            ):
+                assert (
+                    get_content_capturing_mode()
+                    == ContentCapturingMode.NO_CONTENT
                 )
 
     @patch.dict(
@@ -207,16 +334,65 @@ class TestShouldCaptureContent(unittest.TestCase):
         {
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "INVALID_VALUE",
         },
+        clear=True,
     )
-    def test_get_content_capturing_mode_with_invalid_envvar_value(
-        self,
-    ):  # pylint: disable=no-self-use
-        with self.assertLogs(level="WARNING") as cm:
+    def test_get_content_capturing_mode_deprecated_invalid_value(self):
+        with self.assertLogs(
+            "opentelemetry.util.genai.utils", level="WARNING"
+        ) as cm:
+            assert (
+                get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
+            )
+        self.assertEqual(len(cm.output), 2)
+        self.assertIn("deprecated", cm.output[0])
+        self.assertIn(
+            "INVALID_VALUE is not a valid option for "
+            "`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`",
+            cm.output[1],
+        )
+
+    def test_get_content_capturing_mode_new_envvar_takes_precedence(self):
+        for new_val, old_val, expected in [
+            ("SPAN_ONLY", "EVENT_ONLY", ContentCapturingMode.SPAN_ONLY),
+            ("NO_CONTENT", "SPAN_AND_EVENT", ContentCapturingMode.NO_CONTENT),
+        ]:
+            with (
+                self.subTest(new_val=new_val, old_val=old_val),
+                patch.dict(
+                    os.environ,
+                    {
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": new_val,
+                        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": old_val,
+                    },
+                    clear=True,
+                ),
+                self.assertNoLogs(
+                    "opentelemetry.util.genai.utils", level="WARNING"
+                ),
+            ):
+                assert get_content_capturing_mode() == expected
+
+    @patch.dict(
+        os.environ,
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "INVALID_VALUE",
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY",
+        },
+        clear=True,
+    )
+    def test_get_content_capturing_mode_invalid_new_does_not_fallback(self):
+        with self.assertLogs(
+            "opentelemetry.util.genai.utils", level="WARNING"
+        ) as cm:
             assert (
                 get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
             )
         self.assertEqual(len(cm.output), 1)
-        self.assertIn("INVALID_VALUE is not a valid option for ", cm.output[0])
+        self.assertIn(
+            "INVALID_VALUE is not a valid option for "
+            "`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`",
+            cm.output[0],
+        )
 
 
 class TestTelemetryHandler(unittest.TestCase):

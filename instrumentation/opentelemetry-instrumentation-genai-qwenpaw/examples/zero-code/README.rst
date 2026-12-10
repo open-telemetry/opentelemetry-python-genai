@@ -12,7 +12,7 @@ logs and metrics, to an OTLP compatible endpoint.
 
 Note: `.env <.env>`_ file configures additional environment variables:
 
-- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`` configures
+- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`` configures
   QwenPaw instrumentation to capture the turn's input and output messages on
   span attributes.
 

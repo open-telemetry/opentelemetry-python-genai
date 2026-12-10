@@ -111,12 +111,12 @@ as the reference:
 - In `_instrument(**kwargs)`, resolve the hook as
   `kwargs.get("completion_hook") or load_completion_hook()` and pass it to the handler
   (`TelemetryHandler(..., completion_hook=...)`). `load_completion_hook()` returns the hook
-  named by `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` (e.g. `upload`) via its entry point, or a
+  named by `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` (e.g. `upload`) via its entry point, or a
   no-op. An explicit `instrument(completion_hook=…)` argument takes precedence over the env var.
 - Don't define your own hook interface, call `on_completion` yourself, or wrap it in `try/except` —
   the util calls the hook and swallows hook exceptions internally.
 - Document the capability in the package `README.rst` (both the
-  `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload` env var with
+  `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload` env var with
   `OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`, and the programmatic
   `instrument(completion_hook=…)` override) and ship a `custom_hook.py` example mirroring the
   OpenAI package.
@@ -329,7 +329,7 @@ Instrumentation runs on every call of the instrumented library.
 - Drive instrumentation in tests through the shared `instrument` context manager from
   `opentelemetry.test_util_genai.instrumentor` — `instrument(SomeInstrumentor(),
   tracer_provider=…, logger_provider=…, meter_provider=…, semconv=…, content_capture=…)`. It sets
-  the content-capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`) env var *before* instrumenting and
+  the content-capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`) env var *before* instrumenting and
   restores them after, so a package's `instrument_*` fixtures don't manage that env themselves
   (`TelemetryHandler` snapshots content-capture at construction, so the env must be set before it
   is built).
@@ -346,16 +346,14 @@ Instrumentation runs on every call of the instrumented library.
           logger_provider=logger_provider,
           meter_provider=meter_provider,
           content_capture="SPAN_ONLY",
-          extra_env={"OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "upload"},
+          extra_env={"OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK": "upload"},
       ) as instrumentor:
           yield instrumentor
 
 
   # A one-off value read at call time: monkeypatch.
   def test_invalid_capture_mode(monkeypatch):
-      monkeypatch.setenv(
-          "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "bogus"
-      )
+      monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", "bogus")
       assert get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
   ```
 - When recording VCR cassettes, scrub account-identifying values in the conftest's

@@ -83,12 +83,12 @@ Capture Message Content
 ***********************
 
 By default, prompts and completions are not captured. To capture message content, set the
-environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``no_content``, ``span_only``, ``event_only``, or ``span_and_event``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=span_and_event
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=span_and_event
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -108,7 +108,7 @@ Uploading Prompts and Completions
 
 To enable the built-in upload completion hook, set:
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to an ``fsspec``-compatible URI/path
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``).
 

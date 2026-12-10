@@ -32,7 +32,7 @@ Configuration
 -------------
 
 Message content capture can be enabled by setting the environment variable:
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true``
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true``
 
 API
 ---
