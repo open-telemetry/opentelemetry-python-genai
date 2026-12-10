@@ -30,7 +30,9 @@ class FakeLiveWebSocket:
 
     async def recv(self, decode: bool = True) -> bytes | str:  # pylint: disable=unused-argument
         if not self._frames:
-            return b"{}"
+            raise AssertionError(
+                "FakeLiveWebSocket exhausted: no more server frames to replay"
+            )
         item = self._frames.pop(0)
         if isinstance(item, BaseException):
             raise item

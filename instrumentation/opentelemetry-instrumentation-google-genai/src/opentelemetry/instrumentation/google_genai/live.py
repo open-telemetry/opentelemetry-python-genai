@@ -549,28 +549,17 @@ class _LiveSessionTracker:
         self._session_finalized: bool = False
         self.terminal_error: BaseException | None = None
 
-        # Raw system instructions / tool definitions are parsed lazily only
-        # when a generation actually captures content.
-        self._raw_system_instruction: (
-            ContentUnion | ContentUnionDict | None
-        ) = config.system_instruction if config is not None else None
-        self._raw_tools: ToolListUnion | ToolListUnionDict | None = (
-            config.tools if config is not None else None
-        )
         self.system_instruction: list[SystemInstructionPart] = []
         self.tool_definitions: list[ToolDefinition] = []
-        self._system_instruction_dirty: bool = True
-        self._tool_definitions_dirty: bool = True
-
-    def _refresh_context(self) -> None:
-        if self._system_instruction_dirty:
-            self._system_instruction_dirty = False
+        # Snapshot before yielding the session because the SDK's config copy is
+        # shallow and leaves nested instruction/tool objects shared.
+        if config is not None and self._can_capture_content():
             self.system_instruction = _extract_system_instruction(
-                self._raw_system_instruction
+                config.system_instruction
             )
-        if self._tool_definitions_dirty:
-            self._tool_definitions_dirty = False
-            self.tool_definitions = _extract_tool_definitions(self._raw_tools)
+            self.tool_definitions = _snapshot_tool_definitions(
+                _extract_tool_definitions(config.tools)
+            )
 
     def enqueue_send(self) -> _PendingSend:
         entry = _PendingSend(context=get_current())
@@ -781,12 +770,8 @@ class _LiveSessionTracker:
             return
         if system_instruction is not None:
             self.system_instruction = system_instruction
-            self._raw_system_instruction = None
-            self._system_instruction_dirty = False
         if tools is not None:
             self.tool_definitions = tools
-            self._raw_tools = None
-            self._tool_definitions_dirty = False
 
     def snapshot_send_context_update(
         self,
@@ -827,8 +812,6 @@ class _LiveSessionTracker:
             )
             try:
                 capture_content = invocation.should_capture_content
-                if capture_content:
-                    self._refresh_context()
                 invocation.output_type = self.output_type
                 if self.max_tokens is not None:
                     invocation.max_tokens = self.max_tokens
@@ -1238,6 +1221,13 @@ def _wrap_send_method(
 
     @functools.wraps(orig)
     async def wrapped(*args: object, **kwargs: object) -> object:
+        callback: Callable[[], None] | None = None
+        if build_callback is not None:
+            # Snapshot before invoking orig so concurrent mutations while the
+            # send awaits network I/O do not alter recorded telemetry, without
+            # masking validation errors from orig.
+            with contextlib.suppress(Exception):
+                callback = build_callback(args, kwargs)
         pending = (
             tracker.enqueue_send() if build_callback is not None else None
         )
@@ -1254,12 +1244,7 @@ def _wrap_send_method(
             ):
                 tracker.on_error(exc)
             raise
-        if pending is not None and build_callback is not None:
-            try:
-                callback = build_callback(args, kwargs)
-            except BaseException:
-                tracker.complete_send(pending, None)
-                raise
+        if pending is not None:
             tracker.complete_send(pending, callback)
         return res
 
