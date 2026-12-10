@@ -14,11 +14,11 @@ import aiobotocore.session
 import pytest
 import pytest_asyncio
 from aiobotocore.response import StreamingBody as AioStreamingBody
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock.patch import (
-    _handle_async_invoke_model,
     patch_bedrock,
     unpatch_bedrock,
 )
@@ -1520,53 +1520,59 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
     assert set(content.seen) == {span.context.span_id}
 
 
+#: The file-like request body the cassettes below replay: the fields the
+#: extraction reads, shaped the way the Anthropic request carries them.
+FILE_BODY_REQUEST = json.dumps(
+    {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 50,
+        "temperature": 0.3,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]}
+        ],
+    }
+).encode()
+
+
 @pytest.mark.asyncio
+@pytest.mark.vcr
 async def test_async_invoke_model_records_the_file_like_body(
-    tracer_provider,
+    async_bedrock_client,
+    instrument_with_content,
     span_exporter,
 ) -> None:
-    """The async path extracts from the body the SDK read, after the call.
-
-    The async client is driven through the handler with the SDK call replaced,
-    because vcrpy does not patch aiohttp: what the fake does is the one thing
-    the transport does with a request body, read it. The capture, the
-    extraction and its placement in the ``finally`` are the real ones.
-    """
-    from types import SimpleNamespace
-
-    request = json.dumps(
-        {
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 50,
-            "temperature": 0.3,
-            "messages": [{"role": "user", "content": "hello"}],
-        }
-    ).encode()
-    body = io.BytesIO(request)
-
-    async def sdk_call(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        # What the transport does with the body it was handed, and nothing else.
-        assert kwargs["api_params"]["body"].read() == request
-        return {"body": io.BytesIO(b"{}")}
-
-    instance = SimpleNamespace(
-        meta=SimpleNamespace(
-            endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com"
-        )
+    """Request attributes come from the body the async client's SDK read."""
+    response = await async_bedrock_client.invoke_model(
+        modelId=MODEL_ID, body=io.BytesIO(FILE_BODY_REQUEST)
     )
-    api_params = {
-        "modelId": "anthropic.claude-3-sonnet-20240229-v1:0",
-        "body": body,
-    }
-    await _handle_async_invoke_model(
-        sdk_call,
-        instance,
-        (),
-        api_params,
-        api_params,
-        TelemetryHandler(tracer_provider=tracer_provider),
-    )
+    await response["body"].read()
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+async def test_async_invoke_model_keeps_the_provider_error_and_the_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A failed call keeps the provider's error and still extracts.
+
+    Extraction runs while the provider's exception is in flight, so the body
+    the SDK read has to cost the attributes nothing.
+    """
+    with pytest.raises(ClientError) as raised:
+        await async_bedrock_client.invoke_model(
+            modelId=MODEL_ID, body=io.BytesIO(FILE_BODY_REQUEST)
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is trace.StatusCode.ERROR
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
