@@ -314,7 +314,8 @@ Instrumentation runs on every call of the instrumented library.
   (`dependencies` and the `instruments` extra) — the declared and tested versions must not drift.
   `UV_RESOLUTION=lowest-direct` (set on the `oldest` factor) derives them from `pyproject.toml`, so
   it stays the single source of truth; only pin test-only deps with no `pyproject.toml` bound in
-  `tests/requirements.oldest.txt`.
+  `tests/requirements.oldest.txt`. The exception is `opentelemetry-util-genai`: oldest installs it
+  from the workspace (`-e util/opentelemetry-util-genai`), and `deps-check` enforces it.
 - `tests/conftest.py` must consume the shared fixtures from `opentelemetry.test_util_genai`
   by registering them as plugins. Always register the fixtures plugin; register the VCR plugin
   too when the package's tests use VCR cassettes —

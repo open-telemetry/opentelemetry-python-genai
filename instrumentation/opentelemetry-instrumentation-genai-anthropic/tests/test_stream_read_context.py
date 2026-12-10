@@ -9,7 +9,6 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from anthropic import APIConnectionError
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.anthropic import (
@@ -26,6 +25,7 @@ from ._sse_transport import (
     FAIL_AFTER_TEXT,
     MESSAGE_ID,
     MODEL,
+    READ_ERRORS,
     TEXT,
     assert_no_detach_errors,
     assert_reads_under_chat,
@@ -34,8 +34,6 @@ from ._sse_transport import (
 )
 
 _MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
-# anthropic>=2.17 wraps stream read errors in APIConnectionError.
-_READ_ERRORS = (ConnectionError, APIConnectionError)
 
 
 def _iterate(stream: Any, caller: trace.Span) -> None:
@@ -155,7 +153,7 @@ def test_sync_stream_read_error_keeps_partial_response(
     client = observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(_READ_ERRORS):
+        with pytest.raises(READ_ERRORS):
             with client.messages.stream(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
@@ -199,7 +197,7 @@ async def test_async_stream_read_error_keeps_partial_response(
     client = async_observed_client(seen, FAIL_AFTER_TEXT)
     tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span("caller") as caller:
-        with pytest.raises(_READ_ERRORS):
+        with pytest.raises(READ_ERRORS):
             async with client.messages.stream(
                 model=MODEL, max_tokens=10, messages=_MESSAGES
             ) as stream:
@@ -208,3 +206,68 @@ async def test_async_stream_read_error_keeps_partial_response(
 
     chat = _assert_chat(span_exporter, caller, seen, caplog)
     _assert_partial_failure(chat, instrument_content_capture)
+
+
+def _messages_api(client: Any, api: str) -> Any:
+    return client.beta.messages if api == "beta" else client.messages
+
+
+def _assert_caller_error_after_drain(chat: Any) -> None:
+    assert chat.status.status_code is trace.StatusCode.UNSET
+    assert "error.type" not in chat.attributes
+    assert chat.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+
+
+@pytest.mark.parametrize("api", ["messages", "beta"])
+@pytest.mark.parametrize("consumer", list(_CONSUMERS))
+def test_sync_caller_error_after_drain_keeps_chat_span_status(
+    consumer,
+    api,
+    tracer_provider,
+    span_exporter,
+    instrument_no_content,
+    caplog,
+):
+    seen: list[trace.SpanContext] = []
+    client = observed_client(seen)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with pytest.raises(ValueError, match="caller failed"):
+            with _messages_api(client, api).stream(
+                model=MODEL, max_tokens=10, messages=_MESSAGES
+            ) as stream:
+                _CONSUMERS[consumer](stream, caller)
+                (chat,) = span_exporter.get_finished_spans()
+                _assert_caller_error_after_drain(chat)
+                raise ValueError("caller failed")
+
+    _assert_chat(span_exporter, caller, seen, caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["messages", "beta"])
+@pytest.mark.parametrize("consumer", list(_ASYNC_CONSUMERS))
+async def test_async_caller_error_after_drain_keeps_chat_span_status(
+    consumer,
+    api,
+    tracer_provider,
+    span_exporter,
+    instrument_no_content,
+    caplog,
+):
+    seen: list[trace.SpanContext] = []
+    client = async_observed_client(seen)
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span("caller") as caller:
+        with pytest.raises(ValueError, match="caller failed"):
+            async with _messages_api(client, api).stream(
+                model=MODEL, max_tokens=10, messages=_MESSAGES
+            ) as stream:
+                await _ASYNC_CONSUMERS[consumer](stream, caller)
+                (chat,) = span_exporter.get_finished_spans()
+                _assert_caller_error_after_drain(chat)
+                raise ValueError("caller failed")
+
+    _assert_chat(span_exporter, caller, seen, caplog)
