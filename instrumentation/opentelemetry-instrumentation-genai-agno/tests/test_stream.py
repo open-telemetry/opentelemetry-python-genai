@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from agno.agent import Agent
-from agno.models.response import ModelResponse
+from agno.models.response import ModelResponse, ToolExecution
 from agno.team import Team
 from agno.tools.function import Function, FunctionCall
 from tests.mock_model import MockModel
 
+from opentelemetry.instrumentation.genai.agno.utils import _run_metrics_cls
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -767,6 +770,142 @@ def test_agent_stream_no_llm_client_metrics(
     assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
 
 
+def test_agent_stream_keeps_the_run_provider_for_completion_usage(
+    instrument_agno, span_exporter
+) -> None:
+    """The completion event's usage is normalized with the run's provider.
+
+    ``RunCompletedEvent`` carries the metrics but not ``model_provider``; that
+    is on ``RunStartedEvent``, so the wrapper has to carry it across chunks.
+    """
+    from agno.agent import RunCompletedEvent, RunStartedEvent
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(name="test-provider-agent", model=MockModel(id="mock-model"))
+
+    def fake_stream(*args, **kwargs):
+        yield RunStartedEvent(model_provider="Anthropic")
+        yield RunCompletedEvent(
+            metrics=metrics_cls(
+                input_tokens=12, cache_read_tokens=1040, output_tokens=8
+            )
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello", stream=True))
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 1052
+
+
+def test_agent_stream_keeps_the_leader_provider_when_a_member_starts(
+    instrument_agno, span_exporter
+) -> None:
+    """A nested member's start event must not hijack the leader's provider.
+
+    Team streams forward member events; with the provider held as a single
+    value, a member starting on a different provider replaced it and the
+    leader's completion was then normalized with the wrong one.
+    """
+    from agno.agent import RunCompletedEvent, RunStartedEvent
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(name="test-nested-agent", model=MockModel(id="mock-model"))
+
+    def fake_stream(*args, **kwargs):
+        yield RunStartedEvent(run_id="leader", model_provider="Anthropic")
+        yield RunStartedEvent(
+            run_id="member",
+            parent_run_id="leader",
+            model_provider="OpenAI",
+        )
+        yield RunCompletedEvent(
+            run_id="leader",
+            metrics=metrics_cls(
+                input_tokens=12, cache_read_tokens=1000, output_tokens=5
+            ),
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello", stream=True))
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 1012
+
+
+def test_agent_stream_records_a_zero_output_count(
+    instrument_agno, span_exporter
+) -> None:
+    """A run that reports no output tokens reports zero, not nothing."""
+    from agno.agent import RunCompletedEvent
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(name="test-zero-agent", model=MockModel(id="mock-model"))
+
+    def fake_stream(*args, **kwargs):
+        yield RunCompletedEvent(
+            metrics=metrics_cls(input_tokens=12, output_tokens=0)
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello", stream=True))
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+
+
+def test_agent_stream_normalizes_each_model_in_a_mixed_run(
+    instrument_agno, span_exporter
+) -> None:
+    """Token usage is normalized per model, using each model's own provider.
+
+    ``RunMetrics.input_tokens`` sums every model in the run while
+    ``model_provider`` names only the primary one, so folding the aggregate
+    with that single provider double counts a cached OpenAI prompt.
+    """
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunCompletedEvent, RunStartedEvent
+    from agno.metrics import ModelMetrics
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(name="test-mixed-agent", model=MockModel(id="mock-model"))
+    details = {
+        "model": [
+            ModelMetrics(
+                provider="Anthropic",
+                input_tokens=12,
+                cache_read_tokens=1000,
+                output_tokens=5,
+            ),
+            ModelMetrics(
+                provider="OpenAI",
+                input_tokens=1000,
+                cache_read_tokens=800,
+                output_tokens=5,
+            ),
+        ]
+    }
+
+    def fake_stream(*args, **kwargs):
+        yield RunStartedEvent(model_provider="Anthropic")
+        yield RunCompletedEvent(
+            metrics=metrics_cls(
+                input_tokens=1012,
+                cache_read_tokens=1800,
+                output_tokens=10,
+                details=details,
+            )
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello", stream=True))
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 2012
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 10
+
+
 def test_workflow_stream_step_completed_event_preserves_final_content(
     instrument_agno_content_capture, span_exporter
 ) -> None:
@@ -1305,3 +1444,476 @@ def test_tool_aexecute_closed_while_tool_is_pending_fails_the_span(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "GeneratorExit"
+
+
+def test_agent_run_stream_records_usage_from_completed_event(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that stream usage includes cached prompt tokens (Anthropic)."""
+    from dataclasses import dataclass
+
+    RunMetrics = _run_metrics_cls()
+
+    @dataclass
+    class FakeCompletedChunk:
+        content: str = "done"
+        event: str = "RunCompletedEvent"
+        metrics: RunMetrics | None = None
+        model_provider: str | None = "Anthropic"
+
+    agent = Agent(
+        name="test-stream-usage-agent", model=MockModel(id="mock-model")
+    )
+
+    def fake_stream(*args, **kwargs):
+        yield "chunk delta"
+        yield FakeCompletedChunk(
+            metrics=RunMetrics(
+                input_tokens=12,
+                output_tokens=3,
+                cache_read_tokens=1000,
+                cache_write_tokens=40,
+            )
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello stream", stream=True))
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 1052
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 3
+
+
+def test_agent_run_stream_does_not_double_count_openai_cached_tokens(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """OpenAI stream usage already counts the cached part in input_tokens."""
+    from dataclasses import dataclass
+
+    RunMetrics = _run_metrics_cls()
+
+    @dataclass
+    class FakeCompletedChunk:
+        content: str = "done"
+        event: str = "RunCompletedEvent"
+        metrics: RunMetrics | None = None
+        model_provider: str | None = "OpenAI"
+
+    agent = Agent(
+        name="test-stream-usage-agent", model=MockModel(id="mock-model")
+    )
+
+    def fake_stream(*args, **kwargs):
+        yield FakeCompletedChunk(
+            metrics=RunMetrics(
+                input_tokens=1000,
+                output_tokens=3,
+                cache_read_tokens=800,
+            )
+        )
+
+    with _patch_agent_stream(fake_stream):
+        list(agent.run("hello stream", stream=True))
+
+    span = span_exporter.get_finished_spans()[0]
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 1000
+    )
+
+
+def test_agent_arun_stream_keeps_the_run_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async stream wrapper normalizes usage with the run's provider."""
+    from agno.agent import RunCompletedEvent, RunStartedEvent
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(
+        name="test-async-provider-agent", model=MockModel(id="mock-model")
+    )
+
+    async def fake_astream(*args, **kwargs):
+        yield RunStartedEvent(model_provider="Anthropic")
+        yield RunCompletedEvent(
+            metrics=metrics_cls(
+                input_tokens=12, cache_read_tokens=1040, output_tokens=8
+            )
+        )
+
+    async def _run() -> None:
+        with _patch_agent_astream(fake_astream):
+            async for _ in agent.arun("hello", stream=True):
+                pass
+
+    asyncio.run(_run())
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    input_tokens = spans[0].attributes.get(
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    )
+    assert input_tokens == 1052
+    assert isinstance(input_tokens, int)
+
+
+def _team_with_a_delegating_leader(
+    fail_after_delegation: bool = False,
+) -> Team:
+    """A Team whose leader delegates once, then answers or dies.
+
+    The delegation makes agno forward the member's own events — including the
+    member's ``RunCompleted`` and its metrics — on the team's stream.
+    """
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    delegate = ModelResponse(
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "delegate_task_to_member",
+                    "arguments": json.dumps(
+                        {"member_id": "researcher", "task": "find the answer"}
+                    ),
+                },
+            }
+        ],
+        response_usage=metrics_cls(
+            input_tokens=5, output_tokens=1, total_tokens=6
+        ),
+    )
+    answer = ModelResponse(
+        content="the team answer",
+        response_usage=metrics_cls(
+            input_tokens=7, output_tokens=2, total_tokens=9
+        ),
+    )
+    member_answer = ModelResponse(
+        content="the member answer",
+        response_usage=metrics_cls(
+            input_tokens=11, output_tokens=3, total_tokens=14
+        ),
+    )
+
+    class LeaderModel(ScriptedModel):
+        def _next(self) -> Any:
+            if not self.responses:
+                raise RuntimeError("the leader failed after delegating")
+            return self.responses.pop(0)
+
+        def invoke(self, *args: Any, **kwargs: Any) -> Any:
+            return self._next()
+
+        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield self._next()
+
+    member = Agent(
+        name="researcher",
+        model=ScriptedModel(
+            [member_answer], provider="OpenAI", model_id="gpt-x"
+        ),
+    )
+    leader_responses = (
+        [delegate] if fail_after_delegation else [delegate, answer]
+    )
+    return Team(
+        name="crew",
+        members=[member],
+        model=LeaderModel(leader_responses, provider="Anthropic"),
+    )
+
+
+def _team_usage(spans: Any) -> dict[str, tuple[Any, Any]]:
+    return {
+        span.name: (
+            span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS),
+            span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS),
+        )
+        for span in spans
+    }
+
+
+def test_team_stream_keeps_member_usage_on_the_member_span(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A Team stream forwards member events; their usage is the member's own."""
+    team = _team_with_a_delegating_leader()
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
+
+    usage = _team_usage(span_exporter.get_finished_spans())
+    # The leader made two calls (5 + 1 and 7 + 2) and the member its own (11 + 3).
+    assert usage["invoke_agent crew"] == (12, 3)
+    assert usage["invoke_agent researcher"] == (11, 3)
+
+
+def test_team_stream_without_a_team_completion_records_no_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A member's completion must not stand in for the team's usage.
+
+    agno forwards member events, so a stream that ends before the team's own
+    completion would otherwise leave the member's counts on the team span.
+    """
+    team = _team_with_a_delegating_leader(fail_after_delegation=True)
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
+    except RuntimeError:
+        pass
+
+    usage = _team_usage(span_exporter.get_finished_spans())
+    assert usage["invoke_agent researcher"] == (11, 3)
+    assert usage["invoke_agent crew"] == (None, None)
+
+
+def test_continue_run_stream_records_the_added_usage_once(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed stream records what the continuation used, with its cache."""
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    paused = ModelResponse(
+        tool_executions=[
+            ToolExecution(
+                tool_call_id="call_1",
+                tool_name="lookup_order",
+                tool_args={"order_id": "1"},
+                external_execution_required=True,
+            )
+        ],
+        response_usage=metrics_cls(
+            input_tokens=6,
+            output_tokens=2,
+            total_tokens=8,
+            cache_read_tokens=1000,
+        ),
+    )
+    resumed = ModelResponse(
+        content="delivered yesterday",
+        response_usage=metrics_cls(
+            input_tokens=12,
+            output_tokens=1,
+            total_tokens=13,
+            cache_read_tokens=1000,
+        ),
+    )
+    agent = Agent(
+        name="stream-support",
+        model=ScriptedModel([paused, resumed]),
+        tools=[_external_lookup_tool()],
+        session_id="stream-session",
+    )
+
+    first = agent.run("where is order 1?")
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    list(
+        agent.continue_run(run_response=first, stream=True, stream_events=True)
+    )
+
+    finished = span_exporter.get_finished_spans()
+    spans = [
+        span for span in finished if span.name.startswith("invoke_agent ")
+    ]
+    assert len(spans) == 2
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    # 12 uncached + 1,000 cached prompt tokens, 1 output: the continuation's own.
+    assert (resumed_input, resumed_output) == (1012, 1)
+
+
+def test_resumed_stream_without_a_provider_uses_the_runs_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed stream that names no provider still counts cached tokens.
+
+    agno 2.3.9 reports ``RunContinued`` on a resumed stream and neither that
+    event nor ``RunCompleted`` carries a provider, so the wrapper has to supply
+    the run's own.
+    """
+    from agno.agent import RunCompletedEvent, RunContinuedEvent
+    from tests.mock_model import ScriptedModel
+
+    metrics_cls = _run_metrics_cls()
+    agent = Agent(
+        name="resumed-stream",
+        model=ScriptedModel([], provider="Anthropic"),
+        session_id="resumed-session",
+    )
+
+    def dispatch(*args: Any, **kwargs: Any) -> Any:
+        yield RunContinuedEvent(run_id="run-continued")
+        yield RunCompletedEvent(
+            run_id="run-continued",
+            metrics=metrics_cls(
+                input_tokens=12, output_tokens=1, cache_read_tokens=1000
+            ),
+        )
+
+    import agno.agent
+
+    dispatch_target = (
+        "agno.agent._run.continue_run_dispatch"
+        if hasattr(agno.agent, "_run")
+        else "agno.agent.agent.Agent._continue_run_stream"
+    )
+    from agno.agent import RunOutput
+
+    # The paused run is handed over, so the wrapper has a baseline; this one
+    # carries no metrics, so the continuation's own counts are recorded as the
+    # stream reports them and the provider is what the assertion is about.
+    paused = RunOutput(run_id="run-continued", session_id="resumed-session")
+    with patch(dispatch_target, side_effect=dispatch):
+        list(
+            agent.continue_run(
+                run_response=paused,
+                stream=True,
+                stream_events=True,
+                session_id="resumed-session",
+            )
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    input_tokens = spans[0].attributes.get(
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    )
+    assert input_tokens == 1012
+
+
+def _external_lookup_tool() -> Any:
+    """A tool agno cannot run itself, so the run pauses for the caller."""
+    from agno.tools import tool
+
+    @tool(external_execution=True)
+    def lookup_order(order_id: str) -> str:
+        """Look up the delivery status of an order."""
+        raise AssertionError("the caller runs this tool outside agno")
+
+    return lookup_order
+
+
+def _nested_team_that_fails_before_its_own_completion() -> Team:
+    """An outer Team that delegates to an inner Team, then dies.
+
+    The inner team completes and its ``TeamRunCompleted`` is forwarded on the
+    outer stream with the inner team's run id; the outer team's own completion
+    never arrives.
+    """
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+
+    def answer(content: str, input_tokens: int, output_tokens: int) -> Any:
+        return ModelResponse(
+            content=content,
+            response_usage=metrics_cls(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+            ),
+        )
+
+    def delegate(member_id: str, call_id: str, input_tokens: int) -> Any:
+        return ModelResponse(
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "delegate_task_to_member",
+                        "arguments": json.dumps(
+                            {"member_id": member_id, "task": "do the task"}
+                        ),
+                    },
+                }
+            ],
+            response_usage=metrics_cls(
+                input_tokens=input_tokens, output_tokens=1, total_tokens=1
+            ),
+        )
+
+    class LeaderModel(ScriptedModel):
+        """A leader that runs out of responses, i.e. dies mid-delegation."""
+
+        def _next(self) -> Any:
+            if not self.responses:
+                raise RuntimeError("the leader failed after delegating")
+            return self.responses.pop(0)
+
+        def invoke(self, *args: Any, **kwargs: Any) -> Any:
+            return self._next()
+
+        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+            yield self._next()
+
+    worker = Agent(
+        name="researcher",
+        model=ScriptedModel(
+            [answer("the answer", 11, 3)], provider="OpenAI", model_id="gpt-x"
+        ),
+    )
+    inner = Team(
+        name="subteam",
+        members=[worker],
+        model=LeaderModel(
+            [delegate("researcher", "call_2", 5), answer("inner", 7, 2)],
+            provider="Anthropic",
+        ),
+    )
+    return Team(
+        name="crew",
+        members=[inner],
+        model=LeaderModel(
+            [delegate("subteam", "call_1", 3)], provider="Anthropic"
+        ),
+    )
+
+
+def test_team_stream_does_not_take_a_nested_teams_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A nested team's TeamRunCompleted is not the outer team's usage.
+
+    Both carry the ``Team`` event prefix, so ownership has to follow the run
+    id: the inner team's 12 input and 3 output tokens belong to its own span,
+    and the outer span, which never completed, records none.
+    """
+    team = _nested_team_that_fails_before_its_own_completion()
+    try:
+        list(team.run("do the task", stream=True, stream_events=True))
+    except AttributeError:
+        pytest.skip("this agno does not expose delegate_task_to_member")
+    except TypeError:
+        pytest.skip("this agno does not accept a Team as a member")
+    except RuntimeError:
+        pass
+
+    usage = _team_usage(span_exporter.get_finished_spans())
+    assert usage["invoke_agent subteam"] == (12, 3)
+    assert usage["invoke_agent crew"] == (None, None)

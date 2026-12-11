@@ -9,7 +9,7 @@ import contextlib
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from agno.agent import RunOutput
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     AgnoRunOutput = RunOutput | TeamRunOutput | WorkflowRunOutput
 
 from opentelemetry.instrumentation.genai.agno.utils import (
+    UnobservableUsage,
+    UsageBaseline,
     _get_property_value,
     extract_model_finish_reasons,
     format_content,
@@ -33,6 +35,7 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     has_stream_data_content,
     populate_provider_data,
     record_model_token_usage,
+    record_token_usage,
     uses_cumulative_stream_usage,
 )
 from opentelemetry.util.genai.invocation import (
@@ -61,29 +64,116 @@ def _extract_chunk_content(chunk: Any) -> str | None:
     return None
 
 
+def _provider_for_run(
+    chunk: Any, providers: dict[str, str], fallback: str | None
+) -> str | None:
+    """The model provider for the run this chunk belongs to.
+
+    Team streams forward their members' events, so the provider has to follow
+    the run an event belongs to instead of the last one seen on the stream; the
+    fallback is the first provider the stream reported, which is the leader's.
+    """
+    provider = getattr(chunk, "model_provider", None)
+    if provider:
+        providers[str(getattr(chunk, "run_id", None) or "")] = str(provider)
+    run_id = getattr(chunk, "run_id", None)
+    if run_id is not None:
+        remembered = providers.get(str(run_id))
+        if remembered:
+            return remembered
+    return str(provider) if provider else fallback
+
+
+def _is_team_event(event_name: str, chunk_type: str) -> bool:
+    """Whether a chunk carries a team's own event rather than a member's.
+
+    agno prefixes a team's events with ``Team`` and forwards member events
+    unchanged, but a team can hold another team, whose events carry the prefix
+    too; the run id is what tells the two apart on one stream.
+    """
+    return event_name.startswith("Team") or chunk_type.startswith("Team")
+
+
+def _belongs_to_the_team(
+    chunk: Any,
+    event_name: str,
+    chunk_type: str,
+    team_run_id: str | None,
+) -> bool:
+    """Whether this chunk is the team's own event and not a member's.
+
+    A member's events can be forwarded on the team's stream, and a nested team
+    member emits ``TeamRunCompleted`` as well, so the ``Team`` prefix alone
+    attributes the child's usage to the parent span. The run id the team's own
+    start event carried is the ownership test; the prefix stays as a fallback
+    for agno versions that name no run id.
+    """
+    run_id = str(getattr(chunk, "run_id", None) or "")
+    if team_run_id and run_id:
+        return run_id == team_run_id
+    return _is_team_event(event_name, chunk_type)
+
+
 class _AgentStreamMixin:
     _self_agent_invocation: LocalAgentInvocation
     _self_capture_content: bool
     _self_content_parts: list[str]
     _self_completed_content: str | None
     _self_finish_reason: str
+    _self_model_provider: str | None = None
+    _self_run_providers: dict[str, str]
+    _self_usage_baseline: UsageBaseline | UnobservableUsage | None = None
+    _self_is_team: bool = False
+    _self_team_run_id: str | None = None
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
         if session_id and not self._self_agent_invocation.conversation_id:
             self._self_agent_invocation.conversation_id = str(session_id)
 
-        metrics = getattr(chunk, "metrics", None)
-        if metrics is not None:
-            if getattr(metrics, "input_tokens", None) is not None:
-                self._self_agent_invocation.input_tokens = metrics.input_tokens
-            if getattr(metrics, "output_tokens", None) is not None:
-                self._self_agent_invocation.output_tokens = (
-                    metrics.output_tokens
-                )
+        providers = getattr(self, "_self_run_providers", None)
+        if providers is None:
+            providers = {}
+            self._self_run_providers = providers
 
         event_name = str(getattr(chunk, "event", ""))
         chunk_type = type(chunk).__name__
+
+        # The provider is on the run's start event, the usage on its completion
+        # event, so keep the providers seen so far for the chunks that follow.
+        provider = _provider_for_run(
+            chunk,
+            cast("dict[str, str]", providers),
+            self._self_model_provider,
+        )
+        if provider and self._self_model_provider is None:
+            self._self_model_provider = provider
+
+        # The team's own start event names the run the team span stands for;
+        # every event carrying another run id came from a member.
+        if (
+            self._self_is_team
+            and self._self_team_run_id is None
+            and _is_team_event(event_name, chunk_type)
+            and event_name.endswith("RunStarted")
+            and str(getattr(chunk, "run_id", None) or "")
+        ):
+            self._self_team_run_id = str(chunk.run_id)
+
+        # A Team stream forwards its members' own events, and a member's
+        # completion carries that member's usage. Recording it here would
+        # attribute the member's tokens to the team span, which is what the
+        # member's own invoke_agent span already reports.
+        if not self._self_is_team or _belongs_to_the_team(
+            chunk, event_name, chunk_type, self._self_team_run_id
+        ):
+            record_token_usage(
+                self._self_agent_invocation,
+                getattr(chunk, "metrics", None),
+                provider,
+                baseline=self._self_usage_baseline,
+            )
+
         is_completed = event_name in (
             "RunCompleted",
             "TeamRunCompleted",
@@ -178,6 +268,10 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         stream: Any,
         invocation: LocalAgentInvocation,
         capture_content: bool,
+        *,
+        baseline: UsageBaseline | UnobservableUsage | None = None,
+        provider_fallback: str | None = None,
+        is_team: bool = False,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -185,6 +279,10 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         self._self_content_parts = []
         self._self_completed_content = None
         self._self_finish_reason = "stop"
+        self._self_run_providers = {}
+        self._self_usage_baseline = baseline
+        self._self_model_provider = provider_fallback
+        self._self_is_team = is_team
 
 
 class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
@@ -195,6 +293,10 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         stream: Any,
         invocation: LocalAgentInvocation,
         capture_content: bool,
+        *,
+        baseline: UsageBaseline | UnobservableUsage | None = None,
+        provider_fallback: str | None = None,
+        is_team: bool = False,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -202,6 +304,10 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         self._self_content_parts = []
         self._self_completed_content = None
         self._self_finish_reason = "stop"
+        self._self_run_providers = {}
+        self._self_usage_baseline = baseline
+        self._self_model_provider = provider_fallback
+        self._self_is_team = is_team
 
 
 class _WorkflowStreamMixin:
