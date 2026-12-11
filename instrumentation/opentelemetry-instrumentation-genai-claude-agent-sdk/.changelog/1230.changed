@@ -1,0 +1,1 @@
+Document the environment variables that turn on Claude Code's built-in tracing, and that a span the CLI emits for an SDK MCP tool covers only the control-protocol round trip.
