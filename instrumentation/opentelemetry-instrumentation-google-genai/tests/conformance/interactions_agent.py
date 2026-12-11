@@ -17,7 +17,10 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import Scenario
+from opentelemetry.test_util_genai.conformance import (
+    Scenario,
+    assert_span_only_streaming,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 _AGENT = "deep-research-preview-04-2026"
@@ -42,6 +45,11 @@ class InteractionsAgentStreamingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
+        assert_span_only_streaming(
+            report,
+            "streaming invoke_agent",
+            expected_metrics=self.expected_metrics,
+        )
 
         spans = [
             entry["span"]
@@ -53,34 +61,6 @@ class InteractionsAgentStreamingScenario(Scenario):
         span = spans[0]
 
         assert _attr(span, "gen_ai.agent.name") == _AGENT
-        stream_value = _attr(span, "gen_ai.request.stream")
-        assert stream_value is True and type(stream_value) is bool, (
-            "streaming invoke_agent should set gen_ai.request.stream=true "
-            f"on the span; saw {stream_value!r}"
-        )
-
-        metric_entries = [
-            entry["metric"] for entry in report["samples"] if "metric" in entry
-        ]
-        metric_names = {metric["name"] for metric in metric_entries}
-        for metric_name in self.expected_metrics:
-            matching_metrics = [
-                metric
-                for metric in metric_entries
-                if metric["name"] == metric_name
-            ]
-            assert matching_metrics, f"expected {metric_name}"
-            for metric in matching_metrics:
-                assert metric["data_points"]
-                for point in metric["data_points"]:
-                    attr_names = {attr["name"] for attr in point["attributes"]}
-                    assert "gen_ai.request.stream" not in attr_names
-        assert (
-            "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-        )
-        assert (
-            "gen_ai.client.operation.time_per_output_chunk" not in metric_names
-        )
 
     def run(
         self,

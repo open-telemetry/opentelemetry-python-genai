@@ -130,12 +130,14 @@ class Scenario(ABC):
 def assert_span_only_streaming(
     report: LiveCheckReport,
     operation: str,
+    *,
+    expected_metrics: Sequence[str] = ("gen_ai.client.operation.duration",),
 ) -> None:
     """Assert ``gen_ai.request.stream=true`` is recorded on the span only.
 
     Checks that a single ``gen_ai.request.stream`` span attribute is present
-    with boolean ``True``, that ``gen_ai.request.stream`` is absent from
-    ``gen_ai.client.operation.duration`` data points, and that inference-only
+    with boolean ``True``, that each metric in ``expected_metrics`` has data
+    points without ``gen_ai.request.stream``, and that inference-only
     chunk-timing metrics are not emitted.
     """
     stream_values = [
@@ -153,17 +155,18 @@ def assert_span_only_streaming(
         entry["metric"] for entry in report["samples"] if "metric" in entry
     ]
     metric_names = {metric["name"] for metric in metric_entries}
-    duration_metrics = [
-        metric
-        for metric in metric_entries
-        if metric["name"] == "gen_ai.client.operation.duration"
-    ]
-    assert duration_metrics, "expected gen_ai.client.operation.duration"
-    for duration_metric in duration_metrics:
-        assert duration_metric["data_points"]
-        for point in duration_metric["data_points"]:
-            attr_names = {attr["name"] for attr in point["attributes"]}
-            assert "gen_ai.request.stream" not in attr_names
+    for metric_name in expected_metrics:
+        matching_metrics = [
+            metric
+            for metric in metric_entries
+            if metric["name"] == metric_name
+        ]
+        assert matching_metrics, f"expected {metric_name}"
+        for metric in matching_metrics:
+            assert metric["data_points"]
+            for point in metric["data_points"]:
+                attr_names = {attr["name"] for attr in point["attributes"]}
+                assert "gen_ai.request.stream" not in attr_names
     assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
     assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
 

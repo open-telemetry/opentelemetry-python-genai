@@ -18,7 +18,10 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import Scenario
+from opentelemetry.test_util_genai.conformance import (
+    Scenario,
+    assert_span_only_streaming,
+)
 
 _INTERACTION_ID = (
     "v1_ChQ0Qzd5YW9ZSjhZbkswd19GZ2Q5URIUNEM3eWFvWUo4WW5LMHdfRmdkOVE"
@@ -117,6 +120,7 @@ class FetchResponseStreamingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
+        assert_span_only_streaming(report, "streaming fetch_response")
 
         spans = [
             entry["span"]
@@ -128,11 +132,6 @@ class FetchResponseStreamingScenario(Scenario):
         assert len(spans) == 1, "expected exactly one fetch_response span"
         span = spans[0]
 
-        stream_value = _attr(span, "gen_ai.request.stream")
-        assert stream_value is True and type(stream_value) is bool, (
-            "streaming fetch_response should set gen_ai.request.stream=true "
-            f"on the span; saw {stream_value!r}"
-        )
         assert self._interaction_id is not None
         assert _attr(span, "gen_ai.response.id") == self._interaction_id
         assert _attr(span, "gen_ai.response.status") == "completed"
@@ -143,28 +142,6 @@ class FetchResponseStreamingScenario(Scenario):
         ):
             assert _attr(span, name) is None, f"{name} must not be recorded"
         assert _attr(span, "gen_ai.input.messages") is None
-
-        metric_entries = [
-            entry["metric"] for entry in report["samples"] if "metric" in entry
-        ]
-        metric_names = {metric["name"] for metric in metric_entries}
-        duration_metrics = [
-            metric
-            for metric in metric_entries
-            if metric["name"] == "gen_ai.client.operation.duration"
-        ]
-        assert duration_metrics, "expected gen_ai.client.operation.duration"
-        for duration_metric in duration_metrics:
-            assert duration_metric["data_points"]
-            for point in duration_metric["data_points"]:
-                attr_names = {attr["name"] for attr in point["attributes"]}
-                assert "gen_ai.request.stream" not in attr_names
-        assert (
-            "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-        )
-        assert (
-            "gen_ai.client.operation.time_per_output_chunk" not in metric_names
-        )
 
     def run(
         self,
