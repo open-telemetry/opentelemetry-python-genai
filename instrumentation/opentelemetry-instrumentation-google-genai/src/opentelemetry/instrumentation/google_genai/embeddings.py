@@ -9,7 +9,6 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any
 
-from google.genai._api_client import BaseApiClient
 from google.genai.models import AsyncModels, Models
 from google.genai.types import EmbedContentResponse
 from wrapt import wrap_function_wrapper
@@ -23,6 +22,13 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
+)
+
+# google-genai >= 3.1.0 exposes usage_metadata on EmbedContentResponse; older
+# versions require capturing the raw body from BaseApiClient
+# (https://github.com/googleapis/python-genai/issues/2658).
+_HAS_EMBED_USAGE_METADATA: bool = (
+    "usage_metadata" in EmbedContentResponse.model_fields
 )
 
 _RAW_RESPONSE_BODY: ContextVar[str | None] = ContextVar(
@@ -40,8 +46,16 @@ class _EmbeddingMethodsSnapshot:
         self._original_async_embed_content_code = (
             AsyncModels.embed_content.__code__
         )
-        self._original_client_request = BaseApiClient.request
-        self._original_client_async_request = BaseApiClient.async_request
+        if _HAS_EMBED_USAGE_METADATA:
+            self._client_methods = None
+        else:
+            from google.genai._api_client import BaseApiClient
+
+            self._client_methods = (
+                BaseApiClient,
+                BaseApiClient.request,
+                BaseApiClient.async_request,
+            )
 
     def restore(self) -> None:
         self._original_embed_content.__code__ = (
@@ -53,8 +67,10 @@ class _EmbeddingMethodsSnapshot:
 
         Models.embed_content = self._original_embed_content
         AsyncModels.embed_content = self._original_async_embed_content
-        BaseApiClient.request = self._original_client_request
-        BaseApiClient.async_request = self._original_client_async_request
+        if self._client_methods is not None:
+            base_api_client, request, async_request = self._client_methods
+            base_api_client.request = request
+            base_api_client.async_request = async_request
 
 
 # Magic incantation used by native Google ADK instrumentation to identify
@@ -74,15 +90,23 @@ def _apply_embedding_response_attributes(
         if first_embedding.values:
             invocation.dimension_count = len(first_embedding.values)
 
-    # In the future we can get rid of this and the monkey patching of the
-    # requests, and use the parsed SDK response instead. See:
-    # https://github.com/googleapis/python-genai/issues/2658
+    if _HAS_EMBED_USAGE_METADATA:
+        usage_metadata = response.usage_metadata
+        if (
+            usage_metadata is not None
+            and usage_metadata.prompt_token_count is not None
+        ):
+            invocation.input_tokens = usage_metadata.prompt_token_count
+        return
+
+    # Fallback for google-genai < 3.1.0, which discards usageMetadata from
+    # EmbedContentResponse: https://github.com/googleapis/python-genai/issues/2658
     if raw_body := _RAW_RESPONSE_BODY.get():
         try:
             body_dict = json.loads(raw_body)
-            usage_metadata = body_dict.get("usageMetadata")
-            if isinstance(usage_metadata, dict):
-                invocation.input_tokens = usage_metadata.get(
+            raw_usage_metadata = body_dict.get("usageMetadata")
+            if isinstance(raw_usage_metadata, dict):
+                invocation.input_tokens = raw_usage_metadata.get(
                     "promptTokenCount"
                 )
         except Exception:
@@ -123,7 +147,8 @@ def _create_instrumented_embed_content(
         ) as invocation:
             response = wrapped(*args, **kwargs)
             _apply_embedding_response_attributes(response, invocation)
-            _RAW_RESPONSE_BODY.set(None)
+            if not _HAS_EMBED_USAGE_METADATA:
+                _RAW_RESPONSE_BODY.set(None)
             return response
 
     return instrumented_embed_content
@@ -159,7 +184,8 @@ def _create_instrumented_async_embed_content(
         ) as invocation:
             response = await wrapped(*args, **kwargs)
             _apply_embedding_response_attributes(response, invocation)
-            _RAW_RESPONSE_BODY.set(None)
+            if not _HAS_EMBED_USAGE_METADATA:
+                _RAW_RESPONSE_BODY.set(None)
             return response
 
     return instrumented_embed_content
@@ -188,28 +214,29 @@ def instrument_embeddings(
     _set_co_filename(wrapped)
     _set_co_filename(wrapped2)
 
-    # Wrap BaseApiClient to capture raw responses
-    def instrumented_request(wrapped, instance, args, kwargs):
-        response = wrapped(*args, **kwargs)
-        if response and getattr(response, "body", None):
-            _RAW_RESPONSE_BODY.set(response.body)
-        return response
+    if not _HAS_EMBED_USAGE_METADATA:
 
-    async def instrumented_async_request(wrapped, instance, args, kwargs):
-        response = await wrapped(*args, **kwargs)
-        if response and getattr(response, "body", None):
-            _RAW_RESPONSE_BODY.set(response.body)
-        return response
+        def instrumented_request(wrapped, instance, args, kwargs):
+            response = wrapped(*args, **kwargs)
+            if response and getattr(response, "body", None):
+                _RAW_RESPONSE_BODY.set(response.body)
+            return response
 
-    wrap_function_wrapper(
-        "google.genai._api_client",
-        "BaseApiClient.request",
-        instrumented_request,
-    )
-    wrap_function_wrapper(
-        "google.genai._api_client",
-        "BaseApiClient.async_request",
-        instrumented_async_request,
-    )
+        async def instrumented_async_request(wrapped, instance, args, kwargs):
+            response = await wrapped(*args, **kwargs)
+            if response and getattr(response, "body", None):
+                _RAW_RESPONSE_BODY.set(response.body)
+            return response
+
+        wrap_function_wrapper(
+            "google.genai._api_client",
+            "BaseApiClient.request",
+            instrumented_request,
+        )
+        wrap_function_wrapper(
+            "google.genai._api_client",
+            "BaseApiClient.async_request",
+            instrumented_async_request,
+        )
 
     return snapshot
