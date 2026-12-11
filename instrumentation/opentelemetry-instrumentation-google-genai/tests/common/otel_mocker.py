@@ -2,45 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-import opentelemetry._logs._internal
-import opentelemetry.metrics._internal
-import opentelemetry.trace
-from opentelemetry._logs import (
+from opentelemetry.logs import (
     get_logger_provider,
     set_logger_provider,
 )
 from opentelemetry.metrics import get_meter_provider, set_meter_provider
-from opentelemetry.sdk._logs import LoggerProvider
-
-# Backward compatibility for InMemoryLogExporter -> InMemoryLogRecordExporter rename
-try:
-    from opentelemetry.sdk._logs.export import (  # pylint: disable=no-name-in-module
-        InMemoryLogRecordExporter,
-        SimpleLogRecordProcessor,
-    )
-except ImportError:
-    # Fallback to old name for compatibility with older SDK versions
-    from opentelemetry.sdk._logs.export import (
-        InMemoryLogExporter as InMemoryLogRecordExporter,
-    )
-    from opentelemetry.sdk._logs.export import (
-        SimpleLogRecordProcessor,
-    )
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics._internal.export import InMemoryMetricReader
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.test.globals_test import (
+    reset_logging_globals,
+    reset_metrics_globals,
+    reset_trace_globals,
+)
 from opentelemetry.trace import get_tracer_provider, set_tracer_provider
-from opentelemetry.util._once import Once
 
 
-def _bypass_otel_once():
-    opentelemetry.trace._TRACER_PROVIDER_SET_ONCE = Once()
-    opentelemetry._logs._internal._LOGGER_PROVIDER_SET_ONCE = Once()
-    opentelemetry.metrics._internal._METER_PROVIDER_SET_ONCE = Once()
+def _reset_otel_globals():
+    reset_trace_globals()
+    reset_logging_globals()
+    reset_metrics_globals()
 
 
 class OTelProviderSnapshot:
@@ -50,10 +40,7 @@ class OTelProviderSnapshot:
         self._meter_provider = get_meter_provider()
 
     def restore(self):
-        _bypass_otel_once()
-        opentelemetry.trace._TRACER_PROVIDER = None
-        opentelemetry._logs._internal._LOGGER_PROVIDER = None
-        opentelemetry.metrics._internal._METER_PROVIDER = None
+        _reset_otel_globals()
 
 
 class _LogWrapper:
@@ -125,7 +112,7 @@ class OTelMocker:
 
     def install(self):
         self._snapshot = OTelProviderSnapshot()
-        _bypass_otel_once()
+        _reset_otel_globals()
         self._install_logs()
         self._install_metrics()
         self._install_traces()

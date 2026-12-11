@@ -3,7 +3,7 @@ Suppressing Inference Events via Declarative Configuration
 
 This example demonstrates how to suppress ``gen_ai.client.inference.operation.details``
 log events across GenAI instrumentations using OpenTelemetry's declarative
-configuration file format (version ``0.4``).
+configuration file format (version ``1.2``).
 
 Overview
 --------
@@ -22,13 +22,12 @@ The configuration is specified in `configuration.yaml <configuration.yaml>`_:
 
 .. code-block:: yaml
 
-    file_format: "0.4"
+    file_format: "1.2"
     logger_provider:
       processors:
         - batch:
             exporter:
-              otlp:
-                protocol: http/protobuf
+              otlp_http: {}
       logger_configurator/development:
         loggers:
           # matches all instrumentations in our repo:
