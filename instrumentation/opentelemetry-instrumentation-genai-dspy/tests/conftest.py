@@ -3,6 +3,8 @@
 
 """Test configuration for DSPy instrumentation."""
 
+import logging
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,6 +21,8 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 pytest_plugins = ["opentelemetry.test_util_genai.fixtures"]
 
+_logger = logging.getLogger(__name__)
+
 
 @contextmanager
 def run_wsgi_server(wsgi_app: Any) -> Iterator[str]:
@@ -32,7 +36,12 @@ def run_wsgi_server(wsgi_app: Any) -> Iterator[str]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-        assert not thread.is_alive()
+        if thread.is_alive():
+            msg = "WSGI server thread did not stop within 5 seconds"
+            if sys.exc_info()[0] is not None:
+                _logger.warning(msg)
+            else:
+                raise RuntimeError(msg)
 
 
 @pytest.fixture
