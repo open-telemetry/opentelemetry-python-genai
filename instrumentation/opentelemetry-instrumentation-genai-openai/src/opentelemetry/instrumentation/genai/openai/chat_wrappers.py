@@ -147,7 +147,7 @@ class _ChatStreamMixin:
         if usage is not None:
             self._self_usage = usage
 
-    def _set_output_messages(self) -> None:
+    def _set_output_messages(self, error: BaseException | None = None) -> None:
         if not self._self_capture_content:  # optimization
             return
         output_messages = []
@@ -157,10 +157,10 @@ class _ChatStreamMixin:
                 finish_reason=map_finish_reason(choice.finish_reason),
                 parts=[],
             )
-            if choice.text_content:
-                message.parts.append(
-                    TextPart(content="".join(choice.text_content))
-                )
+            # OpenAI-compatible servers such as vLLM stream `content: ""` on
+            # the role and finish chunks, so an empty join means no text.
+            if text := "".join(choice.text_content):
+                message.parts.append(TextPart(content=text))
             # A refused completion streams its text in `refusal` deltas
             # instead of `content`.
             if refusal := "".join(choice.refusal):
@@ -182,7 +182,11 @@ class _ChatStreamMixin:
                     )
                     tool_calls.append(tool_call_part)
                 message.parts.extend(tool_calls)
-            output_messages.append(message)
+            # When the stream fails, only record messages the model produced
+            # output for, so a stream that broke after the role chunk records
+            # no output message.
+            if error is None or message.parts:
+                output_messages.append(message)
 
         self._self_invocation.output_messages = output_messages
 
@@ -212,7 +216,7 @@ class _ChatStreamMixin:
                 },
             )
 
-        self._set_output_messages()
+        self._set_output_messages(error)
 
         if error:
             self._self_invocation.fail(error)
