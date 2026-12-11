@@ -16,6 +16,7 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_context import with_agent_name
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
@@ -129,6 +130,7 @@ class AgentInvocation(GenAIInvocation, ABC):
             output_messages=[],
             system_instructions=[],
         )
+        context = with_agent_name(agent_name or None, context=context)
         super().__init__(
             tracer,
             instruments,

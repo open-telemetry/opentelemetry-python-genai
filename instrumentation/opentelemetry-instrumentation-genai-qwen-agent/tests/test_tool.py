@@ -72,6 +72,8 @@ def test_call_tool_span_attributes(span_exporter, instrument_with_content):
     assert attrs[GenAIAttributes.GEN_AI_OPERATION_NAME] == "execute_tool"
     assert attrs[GenAIAttributes.GEN_AI_TOOL_NAME] == "get_weather"
     assert attrs[GenAIAttributes.GEN_AI_TOOL_TYPE] == "function"
+    assert attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "ToolAgent"
+    assert isinstance(attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
     assert (
         attrs[GenAIAttributes.GEN_AI_TOOL_DESCRIPTION]
         == "Get weather information"

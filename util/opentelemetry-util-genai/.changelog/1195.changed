@@ -1,0 +1,1 @@
+Set `gen_ai.agent.name` at span creation time on `execute_tool` spans and inherit it from the enclosing `invoke_agent` context when not passed explicitly.

@@ -20,7 +20,7 @@ from opentelemetry.test_util_genai.conformance import (
     run_conformance,
 )
 
-from .conformance.agent import AgentScenario
+from .conformance.agent import AgentScenario, AgentStreamingToolScenario
 from .conformance.chat import (
     ChatAudioOutputScenario,
     ChatGeminiScenario,
@@ -42,6 +42,7 @@ from .conformance.workflow_streaming import WorkflowStreamingScenario
     "scenario",
     [
         pytest.param(AgentScenario()),
+        pytest.param(AgentStreamingToolScenario()),
         pytest.param(ChatScenario()),
         pytest.param(ChatOpenAIResponsesScenario()),
         pytest.param(ChatGeminiScenario()),

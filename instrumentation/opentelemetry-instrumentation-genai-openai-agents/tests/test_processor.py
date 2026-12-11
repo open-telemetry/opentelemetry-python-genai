@@ -292,6 +292,7 @@ def test_function_span_creates_tool_invocation() -> None:
     handler.tool.assert_called_once_with(
         name="get_weather",
         tool_type="function",
+        agent_name=None,
     )
     tool_invocation = handler.tool.return_value
     assert "gen_ai.provider.name" not in tool_invocation.metric_attributes

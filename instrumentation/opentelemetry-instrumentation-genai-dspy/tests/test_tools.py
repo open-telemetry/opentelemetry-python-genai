@@ -10,11 +10,13 @@ from unittest import mock
 
 import dspy
 import pytest
+from tests.test_react import collect_metric_attributes
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -25,6 +27,8 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 
 def add(x: int, y: int) -> int:
@@ -75,6 +79,7 @@ def test_sync_tool_execution(
     assert attrs.get(GenAI.GEN_AI_TOOL_NAME) == "add"
     assert attrs.get(GenAI.GEN_AI_TOOL_TYPE) == "function"
     assert attrs.get(GenAI.GEN_AI_TOOL_DESCRIPTION) == "Add two numbers."
+    assert GenAI.GEN_AI_AGENT_NAME not in attrs
 
     args_attr = attrs.get(GenAI.GEN_AI_TOOL_CALL_ARGUMENTS)
     assert args_attr == {"x": 3, "y": 4}
@@ -399,3 +404,120 @@ async def test_async_nested_tool_spans_keep_parent_and_do_not_leak(
     assert outer_span.parent is None
     assert inner_span.parent is not None
     assert inner_span.parent.span_id == outer_span.context.span_id
+
+
+def _assert_tool_inherits_agent_name(
+    captured_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    *,
+    tool_name: str,
+    expected_agent_name: str = "outer",
+) -> None:
+    outer_span_name = f"invoke_agent {expected_agent_name}"
+    tool_span_name = f"execute_tool {tool_name}"
+
+    assert [name for name, _ in captured_spans] == [
+        outer_span_name,
+        tool_span_name,
+    ]
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name[tool_span_name][GenAI.GEN_AI_AGENT_NAME]
+        == expected_agent_name
+    )
+    assert isinstance(
+        start_by_name[tool_span_name][GenAI.GEN_AI_AGENT_NAME], str
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    spans_by_name = {span.name: span for span in spans}
+    outer_span = spans_by_name[outer_span_name]
+    tool_span = spans_by_name[tool_span_name]
+    assert tool_span.parent is not None
+    assert tool_span.parent.span_id == outer_span.context.span_id
+
+    tool_attrs = tool_span.attributes or {}
+    assert tool_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+    assert isinstance(tool_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+    metrics = collect_metric_attributes(metric_reader)
+    agent_points = metrics["gen_ai.invoke_agent.duration"]
+    assert len(agent_points) == 1
+    _, agent_metric_attrs = agent_points[0]
+    assert agent_metric_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+    assert isinstance(agent_metric_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+    tool_points = metrics["gen_ai.execute_tool.duration"]
+    assert len(tool_points) == 1
+    tool_scope, tool_metric_attrs = tool_points[0]
+    assert tool_scope == "opentelemetry.instrumentation.genai.dspy"
+    assert tool_metric_attrs[GenAI.GEN_AI_TOOL_NAME] == tool_name
+    assert tool_metric_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+    assert isinstance(tool_metric_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+
+def test_sync_tool_inherits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        tool = dspy.Tool(add, name="add", desc="Add two numbers.")
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            assert tool(x=3, y=4) == 7
+
+    _assert_tool_inherits_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="add"
+    )
+
+
+@pytest.mark.anyio
+async def test_async_tool_inherits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        tool = dspy.Tool(
+            async_multiply, name="multiply", desc="Multiply numbers."
+        )
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            assert await tool.acall(a=5, b=6) == 30
+
+    _assert_tool_inherits_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="multiply"
+    )

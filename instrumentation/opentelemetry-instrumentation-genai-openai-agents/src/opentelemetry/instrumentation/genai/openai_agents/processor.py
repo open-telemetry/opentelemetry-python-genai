@@ -108,14 +108,22 @@ class GenAITracingProcessor(TracingProcessor):
             self._invocations[span] = invocation
             self._agent_spans[span.span_id] = span
             return
+        agent_span: Span[Any] | None = None
         if span.parent_id is not None:
             agent_span = self._agent_spans.get(span.parent_id)
             if agent_span is not None:
                 self._agent_spans[span.span_id] = agent_span
         if isinstance(span_data, FunctionSpanData):
+            agent_name = (
+                agent_span.span_data.name
+                if agent_span is not None
+                and isinstance(agent_span.span_data, AgentSpanData)
+                else None
+            )
             invocation = self._handler.tool(
                 name=span_data.name,
                 tool_type="function",
+                agent_name=agent_name,
             )
             self._invocations[span] = invocation
             return

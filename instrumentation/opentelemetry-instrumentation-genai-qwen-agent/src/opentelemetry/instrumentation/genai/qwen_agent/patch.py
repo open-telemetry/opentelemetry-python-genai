@@ -98,10 +98,17 @@ def wrap_agent_call_tool(
     tool_name = str(bound.get("tool_name") or "")
     tool_args: Any = bound.get("tool_args")
     tool = getattr(instance, "function_map", {}).get(tool_name)
+    raw_agent_name = getattr(instance, "name", None)
+    agent_name = (
+        raw_agent_name
+        if isinstance(raw_agent_name, str) and raw_agent_name
+        else ""
+    )
 
     invocation = handler.tool(
         tool_name,
         tool_type="function",
+        agent_name=agent_name,
         _attach_to_context=False,
     )
     messages_arg: Any = kwargs.get("messages") or bound.get("messages")
