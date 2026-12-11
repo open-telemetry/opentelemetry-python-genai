@@ -1133,7 +1133,7 @@ class _LiveSessionTracker:
                                 id=fc.id,
                                 name=fc.name or "",
                                 arguments=(
-                                    dict(fc.args)
+                                    object_to_any_value(fc.args)
                                     if fc.args is not None
                                     else {}
                                 ),
