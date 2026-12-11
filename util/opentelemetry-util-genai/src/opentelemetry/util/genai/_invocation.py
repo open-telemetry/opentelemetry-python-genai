@@ -247,7 +247,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             else get_ambient_conversation_id(context)
         )
         """Emitted as ``gen_ai.conversation.id`` by the operations semconv
-        defines it on: inference, invoke_agent, invoke_workflow."""
+        defines it on: inference, invoke_agent, invoke_workflow, execute_tool."""
         if self.conversation_id:
             context = with_conversation_id(
                 self.conversation_id, context=context

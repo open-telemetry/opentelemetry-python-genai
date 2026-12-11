@@ -224,7 +224,13 @@ async def test_intermediate_operations_do_not_lose_conversation_id(
         operation = "execute_tool" if layer == "tool" else "retrieval"
         assert set(spans) == {"invoke_agent", "chat", operation}
         parent = spans[operation]
-        assert GenAI.GEN_AI_CONVERSATION_ID not in parent.attributes
+        if layer == "tool":
+            assert parent.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "t1"
+            assert isinstance(
+                parent.attributes[GenAI.GEN_AI_CONVERSATION_ID], str
+            )
+        else:
+            assert GenAI.GEN_AI_CONVERSATION_ID not in parent.attributes
         assert parent.parent is not None
         assert parent.parent.span_id == spans["invoke_agent"].context.span_id
     assert spans["chat"].parent is not None
@@ -260,3 +266,111 @@ async def test_unnamed_agent_conversation_id(
         spans["invoke_agent"].attributes[GenAI.GEN_AI_CONVERSATION_ID] == "t1"
     )
     assert spans["chat"].attributes[GenAI.GEN_AI_CONVERSATION_ID] == "t1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [({"thread_id": "t1"}, "t1"), ({}, None)],
+    ids=["with-id", "without-id"],
+)
+async def test_standalone_tool_conversation_id(
+    asynchronous: bool,
+    metadata: dict[str, str],
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    @tool
+    def multiply(a: int, b: int) -> int:
+        """Multiply two integers."""
+        return a * b
+
+    assert (
+        await invoke(
+            multiply,
+            {"a": 3, "b": 4},
+            asynchronous,
+            config={"metadata": metadata},
+        )
+        == 12
+    )
+    (tool_span,) = span_exporter.get_finished_spans()
+    assert tool_span.attributes is not None
+    if expected is None:
+        assert GenAI.GEN_AI_CONVERSATION_ID not in tool_span.attributes
+    else:
+        assert tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == expected
+        assert isinstance(
+            tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("agent", [False, True], ids=["workflow", "agent"])
+@pytest.mark.parametrize(
+    "child_id", [None, "inner"], ids=["context-inheritance", "child-override"]
+)
+async def test_tool_child_conversation_id_resolution(
+    asynchronous: bool,
+    agent: bool,
+    child_id: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="12")])
+
+    @tool
+    def calculate(question: str) -> str:
+        """Calculate using a local model."""
+        return str(model.invoke(question).content)
+
+    def child_config(config: RunnableConfig) -> RunnableConfig:
+        # Clearing thread_id leaves conversation resolution to the enclosing
+        # invocation's OTel context; setting a new ID overrides it for both
+        # the execute_tool span and nested LLM calls.
+        return {
+            **config,
+            "metadata": {**config.get("metadata", {}), "thread_id": child_id},
+        }
+
+    def run(
+        state: dict[str, object], config: RunnableConfig
+    ) -> dict[str, object]:
+        return {
+            "result": calculate.invoke(
+                {"question": "Calculate"}, config=child_config(config)
+            )
+        }
+
+    async def arun(
+        state: dict[str, object], config: RunnableConfig
+    ) -> dict[str, object]:
+        return {
+            "result": await calculate.ainvoke(
+                {"question": "Calculate"}, config=child_config(config)
+            )
+        }
+
+    root = RunnableLambda(run, afunc=arun).with_config(
+        run_name="math_agent" if agent else "MyLangGraph",
+        metadata={"thread_id": "outer"},
+    )
+    assert (await invoke(root, {}, asynchronous))["result"] == "12"
+    spans = _spans_by_operation(span_exporter)
+    root_span = spans["invoke_agent" if agent else "invoke_workflow"]
+    assert root_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "outer"
+    expected_child = child_id or "outer"
+    assert (
+        spans["execute_tool"].attributes[GenAI.GEN_AI_CONVERSATION_ID]
+        == expected_child
+    )
+    assert isinstance(
+        spans["execute_tool"].attributes[GenAI.GEN_AI_CONVERSATION_ID], str
+    )
+    assert (
+        spans["chat"].attributes[GenAI.GEN_AI_CONVERSATION_ID]
+        == expected_child
+    )

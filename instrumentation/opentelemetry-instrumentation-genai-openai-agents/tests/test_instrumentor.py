@@ -28,6 +28,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
@@ -932,3 +935,34 @@ async def test_spans_are_current_only_inside_their_work(
     assert tool_span.parent.span_id == agent_span.context.span_id
     assert current["model"] == [agent_span.context.span_id] * 2
     assert current["tool"] == [tool_span.context.span_id]
+
+
+def test_function_span_inherits_trace_group_id_as_conversation_id(
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("Agent workflow", group_id="chat-thread-42"),
+            agents.agent_span(name="weather_specialist"),
+            agents.function_span(name="get_weather"),
+        ):
+            pass
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "chat-thread-42"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str)

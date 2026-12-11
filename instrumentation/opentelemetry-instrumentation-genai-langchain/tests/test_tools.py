@@ -600,6 +600,42 @@ async def test_tool_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_error_preserves_conversation_id_from_metadata(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    error = ValueError("tool failed")
+
+    @tool
+    def failing_tool(value: str) -> str:
+        """Fail after receiving conversation metadata."""
+        raise error
+
+    with pytest.raises(ValueError) as raised:
+        await _invoke(
+            failing_tool,
+            {"value": "bad input"},
+            asynchronous,
+            config={"metadata": {"thread_id": "conv-tool-error"}},
+        )
+    assert raised.value is error
+
+    span = _tool_span(span_exporter, "failing_tool")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
+    assert span.attributes[error_attributes.ERROR_TYPE] == "ValueError"
+    assert (
+        span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID]
+        == "conv-tool-error"
+    )
+    assert isinstance(
+        span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID], str
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_tool_parents_to_workflow_instead_of_ambient_span(
     asynchronous: bool,
     tracer_provider: TracerProvider,
@@ -642,7 +678,12 @@ async def test_tool_parents_to_workflow_instead_of_ambient_span(
     assert tool_span.parent.span_id != ambient_span.context.span_id
     assert tool_span.context.trace_id == workflow_span.context.trace_id
     assert tool_span.attributes is not None
-    assert gen_ai_attributes.GEN_AI_CONVERSATION_ID not in tool_span.attributes
+    assert (
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID] == "t1"
+    )
+    assert isinstance(
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID], str
+    )
 
 
 @pytest.mark.asyncio
