@@ -124,6 +124,8 @@ def _respond(request):
     if path.endswith("/chat/completions"):
         return _sse([_CHUNK]) if stream else httpx.Response(200, json=_ANSWER)
     if path.endswith("/completions"):
+        if stream:
+            return _sse([_COMPLETION])
         return httpx.Response(200, json=_COMPLETION)
     if path.endswith("/embeddings"):
         return httpx.Response(200, json=_EMBEDDINGS)
@@ -229,11 +231,15 @@ _CASES = [
     _case("chat-streaming-response-stream"),
     _case("chat-parse", hasattr(Completions, "parse")),
     _case("completions"),
+    _case("completions-stream"),
     _case("embeddings"),
     _case("responses", _HAS_RESPONSES),
     _case("responses-stream", _HAS_RESPONSES),
+    _case("responses-streaming-response", _HAS_RESPONSES),
+    _case("responses-streaming-response-stream", _HAS_RESPONSES),
     _case("responses-stream-helper", _HAS_RESPONSES),
     _case("responses-retrieve", _HAS_RESPONSES),
+    _case("responses-streaming-response-retrieve", _HAS_RESPONSES),
     _case("responses-parse", _HAS_RESPONSES and hasattr(Responses, "parse")),
 ]
 
@@ -244,17 +250,16 @@ def _raw(method, **kwargs):
         list(parsed)
 
 
+def _streaming(method, **kwargs):
+    with method(**kwargs) as response:
+        parsed = response.parse()
+        if kwargs.get("stream"):
+            list(parsed)
+
+
 def _sync_calls(client):
     """Calls through accessors the SDK caches, and a held stream() method."""
     chat = client.chat.completions
-
-    def chat_streaming_response(**kwargs):
-        with chat.with_streaming_response.create(
-            **_CHAT, **kwargs
-        ) as response:
-            parsed = response.parse()
-            if kwargs:
-                list(parsed)
 
     responses_stream = client.responses.stream if _HAS_RESPONSES else None
 
@@ -267,15 +272,23 @@ def _sync_calls(client):
         "chat-stream": lambda: _raw(
             chat.with_raw_response.create, **_CHAT, stream=True
         ),
-        "chat-streaming-response": chat_streaming_response,
-        "chat-streaming-response-stream": lambda: chat_streaming_response(
-            stream=True
+        "chat-streaming-response": lambda: _streaming(
+            chat.with_streaming_response.create, **_CHAT
+        ),
+        "chat-streaming-response-stream": lambda: _streaming(
+            chat.with_streaming_response.create, **_CHAT, stream=True
         ),
         "chat-parse": lambda: _raw(
             chat.with_raw_response.parse, **_CHAT, response_format=Greeting
         ),
         "completions": lambda: _raw(
             client.completions.with_raw_response.create, model="m", prompt="hi"
+        ),
+        "completions-stream": lambda: _raw(
+            client.completions.with_raw_response.create,
+            model="m",
+            prompt="hi",
+            stream=True,
         ),
         "embeddings": lambda: _raw(
             client.embeddings.with_raw_response.create, model="m", input="hi"
@@ -288,9 +301,21 @@ def _sync_calls(client):
             **_RESPONSES,
             stream=True,
         ),
+        "responses-streaming-response": lambda: _streaming(
+            client.responses.with_streaming_response.create, **_RESPONSES
+        ),
+        "responses-streaming-response-stream": lambda: _streaming(
+            client.responses.with_streaming_response.create,
+            **_RESPONSES,
+            stream=True,
+        ),
         "responses-stream-helper": responses_stream_helper,
         "responses-retrieve": lambda: _raw(
             client.responses.with_raw_response.retrieve, response_id="resp_1"
+        ),
+        "responses-streaming-response-retrieve": lambda: _streaming(
+            client.responses.with_streaming_response.retrieve,
+            response_id="resp_1",
         ),
         "responses-parse": lambda: _raw(
             client.responses.with_raw_response.parse,
@@ -311,18 +336,17 @@ async def _async_raw(method, **kwargs):
             pass
 
 
+async def _async_streaming(method, **kwargs):
+    async with method(**kwargs) as response:
+        parsed = await response.parse()
+        if kwargs.get("stream"):
+            async for _ in parsed:
+                pass
+
+
 def _async_calls(client):
     """Async counterparts of ``_sync_calls``."""
     chat = client.chat.completions
-
-    async def chat_streaming_response(**kwargs):
-        async with chat.with_streaming_response.create(
-            **_CHAT, **kwargs
-        ) as response:
-            parsed = await response.parse()
-            if kwargs:
-                async for _ in parsed:
-                    pass
 
     responses_stream = client.responses.stream if _HAS_RESPONSES else None
 
@@ -335,15 +359,23 @@ def _async_calls(client):
         "chat-stream": lambda: _async_raw(
             chat.with_raw_response.create, **_CHAT, stream=True
         ),
-        "chat-streaming-response": chat_streaming_response,
-        "chat-streaming-response-stream": lambda: chat_streaming_response(
-            stream=True
+        "chat-streaming-response": lambda: _async_streaming(
+            chat.with_streaming_response.create, **_CHAT
+        ),
+        "chat-streaming-response-stream": lambda: _async_streaming(
+            chat.with_streaming_response.create, **_CHAT, stream=True
         ),
         "chat-parse": lambda: _async_raw(
             chat.with_raw_response.parse, **_CHAT, response_format=Greeting
         ),
         "completions": lambda: _async_raw(
             client.completions.with_raw_response.create, model="m", prompt="hi"
+        ),
+        "completions-stream": lambda: _async_raw(
+            client.completions.with_raw_response.create,
+            model="m",
+            prompt="hi",
+            stream=True,
         ),
         "embeddings": lambda: _async_raw(
             client.embeddings.with_raw_response.create, model="m", input="hi"
@@ -356,9 +388,21 @@ def _async_calls(client):
             **_RESPONSES,
             stream=True,
         ),
+        "responses-streaming-response": lambda: _async_streaming(
+            client.responses.with_streaming_response.create, **_RESPONSES
+        ),
+        "responses-streaming-response-stream": lambda: _async_streaming(
+            client.responses.with_streaming_response.create,
+            **_RESPONSES,
+            stream=True,
+        ),
         "responses-stream-helper": responses_stream_helper,
         "responses-retrieve": lambda: _async_raw(
             client.responses.with_raw_response.retrieve, response_id="resp_1"
+        ),
+        "responses-streaming-response-retrieve": lambda: _async_streaming(
+            client.responses.with_streaming_response.retrieve,
+            response_id="resp_1",
         ),
         "responses-parse": lambda: _async_raw(
             client.responses.with_raw_response.parse,
