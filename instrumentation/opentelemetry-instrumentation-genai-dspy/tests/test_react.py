@@ -20,6 +20,7 @@ from opentelemetry.instrumentation.genai.dspy.utils import (
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -30,6 +31,8 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 
 def add(x: int, y: int) -> int:
@@ -130,6 +133,91 @@ def assert_agent_finish_reason(
     else:
         assert output_msgs is not None
         assert output_msgs[0].get("finish_reason") is None
+
+
+def collect_metric_attributes(
+    metric_reader: InMemoryMetricReader,
+) -> dict[str, list[tuple[str, dict[str, AttributeValue]]]]:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    by_name: dict[str, list[tuple[str, dict[str, AttributeValue]]]] = {}
+    for resource_metrics in metrics_data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            scope_name = scope_metrics.scope.name
+            for metric in scope_metrics.metrics:
+                points = by_name.setdefault(metric.name, [])
+                for point in metric.data.data_points:
+                    points.append((scope_name, dict(point.attributes or {})))
+    return by_name
+
+
+def assert_react_omits_outer_agent_name(
+    captured_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    *,
+    tool_name: str,
+    outer_agent_name: str = "outer",
+) -> None:
+    dspy_scope = "opentelemetry.instrumentation.genai.dspy"
+    outer_span_name = f"invoke_agent {outer_agent_name}"
+    tool_span_name = f"execute_tool {tool_name}"
+
+    assert [name for name, _ in captured_spans] == [
+        outer_span_name,
+        "invoke_agent",
+        tool_span_name,
+    ]
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name[outer_span_name][GenAI.GEN_AI_AGENT_NAME]
+        == outer_agent_name
+    )
+    assert isinstance(
+        start_by_name[outer_span_name][GenAI.GEN_AI_AGENT_NAME], str
+    )
+    assert GenAI.GEN_AI_AGENT_NAME not in start_by_name["invoke_agent"]
+    assert GenAI.GEN_AI_AGENT_NAME not in start_by_name[tool_span_name]
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    spans_by_name = {span.name: span for span in spans}
+    outer_span = spans_by_name[outer_span_name]
+    agent_span = spans_by_name["invoke_agent"]
+    tool_span = spans_by_name[tool_span_name]
+
+    assert agent_span.parent is not None
+    assert agent_span.parent.span_id == outer_span.context.span_id
+    assert tool_span.parent is not None
+    assert tool_span.parent.span_id == agent_span.context.span_id
+
+    outer_attrs = outer_span.attributes or {}
+    assert outer_attrs[GenAI.GEN_AI_AGENT_NAME] == outer_agent_name
+    assert isinstance(outer_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+    assert GenAI.GEN_AI_AGENT_NAME not in (agent_span.attributes or {})
+    assert GenAI.GEN_AI_AGENT_NAME not in (tool_span.attributes or {})
+
+    metrics = collect_metric_attributes(metric_reader)
+    agent_points = metrics["gen_ai.invoke_agent.duration"]
+    assert len(agent_points) == 2
+    dspy_agent_points = [
+        attrs for scope, attrs in agent_points if scope == dspy_scope
+    ]
+    outer_agent_points = [
+        attrs for scope, attrs in agent_points if scope != dspy_scope
+    ]
+    assert len(dspy_agent_points) == 1
+    assert GenAI.GEN_AI_AGENT_NAME not in dspy_agent_points[0]
+    assert len(outer_agent_points) == 1
+    assert outer_agent_points[0][GenAI.GEN_AI_AGENT_NAME] == outer_agent_name
+    assert isinstance(outer_agent_points[0][GenAI.GEN_AI_AGENT_NAME], str)
+
+    tool_points = metrics["gen_ai.execute_tool.duration"]
+    assert len(tool_points) == 1
+    tool_scope, tool_metric_attrs = tool_points[0]
+    assert tool_scope == dspy_scope
+    assert tool_metric_attrs[GenAI.GEN_AI_TOOL_NAME] == tool_name
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_metric_attrs
 
 
 def test_react_sync_execution(
@@ -235,6 +323,81 @@ async def test_react_async_execution(
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"
     assert GenAI.GEN_AI_AGENT_NAME not in agent_attrs
+
+
+def test_react_sync_omits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        tool = dspy.Tool(add, name="add", desc="Add two numbers.")
+        react = dspy.ReAct("question -> answer", tools=[tool])
+        react.react = MockSyncPredict()
+        react.extract = MockExtract()
+
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            res = react(question="What is 2 + 2?")
+            assert res.answer == "4"
+
+    assert_react_omits_outer_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="add"
+    )
+
+
+@pytest.mark.anyio
+async def test_react_async_omits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        tool = dspy.Tool(
+            async_multiply, name="multiply", desc="Multiply numbers."
+        )
+        react = dspy.ReAct("question -> answer", tools=[tool])
+        react.react = MockAsyncPredict()
+        react.extract = MockExtract()
+
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            res = await react.aforward(question="What is 3 * 5?")
+            assert res.answer == "15"
+
+    assert_react_omits_outer_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="multiply"
+    )
 
 
 def test_react_no_content_capture(

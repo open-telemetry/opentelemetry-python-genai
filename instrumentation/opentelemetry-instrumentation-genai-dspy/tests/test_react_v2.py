@@ -15,6 +15,7 @@ from tests.test_react import (
     MockExtract,
     MockSyncPredict,
     assert_agent_finish_reason,
+    assert_react_omits_outer_agent_name,
 )
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
@@ -23,6 +24,7 @@ from opentelemetry.instrumentation.genai.dspy.patch import (
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -33,6 +35,8 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 # DSPy 3.4+ raises, instead of returning, when the forced submit fails.
 _FORCED_SUBMIT_FAILURE_RAISES = tuple(
@@ -195,6 +199,79 @@ def test_react_v2_sync_execution(
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
     tool_attrs = tool_spans[0].attributes or {}
     assert GenAI.GEN_AI_AGENT_NAME not in tool_attrs
+
+
+def test_react_v2_sync_omits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        react_v2 = dspy.ReActV2("question -> answer", tools=[add])
+        react_v2.react = MockSyncPredictV2()
+
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            res = react_v2(question="What is 2 + 2?")
+            assert res.answer == "4"
+
+    assert_react_omits_outer_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="add"
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(ReActV2, "aforward"),
+    reason="ReActV2.aforward not available in this DSPy version",
+)
+@pytest.mark.anyio
+async def test_react_v2_async_omits_enclosing_agent_name(
+    sampling_tracer_provider: tuple[
+        list[tuple[str, dict[str, AttributeValue]]],
+        InMemorySpanExporter,
+        TracerProvider,
+    ],
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    captured_spans, span_exporter, provider = sampling_tracer_provider
+    handler = TelemetryHandler(
+        tracer_provider=provider, meter_provider=meter_provider
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        react_v2 = dspy.ReActV2("question -> answer", tools=[add])
+        react_v2.react = MockSyncPredictV2()
+
+        with handler.invoke_local_agent(
+            agent_name="outer", _attach_to_context=False
+        ):
+            res = await react_v2.aforward(question="What is 2 + 2?")
+            assert res.answer == "4"
+
+    assert_react_omits_outer_agent_name(
+        captured_spans, span_exporter, metric_reader, tool_name="add"
+    )
 
 
 def test_react_v2_no_content_capture(
