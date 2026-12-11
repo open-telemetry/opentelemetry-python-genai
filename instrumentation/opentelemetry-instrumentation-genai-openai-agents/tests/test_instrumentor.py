@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, NonCallableMock
 
@@ -83,7 +83,24 @@ def _assert_agent_call_metrics(
         )
 
 
-def _mock_model(*outputs: list[dict[str, Any]]) -> MagicMock:
+def _usage_payload(tokens: tuple[int, int] | None) -> dict[str, Any] | None:
+    if tokens is None:
+        return None
+    input_tokens, output_tokens = tokens
+    return {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _mock_model(
+    *outputs: list[dict[str, Any]],
+    usage: Sequence[tuple[int, int] | None] | None = None,
+) -> MagicMock:
+    usages = list(usage) if usage is not None else [None] * len(outputs)
     responses = [
         Response.model_validate(
             {
@@ -95,15 +112,25 @@ def _mock_model(*outputs: list[dict[str, Any]]) -> MagicMock:
                 "parallel_tool_calls": True,
                 "tool_choice": "auto",
                 "tools": [],
+                "usage": _usage_payload(tokens),
             }
         )
-        for index, output in enumerate(outputs)
+        for index, (output, tokens) in enumerate(
+            zip(outputs, usages, strict=True)
+        )
     ]
     model = MagicMock(spec=agents.Model)
     model.get_response.side_effect = [
         agents.ModelResponse(
             output=response.output,
-            usage=agents.Usage(),
+            usage=agents.Usage(
+                requests=1,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+                total_tokens=response.usage.total_tokens,
+            )
+            if response.usage is not None
+            else agents.Usage(),
             response_id=response.id,
         )
         for response in responses
@@ -647,6 +674,171 @@ async def test_failed_inference_records_call_count(
     _assert_agent_call_metrics(
         metric_reader, span_exporter, inference_calls=1, tool_calls=0
     )
+
+
+def _invoke_agent_usage(
+    span_exporter: InMemorySpanExporter,
+) -> dict[str, tuple[Any, Any]]:
+    return {
+        attributes["gen_ai.agent.name"]: (
+            attributes.get("gen_ai.usage.input_tokens"),
+            attributes.get("gen_ai.usage.output_tokens"),
+        )
+        for span in span_exporter.get_finished_spans()
+        if (attributes := span.attributes or {}).get("gen_ai.operation.name")
+        == "invoke_agent"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ([(10, 3), (20, 5)], (30, 8)),
+        ([(0, 3), (20, 0)], (20, 3)),
+        ([(10, 0), (20, 0)], (30, 0)),
+        ([(0, 3), (0, 5)], (0, 8)),
+        ([(10, 3), None], (None, None)),
+        ([None, (20, 5)], (None, None)),
+        ([None, None], (None, None)),
+    ],
+)
+async def test_invoke_agent_records_token_usage(
+    streaming: bool,
+    usage: list[tuple[int, int] | None],
+    expected: tuple[int | None, int | None],
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    tool_call = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": _get_weather.name,
+        "arguments": '{"city":"Barcelona"}',
+    }
+    agent = agents.Agent(
+        name="test_agent",
+        model=_mock_model([tool_call], [_FINAL_MESSAGE], usage=usage),
+        tools=[_get_weather],
+    )
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if streaming:
+            result = agents.Runner.run_streamed(agent, "hello")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await agents.Runner.run(agent, "hello")
+    recorded = _invoke_agent_usage(span_exporter)
+    assert recorded == {"test_agent": expected}
+    assert all(
+        isinstance(tokens, int)
+        for tokens in recorded["test_agent"]
+        if tokens is not None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_handoff_records_token_usage_per_agent(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    specialist = agents.Agent(
+        name="specialist",
+        model=_mock_model([_FINAL_MESSAGE], usage=[(20, 5)]),
+    )
+    handoff_call = {
+        "type": "function_call",
+        "id": "fc_handoff",
+        "call_id": "call_handoff",
+        "name": agents.handoff(specialist).tool_name,
+        "arguments": "{}",
+    }
+    triage = agents.Agent(
+        name="triage",
+        model=_mock_model([handoff_call], usage=[(10, 3)]),
+        handoffs=[specialist],
+    )
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if streaming:
+            result = agents.Runner.run_streamed(triage, "hello")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await agents.Runner.run(triage, "hello")
+    assert _invoke_agent_usage(span_exporter) == {
+        "triage": (10, 3),
+        "specialist": (20, 5),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_failed_inference_keeps_prior_token_usage(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    tool_call = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": _get_weather.name,
+        "arguments": '{"city":"Barcelona"}',
+    }
+    model = _mock_model([tool_call], usage=[(10, 3)])
+    model.get_retry_advice = MagicMock(return_value=None)
+    if streaming:
+        original_stream = model.stream_response.side_effect
+
+        async def stream_response(
+            *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ResponseCompletedEvent]:
+            if model.stream_response.call_count > 1:
+                raise ValueError("model failed")
+            async for event in original_stream(*args, **kwargs):
+                yield event
+
+        model.stream_response.side_effect = stream_response
+    else:
+        model.get_response.side_effect = [
+            *model.get_response.side_effect,
+            ValueError("model failed"),
+        ]
+    agent = agents.Agent(name="test_agent", model=model, tools=[_get_weather])
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with pytest.raises(ValueError, match="model failed"):
+            if streaming:
+                result = agents.Runner.run_streamed(agent, "hello")
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await agents.Runner.run(agent, "hello")
+    assert _invoke_agent_usage(span_exporter) == {"test_agent": (10, 3)}
 
 
 @pytest.mark.asyncio
