@@ -4,10 +4,11 @@ Guidelines for building and maintaining packages under `instrumentation/`.
 
 ## Decide what the library supports
 
-An instrumentation emits telemetry only for operations the instrumented library itself performs. If
-library A delegates an operation to another (also instrumentable) library B, do **not** emit that
-operation from A's instrumentation — it belongs to B, and the two correlate through standard context
-propagation.
+An instrumentation emits telemetry for operations the instrumented library exposes. When multiple
+instrumentations are active in the same call stack (for example, a framework delegating a model
+call to an instrumented provider SDK), `opentelemetry-util-genai` suppresses duplicate nested spans
+and metrics for inference, embeddings, retrieval, and `fetch_response` via context propagation and
+enriches the outer invocation from inner context data.
 
 **Fact-check against the library's real API reference.** Do not guess what a library does or doesn't
 support from its name or reputation. Before deciding an operation is in or out of scope, confirm it
@@ -19,16 +20,12 @@ Run each litmus test to decide which operations apply.
 
 ### Model call (inference / embeddings)
 
-Before emitting an inference (`chat`) or `embeddings` span, ask:
+> Does the library expose a model-call API (inference or embeddings)?
 
-> Does this library delegate the actual model call to another instrumentable library
-> (e.g. `openai`, `litellm`, `google-genai`)?
-
-- **Yes** → do **not** emit inference or embeddings. It belongs to the underlying LLM library. Emit
-  only framework-owned operations (`invoke_agent`, `invoke_workflow`, `execute_tool`, `retrieval`).
-- **No** (the library is itself the model-call boundary — it calls the model directly, or owns it
-  across a process boundary no in-process instrumentable library can observe) → emit it, and
-  correlate via standard context propagation.
+- **Yes** → emit inference or `embeddings` via `TelemetryHandler`. When the library delegates to
+  another instrumentable provider SDK underneath, `TelemetryHandler` suppresses duplicate nested
+  invocations and enriches the outer span from context if both instrumentations are active.
+- **No** → do not emit inference or embeddings.
 
 ### Tool execution
 
@@ -264,8 +261,9 @@ Instrumentation runs on every call of the instrumented library.
   (`OutputMessage.finish_reason` is deprecated). Map provider values to the util `FinishReason`
   values where one applies (e.g. `tool_calls`/`tool_use` -> `tool_call`). Don't infer them from
   library internals or default to `stop`.
-- Emit one span and one metric point per logical operation. Retries and calls delegated to
-  another instrumented library don't count.
+- Emit one span and one metric point per logical operation. Retries don't count; overlapping
+  instrumentations in the same call stack rely on `opentelemetry-util-genai` nested invocation
+  suppression to avoid duplicates.
 - Record operation-specific metrics with exactly the attribute set semconv lists for them. Keep
   ids and other high-cardinality values off metrics.
 - Pass every sampling-relevant value the library exposes (agent name, conversation id, ...) to

@@ -62,7 +62,6 @@ Compare with OTel package (`instrumentation/<target>/src/`):
   - Nested workflows or sub-agents -> **Ready to Fix** (`invoke_workflow` or `invoke_agent`).
   - Generic execution nodes/runnables with no semconv operation -> **Blocked on Semantic Conventions**.
 - Filter out non-gaps per [instrumentation/AGENTS.md](../../../instrumentation/AGENTS.md):
-  - Model call delegation: if the framework delegates model calls to an underlying instrumented library (e.g. `openai`, `litellm`), do not emit `chat` or `embeddings` spans.
   - Plain chains / helper pipelines: plain call chains (RAG query engines, synthesizers) are not AI workflows; telemetry belongs to actual operations (`retrieval`, `chat`).
 
 Classification against `semantic-conventions-genai`:
