@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import timeit
@@ -134,6 +135,7 @@ def _activation(
 @dataclass(slots=True)
 class _StreamRead:
     stream: object | None
+    task: asyncio.Task[object] | None
     token: Token[tuple[_StreamRead, ...]] | None = None
     close_requested: bool = False
 
@@ -143,13 +145,23 @@ _active_reads: ContextVar[tuple[_StreamRead, ...]] = ContextVar(
 )
 
 
+def _current_task() -> asyncio.Task[object] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        # Other async runtimes can drive the stream without an asyncio loop.
+        return None
+
+
 @contextmanager
-def _reading(stream: object) -> Iterator[_StreamRead]:
+def _reading(
+    stream: object, task: asyncio.Task[object] | None = None
+) -> Iterator[_StreamRead]:
     reads = _active_reads.get()
     if reads:
         # A continuation can inherit reads that ended before it started.
         reads = tuple(active for active in reads if active.stream is not None)
-    read = _StreamRead(stream)
+    read = _StreamRead(stream, task)
     read.token = _active_reads.set((*reads, read))
     try:
         yield read
@@ -158,6 +170,7 @@ def _reading(stream: object) -> Iterator[_StreamRead]:
         _active_reads.reset(read.token)
         read.token = None
         read.stream = None
+        read.task = None
 
 
 def _defer_close(stream: object) -> bool:
@@ -165,6 +178,9 @@ def _defer_close(stream: object) -> bool:
     for read in reversed(reads):
         token = read.token
         if read.stream is not stream or token is None:
+            continue
+        # Separate tasks can share the exact same Context.
+        if read.task is not None and read.task is not _current_task():
             continue
         # A copied context inherits the read, but only its original context
         # can reset the token. Restore the full stack, including nested reads.
@@ -577,7 +593,7 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                with _reading(self) as active_read:
+                with _reading(self, _current_task()) as active_read:
                     chunk = await read()
             except StopAsyncIteration:
                 self._finalize_success()
