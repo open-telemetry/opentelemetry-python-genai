@@ -160,3 +160,19 @@ class OrchestrationScenario(Scenario):
                 ): (point["count"], point["sum"])
                 for point in metrics[name]["data_points"]
             } == expected
+        agent_spans = [
+            {
+                attr["name"]: attr["value"]
+                for attr in entry["span"]["attributes"]
+            }
+            for entry in report["samples"]
+            if "span" in entry
+        ]
+        assert {
+            attributes["gen_ai.agent.name"]: (
+                attributes.get("gen_ai.usage.input_tokens"),
+                attributes.get("gen_ai.usage.output_tokens"),
+            )
+            for attributes in agent_spans
+            if attributes.get("gen_ai.operation.name") == "invoke_agent"
+        } == {"triage": (83, 14), "weather_specialist": (291, 46)}
