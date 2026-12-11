@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import deque
 from typing import Any
 
 import anyio
@@ -178,7 +179,7 @@ class ReplayTransport(Transport):
         self.messages = copy.deepcopy(messages)
         self.delay = delay
         self.fail_after = fail_after
-        self.pending: list[dict[str, Any]] = []
+        self.pending: deque[dict[str, Any]] = deque()
 
     async def connect(self) -> None:
         return None
@@ -203,12 +204,12 @@ class ReplayTransport(Transport):
                 if self.fail_after is not None and index >= self.fail_after:
                     raise RuntimeError("transport broke")
                 while self.pending:
-                    yield self.pending.pop(0)
+                    yield self.pending.popleft()
                 if self.delay:
                     await anyio.sleep(self.delay)
                 yield message
             while self.pending:
-                yield self.pending.pop(0)
+                yield self.pending.popleft()
 
         return gen()
 

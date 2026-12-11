@@ -76,7 +76,7 @@ class _GatedTransport(ReplayTransport):
                     # blocking. Each checkpoint lets the input task run.
                     for _ in range(_GATE_CHECKPOINTS):
                         while self.pending:
-                            yield self.pending.pop(0)
+                            yield self.pending.popleft()
                         if self.first_prompt_sent.is_set():
                             break
                         await anyio.lowlevel.checkpoint()
@@ -85,10 +85,10 @@ class _GatedTransport(ReplayTransport):
                     if self.fail:
                         raise RuntimeError("transport broke")
                 while self.pending:
-                    yield self.pending.pop(0)
+                    yield self.pending.popleft()
                 yield message
             while self.pending:
-                yield self.pending.pop(0)
+                yield self.pending.popleft()
 
         return gen()
 
