@@ -1,0 +1,1 @@
+BREAKING: Stop falling back to the agent class name for `gen_ai.agent.name` on unnamed agents, changing their span names to `invoke_agent` and omitting `gen_ai.agent.name` from their spans, metrics, and nested tool context per semantic conventions.
