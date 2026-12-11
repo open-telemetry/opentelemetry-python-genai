@@ -591,7 +591,7 @@ class TelemetryHandler:
 
     def invoke_remote_agent(
         self,
-        provider: str,
+        provider: str | None = None,
         *,
         request_model: str | None = None,
         server_address: str | None = None,
@@ -604,13 +604,19 @@ class TelemetryHandler:
         """Returns an agent invocation (CLIENT span kind). Starts span when called.
 
         Args:
+            provider: Optional GenAI provider name of the remote agent service
+                (e.g. ``"openai"``, ``"aws.bedrock"``). Omit when the provider
+                is unknown (such as self-hosted A2A endpoints); do not set it
+                to a protocol or framework name. Recorded as
+                ``gen_ai.provider.name`` on the span and metrics only when
+                provided.
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
 
-        Use for agents invoked over a remote service (e.g. OpenAI Assistants, AWS Bedrock).
+        Use for agents invoked over a remote service (e.g. OpenAI Assistants, AWS Bedrock, A2A).
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
