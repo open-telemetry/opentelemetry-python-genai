@@ -571,6 +571,11 @@ class TelemetryHandler:
 
         Use for agents running within the same process (e.g. LangChain, CrewAI).
 
+        Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at start
+        time) and ``gen_ai.invoke_agent.duration`` when no active in-process
+        agent or workflow invocation is present in ``context``; leaves it unset
+        when nested.
+
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
 
@@ -655,6 +660,10 @@ class TelemetryHandler:
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
+
+        Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at start
+        time) and duration metric when no active in-process agent or workflow
+        invocation is present in ``context``; leaves it unset when nested.
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.

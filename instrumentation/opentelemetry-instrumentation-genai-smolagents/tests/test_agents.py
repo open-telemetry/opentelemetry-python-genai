@@ -458,6 +458,7 @@ def test_agent_run_metrics(
     assert {
         GenAI.GEN_AI_AGENT_NAME: "CodeAgent",
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
+        "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
     # A run reports no token counts of its own: each model call records its
     # own, and totalling the steps here would count them a second time.
@@ -467,6 +468,7 @@ def test_agent_run_metrics(
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+    assert attr(agent_span, "gen_ai.agent.invocation.root") is True
 
 
 @pytest.mark.parametrize("stream", [False, True])

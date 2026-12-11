@@ -16,6 +16,11 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_invocation_context import (
+    GEN_AI_AGENT_INVOCATION_ROOT,
+    has_active_agent_invocation,
+    with_active_agent_invocation,
+)
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
@@ -112,15 +117,16 @@ class AgentInvocation(GenAIInvocation, ABC):
         conversation_id: str | None = None,
     ) -> None:
         _operation_name = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value
-        if start_attributes is None:
-            start_attributes = {
-                k: v
-                for k, v in (
-                    (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                    (GenAI.GEN_AI_AGENT_NAME, agent_name),
-                )
-                if v is not None
-            }
+        merged_start_attributes: dict[str, AttributeValue] = {
+            k: v
+            for k, v in (
+                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
+                (GenAI.GEN_AI_AGENT_NAME, agent_name),
+            )
+            if v is not None
+        }
+        if start_attributes:
+            merged_start_attributes.update(start_attributes)
         self._data: AgentData = AgentData(
             agent_name=agent_name,
             request_model=request_model,
@@ -139,7 +145,7 @@ class AgentInvocation(GenAIInvocation, ABC):
             if agent_name
             else _operation_name,
             span_kind=span_kind,
-            start_attributes=start_attributes,
+            start_attributes=merged_start_attributes,
             context=context,
             conversation_id=conversation_id,
             content_capturing_mode=content_capturing_mode,
@@ -417,6 +423,12 @@ class AgentInvocation(GenAIInvocation, ABC):
 class LocalAgentInvocation(AgentInvocation):
     """Represents an in-process agent invocation (INTERNAL span kind).
 
+    Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at creation
+    time) and on ``gen_ai.invoke_agent.duration`` when no in-process agent or
+    workflow invocation is already active in the parent Context; leaves it
+    unset when nested. Marks this invocation's Context as having an active
+    in-process agent invocation regardless of span sampling.
+
     Use handler.invoke_local_agent() rather than constructing this directly.
 
     Reference:
@@ -439,12 +451,17 @@ class LocalAgentInvocation(AgentInvocation):
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
     ) -> None:
+        self._is_root: bool = not has_active_agent_invocation(context)
+        start_attributes: dict[str, AttributeValue] | None = (
+            {GEN_AI_AGENT_INVOCATION_ROOT: True} if self._is_root else None
+        )
         super().__init__(
             tracer,
             instruments,
             logger,
             completion_hook,
             span_kind=SpanKind.INTERNAL,
+            start_attributes=start_attributes,
             request_model=request_model,
             agent_name=agent_name,
             content_capturing_mode=content_capturing_mode,
@@ -455,12 +472,19 @@ class LocalAgentInvocation(AgentInvocation):
         self.inference_calls: int | None = None
         self.tool_calls: int | None = None
 
+    def _build_span_context(self, context: Context) -> Context:
+        if self._is_root:
+            return with_active_agent_invocation(context)
+        return context
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {}
         if self._data.agent_name is not None:
             attrs[GenAI.GEN_AI_AGENT_NAME] = self._data.agent_name
         if self._data.request_model is not None:
             attrs[GenAI.GEN_AI_REQUEST_MODEL] = self._data.request_model
+        if self._is_root:
+            attrs[GEN_AI_AGENT_INVOCATION_ROOT] = True
         attrs.update(self.metric_attributes)
         return attrs
 
