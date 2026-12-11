@@ -70,6 +70,7 @@ class _ChatStreamMixin:
 
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
     _self_service_tier: str | None
@@ -147,14 +148,18 @@ class _ChatStreamMixin:
         if usage is not None:
             self._self_usage = usage
 
-    def _set_output_messages(self) -> None:
+    def _set_output_messages(self, missing_reason: str = "error") -> None:
         if not self._self_capture_content:  # optimization
             return
         output_messages = []
         for choice in self._self_choice_buffers:
             message = OutputMessage(
                 role=Role.ASSISTANT.value,
-                finish_reason=map_finish_reason(choice.finish_reason),
+                finish_reason=(
+                    map_finish_reason(choice.finish_reason)
+                    if choice.finish_reason
+                    else missing_reason
+                ),
                 parts=[],
             )
             if choice.text_content:
@@ -198,13 +203,26 @@ class _ChatStreamMixin:
             set_chat_usage(
                 invocation=self._self_invocation, usage=self._self_usage
             )
-        finish_reasons = [
-            map_finish_reason(choice.finish_reason)
-            for choice in self._self_choice_buffers
-            if choice.finish_reason
-        ]
-        if finish_reasons:
-            self._self_invocation.finish_reasons = finish_reasons
+        closed_early = error is None and not self._self_exhausted
+        if closed_early:
+            self._self_invocation.finish_reasons = (
+                [
+                    map_finish_reason(choice.finish_reason)
+                    if choice.finish_reason
+                    else "interrupted"
+                    for choice in self._self_choice_buffers
+                ]
+                if self._self_choice_buffers
+                else ["interrupted"]
+            )
+        else:
+            finish_reasons = [
+                map_finish_reason(choice.finish_reason)
+                for choice in self._self_choice_buffers
+                if choice.finish_reason
+            ]
+            if finish_reasons:
+                self._self_invocation.finish_reasons = finish_reasons
         if self._self_service_tier:
             self._self_invocation.attributes.update(
                 {
@@ -212,7 +230,9 @@ class _ChatStreamMixin:
                 },
             )
 
-        self._set_output_messages()
+        self._set_output_messages(
+            missing_reason="interrupted" if closed_early else "error"
+        )
 
         if error:
             self._self_invocation.fail(error)

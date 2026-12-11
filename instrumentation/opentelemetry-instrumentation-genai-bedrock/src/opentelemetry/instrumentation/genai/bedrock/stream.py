@@ -88,6 +88,7 @@ def _build_stream_parts(
 class _BedrockConverseStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_role: str
     _self_stop_reason: str | None
     _self_input_tokens: int | None
@@ -186,7 +187,10 @@ class _BedrockConverseStreamMixin:
                 )
 
     def _on_stream_end(self) -> None:
-        finish_reason = map_finish_reason(self._self_stop_reason)
+        provider_finish_reason = map_finish_reason(self._self_stop_reason)
+        finish_reason = provider_finish_reason or (
+            "interrupted" if not self._self_exhausted else None
+        )
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
@@ -198,7 +202,7 @@ class _BedrockConverseStreamMixin:
                 self._self_tool_blocks,
             )
 
-            if parts or finish_reason:
+            if parts or provider_finish_reason:
                 self._self_invocation.output_messages = [
                     OutputMessage(
                         role=self._self_role,
@@ -262,6 +266,7 @@ class AsyncBedrockConverseStreamWrapper(
 class _BedrockInvokeModelStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_role: str
     _self_stop_reason: str | None
     _self_input_tokens: int | None
@@ -463,7 +468,10 @@ class _BedrockInvokeModelStreamMixin:
                 self._self_stop_reason = "COMPLETE"
 
     def _on_stream_end(self) -> None:
-        finish_reason = map_finish_reason(self._self_stop_reason)
+        provider_finish_reason = map_finish_reason(self._self_stop_reason)
+        finish_reason = provider_finish_reason or (
+            "interrupted" if not self._self_exhausted else None
+        )
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
@@ -497,7 +505,7 @@ class _BedrockInvokeModelStreamMixin:
                     TextPart(content="".join(self._self_accumulated_text))
                 )
 
-            if parts or finish_reason:
+            if parts or provider_finish_reason:
                 self._self_invocation.output_messages = [
                     OutputMessage(
                         role=self._self_role,
@@ -826,6 +834,7 @@ class AsyncBedrockAgentEventStreamWrapper(
 class _BedrockRetrieveAndGenerateStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_accumulated_text: list[str]
     _self_guardrail_intervened: bool
 
@@ -855,9 +864,12 @@ class _BedrockRetrieveAndGenerateStreamMixin:
                     self._self_accumulated_text.append(text)
 
     def _on_stream_end(self) -> None:
-        finish_reason = (
-            "content_filter" if self._self_guardrail_intervened else "stop"
-        )
+        if self._self_guardrail_intervened:
+            finish_reason = "content_filter"
+        elif not self._self_exhausted:
+            finish_reason = "interrupted"
+        else:
+            finish_reason = "stop"
         self._self_invocation.finish_reasons = [finish_reason]
         if self._self_capture_content and self._self_accumulated_text:
             content = "".join(self._self_accumulated_text)

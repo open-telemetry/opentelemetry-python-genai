@@ -5,15 +5,23 @@
 
 from __future__ import annotations
 
+import json
+import struct
+import zlib
 from typing import Any
 
 import aiobotocore.session
 import boto3
 import pytest
 import pytest_asyncio
+from aiobotocore.eventstream import AioEventStream
+from aiobotocore.parsers import AioEventStreamJSONParser
+from botocore.eventstream import EventStream
 from botocore.exceptions import ClientError
+from botocore.parsers import EventStreamJSONParser
 from botocore.stub import Stubber
 
+from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_retrieve_response,
 )
@@ -29,8 +37,10 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 
 @pytest.fixture
@@ -2271,6 +2281,208 @@ def test_retrieve_and_generate_stream_sync_guardrail_intervened(
     assert span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     ) == ("content_filter",)
+
+
+def _encode_event_stream_header(name: str, value: str) -> bytes:
+    name_bytes = name.encode("utf-8")
+    value_bytes = value.encode("utf-8")
+    return (
+        struct.pack("!B", len(name_bytes))
+        + name_bytes
+        + struct.pack("!BH", 7, len(value_bytes))
+        + value_bytes
+    )
+
+
+def _encode_event_stream_message(
+    event_type: str, payload: dict[str, Any]
+) -> bytes:
+    headers = (
+        _encode_event_stream_header(":event-type", event_type)
+        + _encode_event_stream_header(":content-type", "application/json")
+        + _encode_event_stream_header(":message-type", "event")
+    )
+    body = json.dumps(payload).encode("utf-8")
+    total_len = 12 + len(headers) + len(body) + 4
+    prelude = struct.pack("!II", total_len, len(headers))
+    message = (
+        prelude
+        + struct.pack("!I", zlib.crc32(prelude) & 0xFFFFFFFF)
+        + headers
+        + body
+    )
+    return message + struct.pack("!I", zlib.crc32(message) & 0xFFFFFFFF)
+
+
+class _RawSyncEventStream:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.closed = False
+
+    def stream(self):
+        yield self._data
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _RawAsyncEventStreamContent:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def iter_chunks(self):
+        yield self._data, True
+
+
+class _RawAsyncEventStream:
+    def __init__(self, data: bytes) -> None:
+        self.content = _RawAsyncEventStreamContent(data)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _assert_rag_early_close_span(span, content_capture: ContentCapturingMode):
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ) == ("interrupted",)
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        output_msgs = span.attributes.get(
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        )
+        assert len(output_msgs) == 1
+        assert output_msgs[0]["role"] == "assistant"
+        assert output_msgs[0]["parts"][0]["content"] == "partial"
+        assert output_msgs[0]["finish_reason"] == "interrupted"
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+def test_retrieve_and_generate_stream_early_close_records_interrupted(
+    agent_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+) -> None:
+    payload = _encode_event_stream_message(
+        "output", {"text": "partial"}
+    ) + _encode_event_stream_message("output", {"text": " more"})
+    stream_shape = agent_client.meta.service_model.operation_model(
+        "RetrieveAndGenerateStream"
+    ).output_shape.members["stream"]
+    raw_stream = _RawSyncEventStream(payload)
+    event_stream = EventStream(
+        raw_stream,
+        stream_shape,
+        EventStreamJSONParser(),
+        "RetrieveAndGenerateStream",
+    )
+    params = {
+        "input": {"text": "Stream question"},
+        "retrieveAndGenerateConfiguration": {
+            "type": "KNOWLEDGE_BASE",
+            "knowledgeBaseConfiguration": {
+                "knowledgeBaseId": "kb-stream-123",
+                "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
+            },
+        },
+    }
+    stubber = Stubber(agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "retrieve_and_generate_stream",
+        service_response={
+            "sessionId": "session-stream-early-close",
+            "stream": event_stream,
+        },
+        expected_params=params,
+    )
+
+    with instrument(
+        BedrockInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        with stubber:
+            response = agent_client.retrieve_and_generate_stream(**params)
+            stream = response["stream"]
+            assert next(stream) == {"output": {"text": "partial"}}
+            stream.close()
+
+    assert raw_stream.closed
+    (span,) = span_exporter.get_finished_spans()
+    _assert_rag_early_close_span(span, content_capture)
+
+
+@pytest.mark.asyncio
+async def test_async_retrieve_and_generate_stream_early_close_records_interrupted(
+    async_agent_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+) -> None:
+    payload = _encode_event_stream_message(
+        "output", {"text": "partial"}
+    ) + _encode_event_stream_message("output", {"text": " more"})
+    stream_shape = async_agent_client.meta.service_model.operation_model(
+        "RetrieveAndGenerateStream"
+    ).output_shape.members["stream"]
+    raw_stream = _RawAsyncEventStream(payload)
+    event_stream = AioEventStream(
+        raw_stream,
+        stream_shape,
+        AioEventStreamJSONParser(),
+        "RetrieveAndGenerateStream",
+    )
+    params = {
+        "input": {"text": "Async stream question"},
+        "retrieveAndGenerateConfiguration": {
+            "type": "KNOWLEDGE_BASE",
+            "knowledgeBaseConfiguration": {
+                "knowledgeBaseId": "async-kb-123",
+                "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
+            },
+        },
+    }
+    stubber = Stubber(async_agent_client)
+    stubber._validate_response = lambda *args, **kwargs: None
+    stubber.add_response(
+        "retrieve_and_generate_stream",
+        service_response={
+            "sessionId": "async-stream-early-close",
+            "stream": event_stream,
+        },
+        expected_params=params,
+    )
+
+    with instrument(
+        BedrockInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        with stubber:
+            response = await async_agent_client.retrieve_and_generate_stream(
+                **params
+            )
+            stream = response["stream"]
+            assert await anext(stream) == {"output": {"text": "partial"}}
+            stream.close()
+
+    assert raw_stream.closed
+    (span,) = span_exporter.get_finished_spans()
+    _assert_rag_early_close_span(span, content_capture)
 
 
 def test_retrieve_and_generate_stream_sync_stream_error(

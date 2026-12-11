@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 
+import openai._base_client as base_client
 import pytest
 from openai import (
     APIConnectionError,
@@ -575,6 +576,9 @@ RETRIEVE_INCOMPLETE_RESPONSE_ID = (
 RETRIEVE_FAILED_RESPONSE_ID = (
     "resp_0f4faba17dcd0f1e0069e2f3e4907881909179832ba1237027"
 )
+RETRIEVE_CANCELLED_RESPONSE_ID = (
+    "resp_0f4faba17dcd0f1e0069e2f3e4907881909179832ba1237028"
+)
 RETRIEVE_STREAM_RESPONSE_ID = (
     "resp_00ee3bff4090fb05006af335712cc087d29d67d187fd25e890"
 )
@@ -673,6 +677,30 @@ def test_responses_retrieve_failed_generation_is_not_a_fetch_error(
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
+@pytest.mark.cassette("test_responses_retrieve_cancelled")
+@pytest.mark.vcr()
+def test_responses_retrieve_cancelled(
+    span_exporter, openai_client, instrument_no_content
+):
+    """A cancelled stored response reports ``interrupted`` with unset status."""
+    _skip_if_not_latest()
+
+    response = openai_client.responses.retrieve(RETRIEVE_CANCELLED_RESPONSE_ID)
+
+    assert response.status == "cancelled"
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=response.id,
+        response_model=response.model,
+        response_status="cancelled",
+        finish_reasons=("interrupted",),
+        response_service_tier=response.service_tier,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
 @pytest.mark.vcr()
 def test_responses_retrieve_streaming(
     span_exporter, openai_client, instrument_with_content
@@ -756,6 +784,9 @@ def test_responses_retrieve_with_streaming_response_stays_lazy(
         == RETRIEVE_RESPONSE_ID
     )
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
     assert response.id == RETRIEVE_RESPONSE_ID
 
 
@@ -2202,3 +2233,262 @@ def test_responses_create_malformed_input_reaches_the_client(
         == "openai.APIConnectionError"
     )
     assert not trace.get_current_span().get_span_context().is_valid
+
+
+# Newer openai releases vendor httpx as httpx2.
+_httpx = getattr(base_client, "httpx2", None) or base_client.httpx
+
+
+class _ResponsesByteStream(_httpx.SyncByteStream, _httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        mid = len(body) // 2
+        self._parts = [body[:mid], body[mid:]]
+
+    def __iter__(self):
+        yield from self._parts
+
+    async def __aiter__(self):
+        for part in self._parts:
+            yield part
+
+
+def _non_terminal_responses_sse_handler(_request):
+    event = {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {
+            "id": "resp_stream_1",
+            "object": "response",
+            "created_at": 1,
+            "model": DEFAULT_MODEL,
+            "status": "in_progress",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    }
+    body = f"event: response.created\ndata: {json.dumps(event)}\n\n".encode()
+    return _httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_ResponsesByteStream(body),
+    )
+
+
+@pytest.mark.parametrize("raw_response", [False, True], ids=["direct", "raw"])
+@pytest.mark.parametrize(
+    ("operation", "drain", "expected_reasons"),
+    [
+        pytest.param("create", False, ("interrupted",), id="create_close"),
+        pytest.param("create", True, None, id="create_eof"),
+        pytest.param("retrieve", False, ("interrupted",), id="retrieve_close"),
+        pytest.param("retrieve", True, ("error",), id="retrieve_eof"),
+    ],
+)
+def test_responses_stream_missing_terminal_event_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    raw_response,
+    operation,
+    drain,
+    expected_reasons,
+):
+    client = OpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.Client(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = (
+        client.responses.with_raw_response
+        if raw_response
+        else client.responses
+    )
+    if operation == "create":
+        result = resource.create(model=DEFAULT_MODEL, input="hi", stream=True)
+    else:
+        result = resource.retrieve("resp_stream_1", stream=True)
+    stream = result.parse() if raw_response else result
+
+    if drain:
+        assert len(list(stream)) == 1
+    else:
+        next(stream)
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if expected_reasons is None:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+            == expected_reasons
+        )
+
+
+@pytest.mark.parametrize("operation", ["create", "retrieve"])
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed"]
+)
+def test_responses_raw_response_stream_unparsed_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    operation,
+    read_mode,
+):
+    client = OpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.Client(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = client.responses.with_raw_response
+    if operation == "create":
+        raw = resource.create(model=DEFAULT_MODEL, input="hi", stream=True)
+    else:
+        raw = resource.retrieve("resp_stream_1", stream=True)
+
+    if read_mode == "consumed":
+        assert raw.http_response.read()
+    elif read_mode == "full_raw":
+        assert b"".join(raw.http_response.iter_raw())
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.iter_raw()
+        try:
+            assert next(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            raw.http_response.close()
+        finally:
+            raw_iter.close()
+    else:
+        raw.http_response.close()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if read_mode in ("consumed", "full_raw"):
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+
+
+def _completed_responses_sse_body() -> bytes:
+    event = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_completed_1",
+            "object": "response",
+            "created_at": 1,
+            "model": DEFAULT_MODEL,
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "hi",
+                            "annotations": [],
+                        }
+                    ],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {
+                "input_tokens": 12,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 17,
+            },
+        },
+    }
+    return f"event: response.completed\ndata: {json.dumps(event)}\n\n".encode()
+
+
+def _assert_completed_stream_span(span_exporter, event) -> None:
+    assert event.type == "response.completed"
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "resp_completed_1"
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+
+
+def test_responses_stream_response_close_during_pending_read_preserves_terminal_event(
+    span_exporter, instrument_no_content
+):
+    """Closing ``stream.response`` during a read defers to the read's event."""
+    _skip_if_not_latest()
+
+    class _CloseDuringReadStream(_httpx.SyncByteStream):
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.stream_wrapper = None
+            self.closed = False
+
+        def __iter__(self):
+            assert self.stream_wrapper is not None
+            self.stream_wrapper.response.close()
+            assert not span_exporter.get_finished_spans()
+            yield self._body
+
+        def close(self) -> None:
+            self.closed = True
+
+    byte_stream = _CloseDuringReadStream(_completed_responses_sse_body())
+    with _httpx.Client(
+        transport=_httpx.MockTransport(
+            lambda _request: _httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=byte_stream,
+            )
+        )
+    ) as http_client:
+        client = OpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=http_client,
+        )
+        stream = client.responses.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+        byte_stream.stream_wrapper = stream
+        try:
+            event = next(stream)
+        finally:
+            byte_stream.stream_wrapper = None
+
+    assert byte_stream.closed
+    _assert_completed_stream_span(span_exporter, event)

@@ -516,7 +516,7 @@ class TestCase(CommonTestCaseBase):
             ("completed", "completed", ("stop",)),
             ("incomplete", "incomplete", ("length",)),
             ("failed", "failed", ("error",)),
-            ("cancelled", "cancelled", ("error",)),
+            ("cancelled", "cancelled", ("interrupted",)),
             # No semconv member covers a spent budget; "incomplete" is the
             # closest: generation stopped before completing.
             ("budget_exceeded", "incomplete", ("length",)),
@@ -749,8 +749,12 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(len(events), 2)
         span = self.otel.get_span_named(_SPAN_NAME)
         self.assertNotIn("error.type", span.attributes)
-        # No completion event was seen, so nothing beyond the request is known.
+        # No completion event was seen, so no response status is known and the
+        # exhausted fetch stream reports an error finish reason.
         self.assertNotIn("gen_ai.response.status", span.attributes)
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("error",)
+        )
 
     def test_in_band_stream_error_fails_the_span(self) -> None:
         # The provider reports a generation failure as an `error` event over a
@@ -1001,5 +1005,8 @@ class TestCase(CommonTestCaseBase):
         self.run_streaming_fetch_closed_early("closed-early", stream=True)
         span = self.otel.get_span_named(_SPAN_NAME)
         self.assertEqual(span.attributes["gen_ai.response.id"], "closed-early")
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("interrupted",)
+        )
         self.assertNotIn("error.type", span.attributes)
         self.assertTrue(self._last_stream.closed)

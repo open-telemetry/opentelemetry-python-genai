@@ -14,6 +14,7 @@ from openai import (
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
+from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -26,8 +27,16 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.util.genai.types import ContentCapturingMode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
+from .test_chat_completions import (
+    _CHAT_EARLY_CLOSE_CASES,
+    _assert_chat_early_close_span,
+    _chat_sse_handler,
+    _chat_stream_chunk,
+)
 from .test_utils import (
     CACHEABLE_MESSAGES,
     DEFAULT_MODEL,
@@ -781,6 +790,10 @@ async def test_async_chat_completion_with_raw_response_streaming_read_without_pa
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1  # span closed, did not leak
     assert spans[0].end_time is not None
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        not in spans[0].attributes
+    )
 
 
 @pytest.mark.asyncio()
@@ -1351,10 +1364,13 @@ async def test_async_chat_completion_streaming_not_complete(
             spans[0].attributes["gen_ai.input.messages"],
             USER_ONLY_EXPECTED_INPUT_MESSAGES,
         )
+        assert spans[0].attributes["gen_ai.response.finish_reasons"] == (
+            "interrupted",
+        )
         assert_messages_attribute(
             spans[0].attributes["gen_ai.output.messages"],
             format_simple_expected_output_message(
-                response_stream_result, finish_reason="error"
+                response_stream_result, finish_reason="interrupted"
             ),
         )
     else:
@@ -1909,4 +1925,176 @@ async def async_chat_completion_multiple_tools_streaming(
         }
         assert_message_in_logs(
             logs[2], "gen_ai.choice", choice_event, spans[0]
+        )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("chunks", "read_count", "expected_reasons", "expected_messages"),
+    _CHAT_EARLY_CLOSE_CASES,
+)
+async def test_async_chat_completion_stream_early_close_finish_reasons(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+    chunks,
+    read_count,
+    expected_reasons,
+    expected_messages,
+):
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = AsyncOpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(_chat_sse_handler(chunks))
+            ),
+        )
+        stream = await client.chat.completions.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        )
+        for _ in range(read_count):
+            await anext(stream)
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    _assert_chat_early_close_span(
+        span, content_capture, expected_reasons, expected_messages
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_raw_response_stream_eof_without_finish_reason(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    chunks = [_chat_stream_chunk([(0, "hi", None)])]
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = AsyncOpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(_chat_sse_handler(chunks))
+            ),
+        )
+        raw = await client.chat.completions.with_raw_response.create(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+        )
+        received = [chunk async for chunk in raw.parse()]
+        assert len(received) == 1
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("error",)
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_simple_expected_output_message("hi", finish_reason="error"),
+        )
+    else:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "streaming_response", [False, True], ids=["raw", "streaming"]
+)
+@pytest.mark.parametrize(
+    "read_mode",
+    ["unread", "partial_raw", "partial_bytes", "full_raw", "read"],
+)
+async def test_async_chat_completion_raw_response_stream_closed_without_parse(
+    span_exporter,
+    instrument_no_content,
+    streaming_response,
+    read_mode,
+):
+    chunks = [_chat_stream_chunk([(0, "hi", None)])]
+    client = AsyncOpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(_chat_sse_handler(chunks))
+        ),
+    )
+
+    async def _consume(raw):
+        if read_mode == "unread":
+            return None
+        if read_mode == "partial_raw":
+            raw_iter = raw.http_response.aiter_raw()
+            assert await anext(raw_iter)
+            return raw_iter
+        if read_mode == "partial_bytes":
+            bytes_iter = raw.http_response.aiter_bytes()
+            assert await anext(bytes_iter)
+            return bytes_iter
+        if read_mode == "full_raw":
+            assert b"".join(
+                [chunk async for chunk in raw.http_response.aiter_raw()]
+            )
+            return None
+        assert await raw.http_response.aread()
+        return None
+
+    open_iter = None
+    try:
+        if streaming_response:
+            async with client.chat.completions.with_streaming_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            ) as raw:
+                open_iter = await _consume(raw)
+        else:
+            raw = await client.chat.completions.with_raw_response.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            )
+            open_iter = await _consume(raw)
+            await raw.http_response.aclose()
+    finally:
+        if open_iter is not None:
+            await open_iter.aclose()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if read_mode == "unread":
+        assert not raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    elif read_mode in ("partial_raw", "partial_bytes"):
+        assert raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    else:
+        assert raw.http_response.is_stream_consumed
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
         )

@@ -30,6 +30,21 @@ class AsyncStreamingMixin:
             self._generate_content_stream_helper(*args, **kwargs)
         )
 
+    async def _generate_content_stream_closed_early_helper(
+        self, *args, **kwargs
+    ):
+        stream = await self.client.aio.models.generate_content_stream(  # pylint: disable=missing-kwoa
+            *args, **kwargs
+        )
+        first = await anext(aiter(stream))
+        await stream.aclose()
+        return first
+
+    def generate_content_stream_closed_early(self, *args, **kwargs):
+        return asyncio.run(
+            self._generate_content_stream_closed_early_helper(*args, **kwargs)
+        )
+
 
 class TestGenerateContentAsyncStreamingWithSingleResult(
     AsyncStreamingMixin, NonStreamingTestCase
@@ -68,3 +83,6 @@ class TestGenerateContentAsyncStreamingAbandoned(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertNotEqual(span.status.status_code, StatusCode.ERROR)
         self.assertNotIn("error.type", span.attributes)
+        self.assertEqual(
+            span.attributes["gen_ai.response.finish_reasons"], ("interrupted",)
+        )

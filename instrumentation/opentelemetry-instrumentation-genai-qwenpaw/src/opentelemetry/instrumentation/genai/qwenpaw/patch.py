@@ -60,6 +60,8 @@ class QueryHandlerStreamWrapper(AsyncStreamWrapper[object]):
         self._apply_output_message()
         if self._self_output_complete:
             self._self_invocation.finish_reasons = ["stop"]
+        elif not self._self_exhausted:
+            self._self_invocation.finish_reasons = ["interrupted"]
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:

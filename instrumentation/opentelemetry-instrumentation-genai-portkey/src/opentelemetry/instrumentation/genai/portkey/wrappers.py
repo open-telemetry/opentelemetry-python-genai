@@ -87,6 +87,7 @@ class _PortkeyStreamMixin:
 
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
 
@@ -142,7 +143,9 @@ class _PortkeyStreamMixin:
                         str(text)
                     )
 
-    def _set_output_messages(self) -> None:
+    def _set_output_messages(
+        self, default_finish_reason: str = "stop"
+    ) -> None:
         if not self._self_capture_content:
             return
         output_messages: list[OutputMessage] = []
@@ -171,7 +174,8 @@ class _PortkeyStreamMixin:
             output_messages.append(
                 OutputMessage(
                     role=Role.ASSISTANT.value,
-                    finish_reason=choice.finish_reason or "stop",
+                    finish_reason=choice.finish_reason
+                    or default_finish_reason,
                     parts=parts,
                 )
             )
@@ -184,14 +188,27 @@ class _PortkeyStreamMixin:
         self._cleanup(error)
 
     def _cleanup(self, error: BaseException | None = None) -> None:
+        closed_early = error is None and not self._self_exhausted
         self._self_invocation.response_id = self._self_response_id
-        self._self_invocation.finish_reasons = [
-            choice.finish_reason
-            for choice in self._self_choice_buffers
-            if choice.finish_reason
-        ]
+        if closed_early:
+            self._self_invocation.finish_reasons = (
+                [
+                    choice.finish_reason or "interrupted"
+                    for choice in self._self_choice_buffers
+                ]
+                if self._self_choice_buffers
+                else ["interrupted"]
+            )
+        else:
+            self._self_invocation.finish_reasons = [
+                choice.finish_reason
+                for choice in self._self_choice_buffers
+                if choice.finish_reason
+            ]
 
-        self._set_output_messages()
+        self._set_output_messages(
+            default_finish_reason="interrupted" if closed_early else "stop"
+        )
 
         if error is not None:
             self._self_invocation.fail(error)

@@ -105,12 +105,25 @@ def _json_handler(body, status=200):
     return lambda request: httpx.Response(status, json=body)
 
 
+class _ByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, parts: list[bytes]) -> None:
+        self._parts = parts
+
+    def __iter__(self):
+        yield from self._parts
+
+    async def __aiter__(self):
+        for part in self._parts:
+            yield part
+
+
 def _sse_handler(chunks):
-    body = (
-        b"".join(_sse_event(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
-    )
+    parts = [_sse_event(chunk) for chunk in chunks]
+    parts.append(b"data: [DONE]\n\n")
     return lambda request: httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, content=body
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_ByteStream(parts),
     )
 
 
@@ -432,8 +445,8 @@ def test_completion_stream_closed_early(
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
     assert_messages_attribute(
         span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
@@ -454,8 +467,8 @@ async def test_async_completion_stream_closed_early(
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
     assert_messages_attribute(
         span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
@@ -688,6 +701,106 @@ async def test_async_completion_with_streaming_response(
         == TEXT_COMPLETION_OPERATION_NAME
     )
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
+
+
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed", "error"]
+)
+def test_completion_with_raw_response_streaming_unparsed_finish_reasons(
+    span_exporter, instrument_no_content, read_mode
+):
+    handler = (
+        _failing_sse_handler(ConnectionError("dropped"))
+        if read_mode == "error"
+        else _sse_handler(_CHUNKS)
+    )
+    raw = _client(handler).completions.with_raw_response.create(
+        **_STREAM_KWARGS
+    )
+    if read_mode == "consumed":
+        assert raw.http_response.read()
+    elif read_mode == "full_raw":
+        assert b"".join(raw.http_response.iter_raw())
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.iter_raw()
+        try:
+            assert next(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            raw.http_response.close()
+        finally:
+            raw_iter.close()
+    elif read_mode == "error":
+        with pytest.raises(ConnectionError, match="dropped"):
+            list(raw.http_response.iter_raw())
+        raw.http_response.close()
+    else:
+        raw.http_response.close()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if read_mode in ("consumed", "full_raw", "error"):
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed", "error"]
+)
+async def test_async_completion_with_raw_response_streaming_unparsed_finish_reasons(
+    span_exporter, instrument_no_content, read_mode
+):
+    handler = (
+        _failing_sse_handler(ConnectionError("dropped"))
+        if read_mode == "error"
+        else _sse_handler(_CHUNKS)
+    )
+    raw = await _async_client(handler).completions.with_raw_response.create(
+        **_STREAM_KWARGS
+    )
+    if read_mode == "consumed":
+        assert await raw.http_response.aread()
+    elif read_mode == "full_raw":
+        assert b"".join(
+            [chunk async for chunk in raw.http_response.aiter_raw()]
+        )
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.aiter_raw()
+        try:
+            assert await anext(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            await raw.http_response.aclose()
+        finally:
+            await raw_iter.aclose()
+    elif read_mode == "error":
+        with pytest.raises(ConnectionError, match="dropped"):
+            _ = [chunk async for chunk in raw.http_response.aiter_raw()]
+        await raw.http_response.aclose()
+    else:
+        await raw.http_response.aclose()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if read_mode in ("consumed", "full_raw", "error"):
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
 
 
 class _UnrelatedChunk(BaseModel):

@@ -25,6 +25,7 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 
@@ -615,4 +616,31 @@ async def test_composite_stream_attaches_each_context_once(
     assert context.get_current() is before
     assert attached
     assert not any(attached)
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_early_close_records_interrupted_finish_reason(
+    clients, span_exporter
+) -> None:
+    async def produce(text: str) -> AsyncIterator[str]:
+        yield text
+        yield "rest"
+
+    # RunnableLambda.astream does not forward aclose() to its inner transform
+    # iterator, so neither end nor error callback fires and _RunScope.finish
+    # finalizes the open agent invocation.
+    stream = RunnableLambda(produce).astream(
+        "part", config={"metadata": {"agent_name": "streamer"}}
+    )
+    assert await anext(stream) == "part"
+    await stream.aclose()
+
+    (span,) = _spans(span_exporter, _LC_SCOPE)
+    assert span.name == "invoke_agent streamer"
+    assert span.status.status_code == StatusCode.UNSET
+    assert error_attributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("interrupted",)
     _assert_no_runs()

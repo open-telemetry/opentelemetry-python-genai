@@ -29,6 +29,7 @@ from opentelemetry.util.genai.handler import TelemetryHandler
 class _HttpResponse:
     def __init__(self):
         self.close_calls = 0
+        self.is_stream_consumed = False
 
     def close(self):
         self.close_calls += 1

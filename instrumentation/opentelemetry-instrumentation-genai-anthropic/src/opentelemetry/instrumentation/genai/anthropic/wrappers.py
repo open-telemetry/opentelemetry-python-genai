@@ -133,6 +133,8 @@ _accumulation_disabled = False
 
 
 class _ReadScope(Protocol):
+    _self_exhausted: bool
+
     def _execution_context(self) -> AbstractContextManager[None]: ...
 
     def _finalize_success(self) -> None: ...
@@ -174,6 +176,7 @@ def _scope_sdk_events(
                 try:
                     event = next(events)
                 except StopIteration:
+                    wrapper._self_exhausted = True
                     wrapper._finalize_success()
                     return
                 except BaseException as error:
@@ -200,6 +203,7 @@ def _ascope_sdk_events(
                 try:
                     event = await anext(events)
                 except StopAsyncIteration:
+                    wrapper._self_exhausted = True
                     wrapper._finalize_success()
                     return
                 except BaseException as error:
@@ -253,6 +257,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         | None
     )
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_message_telemetry_finalized: bool
     _self_json_bufs: dict[int, bytes]
     _self_is_beta: bool
@@ -271,7 +276,9 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             and stop_reason is None
         )
 
-    def _partial_output_messages(self) -> list[OutputMessage] | None:
+    def _partial_output_messages(
+        self, finish_reason: str
+    ) -> list[OutputMessage] | None:
         indices: dict[int, MessagePart | None] = {
             index: stream_block_state_to_part(state)
             for index, state in self._self_block_states.items()
@@ -300,11 +307,11 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             OutputMessage(
                 role="assistant",
                 parts=parts,
-                finish_reason="error",
+                finish_reason=finish_reason,
             )
         ]
 
-    def _prepare_finish(self) -> None:
+    def _prepare_finish(self, *, closed_early: bool = False) -> None:
         # text_stream and the get_final_* helpers bypass _process_chunk, so the
         # snapshot can be the only record of the response.
         self._adopt_sdk_snapshot()
@@ -315,18 +322,25 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             self._self_capture_content and not incomplete_response,
         )
         if incomplete_response:
-            self._self_invocation.finish_reasons = ["error"]
+            finish_reason = "interrupted" if closed_early else "error"
+            self._self_invocation.finish_reasons = [finish_reason]
             if (
                 self._self_capture_content
-                and (output_messages := self._partial_output_messages())
+                and (
+                    output_messages := self._partial_output_messages(
+                        finish_reason
+                    )
+                )
                 is not None
             ):
                 self._self_invocation.output_messages = output_messages
+        elif closed_early and not self._self_invocation.finish_reasons:
+            self._self_invocation.finish_reasons = ["interrupted"]
 
     def _stop(self) -> None:
         if self._self_message_telemetry_finalized:
             return
-        self._prepare_finish()
+        self._prepare_finish(closed_early=not self._self_exhausted)
         self._self_invocation.stop()
         self._self_message_telemetry_finalized = True
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -42,11 +43,16 @@ from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_responses import (
+    RETRIEVE_CANCELLED_RESPONSE_ID,
     SERVER_COMPACTION_STREAM_CASSETTE,
     ComputerCallOutput,
     ResponseComputerToolCall,
+    _assert_completed_stream_span,
+    _completed_responses_sse_body,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
+    _httpx,
+    _non_terminal_responses_sse_handler,
     _supports_computer_call_response_output,
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
@@ -569,6 +575,32 @@ async def test_async_responses_retrieve_failed_generation_is_not_a_fetch_error(
 
 
 @pytest.mark.asyncio()
+async def test_async_responses_retrieve_cancelled(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """A cancelled stored response reports ``interrupted`` with unset status."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("test_responses_retrieve_cancelled.yaml"):
+        response = await async_openai_client.responses.retrieve(
+            RETRIEVE_CANCELLED_RESPONSE_ID
+        )
+
+    assert response.status == "cancelled"
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=response.id,
+        response_model=response.model,
+        response_status="cancelled",
+        finish_reasons=("interrupted",),
+        response_service_tier=response.service_tier,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.asyncio()
 async def test_async_responses_retrieve_streaming(
     span_exporter, async_openai_client, instrument_with_content, vcr
 ):
@@ -670,6 +702,9 @@ async def test_async_responses_retrieve_with_streaming_response_stays_lazy(
         == RETRIEVE_RESPONSE_ID
     )
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    )
     assert response.id == RETRIEVE_RESPONSE_ID
 
 
@@ -2069,3 +2104,179 @@ async def test_async_responses_parse_api_error(
         span.attributes[ErrorAttributes.ERROR_TYPE]
         == f"openai.{type(exc_info.value).__name__}"
     )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("raw_response", [False, True], ids=["direct", "raw"])
+@pytest.mark.parametrize(
+    ("operation", "drain", "expected_reasons"),
+    [
+        pytest.param("create", False, ("interrupted",), id="create_close"),
+        pytest.param("create", True, None, id="create_eof"),
+        pytest.param("retrieve", False, ("interrupted",), id="retrieve_close"),
+        pytest.param("retrieve", True, ("error",), id="retrieve_eof"),
+    ],
+)
+async def test_async_responses_stream_missing_terminal_event_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    raw_response,
+    operation,
+    drain,
+    expected_reasons,
+):
+    client = AsyncOpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.AsyncClient(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = (
+        client.responses.with_raw_response
+        if raw_response
+        else client.responses
+    )
+    if operation == "create":
+        result = await resource.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+    else:
+        result = await resource.retrieve("resp_stream_1", stream=True)
+    stream = result.parse() if raw_response else result
+
+    if drain:
+        assert len([event async for event in stream]) == 1
+    else:
+        await anext(stream)
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if expected_reasons is None:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+            == expected_reasons
+        )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("operation", ["create", "retrieve"])
+@pytest.mark.parametrize(
+    "read_mode", ["closed", "partial_raw", "full_raw", "consumed"]
+)
+async def test_async_responses_raw_response_stream_unparsed_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    operation,
+    read_mode,
+):
+    client = AsyncOpenAI(
+        api_key="x",
+        base_url="http://mock/v1",
+        max_retries=0,
+        http_client=_httpx.AsyncClient(
+            transport=_httpx.MockTransport(_non_terminal_responses_sse_handler)
+        ),
+    )
+    resource = client.responses.with_raw_response
+    if operation == "create":
+        raw = await resource.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+    else:
+        raw = await resource.retrieve("resp_stream_1", stream=True)
+
+    if read_mode == "consumed":
+        assert await raw.http_response.aread()
+    elif read_mode == "full_raw":
+        assert b"".join(
+            [chunk async for chunk in raw.http_response.aiter_raw()]
+        )
+    elif read_mode == "partial_raw":
+        raw_iter = raw.http_response.aiter_raw()
+        try:
+            assert await anext(raw_iter)
+            assert raw.http_response.is_stream_consumed
+            await raw.http_response.aclose()
+        finally:
+            await raw_iter.aclose()
+    else:
+        await raw.http_response.aclose()
+        assert not raw.http_response.is_stream_consumed
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if read_mode in ("consumed", "full_raw"):
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_response_aclose_during_pending_read_preserves_terminal_event(
+    span_exporter, instrument_no_content
+):
+    """Closing ``stream.response`` during a read defers to the read's event."""
+    _skip_if_not_latest()
+
+    class _PendingReadAsyncStream(_httpx.AsyncByteStream):
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.closed = False
+
+        async def __aiter__(self):
+            self.started.set()
+            await self.release.wait()
+            yield self._body
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    byte_stream = _PendingReadAsyncStream(_completed_responses_sse_body())
+    async with _httpx.AsyncClient(
+        transport=_httpx.MockTransport(
+            lambda _request: _httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=byte_stream,
+            )
+        )
+    ) as http_client:
+        client = AsyncOpenAI(
+            api_key="x",
+            base_url="http://mock/v1",
+            max_retries=0,
+            http_client=http_client,
+        )
+        stream = await client.responses.create(
+            model=DEFAULT_MODEL, input="hi", stream=True
+        )
+        read_task = asyncio.create_task(anext(stream))
+        try:
+            await byte_stream.started.wait()
+            await stream.response.aclose()
+            assert byte_stream.closed
+            assert not span_exporter.get_finished_spans()
+        finally:
+            byte_stream.release.set()
+            if not read_task.done():
+                await asyncio.gather(read_task, return_exceptions=True)
+        event = await read_task
+
+    _assert_completed_stream_span(span_exporter, event)

@@ -1244,7 +1244,7 @@ def test_sync_messages_stream_interrupted_mid_iteration(
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
     if fail_after:
         # A snapshot was adopted before the error, so the response counts as
-        # an incomplete early exit, the same as a caller-closed stream.
+        # an incomplete failed exit.
         assert span.attributes[
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
         ] == ("error",)
@@ -1289,7 +1289,7 @@ def test_sync_messages_stream_closed_early_by_caller(
     model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
     output_tokens = 6
-    finish_reason = "stop" if stop_at == "message_delta" else "error"
+    finish_reason = "stop" if stop_at == "message_delta" else "interrupted"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -1387,12 +1387,11 @@ def test_sync_messages_create_streaming_early_exit_preserves_usage(
     attrs = spans[0].attributes
     if consume_start:
         assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
-        assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-            "error",
-        )
     else:
         assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in attrs
-        assert GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 @pytest.mark.vcr()
@@ -1596,7 +1595,7 @@ def test_sync_messages_stream_early_exit_marks_incomplete_tool_use(
     assert received == '{"city": "Chica'
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     assert _load_span_messages(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
@@ -1611,7 +1610,7 @@ def test_sync_messages_stream_early_exit_marks_incomplete_tool_use(
                     "type": "tool_call",
                 }
             ],
-            "finish_reason": "error",
+            "finish_reason": "interrupted",
         }
     ]
 
@@ -1816,7 +1815,7 @@ def test_sync_messages_stream_text_stream_preserves_web_search_result(
     span = spans[0]
 
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     parts = _load_span_messages(span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)[
         0
@@ -2626,7 +2625,7 @@ def test_sync_messages_create_stream_propagation_error(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
     # A snapshot was adopted before the error, so the response counts as an
-    # incomplete early exit, the same as a caller-closed stream.
+    # incomplete failed exit.
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "error",
     )
@@ -3690,7 +3689,7 @@ def test_sync_messages_text_stream_early_exit_captures_partial_text(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": "Hello!"}],
-            "finish_reason": "error",
+            "finish_reason": "interrupted",
         }
     ]
 
@@ -3750,7 +3749,7 @@ def test_sync_messages_text_stream_early_exit_preserves_thinking(
                 {"type": "reasoning", "content": thinking},
                 {"type": "text", "content": text},
             ],
-            "finish_reason": "error",
+            "finish_reason": "interrupted",
         }
     ]
 
@@ -3829,7 +3828,7 @@ def test_sync_messages_text_stream_early_exit_preserves_snapshot_and_content(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     assert _load_span_messages(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
@@ -3837,7 +3836,7 @@ def test_sync_messages_text_stream_early_exit_preserves_snapshot_and_content(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": text}],
-            "finish_reason": "error",
+            "finish_reason": "interrupted",
         }
     ]
 
@@ -3876,7 +3875,7 @@ def test_sync_messages_stream_accessor_transition_preserves_text(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": text}],
-            "finish_reason": "error",
+            "finish_reason": "interrupted",
         }
     ]
     assert snapshot.usage.output_tokens == output_tokens == 0
@@ -4031,7 +4030,7 @@ def test_sync_messages_stream_text_stream_user_exception(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
     # A snapshot was adopted before the error, so the response counts as an
-    # incomplete early exit, the same as a caller-closed stream.
+    # incomplete failed exit.
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "error",
     )
@@ -4574,6 +4573,9 @@ def test_sync_beta_messages_stream_closed_early_by_caller(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 _stream_params = set(inspect.signature(_Messages.stream).parameters)

@@ -34,6 +34,10 @@ from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
 )
+from opentelemetry.util.genai.invocation import (
+    AgentInvocation,
+    InferenceInvocation,
+)
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamWrapper,
@@ -75,7 +79,12 @@ class _RunScope:
                 stack.callback(detach, attach(self.context))
             yield
 
-    def finish(self, error: BaseException | None = None) -> None:
+    def finish(
+        self,
+        error: BaseException | None = None,
+        *,
+        closed_early: bool = False,
+    ) -> None:
         # The callback handler ends the invocation from its end/error callback;
         # its state stays registered while a child is live, so this may find
         # an ended invocation, and finishing it again is a no-op in the util.
@@ -91,6 +100,17 @@ class _RunScope:
         try:
             if invocation is not None:
                 if error is None:
+                    if (
+                        closed_early
+                        and not self.invocations.is_invocation_ended(
+                            self.run_id
+                        )
+                        and isinstance(
+                            invocation, (InferenceInvocation, AgentInvocation)
+                        )
+                        and not invocation.finish_reasons
+                    ):
+                        invocation.finish_reasons = ["interrupted"]
                     invocation.stop()
                 elif self.on_error is not None:
                     self.on_error(error, run_id=self.run_id)
@@ -172,7 +192,7 @@ class _SyncContextStream(SyncStreamWrapper[Any]):
         pass
 
     def _on_stream_end(self) -> None:
-        self._self_scope.finish()
+        self._self_scope.finish(closed_early=not self._self_exhausted)
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_scope.finish(error)
@@ -192,7 +212,7 @@ class _AsyncContextStream(AsyncStreamWrapper[Any]):
         pass
 
     def _on_stream_end(self) -> None:
-        self._self_scope.finish()
+        self._self_scope.finish(closed_early=not self._self_exhausted)
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_scope.finish(error)

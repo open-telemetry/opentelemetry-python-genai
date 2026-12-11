@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from portkey_ai import Portkey
 
@@ -26,8 +29,12 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 _has_async_portkey = AsyncPortkey is not None
+_has_http_client = (
+    "http_client" in inspect.signature(Portkey.__init__).parameters
+)
 
 
 class _MockSyncStream(Iterator[SimpleNamespace]):
@@ -773,3 +780,208 @@ async def test_async_streaming_request_failure_records_span(
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
         )
+
+
+def _portkey_stream_chunk(
+    choices: list[dict[str, object]],
+) -> dict[str, object]:
+    return {
+        "id": "stream-early-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": choices,
+    }
+
+
+def _portkey_sse_handler(chunks: list[dict[str, object]]):
+    body = (
+        b"".join(f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks)
+        + b"data: [DONE]\n\n"
+    )
+    return lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body
+    )
+
+
+_PORTKEY_EARLY_CLOSE_CASES = [
+    pytest.param(
+        [
+            _portkey_stream_chunk(
+                [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Hello "},
+                        "finish_reason": None,
+                    }
+                ]
+            ),
+            _portkey_stream_chunk(
+                [
+                    {
+                        "index": 0,
+                        "delta": {"content": "world!"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            ),
+        ],
+        ("interrupted",),
+        [("Hello ", "interrupted")],
+        id="single_choice",
+    ),
+    pytest.param(
+        [
+            _portkey_stream_chunk(
+                [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Done"},
+                        "finish_reason": "stop",
+                    },
+                    {
+                        "index": 1,
+                        "delta": {"role": "assistant", "content": "Partial"},
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _portkey_stream_chunk(
+                [
+                    {
+                        "index": 1,
+                        "delta": {"content": " rest"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            ),
+        ],
+        ("stop", "interrupted"),
+        [("Done", "stop"), ("Partial", "interrupted")],
+        id="multi_choice",
+    ),
+]
+
+
+def _assert_portkey_early_close_span(
+    span,
+    content_capture: ContentCapturingMode,
+    expected_reasons: tuple[str, ...],
+    expected_messages: list[tuple[str, str]],
+) -> None:
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+        == expected_reasons
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        output_messages = span.attributes[
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ]
+        assert len(output_messages) == len(expected_messages)
+        for message, (content, finish_reason) in zip(
+            output_messages, expected_messages
+        ):
+            assert message["parts"][0]["content"] == content
+            assert message["finish_reason"] == finish_reason
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _has_http_client,
+    reason="portkey-ai 1.0 lacks http_client and Stream.close()",
+)
+@pytest.mark.parametrize(
+    ("chunks", "expected_reasons", "expected_messages"),
+    _PORTKEY_EARLY_CLOSE_CASES,
+)
+def test_sync_streaming_early_close_records_interrupted(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+    chunks,
+    expected_reasons,
+    expected_messages,
+) -> None:
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = Portkey(
+            api_key="test_pk",
+            provider="openai",
+            base_url="http://mock/v1",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(_portkey_sse_handler(chunks))
+            ),
+        )
+        stream = client.chat.completions.create(
+            messages=[{"role": "user", "content": "Hi"}],
+            model="gpt-4o",
+            stream=True,
+        )
+        first = next(stream)
+        assert first.choices[0].delta.content == expected_messages[0][0]
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    _assert_portkey_early_close_span(
+        span, content_capture, expected_reasons, expected_messages
+    )
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey or not _has_http_client,
+    reason="AsyncPortkey with http_client not available in this version of portkey-ai",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "expected_reasons", "expected_messages"),
+    _PORTKEY_EARLY_CLOSE_CASES,
+)
+async def test_async_streaming_early_close_records_interrupted(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+    chunks,
+    expected_reasons,
+    expected_messages,
+) -> None:
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        client = AsyncPortkey(
+            api_key="test_pk",
+            provider="openai",
+            base_url="http://mock/v1",
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(_portkey_sse_handler(chunks))
+            ),
+        )
+        stream = await client.chat.completions.create(
+            messages=[{"role": "user", "content": "Hi"}],
+            model="gpt-4o",
+            stream=True,
+        )
+        first = await anext(stream)
+        assert first.choices[0].delta.content == expected_messages[0][0]
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    _assert_portkey_early_close_span(
+        span, content_capture, expected_reasons, expected_messages
+    )

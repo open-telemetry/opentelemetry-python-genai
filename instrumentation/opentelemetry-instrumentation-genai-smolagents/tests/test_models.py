@@ -759,6 +759,7 @@ def test_generate_stream_close_before_drain_finalizes_once(
     (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
     assert span.status.status_code == StatusCode.UNSET
     assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
+    assert attr(span, GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == ("interrupted",)
 
 
 def test_generate_stream_records_chunk_metrics(
