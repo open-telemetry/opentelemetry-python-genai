@@ -1305,3 +1305,66 @@ def test_tool_aexecute_closed_while_tool_is_pending_fails_the_span(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "GeneratorExit"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_team_stream_compaction_events_ignored_for_output(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test TeamCompactionStarted/Completed events (Agno 3.3+) do not pollute output."""
+    team_run_mod = pytest.importorskip("agno.run.team")
+    if not hasattr(team_run_mod, "CompactionStartedEvent"):
+        pytest.skip("Team compaction events require Agno >= 3.3.0")
+
+    CompactionStartedEvent = team_run_mod.CompactionStartedEvent
+    CompactionCompletedEvent = team_run_mod.CompactionCompletedEvent
+    RunContentEvent = team_run_mod.RunContentEvent
+
+    events = [
+        CompactionStartedEvent(content="compaction noise"),
+        CompactionCompletedEvent(
+            content="compaction summary noise",
+            messages_compacted=4,
+            tokens_before=1000,
+            tokens_after=250,
+            archived=True,
+        ),
+        RunContentEvent(content="final team answer"),
+    ]
+
+    team = Team(
+        name="compaction-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+
+    if use_async:
+
+        async def _fake_astream(*args, **kwargs):
+            for ev in events:
+                yield ev
+
+        async def _run() -> None:
+            with patch(
+                "agno.team._run.arun_dispatch", side_effect=_fake_astream
+            ):
+                received = [ev async for ev in team.arun("hi", stream=True)]
+                assert len(received) == 3
+
+        asyncio.run(_run())
+    else:
+
+        def _fake_stream(*args, **kwargs):
+            yield from events
+
+        with patch("agno.team._run.run_dispatch", side_effect=_fake_stream):
+            received = list(team.run("hi", stream=True))
+            assert len(received) == 3
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "invoke_agent compaction-team"
+    assert span.status.status_code != StatusCode.ERROR
+    output_messages = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_messages[0]["parts"][0]["content"] == "final team answer"
