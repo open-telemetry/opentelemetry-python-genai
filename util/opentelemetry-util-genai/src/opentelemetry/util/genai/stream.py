@@ -162,12 +162,21 @@ def _reading(
         # A continuation can inherit reads that ended before it started.
         reads = tuple(active for active in reads if active.stream is not None)
     read = _StreamRead(stream, task)
-    read.token = _active_reads.set((*reads, read))
+    stack = (*reads, read)
+    read.token = _active_reads.set(stack)
     try:
         yield read
     finally:
+        current = _active_reads.get()
+        if current is stack:
+            _active_reads.reset(read.token)
+        else:
+            # Tasks sharing a Context can finish out of order. Resetting the
+            # token would discard newer reads or restore completed ones.
+            _active_reads.set(
+                tuple(active for active in current if active is not read)
+            )
         # A task spawned by the SDK can outlive the read and retain its context.
-        _active_reads.reset(read.token)
         read.token = None
         read.stream = None
         read.task = None
