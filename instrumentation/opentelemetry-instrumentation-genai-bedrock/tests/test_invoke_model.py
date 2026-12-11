@@ -554,6 +554,228 @@ def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
         assert invocation.seed == 0
 
 
+#: The request the cassettes below replay: a file-like body carrying the fields
+#: the extraction reads.
+ANTHROPIC_MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
+ANTHROPIC_REQUEST = json.dumps(
+    {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 50,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "top_k": 40,
+        "system": "You are a helpful assistant.",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "hello"}],
+            }
+        ],
+    }
+).encode()
+
+
+@pytest.mark.vcr
+def test_file_like_body_attributes_are_recorded(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Request attributes come from the file-like body the SDK read."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+#: The request the streaming cassette replays: a Llama body, which is text
+#: prompt shaped rather than message shaped.
+LLAMA_MODEL_ID = "meta.llama3-8b-instruct-v1:0"
+LLAMA_REQUEST = json.dumps(
+    {
+        "prompt": "Say this is a test",
+        "max_gen_len": 10,
+        "temperature": 0.8,
+        "top_p": 0.9,
+    }
+).encode()
+
+
+@pytest.mark.vcr
+def test_file_like_body_attributes_are_recorded_stream(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The streaming API records the request attributes the body held."""
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID,
+        body=io.BytesIO(LLAMA_REQUEST),
+    )
+    # The response is a recorded event stream; draining it leaves the span to
+    # end the way a caller's loop would.
+    for _ in response["body"]:
+        pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
+
+
+@pytest.mark.vcr
+def test_embedding_request_body_is_recorded(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Embeddings read their request body the same way, and record it.
+
+    The response carries no embedding of its own, so the dimension count can
+    only have come from the request body the SDK read.
+    """
+    request_body = json.dumps(
+        {
+            "inputText": "Hello world",
+            "dimensions": 512,
+            "normalize": True,
+        }
+    ).encode()
+
+    response = bedrock_client.invoke_model(
+        modelId="amazon.titan-embed-text-v2:0",
+        body=io.BytesIO(request_body),
+    )
+    response["body"].read()
+
+    span = span_exporter.get_finished_spans()[0]
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 512
+    )
+
+
+@pytest.mark.vcr
+def test_a_failed_call_keeps_the_provider_error_and_the_body(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Extraction still runs, and still does not raise, when the call fails.
+
+    The request is read out of the capture after the SDK call, while the
+    provider's exception is in flight, so a value or a shape the extractor
+    cannot handle has to be dropped rather than replace that exception.
+    """
+    with pytest.raises(ClientError) as raised:
+        bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    span = span_exporter.get_finished_spans()[0]
+    assert span.status.status_code is StatusCode.ERROR
+    # The body was already read, so the request attributes are still recorded.
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+
+
+#: A JSON number too large for a float parses to ``inf``, and ``int(inf)``
+#: raises ``OverflowError``.
+TOO_LARGE_FOR_INT = float("inf")
+
+#: A JSON integer this long is too large for a float; ``float()`` raises
+#: ``OverflowError``.
+TOO_LARGE_FOR_FLOAT = int("1" * 401)
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_int(
+    tracer_provider,
+) -> None:
+    """A max_tokens the extractor cannot convert is dropped, not raised.
+
+    Extraction runs while the provider's exception may be in flight, so an
+    unconvertible value must cost the attribute and nothing else.
+    """
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": TOO_LARGE_FOR_INT,
+                        "temperature": 0.3,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.max_tokens is None
+        assert invocation.temperature == 0.3
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_float(
+    tracer_provider,
+) -> None:
+    """A temperature too large for a float is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "temperature": TOO_LARGE_FOR_FLOAT,
+                        "top_p": 0.9,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.temperature is None
+        assert invocation.top_p == 0.9
+
+
+def test_extract_invoke_model_request_ignores_an_unsupported_system(
+    tracer_provider,
+) -> None:
+    """A ``system`` that is not a sequence records nothing instead of raising."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "system": 1,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }
+                )
+            },
+            invocation,
+            capture_content=True,
+        )
+        assert not invocation.system_instruction
+        assert invocation.input_messages
+
+
 def test_invoke_model_anthropic_tool_call_and_result(
     bedrock_client,
     instrument_with_content,
