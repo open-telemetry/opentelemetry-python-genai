@@ -1,0 +1,1 @@
+Record `gen_ai.conversation.id` on `execute_tool` spans from callback metadata or the enclosing agent or workflow context.

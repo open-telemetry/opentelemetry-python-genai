@@ -895,6 +895,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             agent_name=agent_name,
             context=parent_context,
             _attach_to_context=False,
+            conversation_id=_conversation_id(metadata),
         )
         tool_invocation.tool_description = description
         if tool_invocation.should_capture_content:
