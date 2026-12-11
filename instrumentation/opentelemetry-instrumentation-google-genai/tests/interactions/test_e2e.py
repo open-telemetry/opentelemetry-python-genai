@@ -1019,7 +1019,10 @@ def test_sync_interactions_get_streaming(
     interaction = completed[0].interaction
 
     span = _fetch_span(otel_mocker)
-    assert "gen_ai.request.stream" not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert isinstance(
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+    )
     assert span.attributes["gen_ai.response.id"] == created.id
     # Proves the real SSE completion event is recognised and applied.
     assert span.attributes["gen_ai.response.status"] == interaction.status
@@ -1105,6 +1108,8 @@ def test_sync_interactions_get_resumed_stream(
         if span.name == "fetch_response"
     ]
     assert len(spans) == 2
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert spans[1].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert "gen_ai.request.stream_cursor" not in spans[0].attributes
     assert spans[1].attributes["gen_ai.request.stream_cursor"] == cursor
     # The cursor really reached the wire, not just our kwargs.

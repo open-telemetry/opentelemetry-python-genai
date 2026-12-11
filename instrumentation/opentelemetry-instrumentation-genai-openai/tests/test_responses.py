@@ -8,6 +8,11 @@ import inspect
 import json
 
 import pytest
+
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 from openai import (
     APIConnectionError,
     BadRequestError,
@@ -697,6 +702,7 @@ def test_responses_retrieve_streaming(
         response_model=response.model,
         response_status="completed",
         finish_reasons=("stop",),
+        request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
         response_service_tier=response.service_tier,
     )
@@ -704,6 +710,199 @@ def test_responses_retrieve_streaming(
         span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
         format_simple_expected_output_message(response.output_text),
     )
+
+
+RETRIEVE_STREAM_CASSETTE = (
+    "test_responses_retrieve_streaming[content_mode0].yaml"
+)
+
+
+def test_responses_retrieve_streaming_no_content(
+    span_exporter, log_exporter, openai_client, instrument_no_content, vcr
+):
+    """A streamed replay omits content attributes when capture is disabled."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        stream = openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        assert isinstance(stream, Stream)
+        response = _collect_completed_response(stream)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        response_model=response.model,
+        response_status="completed",
+        finish_reasons=("stop",),
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+        response_service_tier=response.service_tier,
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+    assert len(log_exporter.get_finished_logs()) == 0
+
+
+@pytest.mark.parametrize("accessor", ["raw", "streaming"])
+def test_responses_retrieve_streaming_raw_accessor_closed_without_parsing(
+    span_exporter, openai_client, instrument_with_content, vcr, accessor
+):
+    """Closing a streaming raw retrieve without parsing keeps the body unread."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        if accessor == "raw":
+            raw_response = openai_client.responses.with_raw_response.retrieve(
+                RETRIEVE_STREAM_RESPONSE_ID,
+                stream=True,
+                starting_after=RETRIEVE_STREAM_CURSOR,
+            )
+            assert not raw_response.http_response.is_stream_consumed
+            assert not raw_response.http_response.is_closed
+            assert span_exporter.get_finished_spans() == ()
+            raw_response.http_response.close()
+        else:
+            with openai_client.responses.with_streaming_response.retrieve(
+                RETRIEVE_STREAM_RESPONSE_ID,
+                stream=True,
+                starting_after=RETRIEVE_STREAM_CURSOR,
+            ) as raw_response:
+                assert not raw_response.http_response.is_stream_consumed
+                assert not raw_response.http_response.is_closed
+                assert span_exporter.get_finished_spans() == ()
+
+    assert not raw_response.http_response.is_stream_consumed
+    assert raw_response.http_response.is_closed
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+
+
+def test_responses_retrieve_streaming_early_close(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    """Closing a streamed retrieve before completion finalizes with request.stream=True."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        stream = openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        first = next(iter(stream))
+        assert first.type != "response.completed"
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+def test_responses_retrieve_streaming_mid_stream_error(
+    span_exporter, openai_client, instrument_no_content, monkeypatch, vcr
+):
+    """A mid-stream error on retrieve re-raises and keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    class ErrorInjectingStreamDelegate:
+        def __init__(self, inner):
+            self._inner = inner
+            self._count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self._count == 1:
+                raise ConnectionError(
+                    "connection reset during retrieve stream"
+                )
+            self._count += 1
+            return next(self._inner)
+
+        def close(self):
+            return self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        stream = openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        monkeypatch.setattr(
+            stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+        )
+
+        with pytest.raises(
+            ConnectionError, match="connection reset during retrieve stream"
+        ):
+            with stream:
+                for _ in stream:
+                    pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
+def test_responses_retrieve_streaming_caller_exception(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    """A caller exception during streamed retrieve re-raises and keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        with pytest.raises(
+            ValueError, match="caller error during retrieve stream"
+        ):
+            with openai_client.responses.retrieve(
+                RETRIEVE_STREAM_RESPONSE_ID,
+                stream=True,
+                starting_after=RETRIEVE_STREAM_CURSOR,
+            ) as stream:
+                for _ in stream:
+                    raise ValueError("caller error during retrieve stream")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        request_stream=True,
+        stream_cursor=str(RETRIEVE_STREAM_CURSOR),
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
 
 
 @pytest.mark.vcr()
@@ -785,6 +984,45 @@ def test_responses_retrieve_api_error(
     )
     # The fetch failed before any response existed to describe.
     assert GEN_AI_RESPONSE_STATUS not in span.attributes
+
+
+def test_responses_retrieve_streaming_api_error(
+    span_exporter, instrument_no_content
+):
+    """A streaming retrieve that fails before returning a stream keeps request.stream=True."""
+    _skip_if_not_latest()
+
+    def _not_found(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "Response not found.",
+                    "type": "invalid_request_error",
+                }
+            },
+            request=request,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(_not_found)),
+    )
+    with pytest.raises(NotFoundError) as exc_info:
+        client.responses.retrieve(RETRIEVE_MISSING_RESPONSE_ID, stream=True)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "fetch_response"
+    assert span.status.status_code is StatusCode.ERROR
+    assert (
+        span.attributes[ErrorAttributes.ERROR_TYPE]
+        == f"openai.{type(exc_info.value).__name__}"
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert isinstance(
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+    )
 
 
 def test_responses_retrieve_does_not_record_token_usage_metric(

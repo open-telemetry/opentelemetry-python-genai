@@ -1,0 +1,1 @@
+Record `gen_ai.request.stream = true` on streaming `responses.retrieve` (`fetch_response`) spans.

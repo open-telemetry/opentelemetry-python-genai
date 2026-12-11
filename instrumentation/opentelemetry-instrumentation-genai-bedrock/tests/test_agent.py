@@ -5,18 +5,29 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import struct
+import zlib
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import aiobotocore.session
 import boto3
 import pytest
 import pytest_asyncio
+from aiobotocore.awsrequest import AioAWSResponse
+from aiobotocore.eventstream import AioEventStream
+from botocore.awsrequest import AWSResponse
+from botocore.eventstream import EventStream
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_retrieve_response,
 )
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.semconv._incubating.attributes import (
     aws_attributes,
 )
@@ -25,6 +36,9 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
+)
+from opentelemetry.semconv._incubating.metrics import (
+    gen_ai_metrics as GenAIMetrics,
 )
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
@@ -45,6 +59,113 @@ async def async_agent_client():
         "bedrock-agent-runtime", region_name="us-east-1"
     ) as client:
         yield client
+
+
+def _encode_eventstream_header(name: str, value: str) -> bytes:
+    name_bytes = name.encode("utf-8")
+    value_bytes = value.encode("utf-8")
+    # Header value type 7 is UTF-8 string in the AWS event stream wire format.
+    return (
+        struct.pack("!B", len(name_bytes))
+        + name_bytes
+        + struct.pack("!BH", 7, len(value_bytes))
+        + value_bytes
+    )
+
+
+def _encode_eventstream_chunk(data: bytes) -> bytes:
+    headers = (
+        _encode_eventstream_header(":event-type", "chunk")
+        + _encode_eventstream_header(":content-type", "application/json")
+        + _encode_eventstream_header(":message-type", "event")
+    )
+    payload = json.dumps(
+        {"bytes": base64.b64encode(data).decode("ascii")}
+    ).encode("utf-8")
+    total_len = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack("!II", total_len, len(headers))
+    prelude_crc = struct.pack("!I", zlib.crc32(prelude) & 0xFFFFFFFF)
+    body = prelude + prelude_crc + headers + payload
+    message_crc = struct.pack("!I", zlib.crc32(body) & 0xFFFFFFFF)
+    return body + message_crc
+
+
+class _RawEventStreamBody:
+    """HTTP-body stand-in backing a real ``botocore.eventstream.EventStream``."""
+
+    def __init__(self, frames: list[bytes]) -> None:
+        self._frames = frames
+        self.frames_yielded = 0
+        self.closed = False
+
+    def stream(self) -> Iterator[bytes]:
+        for frame in self._frames:
+            self.frames_yielded += 1
+            yield frame
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _AsyncRawEventStreamContent:
+    def __init__(self, frames: list[bytes]) -> None:
+        self._frames = frames
+        self.frames_yielded = 0
+
+    async def iter_chunks(self) -> AsyncIterator[tuple[bytes, bool]]:
+        for frame in self._frames:
+            self.frames_yielded += 1
+            yield frame, True
+
+
+class _AsyncRawEventStreamBody:
+    """HTTP-body stand-in backing a real ``aiobotocore.eventstream.AioEventStream``."""
+
+    def __init__(self, frames: list[bytes]) -> None:
+        self.content = _AsyncRawEventStreamContent(frames)
+        self.closed = False
+
+    @property
+    def frames_yielded(self) -> int:
+        return self.content.frames_yielded
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@contextmanager
+def _stub_agent_eventstream(
+    client: Any,
+    operation: str,
+    session_id: str,
+    chunks: list[bytes],
+    *,
+    asynchronous: bool = False,
+) -> Iterator[_RawEventStreamBody | _AsyncRawEventStreamBody]:
+    """Intercept ``before-send`` with raw binary frames so SDK parsing runs."""
+    frames = [_encode_eventstream_chunk(chunk) for chunk in chunks]
+    headers = {
+        "Content-Type": "application/vnd.amazon.eventstream",
+        "x-amzn-bedrock-agent-content-type": "application/json",
+        "x-amz-bedrock-agent-session-id": session_id,
+    }
+    raw_body: _RawEventStreamBody | _AsyncRawEventStreamBody
+    if asynchronous:
+        raw_body = _AsyncRawEventStreamBody(frames)
+        response_cls: type[AWSResponse | AioAWSResponse] = AioAWSResponse
+    else:
+        raw_body = _RawEventStreamBody(frames)
+        response_cls = AWSResponse
+
+    def _respond(request: Any, **_kwargs: Any) -> AWSResponse | AioAWSResponse:
+        return response_cls(request.url, 200, headers, raw_body)
+
+    event_name = f"before-send.bedrock-agent-runtime.{operation}"
+    client.meta.events.register(event_name, _respond)
+    try:
+        yield raw_body
+    finally:
+        client.meta.events.unregister(event_name, _respond)
 
 
 class _MockAsyncEventStream:
@@ -138,6 +259,10 @@ def test_invoke_agent_sync_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(ServerAttributes.SERVER_ADDRESS)
         == "bedrock-agent-runtime.us-east-1.amazonaws.com"
@@ -200,6 +325,7 @@ def test_invoke_agent_sync_no_content(
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_AGENT_ID) == "agent-12345"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
 
 
 def test_invoke_agent_sync_error(
@@ -233,6 +359,7 @@ def test_invoke_agent_sync_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ResourceNotFoundException",
         "botocore.errorfactory.ResourceNotFoundException",
@@ -280,6 +407,7 @@ def test_invoke_agent_sync_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -324,7 +452,49 @@ def test_invoke_agent_sync_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+def test_invoke_agent_sync_early_close(
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-early-close",
+        [b"part 1", b"part 2"],
+    ) as raw_body:
+        response = agent_client.invoke_agent(
+            agentId="agent-12345",
+            agentAliasId="alias-12345",
+            sessionId="session-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        assert isinstance(stream, EventStream)
+        first = next(iter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 # --- Sync invoke_inline_agent tests ---
@@ -452,6 +622,10 @@ def test_invoke_inline_agent_sync_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-inline-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(aws_attributes.AWS_BEDROCK_GUARDRAIL_ID)
         == "gr-inline-1"
@@ -550,6 +724,7 @@ def test_invoke_inline_agent_sync_no_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "session-inline-no-content"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -585,6 +760,10 @@ def test_invoke_inline_agent_sync_error(
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ValidationException",
         "botocore.errorfactory.ValidationException",
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
     )
 
 
@@ -635,6 +814,7 @@ def test_invoke_inline_agent_sync_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -680,7 +860,51 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+def test_invoke_inline_agent_sync_early_close(
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-early-close",
+        [b"part 1", b"part 2"],
+    ) as raw_body:
+        response = agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction=(
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            sessionId="session-inline-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        assert isinstance(stream, EventStream)
+        first = next(iter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
@@ -980,6 +1204,34 @@ def test_retrieve_sync_error(
     )
 
 
+def _assert_agent_streaming_metrics(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metrics = [
+        metric
+        for resource_metric in metrics_data.resource_metrics
+        for scope_metric in resource_metric.scope_metrics
+        for metric in scope_metric.metrics
+    ]
+    metric_names = {metric.name for metric in metrics}
+    duration_metrics = [
+        metric
+        for metric in metrics
+        if metric.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+    ]
+    assert duration_metrics
+    for duration_metric in duration_metrics:
+        assert duration_metric.data.data_points
+        for point in duration_metric.data.data_points:
+            assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in (
+                point.attributes or {}
+            )
+    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+
+
 # --- Async invoke_agent and retrieve tests ---
 
 
@@ -988,6 +1240,7 @@ async def test_async_invoke_agent_with_content(
     async_agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     stubber = Stubber(async_agent_client)
     stubber._validate_response = lambda *args, **kwargs: None
@@ -1038,6 +1291,10 @@ async def test_async_invoke_agent_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(ServerAttributes.SERVER_ADDRESS)
         == "bedrock-agent-runtime.us-east-1.amazonaws.com"
@@ -1048,6 +1305,8 @@ async def test_async_invoke_agent_with_content(
 
     output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
     assert output_msgs[0]["parts"][0]["content"] == "Async agent response"
+
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 @pytest.mark.asyncio
@@ -1095,6 +1354,7 @@ async def test_async_invoke_agent_no_content(
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_AGENT_ID) == "async-agent-1"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
@@ -1126,6 +1386,7 @@ async def test_async_invoke_agent_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ResourceNotFoundException",
         "botocore.errorfactory.ResourceNotFoundException",
@@ -1172,6 +1433,7 @@ async def test_async_invoke_agent_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -1219,7 +1481,51 @@ async def test_async_invoke_agent_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_agent_early_close(
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-early-close",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ) as raw_body:
+        response = await async_agent_client.invoke_agent(
+            agentId="async-agent-1",
+            agentAliasId="async-alias-1",
+            sessionId="async-session-early-close",
+            inputText="Hello async agent",
+        )
+        stream = response["completion"]
+        assert isinstance(stream, AioEventStream)
+        first = await anext(aiter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 @pytest.mark.asyncio
@@ -1227,6 +1533,7 @@ async def test_async_invoke_inline_agent_with_content(
     async_agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     stubber = Stubber(async_agent_client)
     stubber._validate_response = lambda *args, **kwargs: None
@@ -1353,6 +1660,10 @@ async def test_async_invoke_inline_agent_with_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-inline-123"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
     assert (
         span.attributes.get(aws_attributes.AWS_BEDROCK_GUARDRAIL_ID)
         == "gr-async-1"
@@ -1400,6 +1711,8 @@ async def test_async_invoke_inline_agent_with_content(
             "city": {"type": "string"},
         },
     }
+
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 @pytest.mark.asyncio
@@ -1458,6 +1771,7 @@ async def test_async_invoke_inline_agent_no_content(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "async-session-inline-no-content"
     )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -1494,6 +1808,10 @@ async def test_async_invoke_inline_agent_error(
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) in (
         "ValidationException",
         "botocore.errorfactory.ValidationException",
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
     )
 
 
@@ -1541,6 +1859,7 @@ async def test_async_invoke_inline_agent_stream_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ConnectionError"
 
 
@@ -1589,7 +1908,53 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_inline_agent_early_close(
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-early-close",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ) as raw_body:
+        response = await async_agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction=(
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            sessionId="async-session-inline-early-close",
+            inputText="Hi",
+        )
+        stream = response["completion"]
+        assert isinstance(stream, AioEventStream)
+        first = await anext(aiter(stream))
+        assert first == {"chunk": {"bytes": b"part 1"}}
+        assert raw_body.frames_yielded == 1
+        assert span_exporter.get_finished_spans() == ()
+        stream.close()
+
+    assert raw_body.closed
+    assert raw_body.frames_yielded == 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert isinstance(
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM), bool
+    )
+    output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
+    assert len(output_msgs) == 1
+    assert output_msgs[0]["parts"][0]["content"] == "part 1"
 
 
 @pytest.mark.asyncio
