@@ -4,6 +4,8 @@
 """Tests for the QwenAgentInstrumentor lifecycle."""
 # pylint: disable=redefined-outer-name
 
+import subprocess
+import sys
 from unittest.mock import patch
 
 from qwen_agent.agent import Agent
@@ -44,6 +46,58 @@ def test_instrumentation_dependencies():
     instrumentor = QwenAgentInstrumentor()
     dependencies = instrumentor.instrumentation_dependencies()
     assert dependencies == ("qwen-agent >= 0.0.20, < 1",)
+
+
+def test_import_without_qwen_agent_installed():
+    """Importing QwenAgentInstrumentor succeeds when qwen-agent is absent."""
+    code = """
+import importlib.abc
+import sys
+
+class _BlockQwenAgent(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "qwen_agent" or fullname.startswith("qwen_agent."):
+            raise ModuleNotFoundError("No module named 'qwen_agent'")
+        return None
+
+sys.meta_path.insert(0, _BlockQwenAgent())
+from opentelemetry.instrumentation.genai.qwen_agent import QwenAgentInstrumentor
+assert QwenAgentInstrumentor().instrumentation_dependencies() == (
+    "qwen-agent >= 0.0.20, < 1",
+)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_uninstrument_restores_wrapped_methods(
+    tracer_provider, logger_provider, meter_provider
+):
+    """Every wrapped SDK method is unwrapped again by uninstrument()."""
+    wrapped_methods = (
+        ("run",),
+        ("_call_tool",),
+        ("_call_llm",),
+    )
+    instrumentor = QwenAgentInstrumentor()
+    instrumentor.instrument(
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    )
+    try:
+        for (name,) in wrapped_methods:
+            assert hasattr(getattr(Agent, name), "__wrapped__")
+    finally:
+        instrumentor.uninstrument()
+
+    for (name,) in wrapped_methods:
+        assert not hasattr(getattr(Agent, name), "__wrapped__")
 
 
 def test_uninstrument_stops_span_creation(
