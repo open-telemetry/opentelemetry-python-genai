@@ -502,8 +502,11 @@ class RemoteAgentInvocation(AgentInvocation):
 
     Use handler.invoke_remote_agent() rather than constructing this directly.
 
+    ``gen_ai.provider.name`` is set at span creation and recorded on metrics
+    only when ``provider`` is provided.
+
     Reference:
-        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-client-span
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-invoke-agent.md
     """
 
     _exception_event_name = "gen_ai.client.invoke_agent.exception"
@@ -514,7 +517,7 @@ class RemoteAgentInvocation(AgentInvocation):
         instruments: _Instruments,
         logger: Logger,
         completion_hook: CompletionHook,
-        provider: str,
+        provider: str | None = None,
         *,
         request_model: str | None = None,
         server_address: str | None = None,
@@ -550,7 +553,7 @@ class RemoteAgentInvocation(AgentInvocation):
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
-        self._provider: str = provider
+        self._provider: str | None = provider
         self._server_address: str | None = server_address
         self._server_port: int | None = server_port
         self._data.provider_name = provider
@@ -558,7 +561,7 @@ class RemoteAgentInvocation(AgentInvocation):
         self._data.server_port = server_port
 
     @property
-    def provider(self) -> str:
+    def provider(self) -> str | None:
         """The provider name provided at construction time."""
         return self._data.provider_name or self._provider
 
@@ -691,6 +694,11 @@ class RemoteAgentInvocation(AgentInvocation):
         return attrs
 
     def _get_metric_token_counts(self) -> dict[str, int]:
+        # gen_ai.client.token.usage requires gen_ai.provider.name; suppress
+        # token metric samples when provider is unknown (semconv #707 only
+        # relaxed provider on the client invoke_agent span and duration metric).
+        if not self.provider:
+            return {}
         counts: dict[str, int] = {}
         if self._data.usage_input_tokens is not None:
             counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (

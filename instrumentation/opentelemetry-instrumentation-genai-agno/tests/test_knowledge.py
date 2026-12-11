@@ -322,3 +322,32 @@ def test_base_exception_knowledge_search_finishes(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].attributes["error.type"] == "KeyboardInterrupt"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_knowledge_search_max_results_zero(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test Knowledge.search/asearch preserves explicit max_results=0 as top_k=0."""
+    if use_async and not hasattr(Knowledge, "asearch"):
+        pytest.skip(
+            "Knowledge.asearch is not supported in this version of agno"
+        )
+
+    kb = Knowledge(name="zero_kb", max_results=5)
+    kb.vector_db = MagicMock()
+    kb.vector_db.search.return_value = []
+    kb.vector_db.async_search = AsyncMock(return_value=[])
+
+    if use_async:
+        docs = asyncio.run(kb.asearch(query="zero query", max_results=0))
+    else:
+        docs = kb.search(query="zero query", max_results=0)
+
+    assert docs == []
+    (span,) = span_exporter.get_finished_spans()
+    top_k = span.attributes.get(GEN_AI_RETRIEVAL_TOP_K)
+    assert type(top_k) is int
+    assert top_k == 0

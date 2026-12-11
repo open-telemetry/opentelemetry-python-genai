@@ -2483,3 +2483,208 @@ def test_agent_continue_run_unresolved_tool_has_none_response(
     messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] is None
+
+
+def _run_dict_inputs(
+    runs: list[tuple[Any, dict[str, Any]]],
+    *,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    def _fake_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="ack")
+
+    async def _fake_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="ack")
+
+    if stream:
+        patch_target = (
+            "agno.models.base.Model.aresponse_stream"
+            if use_async
+            else "agno.models.base.Model.response_stream"
+        )
+        patch_kwargs: dict[str, Any] = {
+            "side_effect": _fake_astream if use_async else _fake_stream
+        }
+    else:
+        patch_target = (
+            "agno.models.base.Model.aresponse"
+            if use_async
+            else "agno.models.base.Model.response"
+        )
+        patch_kwargs = {"return_value": ModelResponse(content="ack")}
+
+    with patch(patch_target, **patch_kwargs):
+        if use_async:
+
+            async def _run_async() -> None:
+                for runner, payload in runs:
+                    if stream:
+                        async for _ in runner.arun(payload, stream=True):
+                            pass
+                    else:
+                        await runner.arun(payload)
+
+            asyncio.run(_run_async())
+        else:
+            for runner, payload in runs:
+                if stream:
+                    list(runner.run(payload, stream=True))
+                else:
+                    runner.run(payload)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_with_content_key_preserves_full_payload(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test non-Message dict inputs serialize in full while Agent/Team message dicts extract content."""
+    from agno.workflow.workflow import Workflow
+
+    data_dict = {"order_id": 42, "content": "urgent"}
+    non_str_role_dict = {"role": 123, "content": "urgent", "order_id": 42}
+    nested_content_dict = {"role": "user", "content": {"body": "urgent"}}
+    workflow_role_dict = {"role": "admin", "content": "urgent", "order_id": 42}
+    message_dict = {"role": "user", "content": "hello message"}
+
+    agent = Agent(name="dict-agent", model=MockModel(id="mock-model"))
+    team = Team(
+        name="dict-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    workflow = Workflow(
+        name="dict-workflow",
+        steps=[lambda step_input: "done"],
+    )
+    _run_dict_inputs(
+        [
+            (agent, data_dict),
+            (agent, non_str_role_dict),
+            (agent, nested_content_dict),
+            (agent, message_dict),
+            (team, data_dict),
+            (workflow, data_dict),
+            (workflow, workflow_role_dict),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 7
+
+    (
+        agent_data_span,
+        agent_non_str_role_span,
+        agent_nested_content_span,
+        agent_msg_span,
+        team_span,
+        wf_data_span,
+        wf_role_span,
+    ) = spans
+    for span, expected in (
+        (agent_data_span, data_dict),
+        (agent_non_str_role_span, non_str_role_dict),
+        (agent_nested_content_span, nested_content_dict),
+        (team_span, data_dict),
+        (wf_data_span, data_dict),
+        (wf_role_span, workflow_role_dict),
+    ):
+        input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert len(input_messages) == 1
+        assert json.loads(input_messages[0]["parts"][0]["content"]) == expected
+
+    msg_input = agent_msg_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
+    assert msg_input[0]["parts"][0]["content"] == "hello message"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test dict input content is omitted when content capture is disabled."""
+    from agno.workflow.workflow import Workflow
+
+    payload = {"order_id": 42, "content": "secret"}
+    agent = Agent(name="dict-agent-nc", model=MockModel(id="mock-model"))
+    team = Team(
+        name="dict-team-nc",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    workflow = Workflow(
+        name="dict-workflow-nc",
+        steps=[lambda step_input: "done"],
+    )
+    _run_dict_inputs(
+        [(agent, payload), (team, payload), (workflow, payload)],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dict_input_with_iterator_content_not_consumed(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test dict input with generator content is not exhausted before Agno runs."""
+    blocks = [
+        {"type": "text", "text": "hello"},
+        {"type": "text", "text": "world"},
+    ]
+    received_content: list[Any] = []
+    agent = Agent(name="iter-dict-agent", model=MockModel(id="mock-model"))
+
+    if use_async:
+
+        async def _fake_aresponse(
+            messages: Any, *_args: Any, **_kwargs: Any
+        ) -> ModelResponse:
+            user_msgs = [m for m in messages if m.role == "user"]
+            received_content.append(user_msgs[-1].content)
+            return ModelResponse(content="ack")
+
+        async def _run_async() -> None:
+            await agent.arun(
+                {"role": "user", "content": (part for part in blocks)}
+            )
+
+        with patch(
+            "agno.models.base.Model.aresponse", side_effect=_fake_aresponse
+        ):
+            asyncio.run(_run_async())
+    else:
+
+        def _fake_response(
+            messages: Any, *_args: Any, **_kwargs: Any
+        ) -> ModelResponse:
+            user_msgs = [m for m in messages if m.role == "user"]
+            received_content.append(user_msgs[-1].content)
+            return ModelResponse(content="ack")
+
+        with patch(
+            "agno.models.base.Model.response", side_effect=_fake_response
+        ):
+            agent.run({"role": "user", "content": (part for part in blocks)})
+
+    assert received_content == [blocks]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "invoke_agent iter-dict-agent"
