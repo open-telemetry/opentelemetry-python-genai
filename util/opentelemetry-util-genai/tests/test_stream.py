@@ -638,6 +638,47 @@ def test_explicit_close_from_another_task_ends_stream(
     asyncio.run(exercise())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_to_finish", [0, 1], ids=["fifo", "lifo"])
+async def test_overlapping_reads_in_shared_context_preserve_errors(
+    first_to_finish: int,
+) -> None:
+    class ClosingStream(_FakeAsyncStream):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.resume = asyncio.Event()
+            self.error = ConnectionError("disconnected")
+            self.wrapper = _TestAsyncStreamWrapper(self)
+
+        async def __anext__(self) -> str:
+            self.started.set()
+            await self.resume.wait()
+            await self.wrapper.close()
+            raise self.error
+
+    context = copy_context()
+    streams = [ClosingStream(), ClosingStream()]
+    tasks: list[asyncio.Task[str]] = []
+    for stream in streams:
+        tasks.append(
+            asyncio.create_task(anext(stream.wrapper), context=context)
+        )
+        await stream.started.wait()
+
+    for index in (first_to_finish, 1 - first_to_finish):
+        stream = streams[index]
+        stream.resume.set()
+        with pytest.raises(ConnectionError) as raised:
+            await tasks[index]
+        assert raised.value is stream.error
+        assert stream.close_count == 1
+        assert stream.wrapper._self_stop_count == 0
+        assert stream.wrapper._self_failures == [stream.error]
+
+    assert context.run(_active_reads.get) == ()
+
+
 def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
     class ClosingStream(_FakeAsyncStream):
         async def __anext__(self) -> str:
