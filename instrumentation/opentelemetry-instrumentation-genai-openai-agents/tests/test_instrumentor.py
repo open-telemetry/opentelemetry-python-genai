@@ -746,6 +746,58 @@ async def test_handoff_records_token_usage_per_agent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_failed_inference_keeps_prior_token_usage(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    tool_call = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": _get_weather.name,
+        "arguments": '{"city":"Barcelona"}',
+    }
+    model = _mock_model([tool_call], usage=[(10, 3)])
+    model.get_retry_advice = MagicMock(return_value=None)
+    if streaming:
+        original_stream = model.stream_response.side_effect
+
+        async def stream_response(
+            *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ResponseCompletedEvent]:
+            if model.stream_response.call_count > 1:
+                raise ValueError("model failed")
+            async for event in original_stream(*args, **kwargs):
+                yield event
+
+        model.stream_response.side_effect = stream_response
+    else:
+        model.get_response.side_effect = [
+            *model.get_response.side_effect,
+            ValueError("model failed"),
+        ]
+    agent = agents.Agent(name="test_agent", model=model, tools=[_get_weather])
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with pytest.raises(ValueError, match="model failed"):
+            if streaming:
+                result = agents.Runner.run_streamed(agent, "hello")
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await agents.Runner.run(agent, "hello")
+    assert _invoke_agent_usage(span_exporter) == {"test_agent": (10, 3)}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool_class", "tool_name"),
     [
