@@ -25,7 +25,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class WorkflowBackgroundScenario(Scenario):
     expected_spans = {"invoke_workflow": 1}
-    expected_metrics = ("gen_ai.invoke_workflow.duration",)
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
 
     def run(
         self,

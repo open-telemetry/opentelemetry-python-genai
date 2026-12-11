@@ -304,6 +304,12 @@ class TestExtractPromptContext:
     ("run_name", "metadata", "expected_name"),
     [
         ("MyLangGraph", {}, "invoke_workflow MyLangGraph"),
+        ("LangGraph", {}, "invoke_workflow"),
+        (
+            "LangGraph",
+            {"workflow_name": "custom_workflow"},
+            "invoke_workflow custom_workflow",
+        ),
         (
             "MyLangGraph",
             {"workflow_name": "custom_workflow"},
@@ -344,7 +350,12 @@ async def test_chain_classification_and_completion(
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
     assert attrs is not None
-    assert attrs[GenAI.GEN_AI_OPERATION_NAME] == expected_name.split()[0]
+    operation_name, _, agent_name = expected_name.partition(" ")
+    assert attrs[GenAI.GEN_AI_OPERATION_NAME] == operation_name
+    if agent_name:
+        assert attrs[GenAI.GEN_AI_AGENT_NAME] == agent_name
+    else:
+        assert GenAI.GEN_AI_AGENT_NAME not in attrs
     if "agent_description" in metadata:
         assert attrs[GenAI.GEN_AI_AGENT_DESCRIPTION] == "does math"
         assert GenAI.GEN_AI_AGENT_ID not in attrs

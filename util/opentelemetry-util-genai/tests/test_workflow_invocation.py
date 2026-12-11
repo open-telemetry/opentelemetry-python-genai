@@ -37,7 +37,7 @@ class TestWorkflowInvocation(unittest.TestCase):
     def test_default_values(self):
         invocation = self.handler.workflow(name=None)
         invocation.stop()
-        assert invocation._name is None
+        assert invocation.agent_name is None
         assert invocation._operation_name == "invoke_workflow"
         assert not invocation.input_messages
         assert not invocation.output_messages
@@ -47,15 +47,14 @@ class TestWorkflowInvocation(unittest.TestCase):
     def test_custom_name(self):
         invocation = self.handler.workflow(name="customer_support_pipeline")
         invocation.stop()
-        assert invocation._name == "customer_support_pipeline"
+        assert invocation.agent_name == "customer_support_pipeline"
 
     def test_property_delegation_to_data(self):
-        from opentelemetry.util.genai._workflow_invocation import WorkflowData
+        from opentelemetry.util.genai._agent_invocation import AgentData
 
         inv = self.handler.workflow(name="customer_support_pipeline")
-        self.assertIsInstance(inv._data, WorkflowData)
-        self.assertEqual(inv._data.workflow_name, "customer_support_pipeline")
-        self.assertEqual(inv.workflow_name, "customer_support_pipeline")
+        self.assertIsInstance(inv._data, AgentData)
+        self.assertEqual(inv._data.agent_name, "customer_support_pipeline")
 
         msg = InputMessage(role="user", parts=[TextPart(content="hello")])
         inv.input_messages = [msg]
@@ -122,7 +121,7 @@ class TestWorkflowInvocation(unittest.TestCase):
         invocation.input_messages = [inp]
         invocation.output_messages = [out]
         invocation.stop()
-        assert invocation._name == "my_workflow"
+        assert invocation.agent_name == "my_workflow"
         assert len(invocation.input_messages) == 1
         assert len(invocation.output_messages) == 1
         assert invocation.output_messages[0].parts[0].content == "answer"

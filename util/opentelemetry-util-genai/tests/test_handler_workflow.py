@@ -101,23 +101,24 @@ class TelemetryHandlerWorkflowTest(_WorkflowTestBase):
         self.assertEqual(invocation._monotonic_start_s, 500.0)
         invocation.stop()
 
-    def test_workflow_sets_workflow_name_attribute(self) -> None:
+    def test_workflow_records_name_as_agent_name(self) -> None:
         invocation = self.handler.workflow(name="my_pipeline")
         invocation.stop()
 
         spans = self._get_finished_spans()
-        value = spans[0].attributes[GenAI.GEN_AI_WORKFLOW_NAME]
+        value = spans[0].attributes[GenAI.GEN_AI_AGENT_NAME]
         self.assertEqual(value, "my_pipeline")
         self.assertIsInstance(value, str)
+        self.assertNotIn(GenAI.GEN_AI_WORKFLOW_NAME, spans[0].attributes)
 
-    def test_workflow_without_name_omits_workflow_name_attribute(
+    def test_workflow_without_name_omits_agent_name_attribute(
         self,
     ) -> None:
         invocation = self.handler.workflow(name=None)
         invocation.stop()
 
         spans = self._get_finished_spans()
-        self.assertNotIn(GenAI.GEN_AI_WORKFLOW_NAME, spans[0].attributes)
+        self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, spans[0].attributes)
 
     # ------------------------------------------------------------------
     # stop_workflow
@@ -272,7 +273,7 @@ class TelemetryHandlerWorkflowContextManagerTest(_WorkflowTestBase):
     def test_workflow_context_manager_default_invocation(self) -> None:
         with self.handler.workflow() as inv:
             self.assertIsInstance(inv, WorkflowInvocation)
-            self.assertIsNone(inv._name)
+            self.assertIsNone(inv.agent_name)
             self.assertEqual(inv._operation_name, "invoke_workflow")
 
 
@@ -312,7 +313,7 @@ class TelemetryHandlerWorkflowSamplingTest(_WorkflowTestBase):
             captured_attributes[GenAI.GEN_AI_OPERATION_NAME], "invoke_workflow"
         )
         self.assertEqual(
-            captured_attributes[GenAI.GEN_AI_WORKFLOW_NAME], "my-workflow"
+            captured_attributes[GenAI.GEN_AI_AGENT_NAME], "my-workflow"
         )
 
         spans = self._get_finished_spans()
@@ -442,12 +443,97 @@ class TestWorkflowInvocationMetrics(TestBase):
             invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.invoke_workflow.duration", metrics)
-        duration_points = metrics["gen_ai.invoke_workflow.duration"]
+        self.assertNotIn("gen_ai.invoke_workflow.duration", metrics)
+        duration_points = metrics["gen_ai.invoke_agent.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
         self.assertEqual(
-            duration_point.attributes[GenAI.GEN_AI_WORKFLOW_NAME],
-            "test-workflow",
+            dict(duration_point.attributes),
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+                GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+            },
         )
         self.assertAlmostEqual(duration_point.sum, 2.0, places=3)
+        self.assertEqual(
+            tuple(duration_point.explicit_bounds),
+            (
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+                30,
+                60,
+                120,
+                300,
+                600,
+                1800,
+                3600,
+                7200,
+                21600,
+                43200,
+                86400,
+            ),
+        )
+
+    def test_failed_workflow_records_duration_with_error_type(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.workflow(name="test-workflow")
+        invocation.fail(Error(message="bad", type="ValueError"))
+
+        metrics = self._harvest_metrics()
+        self.assertNotIn("gen_ai.invoke_workflow.duration", metrics)
+        (duration_point,) = metrics["gen_ai.invoke_agent.duration"]
+        self.assertEqual(
+            dict(duration_point.attributes),
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+                GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+                "error.type": "ValueError",
+            },
+        )
+        self.assertEqual(duration_point.count, 1)
+
+    def test_unnamed_workflow_omits_agent_name_from_duration(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        handler.workflow().stop()
+
+        metrics = self._harvest_metrics()
+        self.assertNotIn("gen_ai.invoke_workflow.duration", metrics)
+        (duration_point,) = metrics["gen_ai.invoke_agent.duration"]
+        self.assertEqual(
+            dict(duration_point.attributes),
+            {GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow"},
+        )
+        self.assertEqual(duration_point.count, 1)
+
+    def test_workflow_records_call_counts(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.workflow(name="test-workflow")
+        invocation.inference_calls = 3
+        invocation.tool_calls = 2
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        expected_attributes = {
+            GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+            GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+        }
+        (inference_point,) = metrics["gen_ai.invoke_agent.inference_calls"]
+        self.assertEqual(dict(inference_point.attributes), expected_attributes)
+        self.assertEqual(inference_point.sum, 3)
+        (tool_point,) = metrics["gen_ai.invoke_agent.tool_calls"]
+        self.assertEqual(dict(tool_point.attributes), expected_attributes)
+        self.assertEqual(tool_point.sum, 2)

@@ -876,9 +876,7 @@ async def test_agent_workflow_emits_span_hierarchy(
     result = await workflow.run(user_msg="Call echo")
     assert result.response.content == "done"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     workflow_attrs = dict(workflow_span.attributes or {})
     assert workflow_span.kind == SpanKind.INTERNAL
     assert workflow_span.parent is None
@@ -886,9 +884,7 @@ async def test_agent_workflow_emits_span_hierarchy(
         workflow_attrs[GenAIAttributes.GEN_AI_OPERATION_NAME]
         == "invoke_workflow"
     )
-    assert (
-        workflow_attrs[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == "AgentWorkflow"
-    )
+    assert GenAIAttributes.GEN_AI_AGENT_NAME not in workflow_attrs
 
     agent_spans = _spans_named(span_exporter, "invoke_agent workflow-agent")
     assert len(agent_spans) == 1
@@ -930,9 +926,7 @@ async def test_agent_workflow_streaming_member_span_hierarchy(
     result = await workflow.run(user_msg="Answer by streaming")
     assert result.response.content == "streamed answer"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent streaming-workflow-agent"
     )[0]
@@ -972,9 +966,7 @@ async def test_agent_workflow_streaming_member_error_finalization(
             await workflow.run(user_msg="Answer by streaming")
 
     assert exc_info.value is error
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent streaming-react-workflow-agent"
     )[0]
@@ -1115,7 +1107,7 @@ async def test_agent_workflow_uses_configured_workflow_name(
     workflow_span = _spans_named(
         span_exporter, "invoke_workflow customer-support-workflow"
     )[0]
-    assert workflow_span.attributes[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == (
+    assert workflow_span.attributes[GenAIAttributes.GEN_AI_AGENT_NAME] == (
         "customer-support-workflow"
     )
 
@@ -1223,9 +1215,7 @@ async def test_agent_workflow_captures_content(
 
     await workflow.run(user_msg="Run the workflow")
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(span_exporter, "invoke_agent content-agent")[0]
     workflow_attrs = dict(workflow_span.attributes or {})
     agent_attrs = dict(agent_span.attributes or {})
@@ -1275,9 +1265,7 @@ async def test_agent_workflow_error_marks_workflow_and_agent_spans(
         await workflow.run(user_msg="Fail")
     assert caught.value is error
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent failing-workflow-agent"
     )[0]
@@ -1347,9 +1335,7 @@ async def test_agent_workflow_spans_are_current_only_inside_their_work(
     await handler
     assert not trace.get_current_span().get_span_context().is_valid
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(span_exporter, "invoke_agent worker")[0]
     tool_span = _spans_named(span_exporter, "execute_tool echo")[0]
     assert agent_span.parent is not None
@@ -1411,9 +1397,7 @@ async def test_agent_workflow_instruments_function_and_react_members(
     result = await workflow.run(user_msg="Complete the request")
     assert result.response.content == "complete"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     function_span = _spans_named(
         span_exporter, "invoke_agent function-member"
     )[0]

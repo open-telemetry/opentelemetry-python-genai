@@ -46,8 +46,19 @@ _GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS: Final = (
     _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS
 )
 
-_GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS: Final = [
+_GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
+_GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
+_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
+    "gen_ai.invoke_agent.inference_calls"
+)
+_GEN_AI_INVOKE_AGENT_TOOL_CALLS: Final = "gen_ai.invoke_agent.tool_calls"
+_GEN_AI_INVOKE_AGENT_CALLS_BUCKETS: Final = [1, 2, 4, 8, 16, 32, 64, 128]
+_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS: Final = [
+    0.1,
+    0.25,
+    0.5,
     1,
+    2.5,
     5,
     10,
     30,
@@ -58,30 +69,9 @@ _GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS: Final = [
     1800,
     3600,
     7200,
-]
-
-_GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
-_GEN_AI_INVOKE_WORKFLOW_DURATION: Final = "gen_ai.invoke_workflow.duration"
-_GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
-_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
-    "gen_ai.invoke_agent.inference_calls"
-)
-_GEN_AI_INVOKE_AGENT_TOOL_CALLS: Final = "gen_ai.invoke_agent.tool_calls"
-_GEN_AI_INVOKE_AGENT_CALLS_BUCKETS: Final = [1, 2, 4, 8, 16, 32, 64, 128]
-_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS: Final = [
-    0.1,
-    0.2,
-    0.4,
-    0.8,
-    1.6,
-    3.2,
-    6.4,
-    12.8,
-    25.6,
-    51.2,
-    102.4,
-    204.8,
-    409.6,
+    21600,
+    43200,
+    86400,
 ]
 
 
@@ -119,15 +109,9 @@ class _Instruments:
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS,
         )
-        self.invoke_workflow_duration: Histogram = meter.create_histogram(
-            name=_GEN_AI_INVOKE_WORKFLOW_DURATION,
-            description="Measures the duration of a workflow execution.",
-            unit="s",
-            explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS,
-        )
         self.invoke_agent_duration: Histogram = meter.create_histogram(
             name=_GEN_AI_INVOKE_AGENT_DURATION,
-            description="Measures the duration of an in-process agent invocation.",
+            description="Measures the duration of an in-process agent or workflow invocation.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS,
         )
