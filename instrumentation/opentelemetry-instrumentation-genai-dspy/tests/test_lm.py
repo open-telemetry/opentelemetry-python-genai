@@ -343,6 +343,77 @@ def test_lm_call_sync_messages(
     assert input_messages[0]["parts"][0]["content"] == "Capital of Germany?"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "capture_content", [True, False], ids=["span", "none"]
+)
+async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
+    asynchronous: bool,
+    capture_content: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter,
+) -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "audio",
+                    "data": "aGVsbG8=",
+                    "media_type": "audio/wav",
+                },
+                {
+                    "type": "video",
+                    "data": "aGVsbG8=",
+                    "media_type": "video/mp4",
+                },
+            ],
+        }
+    ]
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY" if capture_content else "NO_CONTENT",
+    ):
+        lm = FakeLM(responses=["Described"])
+        if asynchronous:
+            res = await lm.acall(messages=messages)
+        else:
+            res = lm(messages=messages)
+
+    assert res is not None
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    if capture_content:
+        assert attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+            {
+                "role": "user",
+                "parts": (
+                    {
+                        "type": "blob",
+                        "modality": "audio",
+                        "mime_type": "audio/wav",
+                    },
+                    {
+                        "type": "blob",
+                        "modality": "video",
+                        "mime_type": "video/mp4",
+                    },
+                ),
+            },
+        )
+        for part in attrs[GenAI.GEN_AI_INPUT_MESSAGES][0]["parts"]:
+            assert "content" not in part
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
 def test_lm_call_request_parameters(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
@@ -1310,7 +1381,7 @@ def test_extract_multimodal_and_generic_parts() -> None:
         mime_type="text/html", modality="document", content=b"hello"
     )
 
-    # 3. Inline audio / video omitted as GenericPart
+    # 3. Inline audio / video recorded as BlobPart without content
     if hasattr(dspy, "lm15"):
         av_msg = dspy.lm15.Message(
             role="user",
@@ -1332,8 +1403,37 @@ def test_extract_multimodal_and_generic_parts() -> None:
     extracted_av = _extract_single_message(av_msg)
     assert extracted_av is not None
     assert len(extracted_av.parts) == 2
-    assert extracted_av.parts[0] == GenericPart(type="audio")
-    assert extracted_av.parts[1] == GenericPart(type="video")
+    assert extracted_av.parts[0] == BlobPart(
+        mime_type="audio/wav", modality="audio"
+    )
+    assert extracted_av.parts[1] == BlobPart(
+        mime_type="video/mp4", modality="video"
+    )
+    assert extracted_av.parts[0].content is None
+    assert extracted_av.parts[1].content is None
+
+    av_dict_msg = _extract_single_message(
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "audio",
+                    "data": "aGVsbG8=",
+                    "media_type": "audio/wav",
+                },
+                {
+                    "type": "video",
+                    "data": "aGVsbG8=",
+                    "media_type": "video/mp4",
+                },
+            ],
+        }
+    )
+    assert av_dict_msg is not None
+    assert av_dict_msg.parts == [
+        BlobPart(mime_type="audio/wav", modality="audio"),
+        BlobPart(mime_type="video/mp4", modality="video"),
+    ]
 
     # 4. GenericPart fallback for other parts (refusal, citation, custom dict, invalid b64)
     if hasattr(dspy, "lm15"):

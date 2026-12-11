@@ -1,0 +1,1 @@
+Record omitted inline audio and video payloads as `BlobPart` without `content` instead of deprecated `GenericPart`.

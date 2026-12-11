@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from os import PathLike
 from typing import TYPE_CHECKING, Any, cast
 
 from anthropic.types import (
@@ -143,21 +144,24 @@ def _extract_base64_blob(
 ) -> MessagePart | None:
     """Convert an Anthropic base64 source to a GenAI message part.
 
-    String data becomes a ``BlobPart``; file-backed data is dropped so it is
-    never read.
+    String data becomes a ``BlobPart`` with decoded bytes; file-backed data
+    becomes a ``BlobPart`` without ``content`` so it is never read.
     """
     if not isinstance(source, dict):
         return None
     source_dict = cast(dict[str, object], source)
+    media_type = source_dict.get("media_type")
+    mime_type = media_type if isinstance(media_type, str) else None
     data = source_dict.get("data")
     if not isinstance(data, str):
+        if isinstance(data, PathLike) or callable(getattr(data, "read", None)):
+            return BlobPart(mime_type=mime_type, modality=modality)
         return None
     decoded = decode_base64(data)
     if decoded is None:
         return None
-    media_type = source_dict.get("media_type")
     return BlobPart(
-        mime_type=media_type if isinstance(media_type, str) else None,
+        mime_type=mime_type,
         modality=modality,
         content=decoded,
     )

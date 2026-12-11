@@ -421,7 +421,10 @@ def _extract_part(
         if p_type_str in ("audio", "video") and data is not None:
             # Inline audio and video payloads are omitted from telemetry spans
             # because they can be massive.
-            return GenericPart(type=p_type_str)
+            return BlobPart(
+                mime_type=media_type_str,
+                modality=_derive_modality(p_type_str, media_type_str),
+            )
 
         if data is not None:
             content_bytes = _to_bytes(data)
@@ -492,7 +495,10 @@ def _extract_part(
     if p_type_str in ("audio", "video") and data is not None:
         # Inline audio and video payloads are omitted from telemetry spans
         # because their large size causes excessive memory overhead and span bloat.
-        return GenericPart(type=p_type_str)
+        return BlobPart(
+            mime_type=media_type_str,
+            modality=_derive_modality(p_type_str, media_type_str),
+        )
 
     if data is not None:
         content_bytes = _to_bytes(data)
