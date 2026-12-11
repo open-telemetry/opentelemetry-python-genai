@@ -6449,6 +6449,138 @@ async def test_live_send_isolates_in_flight_mutations_and_discards_on_failure(
 
 
 @pytest.mark.asyncio
+async def test_live_received_tool_call_isolates_nested_arg_mutations(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    from opentelemetry.util.genai.completion_hook import CompletionHook
+    from opentelemetry.util.genai.types import ToolCallRequestPart
+
+    class _RecordingHook(CompletionHook):
+        def __init__(self) -> None:
+            self.outputs: list[list[Any]] = []
+
+        def on_completion(
+            self,
+            *,
+            inputs,
+            outputs,
+            system_instruction,
+            tool_definitions=None,
+            span=None,
+            log_record=None,
+        ) -> None:
+            self.outputs.append(list(outputs))
+
+    ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call-nested-1",
+                            "name": "search_places",
+                            "args": {
+                                "query": "coffee",
+                                "filters": {
+                                    "open_now": True,
+                                    "tags": ["quiet", "wifi"],
+                                },
+                                "bounds": [1, 2],
+                            },
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "generationComplete": True,
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+
+    hook = _RecordingHook()
+    mutated = False
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+            completion_hook=hook,
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-2.5-flash-native-audio-preview-12-2025",
+            ) as session:
+                async for msg in session.receive():
+                    if msg.tool_call and msg.tool_call.function_calls:
+                        assert not span_exporter.get_finished_spans()
+                        assert not hook.outputs
+                        (fc,) = msg.tool_call.function_calls
+                        assert fc.args is not None
+                        fc.args["query"] = "mutated"
+                        fc.args["extra"] = "added"
+                        fc.args["filters"]["open_now"] = False
+                        fc.args["filters"]["extra"] = "added"
+                        fc.args["filters"]["tags"].append("mutated")
+                        fc.args["bounds"][0] = 999
+                        fc.args["bounds"].append(3)
+                        mutated = True
+
+    assert mutated
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "tool_call",
+    )
+    assert span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": (
+                {
+                    "type": "tool_call",
+                    "id": "call-nested-1",
+                    "name": "search_places",
+                    "arguments": {
+                        "query": "coffee",
+                        "filters": {
+                            "open_now": True,
+                            "tags": ("quiet", "wifi"),
+                        },
+                        "bounds": (1, 2),
+                    },
+                },
+            ),
+        },
+    )
+    assert len(hook.outputs) == 1
+    (output_msg,) = hook.outputs[0]
+    assert output_msg.role == "assistant"
+    assert output_msg.parts == [
+        ToolCallRequestPart(
+            id="call-nested-1",
+            name="search_places",
+            arguments={
+                "query": "coffee",
+                "filters": {
+                    "open_now": True,
+                    "tags": ["quiet", "wifi"],
+                },
+                "bounds": [1, 2],
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_fake_live_websocket_raises_on_exhaustion():
     from google import genai
 
