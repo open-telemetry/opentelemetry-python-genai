@@ -2240,3 +2240,29 @@ def test_chat_openai_astreamed_response_model(
         span.attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == "gpt-3.5-turbo-0125"
     )
+
+
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
+def test_mistral_provider_name(
+    span_exporter,
+    start_instrumentation,
+    ls_provider,
+):
+    class _FakeMistralChatModel(FakeMessagesListChatModel):
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {
+                "ls_provider": ls_provider,
+                "ls_model_name": "mistral-large-latest",
+                "ls_model_type": "chat",
+            }
+
+    model = _FakeMistralChatModel(responses=[AIMessage(content="Paris")])
+    response = model.invoke([HumanMessage(content="Capital of France?")])
+    assert response.content == "Paris"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert (
+        span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
+        == "mistral"
+    )

@@ -9,7 +9,6 @@ import asyncio
 import importlib.util
 import io
 import json
-import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,7 +17,7 @@ import dspy
 import pytest
 from dspy.utils.exceptions import LMInvalidRequestError
 from genai_mock_server import app
-from werkzeug.serving import make_server
+from tests.conftest import run_wsgi_server
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
@@ -55,17 +54,9 @@ class MockServer:
 @pytest.fixture
 def mock_server() -> Iterator[MockServer]:
     recorded = MockServer()
-    server = make_server("127.0.0.1", 0, recorded, threaded=True)
-    recorded.url = f"http://127.0.0.1:{server.server_port}/v1"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with run_wsgi_server(recorded) as base_url:
+        recorded.url = f"{base_url}/v1"
         yield recorded
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
 
 
 def make_lm(server: MockServer, engine: str = "lm15") -> dspy.LM:

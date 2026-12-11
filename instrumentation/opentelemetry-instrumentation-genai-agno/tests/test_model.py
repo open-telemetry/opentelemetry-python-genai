@@ -1038,6 +1038,25 @@ def test_resolve_model_provider_prefers_class() -> None:
     assert resolve_model_provider(WatsonX(id="m")) == "ibm.watsonx.ai"
 
 
+@pytest.mark.parametrize("class_name", ["MistralChat", "Mistral"])
+def test_mistral_model_class_provider_span(
+    instrument_agno,
+    span_exporter,
+    class_name: str,
+) -> None:
+    """Test that MistralChat and Mistral model classes emit provider 'mistral'."""
+    model_cls = type(class_name, (_SyncModel,), {})
+    model = model_cls(id="custom-mistral-alias", provider=None)
+    model.response(messages=[Message(role="user", content="ping")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat custom-mistral-alias"
+    assert span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME) == "chat"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "mistral"
+    )
+
+
 def test_resolve_model_provider_openai_like() -> None:
     """Test that OpenAILike with inherited default provider resolves to unknown."""
     from dataclasses import dataclass
@@ -6708,7 +6727,8 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         ({"id": "vertex_ai/gemini-2.5-flash"}, "gcp.vertex_ai"),
         ({"id": "litellm_proxy/groq/llama-3.3-70b-versatile"}, "groq"),
         ({"id": "moonshot/kimi-k2.5"}, "moonshot_ai"),
-        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral_ai"),
+        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral"),
+        ({"id": "mistral-large-latest"}, "mistral"),
         # Unresolvable alias or non-provider org/model slug falls back to "unknown"
         ({"id": "my-custom-alias"}, "unknown"),
         ({"id": "meta-llama/Llama-3-8B"}, "unknown"),
@@ -6785,7 +6805,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         "gcp.vertex_ai",
         "groq",
         "cohere",
-        "mistral_ai",
+        "mistral",
         "unknown",
     }.issubset(metric_providers)
 

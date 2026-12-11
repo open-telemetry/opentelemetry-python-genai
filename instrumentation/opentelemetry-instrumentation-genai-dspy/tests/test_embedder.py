@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -13,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 import dspy
 import dspy.clients.embedding
 import pytest
+from genai_mock_server import app as genai_mock_app
+from tests.conftest import run_wsgi_server
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -298,6 +302,66 @@ async def test_async_embedder_hosted_model(
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == "embed-english-v3.0"
     assert attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 7
     assert attrs.get(GenAI.GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 2
+
+
+@pytest.fixture
+def _mistral_mock_server_url() -> Iterator[str]:
+    with run_wsgi_server(genai_mock_app) as base_url:
+        yield f"{base_url}/mistral/v1"
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("litellm") is None, reason="requires litellm"
+)
+@pytest.mark.parametrize(
+    ("model", "extra_kwargs"),
+    [
+        pytest.param(
+            "mistral-embed",
+            {"custom_llm_provider": "mistral"},
+            id="model_prefix",
+        ),
+        pytest.param("mistral/mistral-embed", {}, id="mistral_provider"),
+        pytest.param(
+            "mistral_ai/mistral-embed",
+            {"custom_llm_provider": "mistral"},
+            id="legacy_mistral_ai_provider",
+        ),
+    ],
+)
+def test_sync_embedder_mistral_provider(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    _mistral_mock_server_url: str,
+    model: str,
+    extra_kwargs: dict[str, Any],
+) -> None:
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        embedder = dspy.Embedder(
+            model,
+            caching=False,
+            api_base=_mistral_mock_server_url,
+            api_key="local-test-key",
+            **extra_kwargs,
+        )
+        result = embedder(["hello"])
+        assert result.shape == (1, 256)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "embeddings mistral-embed"
+    attrs = span.attributes or {}
+    assert attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "embeddings"
+    assert attrs.get(GenAI.GEN_AI_PROVIDER_NAME) == "mistral"
+    assert attrs.get(GenAI.GEN_AI_REQUEST_MODEL) == "mistral-embed"
+    assert attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 8
+    assert attrs.get(GenAI.GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 256
 
 
 def test_sync_embedder_error_records_failure(

@@ -468,6 +468,69 @@ def test_embedder_provider_extraction_openai_like(
     assert spans[0].attributes.get(GEN_AI_PROVIDER_NAME) == "unknown"
 
 
+def test_embedder_provider_extraction_mistral(
+    monkeypatch: pytest.MonkeyPatch,
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test provider extraction for MistralEmbedder under instrumentation."""
+    import importlib.util
+    import sys
+    import types
+
+    stubbed_mistralai = importlib.util.find_spec("mistralai") is None
+    if stubbed_mistralai:
+        mistral_cls = type("Mistral", (), {})
+        embedding_response_cls = type("EmbeddingResponse", (), {})
+        # Cover both mistralai v1 (Agno 2.x) and v2 (Agno 3.x) import paths.
+        stubs: dict[str, dict[str, Any]] = {
+            "mistralai": {"__path__": [], "Mistral": mistral_cls},
+            "mistralai.client": {"__path__": [], "Mistral": mistral_cls},
+            "mistralai.client.models": {
+                "EmbeddingResponse": embedding_response_cls
+            },
+            "mistralai.models": {"__path__": []},
+            "mistralai.models.embeddingresponse": {
+                "EmbeddingResponse": embedding_response_cls
+            },
+        }
+        for mod_name, attrs in stubs.items():
+            mod = types.ModuleType(mod_name)
+            for attr, value in attrs.items():
+                setattr(mod, attr, value)
+            monkeypatch.setitem(sys.modules, mod_name, mod)
+        monkeypatch.delitem(
+            sys.modules, "agno.knowledge.embedder.mistral", raising=False
+        )
+
+    try:
+        from agno.knowledge.embedder.mistral import MistralEmbedder
+
+        mock_client = MagicMock()
+        mock_client.embeddings.create.return_value = _create_mock_response(
+            [0.1, 0.2]
+        )
+        embedder = MistralEmbedder(
+            api_key="fake",
+            mistral_client=mock_client,
+        )
+        res = embedder.get_embedding("test")
+        assert res == [0.1, 0.2]
+
+        (span,) = span_exporter.get_finished_spans()
+        assert span.name == "embeddings mistral-embed"
+        assert span.attributes.get(GEN_AI_OPERATION_NAME) == "embeddings"
+        assert span.attributes.get(GEN_AI_PROVIDER_NAME) == "mistral"
+        assert span.attributes.get(GEN_AI_REQUEST_MODEL) == "mistral-embed"
+        assert span.attributes.get(GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 2
+    finally:
+        if stubbed_mistralai:
+            sys.modules.pop("agno.knowledge.embedder.mistral", None)
+            parent = sys.modules.get("agno.knowledge.embedder")
+            if parent is not None and hasattr(parent, "mistral"):
+                delattr(parent, "mistral")
+
+
 def test_resolve_embedder_provider_unit() -> None:
     """Test resolve_embedder_provider maps known classes and falls back to unknown."""
     # Standard semconv values
@@ -551,7 +614,7 @@ def test_resolve_embedder_provider_unit() -> None:
 
     assert resolve_embedder_provider(AwsBedrockEmbedder()) == "aws.bedrock"
     assert resolve_embedder_provider(CohereEmbedder()) == "cohere"
-    assert resolve_embedder_provider(MistralEmbedder()) == "mistral_ai"
+    assert resolve_embedder_provider(MistralEmbedder()) == "mistral"
     assert resolve_embedder_provider(OllamaEmbedder()) == "ollama"
     assert (
         resolve_embedder_provider(FireworksEmbedder(api_key="fake"))
