@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from langchain_core.messages import (
     AIMessage,
@@ -633,8 +633,65 @@ def resolve_response_model_and_id(
     return response_model, response_id
 
 
+def _is_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_output_tokens(
+    usage_metadata: Mapping[str, Any],
+    raw_usage: Mapping[str, Any] | None,
+    input_tokens: int | None,
+    output_tokens: int,
+    reasoning_tokens: int | None,
+    *,
+    provider: str | None = None,
+) -> int:
+    """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
+    total_tokens = usage_metadata.get("total_tokens")
+    if isinstance(raw_usage, Mapping):
+        candidates = raw_usage.get("candidates_token_count")
+        thoughts = raw_usage.get("thoughts_token_count")
+        raw_prompt = raw_usage.get("prompt_token_count")
+        raw_total = raw_usage.get("total_token_count")
+        if (
+            _is_int(candidates)
+            and _is_int(thoughts)
+            and thoughts > 0
+            and candidates == output_tokens
+            and (
+                not _is_int(raw_prompt)
+                or input_tokens is None
+                or raw_prompt == input_tokens
+            )
+            and (
+                not _is_int(raw_total)
+                or not _is_int(total_tokens)
+                or raw_total == total_tokens
+            )
+            and (
+                not _is_int(total_tokens)
+                or (input_tokens or 0) + candidates + thoughts <= total_tokens
+            )
+        ):
+            return candidates + thoughts
+
+    if (
+        provider == GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
+        and input_tokens is not None
+        and _is_int(reasoning_tokens)
+        and reasoning_tokens > 0
+        and _is_int(total_tokens)
+        and input_tokens + output_tokens + reasoning_tokens <= total_tokens
+    ):
+        return output_tokens + reasoning_tokens
+
+    return output_tokens
+
+
 def extract_token_usage(
     usage: Mapping[str, AnyValue],
+    *,
+    provider: str | None = None,
 ) -> tuple[int | None, int | None]:
     """Read input and output totals from LangChain provider usage metadata."""
     input_tokens = usage.get(
@@ -645,50 +702,66 @@ def extract_token_usage(
         "output_tokens",
         usage.get("completion_tokens", usage.get("candidates_token_count")),
     )
-    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+    if _is_int(input_tokens):
         # Anthropic reports cached input separately from uncached input.
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             cache_tokens = usage.get(key)
-            if isinstance(cache_tokens, int) and not isinstance(
-                cache_tokens, bool
-            ):
+            if _is_int(cache_tokens):
                 input_tokens += cache_tokens
     else:
         input_tokens = None
 
-    return (
-        input_tokens,
-        output_tokens
-        if isinstance(output_tokens, int)
-        and not isinstance(output_tokens, bool)
-        else None,
-    )
+    if _is_int(output_tokens):
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            # Raw Gemini/Vertex payloads report thoughts_token_count separately from candidates_token_count.
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if _is_int(thoughts_tokens) and thoughts_tokens > 0:
+                output_tokens += thoughts_tokens
+        else:
+            output_details = usage.get("output_token_details")
+            reasoning_tokens = (
+                output_details.get("reasoning")
+                if isinstance(output_details, Mapping)
+                else None
+            )
+            output_tokens = normalize_output_tokens(
+                usage,
+                None,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens if _is_int(reasoning_tokens) else None,
+                provider=provider,
+            )
+    else:
+        output_tokens = None
+
+    return (input_tokens, output_tokens)
 
 
-def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
+def extract_token_details(usage_metadata: Mapping[str, Any]) -> dict[str, int]:
     """Extract cache and reasoning token break-downs from LangChain usage metadata."""
 
     token_details: dict[str, int] = {}
     raw_input_details = usage_metadata.get("input_token_details")
-    input_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_input_details)
-        if isinstance(raw_input_details, dict)
+    input_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_input_details)
+        if isinstance(raw_input_details, Mapping)
         else {}
     )
     raw_output_details = usage_metadata.get("output_token_details")
-    output_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_output_details)
-        if isinstance(raw_output_details, dict)
+    output_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_output_details)
+        if isinstance(raw_output_details, Mapping)
         else {}
     )
 
-    def _get_positive_int(d: dict[str, Any], key: str) -> int | None:
+    def _get_positive_int(d: Mapping[str, Any], key: str) -> int | None:
         val = d.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val > 0:
             return val
         return None
 
-    def _get_detail(d: dict[str, Any], key: str) -> int | None:
+    def _get_detail(d: Mapping[str, Any], key: str) -> int | None:
         # langchain-openai prefixes these keys with the service tier
         # (e.g. ``flex_cache_read``) for flex and priority requests.
         for prefix in ("", "flex_", "priority_"):
@@ -720,6 +793,10 @@ def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
 
     if (reasoning := _get_detail(output_details, "reasoning")) is not None:
         token_details["reasoning_tokens"] = reasoning
+    elif (
+        thoughts := _get_positive_int(usage_metadata, "thoughts_token_count")
+    ) is not None:
+        token_details["reasoning_tokens"] = thoughts
 
     return token_details
 
