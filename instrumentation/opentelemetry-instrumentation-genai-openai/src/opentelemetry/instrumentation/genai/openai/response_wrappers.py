@@ -215,7 +215,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         # the finalizer in the same context as the wrapper's own close.
         return finalize_on_close(
             response,
-            lambda: self._stop(None),
+            self._finalize_success,
             execution_context=self._execution_context,
         )
 
@@ -442,7 +442,7 @@ class AsyncResponseStreamWrapper(
         # See _ResponseStreamMixin.response.
         return finalize_on_aclose(
             response,
-            lambda: self._stop(None),
+            self._finalize_success,
             execution_context=self._execution_context,
         )
 

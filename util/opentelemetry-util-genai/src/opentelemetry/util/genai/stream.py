@@ -125,9 +125,14 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
     _self_finalized: bool
+    _self_reading: bool = False
 
     def _finalize_success(self) -> None:
-        if self._self_finalized:
+        # A read may close the underlying response before re-raising a
+        # mid-stream error, triggering a close hook while read() is still on
+        # the stack. Leave finalization to the read itself, which observes the
+        # actual outcome (StopIteration vs error).
+        if self._self_finalized or self._self_reading:
             return
         self._self_finalized = True
         self._on_stream_end()
@@ -199,6 +204,7 @@ class SyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_reading = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -287,7 +293,11 @@ class SyncStreamWrapper(
     def _advance(self, read: Callable[[], ChunkT]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = read()
+                self._self_reading = True
+                try:
+                    chunk = read()
+                finally:
+                    self._self_reading = False
             except StopIteration:
                 self._finalize_success()
                 raise
@@ -334,6 +344,7 @@ class AsyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_reading = False
         self._self_invocation = invocation
         _mark_streamed(invocation)
         self._bind_stream(stream)
@@ -506,7 +517,11 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = await read()
+                self._self_reading = True
+                try:
+                    chunk = await read()
+                finally:
+                    self._self_reading = False
             except StopAsyncIteration:
                 self._finalize_success()
                 raise

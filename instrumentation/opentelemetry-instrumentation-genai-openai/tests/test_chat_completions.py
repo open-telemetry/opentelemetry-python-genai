@@ -3,6 +3,7 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import json
 import logging
 import os
 
@@ -37,6 +38,7 @@ from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
+from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -2175,4 +2177,52 @@ def test_chat_completion_malformed_messages_reach_the_client(
         span.attributes[ErrorAttributes.ERROR_TYPE]
         == "openai.APIConnectionError"
     )
+    assert not trace.get_current_span().get_span_context().is_valid
+
+
+def test_chat_completion_with_raw_response_streaming_mid_stream_error(
+    span_exporter, instrument_with_content
+):
+    chunk_payload = json.dumps(
+        {
+            "id": "chatcmpl-err",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": DEFAULT_MODEL,
+            "choices": [
+                {"index": 0, "delta": {"content": "hi"}, "finish_reason": None}
+            ],
+        }
+    )
+
+    class _FailingByteStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield f"data: {chunk_payload}\n\n".encode()
+            raise ConnectionError("mid-stream failure")
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_FailingByteStream(),
+                )
+            )
+        ),
+    )
+
+    raw_response = client.chat.completions.with_raw_response.create(
+        model=DEFAULT_MODEL,
+        messages=USER_ONLY_PROMPT,
+        stream=True,
+    )
+    with pytest.raises(ConnectionError, match="mid-stream failure"):
+        list(raw_response.parse())
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
     assert not trace.get_current_span().get_span_context().is_valid

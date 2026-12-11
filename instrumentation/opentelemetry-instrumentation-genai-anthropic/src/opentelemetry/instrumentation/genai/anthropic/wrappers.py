@@ -528,7 +528,9 @@ class MessagesStreamWrapper(
     @property
     def response(self) -> _http_lib.Response:
         return finalize_on_close(
-            self.stream.response, self._stop, self._execution_context
+            self.stream.response,
+            self._finalize_success,
+            self._execution_context,
         )
 
     @property
@@ -591,7 +593,9 @@ class AsyncMessagesStreamWrapper(
     @property
     def response(self) -> _http_lib.Response:
         return finalize_on_aclose(
-            self.stream.response, self._stop, self._execution_context
+            self.stream.response,
+            self._finalize_success,
+            self._execution_context,
         )
 
     @property
