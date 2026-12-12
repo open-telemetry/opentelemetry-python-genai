@@ -213,6 +213,52 @@ class TestInferenceContext(BaseContextTest):
 
             self.assertIsNone(get_inference_context_data())
 
+    def test_inference_inside_tool_run_by_inference_is_not_suppressed(
+        self,
+    ) -> None:
+        # e.g. google-genai automatic function calling runs the tool while
+        # its generate_content span is current; the tool calls a model.
+        with self.handler.inference(
+            "gcp.gemini", request_model="outer-model"
+        ) as outer:
+            outer.input_tokens = 30
+            with self.handler.tool("ask_expert") as tool:
+                with self.handler.inference(
+                    "openai", request_model="inner-model"
+                ) as inner:
+                    self.assertNotIsInstance(
+                        inner, SuppressedInferenceInvocation
+                    )
+                    inner.input_tokens = 100
+                    inner.temperature = 0.2
+                    inner.attributes["custom.inner"] = "inner"
+
+        spans = {
+            span.name: span for span in self.span_exporter.get_finished_spans()
+        }
+        self.assertEqual(
+            set(spans),
+            {
+                "chat outer-model",
+                "execute_tool ask_expert",
+                "chat inner-model",
+            },
+        )
+        self.assertEqual(
+            spans["chat inner-model"].parent.span_id,
+            tool.span.get_span_context().span_id,
+        )
+        self.assertEqual(
+            spans["chat inner-model"].attributes[
+                GenAI.GEN_AI_USAGE_INPUT_TOKENS
+            ],
+            100,
+        )
+        outer_attributes = spans["chat outer-model"].attributes
+        self.assertEqual(outer_attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 30)
+        self.assertNotIn(GenAI.GEN_AI_REQUEST_TEMPERATURE, outer_attributes)
+        self.assertNotIn("custom.inner", outer_attributes)
+
     def test_nested_inference_deduplication_and_enrichment(self) -> None:
         log_exporter = InMemoryLogRecordExporter()
         logger_provider = LoggerProvider()
