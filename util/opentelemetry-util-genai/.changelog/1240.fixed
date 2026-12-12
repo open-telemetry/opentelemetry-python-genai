@@ -1,0 +1,1 @@
+Report model, embedding, retrieval, and fetch-response calls made inside a tool, agent, or workflow invocation as their own operations instead of suppressing them as duplicates of an enclosing inference.
