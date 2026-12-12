@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 from opentelemetry.context import (
@@ -258,6 +259,66 @@ class TestInferenceContext(BaseContextTest):
         self.assertEqual(outer_attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 30)
         self.assertNotIn(GenAI.GEN_AI_REQUEST_TEMPERATURE, outer_attributes)
         self.assertNotIn("custom.inner", outer_attributes)
+
+    def test_operation_scope_restores_outer_deduplication(self) -> None:
+        boundaries = {
+            "tool": partial(self.handler.tool, "lookup"),
+            "agent": partial(
+                self.handler.invoke_local_agent, agent_name="bot"
+            ),
+            "workflow": partial(self.handler.workflow, "flow"),
+        }
+        operations = (
+            (
+                partial(self.handler.inference, "openai"),
+                SuppressedInferenceInvocation,
+            ),
+            (
+                partial(self.handler.embedding, "openai"),
+                SuppressedEmbeddingInvocation,
+            ),
+            (
+                partial(
+                    self.handler.fetch_response, "openai", response_id="r1"
+                ),
+                SuppressedFetchResponseInvocation,
+            ),
+            (
+                partial(self.handler.retrieval, provider="openai"),
+                SuppressedRetrievalInvocation,
+            ),
+        )
+        for name, scope in boundaries.items():
+            for start, suppressed in operations:
+                with self.subTest(scope=name, operation=suppressed.__name__):
+                    self.span_exporter.clear()
+                    with start() as outer:
+                        with scope() as boundary:
+                            with start() as inner:
+                                self.assertNotIsInstance(inner, suppressed)
+                                inner.attributes["custom.inner"] = "inner"
+                        with start() as duplicate:
+                            self.assertIsInstance(duplicate, suppressed)
+                            duplicate.attributes["custom.wrapper"] = "wrapper"
+
+                    spans = self.span_exporter.get_finished_spans()
+                    self.assertEqual(len(spans), 3)
+                    inner_span, boundary_span, outer_span = spans
+                    self.assertEqual(
+                        inner_span.parent.span_id,
+                        boundary.span.get_span_context().span_id,
+                    )
+                    self.assertEqual(
+                        boundary_span.parent.span_id,
+                        outer.span.get_span_context().span_id,
+                    )
+                    self.assertEqual(
+                        inner_span.attributes["custom.inner"], "inner"
+                    )
+                    self.assertNotIn("custom.inner", outer_span.attributes)
+                    self.assertEqual(
+                        outer_span.attributes["custom.wrapper"], "wrapper"
+                    )
 
     def test_nested_inference_deduplication_and_enrichment(self) -> None:
         log_exporter = InMemoryLogRecordExporter()
