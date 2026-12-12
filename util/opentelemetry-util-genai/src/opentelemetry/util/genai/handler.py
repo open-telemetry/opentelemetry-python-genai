@@ -48,7 +48,7 @@ Usage:
 
 from __future__ import annotations
 
-from opentelemetry.context import Context, get_value
+from opentelemetry.context import Context, get_current, get_value
 from opentelemetry.logs import (
     LoggerProvider,
     get_logger,
@@ -69,6 +69,10 @@ from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._invocation import (
+    _is_active_completion_hook,
+    _is_completion_hook_enabled,
+)
 from opentelemetry.util.genai._realtime_invocation import (
     emit_realtime_session_ended_event,
     emit_realtime_session_started_event,
@@ -180,14 +184,6 @@ class TelemetryHandler:
             )
         else:
             self._completion_hook = _SafeCompletionHook(completion_hook)
-        self._capture_content = (
-            self._content_capturing_mode
-            in (
-                ContentCapturingMode.SPAN_ONLY,
-                ContentCapturingMode.EVENT_ONLY,
-                ContentCapturingMode.SPAN_AND_EVENT,
-            )
-        ) or not isinstance(self._completion_hook, _NoOpCompletionHook)
 
     def should_capture_content(self) -> bool:
         """Returns True when message content should be captured by the instrumentation library.
@@ -203,9 +199,19 @@ class TelemetryHandler:
         added to the telemetry data.
 
         Content should be captured when the content capturing mode requires it, or
-        when a real completion hook is configured (not a no-op).
+        when an active completion hook is enabled for the current context.
         """
-        return self._capture_content
+        if self._content_capturing_mode in (
+            ContentCapturingMode.SPAN_ONLY,
+            ContentCapturingMode.EVENT_ONLY,
+            ContentCapturingMode.SPAN_AND_EVENT,
+        ):
+            return True
+        if not _is_active_completion_hook(self._completion_hook):
+            return False
+        return _is_completion_hook_enabled(
+            self._completion_hook, context=get_current()
+        )
 
     def retrieval(
         self,

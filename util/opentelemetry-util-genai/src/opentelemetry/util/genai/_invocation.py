@@ -10,8 +10,9 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import Token
 from dataclasses import dataclass, field, fields
 from types import TracebackType
-from typing import Any, ClassVar, Final, Self, TypeAlias, cast
+from typing import Any, ClassVar, Final, Literal, Self, TypeAlias, cast
 
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import (
     Context,
     attach,
@@ -39,6 +40,7 @@ from opentelemetry.util.genai._conversation_context import (
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
+    _LegacyCompletionHook,
     _NoOpCompletionHook,
     _SafeCompletionHook,
 )
@@ -68,9 +70,11 @@ __all__ = [
     "ContextData",
     "ContextToken",
     "GenAIInvocation",
+    "_build_content_attributes",
     "_is_active_completion_hook",
+    "_is_completion_hook_enabled",
     "_resolve_suppressed_content_and_hook",
-    "get_content_attributes",
+    "_uses_on_content",
 ]
 
 
@@ -121,16 +125,51 @@ class ContextData:
                 self.metric_attributes.setdefault(k, v)
 
 
-def _is_active_completion_hook(hook: CompletionHook | None) -> bool:
+def _unwrap_completion_hook(
+    hook: CompletionHook | _LegacyCompletionHook,
+) -> CompletionHook | _LegacyCompletionHook:
+    while isinstance(hook, _SafeCompletionHook):
+        hook = hook._wrapped
+    return hook
+
+
+def _is_active_completion_hook(
+    hook: CompletionHook | _LegacyCompletionHook | None,
+) -> bool:
     if hook is None:
         return False
-    if isinstance(hook, _NoOpCompletionHook):
+    return not isinstance(_unwrap_completion_hook(hook), _NoOpCompletionHook)
+
+
+def _is_completion_hook_enabled(
+    hook: CompletionHook | _LegacyCompletionHook | None,
+    *,
+    operation_name: str | None = None,
+    context: Context | None = None,
+) -> bool:
+    if not _is_active_completion_hook(hook):
         return False
-    if isinstance(hook, _SafeCompletionHook) and isinstance(
-        hook._wrapped, _NoOpCompletionHook
-    ):
-        return False
+    if isinstance(hook, CompletionHook):
+        return bool(
+            hook.enabled(operation_name=operation_name, context=context)
+        )
     return True
+
+
+def _uses_on_content(
+    hook: CompletionHook | _LegacyCompletionHook | None,
+) -> bool:
+    if hook is None:
+        return False
+    inner = _unwrap_completion_hook(hook)
+    # Check type(inner) directly so Mock(spec=CompletionHook) and duck-typed
+    # legacy hooks stay on the deprecated on_completion path.
+    inner_type = type(inner)
+    return (
+        not isinstance(inner, _NoOpCompletionHook)
+        and issubclass(inner_type, CompletionHook)
+        and inner_type.on_content is not CompletionHook.on_content
+    )
 
 
 def _resolve_suppressed_content_and_hook(
@@ -290,19 +329,37 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         self._end_time_ns: int | None = None
         self._finished: bool = False
 
+    def _is_completion_hook_enabled(self) -> bool:
+        return _is_completion_hook_enabled(
+            self._completion_hook,
+            operation_name=self._operation_name,
+            context=self._span_context,
+        )
+
     @property
     def should_capture_content(self) -> bool:
         """Return True when message content should be captured for this invocation."""
-        return self._content_capturing_mode in (
-            ContentCapturingMode.SPAN_ONLY,
-            ContentCapturingMode.EVENT_ONLY,
-            ContentCapturingMode.SPAN_AND_EVENT,
-        ) or not isinstance(self._completion_hook, _NoOpCompletionHook)
+        return (
+            self._content_capturing_mode
+            in (
+                ContentCapturingMode.SPAN_ONLY,
+                ContentCapturingMode.EVENT_ONLY,
+                ContentCapturingMode.SPAN_AND_EVENT,
+            )
+            or self._is_completion_hook_enabled()
+        )
 
     @property
     def _should_capture_content_on_span(self) -> bool:
         return self._content_capturing_mode in (
             ContentCapturingMode.SPAN_ONLY,
+            ContentCapturingMode.SPAN_AND_EVENT,
+        )
+
+    @property
+    def _should_capture_content_on_event(self) -> bool:
+        return self._content_capturing_mode in (
+            ContentCapturingMode.EVENT_ONLY,
             ContentCapturingMode.SPAN_AND_EVENT,
         )
 
@@ -441,7 +498,46 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         self.attributes[error_attributes.ERROR_TYPE] = error.type
         self.metric_attributes[error_attributes.ERROR_TYPE] = error.type
 
-    def _call_completion_hook(
+    def _filter_span_attributes(
+        self,
+        attributes: dict[str, AttributeValue],
+        exclude_start_attributes: Literal["none", "keys", "unchanged"],
+    ) -> dict[str, AttributeValue]:
+        if exclude_start_attributes == "keys":
+            return {
+                k: v
+                for k, v in attributes.items()
+                if k not in self._start_attributes
+            }
+        if exclude_start_attributes == "unchanged":
+            return {
+                k: v
+                for k, v in attributes.items()
+                if k not in self._start_attributes
+                or self._start_attributes[k] != v
+            }
+        return attributes
+
+    def _call_content_hook(
+        self,
+        attributes: dict[str, AttributeValue],
+        *,
+        event_attributes: dict[str, AttributeValue] | None = None,
+    ) -> None:
+        """Invoke ``on_content`` with this invocation's span context attached."""
+        # stop()/fail() of an unattached invocation can run outside activate().
+        token = attach(self._span_context)
+        try:
+            self._completion_hook.on_content(
+                attributes=attributes,
+                span=self.span,
+                event_attributes=event_attributes,
+                operation_name=self._operation_name,
+            )
+        finally:
+            detach(token)
+
+    def _call_legacy_completion_hook(
         self,
         *,
         inputs: list[InputMessage] | None = None,
@@ -452,11 +548,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         tool_definitions: list[ToolDefinition] | None = None,
         log_record: LogRecord | None = None,
     ) -> None:
-        """Invoke the completion hook with the invocation's content.
-
-        Subclasses pass whichever content fields they carry; the wrapper substitutes []
-        for unspecified list fields
-        """
+        """Invoke the deprecated ``on_completion`` hook with span context attached."""
         # stop()/fail() of an unattached invocation can run outside activate().
         token = attach(self._span_context)
         try:
@@ -472,6 +564,186 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             )
         finally:
             detach(token)
+
+    def _call_completion_hook(
+        self,
+        *,
+        inputs: list[InputMessage] | None = None,
+        outputs: list[OutputMessage] | None = None,
+        system_instruction: list[SystemInstructionPart]
+        | list[MessagePart]
+        | None = None,
+        tool_definitions: list[ToolDefinition] | None = None,
+        log_record: LogRecord | None = None,
+    ) -> None:
+        """Invoke the completion hook for suppressed invocations."""
+        if not self._is_completion_hook_enabled():
+            return
+        if _uses_on_content(self._completion_hook):
+            content_attrs = _build_content_attributes(
+                input_messages=inputs or (),
+                output_messages=outputs or (),
+                system_instruction=system_instruction or (),
+                tool_definitions=tool_definitions,
+            )
+            self._call_content_hook(content_attrs)
+            return
+        self._call_legacy_completion_hook(
+            inputs=inputs,
+            outputs=outputs,
+            system_instruction=system_instruction,
+            tool_definitions=tool_definitions,
+            log_record=log_record,
+        )
+
+    def _apply_attributes_and_hook(
+        self,
+        base_attributes: dict[str, AttributeValue],
+        *,
+        inputs: list[InputMessage] | None = None,
+        outputs: list[OutputMessage] | None = None,
+        system_instruction: list[SystemInstructionPart]
+        | list[MessagePart]
+        | None = None,
+        tool_definitions: list[ToolDefinition] | None = None,
+        extra_content_attributes: Mapping[str, AttributeValue] | None = None,
+        exclude_start_attributes: Literal[
+            "none", "keys", "unchanged"
+        ] = "none",
+        event_name: str | None = None,
+    ) -> None:
+        """Record span/event attributes and invoke the configured completion hook.
+
+        Hooks overriding ``on_content`` run after non-content attributes are
+        written to the span and before content attributes are recorded on the
+        span or event, so mutations to ``attributes`` take effect. Legacy
+        ``on_completion`` hooks keep the post-write and pre-hook event-snapshot
+        ordering for backwards compatibility.
+        """
+        is_recording = self.span.is_recording()
+        capture_on_span = is_recording and self._should_capture_content_on_span
+        emit_event = event_name is not None
+        capture_on_event = emit_event and self._should_capture_content_on_event
+        hook_enabled = self._is_completion_hook_enabled()
+        use_on_content = hook_enabled and _uses_on_content(
+            self._completion_hook
+        )
+
+        content_attrs: dict[str, AttributeValue] = (
+            _build_content_attributes(
+                input_messages=inputs or (),
+                output_messages=outputs or (),
+                system_instruction=system_instruction or (),
+                tool_definitions=tool_definitions,
+            )
+            if (capture_on_span or capture_on_event or use_on_content)
+            else {}
+        )
+
+        if use_on_content:
+            if is_recording:
+                non_content_span = self._filter_span_attributes(
+                    {**base_attributes, **self.attributes},
+                    exclude_start_attributes,
+                )
+                if non_content_span:
+                    self.span.set_attributes(non_content_span)
+
+            event_attrs: dict[str, AttributeValue] | None = (
+                {
+                    **self._start_attributes,
+                    **base_attributes,
+                    **self.attributes,
+                }
+                if emit_event
+                else None
+            )
+            self._call_content_hook(
+                content_attrs, event_attributes=event_attrs
+            )
+
+            if capture_on_span or capture_on_event:
+                final_content: dict[str, AttributeValue] = {
+                    k: v
+                    for k, v in content_attrs.items()
+                    if v is not None and k not in self.attributes
+                }
+                if extra_content_attributes:
+                    for k, v in extra_content_attributes.items():
+                        if k not in self.attributes:
+                            final_content.setdefault(k, v)
+                if capture_on_span and final_content:
+                    span_content = self._filter_span_attributes(
+                        final_content, exclude_start_attributes
+                    )
+                    if span_content:
+                        self.span.set_attributes(span_content)
+                if (
+                    capture_on_event
+                    and event_attrs is not None
+                    and final_content
+                ):
+                    for k, v in final_content.items():
+                        event_attrs.setdefault(k, v)
+
+            if event_name is not None and event_attrs is not None:
+                self._logger.emit(
+                    LogRecord(
+                        event_name=event_name,
+                        attributes=event_attrs,
+                        context=self._span_context,
+                        severity_number=SeverityNumber.DEBUG,
+                    )
+                )
+            return
+
+        if is_recording:
+            span_attrs: dict[str, AttributeValue] = dict(base_attributes)
+            if capture_on_span:
+                span_attrs.update(content_attrs)
+                if extra_content_attributes:
+                    span_attrs.update(extra_content_attributes)
+            span_attrs.update(self.attributes)
+            span_attrs = self._filter_span_attributes(
+                span_attrs, exclude_start_attributes
+            )
+            if span_attrs:
+                self.span.set_attributes(span_attrs)
+
+        log_record: LogRecord | None = None
+        if event_name is not None:
+            legacy_event_attrs: dict[str, AttributeValue] = {
+                **self._start_attributes,
+                **base_attributes,
+            }
+            if capture_on_event:
+                legacy_event_attrs.update(content_attrs)
+                if extra_content_attributes:
+                    legacy_event_attrs.update(extra_content_attributes)
+            legacy_event_attrs.update(self.attributes)
+            if hook_enabled:
+                # Legacy hooks run before emission and may mutate the content models.
+                legacy_event_attrs = dict(
+                    BoundedAttributes(attributes=legacy_event_attrs)
+                )
+            log_record = LogRecord(
+                event_name=event_name,
+                attributes=legacy_event_attrs,
+                context=self._span_context,
+                severity_number=SeverityNumber.DEBUG,
+            )
+
+        if hook_enabled:
+            self._call_legacy_completion_hook(
+                inputs=inputs,
+                outputs=outputs,
+                system_instruction=system_instruction,
+                tool_definitions=tool_definitions,
+                log_record=log_record,
+            )
+
+        if log_record is not None:
+            self._logger.emit(log_record)
 
     @abstractmethod
     def _apply_finish(self, error: Error | None = None) -> None:
@@ -564,51 +836,15 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
                 detach(token)
 
 
-def get_content_attributes(
+def _build_content_attributes(
     *,
-    input_messages: Sequence[InputMessage],
-    output_messages: Sequence[OutputMessage],
-    system_instruction: Sequence[SystemInstructionPart | MessagePart],
-    tool_definitions: Sequence[ToolDefinition] | None,
+    input_messages: Sequence[InputMessage] = (),
+    output_messages: Sequence[OutputMessage] = (),
+    system_instruction: Sequence[SystemInstructionPart | MessagePart] = (),
+    tool_definitions: Sequence[ToolDefinition] | None = None,
     prompt_variables: Mapping[str, object] | None = None,
-    for_span: bool,
-    content_capturing_mode: ContentCapturingMode | None = None,
 ) -> dict[str, AttributeValue]:
-    """Build structured content attributes for spans or events.
-
-    Args:
-        input_messages: Input messages to convert.
-        output_messages: Output messages to convert.
-        system_instruction: System instructions to convert. Passing ``MessagePart``
-            is deprecated; use ``SystemInstructionPart``.
-        tool_definitions: Tool definitions to convert (may be None).
-        prompt_variables: Prompt template variables to record as
-            ``gen_ai.prompt.variables`` (may be None).
-        for_span: If True, check span content capturing modes;
-                  if False, check event content capturing modes.
-        content_capturing_mode: Configured content capturing mode; if None,
-                                reads from environment.
-    """
-    mode = (
-        get_content_capturing_mode()
-        if content_capturing_mode is None
-        else content_capturing_mode
-    )
-    allowed_modes = (
-        (
-            ContentCapturingMode.SPAN_ONLY,
-            ContentCapturingMode.SPAN_AND_EVENT,
-        )
-        if for_span
-        else (
-            ContentCapturingMode.EVENT_ONLY,
-            ContentCapturingMode.SPAN_AND_EVENT,
-        )
-    )
-
-    if mode not in allowed_modes:
-        return {}
-
+    """Build structured non-empty content attributes for hooks, spans, or events."""
     optional_attrs = (
         (
             GenAI.GEN_AI_INPUT_MESSAGES,
