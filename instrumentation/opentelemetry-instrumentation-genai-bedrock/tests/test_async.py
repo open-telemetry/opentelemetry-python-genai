@@ -1084,28 +1084,29 @@ NOVA_INVOKE_MODEL_STREAM_EVENTS = [
                 "contentBlockIndex": 0,
             }
         },
+        {"contentBlockStop": {"contentBlockIndex": 0}},
         {
             "contentBlockDelta": {
                 "delta": {"text": "the weather."},
-                "contentBlockIndex": 0,
+                "contentBlockIndex": 1,
             }
         },
-        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
         {
             "contentBlockStart": {
                 "start": {
                     "toolUse": {"toolUseId": "tool-1", "name": "get_weather"}
                 },
-                "contentBlockIndex": 1,
+                "contentBlockIndex": 2,
             }
         },
         {
             "contentBlockDelta": {
                 "delta": {"toolUse": {"input": '{"city": "Seoul"}'}},
-                "contentBlockIndex": 1,
+                "contentBlockIndex": 2,
             }
         },
-        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"contentBlockStop": {"contentBlockIndex": 2}},
         {"messageStop": {"stopReason": "tool_use"}},
         {
             "metadata": {"usage": {"inputTokens": 7, "outputTokens": 9}},
