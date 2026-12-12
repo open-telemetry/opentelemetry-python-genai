@@ -1,0 +1,1 @@
+Do not buffer streamed chat response text, refusals or tool-call arguments when content capture is off; only finish reasons and usage are still recorded.

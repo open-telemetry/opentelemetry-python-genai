@@ -115,6 +115,13 @@ class _ChatStreamMixin:
                     choice.index
                 ].finish_reason = choice.finish_reason
 
+            if not self._self_capture_content:
+                # Nothing reads the text, refusal or tool-call arguments when
+                # content capture is off, and buffering them would make the
+                # instrumentation's memory grow with the whole stream. Only
+                # the finish reason and usage above are still reported.
+                continue
+
             if choice.delta.content is not None:
                 self._self_choice_buffers[choice.index].append_text_content(
                     choice.delta.content
