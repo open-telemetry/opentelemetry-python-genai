@@ -48,7 +48,7 @@ Usage:
 
 from __future__ import annotations
 
-from opentelemetry.context import Context, get_value
+from opentelemetry.context import Context, get_value, set_value
 from opentelemetry.logs import (
     LoggerProvider,
     get_logger,
@@ -108,6 +108,22 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
+
+_CLIENT_OPERATION_CONTEXT_KEYS = (
+    CLIENT_INFERENCE_CONTEXT_KEY,
+    CLIENT_EMBEDDING_CONTEXT_KEY,
+    CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
+    CLIENT_RETRIEVAL_CONTEXT_KEY,
+)
+
+
+def _new_operation_scope(context: Context | None) -> Context:
+    # Tools, agents, and workflows run distinct operations, so a model call
+    # made inside one (e.g. a tool run by automatic function calling) is not
+    # a duplicate of an enclosing inference and must not be suppressed.
+    for key in _CLIENT_OPERATION_CONTEXT_KEYS:
+        context = set_value(key, None, context)
+    return context
 
 
 class TelemetryHandler:
@@ -546,7 +562,7 @@ class TelemetryHandler:
             tool_call_id=tool_call_id,
             tool_description=tool_description,
             content_capturing_mode=self._content_capturing_mode,
-            context=context,
+            context=_new_operation_scope(context),
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
@@ -584,7 +600,7 @@ class TelemetryHandler:
             request_model=request_model,
             agent_name=agent_name,
             content_capturing_mode=self._content_capturing_mode,
-            context=context,
+            context=_new_operation_scope(context),
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
@@ -668,7 +684,7 @@ class TelemetryHandler:
             self._completion_hook,
             name,
             content_capturing_mode=self._content_capturing_mode,
-            context=context,
+            context=_new_operation_scope(context),
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )

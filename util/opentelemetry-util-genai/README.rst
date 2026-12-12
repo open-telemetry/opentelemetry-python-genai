@@ -40,7 +40,9 @@ Nested Invocation Suppression and Context Enrichment
 
 When an operation runs inside an active operation of the same type, nested spans, metrics,
 and events are suppressed to prevent duplicate telemetry. Agent, workflow, and tool invocations are
-exempt because those are usually legitimately nested.
+exempt because those are usually legitimately nested, and an operation started inside one of them
+is never treated as nested in an operation outside it (for example, a model call made by a tool
+that automatic function calling runs during an inference).
 
 When using ``TelemetryHandler`` directly, you get this behavior for free—the outer invocation
 places its typed dataclass onto the context, inner invocations suppress telemetry and publish
