@@ -57,6 +57,9 @@ try:
     from google.genai._interactions.types.interaction_sse_event import (
         InteractionSSEEvent,
     )
+    from google.genai._interactions.types.model_output_step import (
+        ModelOutputStep,
+    )
     from google.genai._interactions.types.step import Step
     from google.genai._interactions.types.text_content import TextContent
     from google.genai._interactions.types.tool import MCPServer, Tool
@@ -95,6 +98,7 @@ except ImportError:
             Interaction,
             InteractionSSEEvent,
             MCPServer,
+            ModelOutputStep,
             Step,
             TextContent,
             Tool,
@@ -469,9 +473,9 @@ def _interaction_output_item_to_part(
     return _to_server_tool_part(item)
 
 
-def _interaction_item_to_part(
+def _function_result_to_part(
     item: Step | dict[str, object],
-) -> MessagePart | None:
+) -> ToolCallResponsePart | None:
     if isinstance(item, FunctionResultStep):
         return ToolCallResponsePart(
             id=item.call_id if isinstance(item.call_id, str) else None,
@@ -483,7 +487,7 @@ def _interaction_item_to_part(
             id=call_id if isinstance(call_id, str) else None,
             response=item.get("result"),
         )
-    return _interaction_output_item_to_part(item)
+    return None
 
 
 _MEDIA_CONTENT_MODALITIES: dict[str, Modality] = {
@@ -557,11 +561,6 @@ def _content_item_to_part(
     return None
 
 
-# Logic for parsing Input is tricky:
-# https://github.com/open-telemetry/donation-openinference/blob/6cdd644d79fccf50aedcb614187f924ddfcafb7b/python/instrumentation/openinference-instrumentation-google-genai/src/openinference/instrumentation/google_genai/interactions_attributes.py#L103
-# It doesn't make sense for this to be a List[InputMessage] (per semconv),
-# because this API doesn't take conversation history as input (unlike the generate_content API).
-# Conversation history is stored server-side and referenced via a interaction ID parameter.
 def _interactions_input_to_messages(
     input_data: Input | None,
 ) -> list[InputMessage]:
@@ -580,48 +579,105 @@ def _interactions_input_to_messages(
     ):
         input_data = [input_data]
 
-    parts: list[MessagePart] = []
+    messages: list[InputMessage] = []
+    # Consecutive standalone content items (str / Content) belong to one user
+    # message; consecutive assistant steps (tool calls, server tools, model
+    # output) belong to one assistant turn.
+    last_is_standalone_content = False
+
+    def _append_standalone_content(part: MessagePart) -> None:
+        nonlocal last_is_standalone_content
+        if (
+            last_is_standalone_content
+            and messages
+            and messages[-1].role == Role.USER.value
+        ):
+            messages[-1].parts.append(part)
+        else:
+            messages.append(InputMessage(role=Role.USER.value, parts=[part]))
+            last_is_standalone_content = True
+
+    def _append_step(role: str, step_parts: list[MessagePart]) -> None:
+        nonlocal last_is_standalone_content
+        if not step_parts:
+            return
+        last_is_standalone_content = False
+        if (
+            role == Role.ASSISTANT.value
+            and messages
+            and messages[-1].role == Role.ASSISTANT.value
+        ):
+            messages[-1].parts.extend(step_parts)
+        else:
+            messages.append(InputMessage(role=role, parts=step_parts))
+
     for item in input_data:
-        if isinstance(item, UserInputStep):
-            user_input_content: Sequence[object] | None = item.content or ()
-        elif isinstance(item, dict) and item.get("type") == "user_input":
-            content = cast(dict[str, object], item).get("content")
-            user_input_content = (
+        step_role: str | None = None
+        step_content: Sequence[object] = ()
+        if isinstance(item, (UserInputStep, ModelOutputStep)):
+            step_role = (
+                Role.USER.value
+                if isinstance(item, UserInputStep)
+                else Role.ASSISTANT.value
+            )
+            step_content = item.content or ()
+        elif isinstance(item, dict) and item.get("type") in (
+            "user_input",
+            "model_output",
+        ):
+            item_dict = cast(dict[str, object], item)
+            step_role = (
+                Role.USER.value
+                if item_dict.get("type") == "user_input"
+                else Role.ASSISTANT.value
+            )
+            content = item_dict.get("content")
+            step_content = (
                 content
                 if isinstance(content, Sequence)
                 and not isinstance(content, (str, bytes, bytearray))
                 else ()
             )
-        else:
-            user_input_content = None
 
-        if user_input_content is not None:
-            for sub_item in user_input_content:
-                if (part := _content_item_to_part(sub_item)) is not None:
-                    parts.append(part)
+        if step_role is not None:
+            _append_step(
+                step_role,
+                [
+                    part
+                    for sub_item in step_content
+                    if (part := _content_item_to_part(sub_item)) is not None
+                ],
+            )
             continue
 
         if isinstance(item, dict):
             item_dict = cast(dict[str, object], item)
-            if (part := _interaction_item_to_part(item_dict)) is not None or (
-                part := _content_item_to_part(item_dict)
+            if (
+                tool_result := _function_result_to_part(item_dict)
             ) is not None:
-                parts.append(part)
+                _append_step(Role.TOOL.value, [tool_result])
+            elif (
+                output_part := _interaction_output_item_to_part(item_dict)
+            ) is not None:
+                _append_step(Role.ASSISTANT.value, [output_part])
+            elif (part := _content_item_to_part(item_dict)) is not None:
+                _append_standalone_content(part)
             continue
 
         if (part := _content_item_to_part(item)) is not None:
-            parts.append(part)
+            _append_standalone_content(part)
             continue
 
         if isinstance(item, _STEP_MODEL_TYPES):
-            if (
-                part := _interaction_item_to_part(cast(Step, item))
+            step = cast(Step, item)
+            if (tool_result := _function_result_to_part(step)) is not None:
+                _append_step(Role.TOOL.value, [tool_result])
+            elif (
+                output_part := _interaction_output_item_to_part(step)
             ) is not None:
-                parts.append(part)
+                _append_step(Role.ASSISTANT.value, [output_part])
 
-    if not parts:
-        return []
-    return [InputMessage(role=Role.USER.value, parts=parts)]
+    return messages
 
 
 def _get_interaction_output_text(interaction: Interaction) -> str:

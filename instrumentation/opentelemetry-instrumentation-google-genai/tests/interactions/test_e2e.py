@@ -1352,6 +1352,7 @@ def _assert_tool_call_and_steps_spans(
             "requires_action",
             ("tool_calls",),
             None,
+            "user",
             [
                 {"type": "text", "content": _WEATHER_PROMPT},
                 *sample_media_expected_parts(),
@@ -1361,6 +1362,7 @@ def _assert_tool_call_and_steps_spans(
             "completed",
             ("stop",),
             turns[0].interaction.id,
+            "tool",
             [
                 {
                     "type": "tool_call_response",
@@ -1373,6 +1375,7 @@ def _assert_tool_call_and_steps_spans(
             "requires_action",
             ("tool_calls",),
             turns[1].interaction.id,
+            "user",
             [
                 {"type": "text", "content": _ALERT_PROMPT},
                 *sample_media_expected_parts(),
@@ -1382,6 +1385,7 @@ def _assert_tool_call_and_steps_spans(
             "completed",
             ("stop",),
             turns[2].interaction.id,
+            "tool",
             [
                 {
                     "type": "tool_call_response",
@@ -1396,6 +1400,7 @@ def _assert_tool_call_and_steps_spans(
         expected_status,
         expected_finish_reasons,
         expected_previous_id,
+        expected_input_role,
         expected_input_parts,
     ) in zip(spans, turns, expected_specs):
         interaction = turn.interaction
@@ -1452,7 +1457,7 @@ def _assert_tool_call_and_steps_spans(
         )
         assert get_content_attribute(
             span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
-        ) == [{"role": "user", "parts": expected_input_parts}]
+        ) == [{"role": expected_input_role, "parts": expected_input_parts}]
         assert get_content_attribute(
             span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         ) == [{"role": "assistant", "parts": turn.expected_output_parts}]
@@ -1602,7 +1607,7 @@ def _assert_cyclic_server_tool_span(
         span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
     ) == [
         {
-            "role": "user",
+            "role": "assistant",
             "parts": [
                 {
                     "type": "server_tool_call",
@@ -2529,10 +2534,11 @@ def _expected_provider_400_exception() -> type[Exception]:
 
 def _file_backed_error_input(
     input_shape: str, image_stream: _TrackingBytesIO
-) -> tuple[Any, list[dict[str, Any]]]:
+) -> tuple[Any, str, list[dict[str, Any]]]:
     if input_shape == "single_dict":
         return (
             {"type": "image", "data": image_stream},
+            "user",
             [
                 {
                     "type": "blob",
@@ -2557,6 +2563,7 @@ def _file_backed_error_input(
                     ],
                 }
             ],
+            "tool",
             [
                 {
                     "type": "tool_call_response",
@@ -2573,6 +2580,7 @@ def _file_backed_error_input(
         )
     return (
         [{"type": "image", "data": image_stream}],
+        "user",
         [
             {
                 "type": "blob",
@@ -2587,6 +2595,7 @@ def _assert_file_backed_provider_error_span(
     otel_mocker: OTelMocker,
     image_stream: _TrackingBytesIO,
     vcr_cassette: Any,
+    expected_role: str,
     expected_parts: list[dict[str, Any]],
     content_mode: str,
 ) -> None:
@@ -2604,7 +2613,7 @@ def _assert_file_backed_provider_error_span(
         return
     assert get_content_attribute(
         span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
-    ) == [{"role": "user", "parts": expected_parts}]
+    ) == [{"role": expected_role, "parts": expected_parts}]
 
 
 @pytest.mark.vcr
@@ -2625,7 +2634,7 @@ def test_sync_interactions_create_file_backed_media_provider_error(
 ) -> None:
     request.getfixturevalue(content_mode)
     image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
-    input_payload, expected_parts = _file_backed_error_input(
+    input_payload, expected_role, expected_parts = _file_backed_error_input(
         input_shape, image_stream
     )
     with pytest.raises(_expected_provider_400_exception()):
@@ -2634,7 +2643,12 @@ def test_sync_interactions_create_file_backed_media_provider_error(
             input=input_payload,
         )
     _assert_file_backed_provider_error_span(
-        otel_mocker, image_stream, vcr_cassette, expected_parts, content_mode
+        otel_mocker,
+        image_stream,
+        vcr_cassette,
+        expected_role,
+        expected_parts,
+        content_mode,
     )
 
 
@@ -2657,7 +2671,7 @@ async def test_async_interactions_create_file_backed_media_provider_error(
 ) -> None:
     request.getfixturevalue(content_mode)
     image_stream = _TrackingBytesIO(SAMPLE_INLINE_IMAGE)
-    input_payload, expected_parts = _file_backed_error_input(
+    input_payload, expected_role, expected_parts = _file_backed_error_input(
         input_shape, image_stream
     )
     with pytest.raises(_expected_provider_400_exception()):
@@ -2666,7 +2680,12 @@ async def test_async_interactions_create_file_backed_media_provider_error(
             input=input_payload,
         )
     _assert_file_backed_provider_error_span(
-        otel_mocker, image_stream, vcr_cassette, expected_parts, content_mode
+        otel_mocker,
+        image_stream,
+        vcr_cassette,
+        expected_role,
+        expected_parts,
+        content_mode,
     )
 
 
@@ -2810,3 +2829,234 @@ async def test_async_interactions_create_file_backed_media_missing_path(
             ],
         )
     _assert_missing_file_span(otel_mocker)
+
+
+def _stateless_multiturn_args() -> tuple[list[Any], list[Any]]:
+    try:
+        from google.genai._interactions.types import (
+            FunctionCallStep,
+            FunctionResultStep,
+            ModelOutputStep,
+            TextContent,
+            UserInputStep,
+        )
+    except ImportError:
+        from google.genai._gaos.types.interactions import (
+            FunctionCallStep,
+            FunctionResultStep,
+            ModelOutputStep,
+            TextContent,
+            UserInputStep,
+        )
+
+    steps: list[Any] = [
+        UserInputStep(
+            type="user_input",
+            content=[
+                TextContent(type="text", text="Weather in Paris and London?")
+            ],
+        ),
+        FunctionCallStep(
+            type="function_call",
+            id="call-1",
+            name="get_weather",
+            arguments={"city": "Paris"},
+        ),
+        FunctionCallStep(
+            type="function_call",
+            id="call-2",
+            name="get_weather",
+            arguments={"city": "London"},
+        ),
+        FunctionResultStep(
+            type="function_result",
+            call_id="call-1",
+            name="get_weather",
+            result={"temp": 22},
+        ),
+        FunctionResultStep(
+            type="function_result",
+            call_id="call-2",
+            name="get_weather",
+            result={"temp": 15},
+        ),
+        ModelOutputStep(
+            type="model_output",
+            content=[
+                TextContent(
+                    type="text", text="Paris is 22C and London is 15C."
+                )
+            ],
+        ),
+        {
+            "type": "user_input",
+            "content": [{"type": "text", "text": "Which is warmer?"}],
+        },
+        {
+            "type": "model_output",
+            "content": [{"type": "text", "text": "Paris is warmer."}],
+        },
+        UserInputStep(
+            type="user_input",
+            content=[TextContent(type="text", text="Thanks!")],
+        ),
+    ]
+    tools: list[Any] = [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }
+    ]
+    return steps, tools
+
+
+def _assert_stateless_multiturn_span(
+    otel_mocker: OTelMocker, response: Any, content_mode: str
+) -> None:
+    assert response.status == "completed"
+    span = otel_mocker.get_span_named(f"chat {_STREAM_MODEL}")
+    assert span is not None
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert "gen_ai.request.previous_response.id" not in span.attributes
+    if content_mode == "no_content_capture":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+        return
+
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ) == [
+        {
+            "role": "user",
+            "parts": [
+                {"type": "text", "content": "Weather in Paris and London?"}
+            ],
+        },
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "tool_call",
+                    "id": "call-1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Paris"},
+                },
+                {
+                    "type": "tool_call",
+                    "id": "call-2",
+                    "name": "get_weather",
+                    "arguments": {"city": "London"},
+                },
+            ],
+        },
+        {
+            "role": "tool",
+            "parts": [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": {"temp": 22},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "parts": [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": {"temp": 15},
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "text",
+                    "content": "Paris is 22C and London is 15C.",
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [{"type": "text", "content": "Which is warmer?"}],
+        },
+        {
+            "role": "assistant",
+            "parts": [{"type": "text", "content": "Paris is warmer."}],
+        },
+        {
+            "role": "user",
+            "parts": [{"type": "text", "content": "Thanks!"}],
+        },
+    ]
+    expected_output_parts = [
+        {"type": "text", "content": part.text}
+        for step in response.steps or ()
+        if step.type == "model_output"
+        for part in step.content or ()
+        if part.type == "text" and isinstance(part.text, str)
+    ]
+    assert expected_output_parts
+    assert get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": expected_output_parts,
+        }
+    ]
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_stateless_multiturn")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_create_stateless_multiturn(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    steps, tools = _stateless_multiturn_args()
+    response = client.interactions.create(
+        model=_STREAM_MODEL,
+        store=False,
+        input=steps,
+        tools=tools,
+    )
+
+    _assert_stateless_multiturn_span(otel_mocker, response, content_mode)
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_stateless_multiturn")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_create_stateless_multiturn(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    steps, tools = _stateless_multiturn_args()
+    response = await client.aio.interactions.create(
+        model=_STREAM_MODEL,
+        store=False,
+        input=steps,
+        tools=tools,
+    )
+
+    _assert_stateless_multiturn_span(otel_mocker, response, content_mode)

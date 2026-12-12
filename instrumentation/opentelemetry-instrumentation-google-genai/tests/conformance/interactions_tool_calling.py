@@ -212,7 +212,7 @@ class InteractionsToolCallingScenario(Scenario):
         )
         assert _attr(second_span, "gen_ai.input.messages") == [
             {
-                "role": "user",
+                "role": "tool",
                 "parts": [
                     {
                         "type": "tool_call_response",
