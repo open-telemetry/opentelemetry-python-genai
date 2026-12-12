@@ -326,6 +326,35 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 15)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 25)
 
+    def test_output_tokens_include_thought_tokens(self) -> None:
+        # total_output_tokens excludes thoughts, so output_tokens must add
+        # them on top - and the token metric must stay consistent with it.
+        self.configure_valid_interaction(
+            input_tokens=17,
+            output_tokens=28,
+            thought_tokens=222,
+        )
+        self.run_interaction(model="gemini-2.5-flash", input="Some input")
+        span = self.otel.get_span_named("chat gemini-2.5-flash")
+        self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 17)
+        self.assertEqual(
+            span.attributes["gen_ai.usage.output_tokens"], 28 + 222
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.usage.reasoning.output_tokens"], 222
+        )
+
+        (token_metric,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.token.usage"
+        )
+        output_points = [
+            point
+            for point in token_metric.data.data_points
+            if point.attributes["gen_ai.token.type"] == "output"
+        ]
+        self.assertEqual(len(output_points), 1)
+        self.assertEqual(output_points[0].sum, 28 + 222)
+
     def test_generated_span_counts_modality_tokens(self) -> None:
         self.configure_valid_interaction(
             input_tokens=15,

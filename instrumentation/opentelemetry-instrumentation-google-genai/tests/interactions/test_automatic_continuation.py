@@ -335,7 +335,8 @@ def _assert_summed_usage(span: ReadableSpan) -> None:
     assert attributes is not None
     expected = {
         GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 25,
-        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 12,
+        # 5 + 7 output tokens plus 3 + 1 thought tokens across both hops.
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 16,
         GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 10,
         GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 4,
         "gen_ai.usage.text.input_tokens": 25,
@@ -432,7 +433,8 @@ async def test_interrupted_continuation_keeps_completed_hops(
         == "google.genai.errors.ContinuationInterruptedError"
     )
     assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
-    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    # The first hop's 5 output tokens plus its 3 thought tokens.
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     # The completed hop's id is the one the caller resumes from.
     assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
     assert (
@@ -533,6 +535,7 @@ async def test_disabled_continuation_records_one_span_per_call(
         assert (
             attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS]
             == hop["usage"]["total_output_tokens"]
+            + hop["usage"]["total_thought_tokens"]
         )
 
 
