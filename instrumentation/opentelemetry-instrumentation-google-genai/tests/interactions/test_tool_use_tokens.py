@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-import httpx
 import pytest
 from google.genai import Client, types
 
@@ -89,6 +92,35 @@ def _sse_interaction(interaction: dict[str, Any]) -> bytes:
     )
 
 
+@contextmanager
+def _local_server(
+    handler_fn: Callable[[], tuple[int, str, bytes]],
+):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            status, content_type, body = handler_fn()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
@@ -100,68 +132,57 @@ async def test_interactions_create_includes_tool_use_tokens(
     asynchronous: bool,
     streaming: bool,
 ) -> None:
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond() -> tuple[int, str, bytes]:
         payload = _interaction_payload()
         if streaming:
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=_sse_interaction(payload),
-            )
-        return httpx.Response(200, json=payload)
+            return 200, "text/event-stream", _sse_interaction(payload)
+        return 200, "application/json", json.dumps(payload).encode()
 
-    with instrument(
-        GoogleGenAiSdkInstrumentor(),
-        tracer_provider=tracer_provider,
-        meter_provider=meter_provider,
-        logger_provider=logger_provider,
-        content_capture="NO_CONTENT",
+    with (
+        _local_server(respond) as base_url,
+        instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+            content_capture="NO_CONTENT",
+        ),
+        Client(
+            api_key="test-key",
+            vertexai=False,
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                headers={"accept-encoding": "identity"},
+            ),
+        ) as client,
     ):
         if asynchronous:
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(respond)
-            ) as transport:
-                with Client(
-                    api_key="test-key",
-                    vertexai=False,
-                    http_options=types.HttpOptions(
-                        httpx_async_client=transport
-                    ),
-                ) as client:
-                    if streaming:
-                        stream = await client.aio.interactions.create(
-                            model="gemini-2.5-flash",
-                            input="run code",
-                            stream=True,
-                        )
-                        async for _ in stream:
-                            pass
-                    else:
-                        await client.aio.interactions.create(
-                            model="gemini-2.5-flash",
-                            input="run code",
-                        )
+            if streaming:
+                stream = await client.aio.interactions.create(
+                    model="gemini-2.5-flash",
+                    input="run code",
+                    stream=True,
+                )
+                async for _ in stream:
+                    pass
+            else:
+                await client.aio.interactions.create(
+                    model="gemini-2.5-flash",
+                    input="run code",
+                )
         else:
-            with httpx.Client(
-                transport=httpx.MockTransport(respond)
-            ) as transport:
-                with Client(
-                    api_key="test-key",
-                    vertexai=False,
-                    http_options=types.HttpOptions(httpx_client=transport),
-                ) as client:
-                    if streaming:
-                        for _ in client.interactions.create(
-                            model="gemini-2.5-flash",
-                            input="run code",
-                            stream=True,
-                        ):
-                            pass
-                    else:
-                        client.interactions.create(
-                            model="gemini-2.5-flash",
-                            input="run code",
-                        )
+            if streaming:
+                for _ in client.interactions.create(
+                    model="gemini-2.5-flash",
+                    input="run code",
+                    stream=True,
+                ):
+                    pass
+            else:
+                client.interactions.create(
+                    model="gemini-2.5-flash",
+                    input="run code",
+                )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -184,14 +205,14 @@ def test_interactions_continuation_sums_tool_use_tokens_across_hops(
 ) -> None:
     calls = 0
 
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond() -> tuple[int, str, bytes]:
         nonlocal calls
         calls += 1
         if calls == 1:
-            return httpx.Response(
+            return (
                 200,
-                headers={"content-type": "text/event-stream"},
-                content=_sse_interaction(
+                "text/event-stream",
+                _sse_interaction(
                     _interaction_payload(
                         interaction_id="hop-1",
                         status="requires_continuation",
@@ -203,10 +224,10 @@ def test_interactions_continuation_sums_tool_use_tokens_across_hops(
                     )
                 ),
             )
-        return httpx.Response(
+        return (
             200,
-            headers={"content-type": "text/event-stream"},
-            content=_sse_interaction(
+            "text/event-stream",
+            _sse_interaction(
                 _interaction_payload(
                     interaction_id="hop-2",
                     status="completed",
@@ -218,25 +239,30 @@ def test_interactions_continuation_sums_tool_use_tokens_across_hops(
             ),
         )
 
-    with instrument(
-        GoogleGenAiSdkInstrumentor(),
-        tracer_provider=tracer_provider,
-        meter_provider=meter_provider,
-        logger_provider=logger_provider,
-        content_capture="NO_CONTENT",
+    with (
+        _local_server(respond) as base_url,
+        instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+            content_capture="NO_CONTENT",
+        ),
+        Client(
+            api_key="test-key",
+            vertexai=False,
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                headers={"accept-encoding": "identity"},
+            ),
+        ) as client,
     ):
-        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
-            with Client(
-                api_key="test-key",
-                vertexai=False,
-                http_options=types.HttpOptions(httpx_client=transport),
-            ) as client:
-                for _ in client.interactions.create(
-                    model="gemini-2.5-flash",
-                    input="continue",
-                    stream=True,
-                ):
-                    pass
+        for _ in client.interactions.create(
+            model="gemini-2.5-flash",
+            input="continue",
+            stream=True,
+        ):
+            pass
 
     assert calls == 2
     spans = span_exporter.get_finished_spans()

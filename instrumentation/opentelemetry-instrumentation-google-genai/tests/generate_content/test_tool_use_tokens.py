@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-import httpx
 import pytest
 from google.genai import Client, types
 
@@ -69,6 +72,35 @@ def _sse_body(chunks: list[dict[str, Any]]) -> bytes:
     ).encode()
 
 
+@contextmanager
+def _local_server(
+    handler_fn: Callable[[], tuple[int, str, bytes]],
+):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            status, content_type, body = handler_fn()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
@@ -80,7 +112,7 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
     asynchronous: bool,
     streaming: bool,
 ) -> None:
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond() -> tuple[int, str, bytes]:
         if streaming:
             chunks = [
                 {
@@ -101,65 +133,56 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
                 },
                 _generate_content_payload(),
             ]
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=_sse_body(chunks),
-            )
-        return httpx.Response(200, json=_generate_content_payload())
+            return 200, "text/event-stream", _sse_body(chunks)
+        return (
+            200,
+            "application/json",
+            json.dumps(_generate_content_payload()).encode(),
+        )
 
-    with instrument(
-        GoogleGenAiSdkInstrumentor(),
-        tracer_provider=tracer_provider,
-        meter_provider=meter_provider,
-        logger_provider=logger_provider,
-        content_capture="NO_CONTENT",
+    with (
+        _local_server(respond) as base_url,
+        instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+            content_capture="NO_CONTENT",
+        ),
+        Client(
+            api_key="test-key",
+            vertexai=False,
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                headers={"accept-encoding": "identity"},
+            ),
+        ) as client,
     ):
         if asynchronous:
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(respond)
-            ) as transport:
-                with Client(
-                    api_key="test-key",
-                    vertexai=False,
-                    http_options=types.HttpOptions(
-                        httpx_async_client=transport
-                    ),
-                ) as client:
-                    if streaming:
-                        stream = (
-                            await client.aio.models.generate_content_stream(
-                                model="gemini-2.5-flash",
-                                contents="run code",
-                            )
-                        )
-                        async for _ in stream:
-                            pass
-                    else:
-                        await client.aio.models.generate_content(
-                            model="gemini-2.5-flash",
-                            contents="run code",
-                        )
+            if streaming:
+                stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
+                async for _ in stream:
+                    pass
+            else:
+                await client.aio.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
         else:
-            with httpx.Client(
-                transport=httpx.MockTransport(respond)
-            ) as transport:
-                with Client(
-                    api_key="test-key",
-                    vertexai=False,
-                    http_options=types.HttpOptions(httpx_client=transport),
-                ) as client:
-                    if streaming:
-                        for _ in client.models.generate_content_stream(
-                            model="gemini-2.5-flash",
-                            contents="run code",
-                        ):
-                            pass
-                    else:
-                        client.models.generate_content(
-                            model="gemini-2.5-flash",
-                            contents="run code",
-                        )
+            if streaming:
+                for _ in client.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                ):
+                    pass
+            else:
+                client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
