@@ -782,9 +782,8 @@ def _set_invocation_input(
         if input_val is not None:
             content_str = _extract_input_content(
                 input_val,
-                treat_message_dict=not isinstance(
-                    invocation, WorkflowInvocation
-                ),
+                treat_message_dict=invocation.operation_name
+                != _INVOKE_WORKFLOW,
             )
             invocation.input_messages = [
                 InputMessage(
