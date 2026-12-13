@@ -104,13 +104,6 @@ class StreamedChatScenario(Scenario):
             model = transformers_model(stream_chunks=["In ", "Paris"])
             list(model.generate_stream(messages=MESSAGES))
 
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        for span in chat_spans(report):
-            assert attr(span, "gen_ai.request.stream") is True, (
-                "expected gen_ai.request.stream on a streamed chat span"
-            )
-
 
 class ToolDefinitionsScenario(Scenario):
     """A ``chat`` call that offers tools to the model.

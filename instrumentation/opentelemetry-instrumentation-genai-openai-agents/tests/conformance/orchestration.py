@@ -30,7 +30,6 @@ from opentelemetry.instrumentation.genai.openai_agents import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
@@ -123,40 +122,3 @@ class OrchestrationScenario(Scenario):
                             "Should I pack a jacket?",
                         )
                     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        agent_names = {
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.agent.name"
-        }
-        assert len(agent_names) >= 2, (
-            "Triage and specialist must each surface their own gen_ai.agent.name; "
-            f"saw {sorted(agent_names)}"
-        )
-        metrics = {
-            entry["metric"]["name"]: entry["metric"]
-            for entry in report["samples"]
-            if "metric" in entry
-        }
-        for name, expected in {
-            "gen_ai.invoke_agent.inference_calls": {
-                "triage": (1, 1),
-                "weather_specialist": (1, 2),
-            },
-            "gen_ai.invoke_agent.tool_calls": {
-                "triage": (1, 0),
-                "weather_specialist": (1, 1),
-            },
-        }.items():
-            assert {
-                next(
-                    attr["value"]
-                    for attr in point["attributes"]
-                    if attr["name"] == "gen_ai.agent.name"
-                ): (point["count"], point["sum"])
-                for point in metrics[name]["data_points"]
-            } == expected

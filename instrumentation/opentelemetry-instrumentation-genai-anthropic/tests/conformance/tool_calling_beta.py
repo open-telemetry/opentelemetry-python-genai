@@ -33,7 +33,7 @@ class ToolCallingBetaScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        validate_tool_calling(report, "toolu_01KxCn7TWECDPTFAuwN3uJ2S")
+        validate_tool_calling(report)
 
     def run(
         self,

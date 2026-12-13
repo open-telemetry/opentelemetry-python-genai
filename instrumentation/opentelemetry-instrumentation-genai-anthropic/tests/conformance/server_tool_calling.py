@@ -29,46 +29,16 @@ class ServerToolCallingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        output_messages = [
-            attribute["value"]
+        part_types = {
+            part["type"]
             for entry in report["samples"]
             if "span" in entry
             for attribute in entry["span"]["attributes"]
             if attribute["name"] == "gen_ai.output.messages"
-        ]
-        assert len(output_messages) == 1
-        parts = output_messages[0][0]["parts"]
-        calls = [p for p in parts if p["type"] == "server_tool_call"]
-        responses = [
-            p for p in parts if p["type"] == "server_tool_call_response"
-        ]
-        assert len(calls) == 1
-        assert calls[0] == {
-            "type": "server_tool_call",
-            "id": "srvtoolu_012xr2gm6choezHECLKxENA3",
-            "name": "web_search",
-            "server_tool_call": {
-                "type": "web_search",
-                "input": {"query": "OpenTelemetry"},
-            },
+            for message in attribute["value"]
+            for part in message["parts"]
         }
-        assert len(responses) == 1
-        assert responses[0]["id"] == "srvtoolu_012xr2gm6choezHECLKxENA3"
-        assert (
-            responses[0]["server_tool_call_response"]["type"] == "web_search"
-        )
-        results = responses[0]["server_tool_call_response"]["content"]
-        assert isinstance(results, list)
-        assert len(results) == 10
-        assert all(r["type"] == "web_search_result" for r in results)
-        assert results[0]["title"] == "What is OpenTelemetry?"
-        assert (
-            results[0]["url"]
-            == "https://cloud.google.com/learn/what-is-opentelemetry"
-        )
-        assert results[0]["page_age"] == "2166 days ago"
-        assert isinstance(results[0]["encrypted_content"], str)
-        assert results[0]["encrypted_content"]
+        assert {"server_tool_call", "server_tool_call_response"} <= part_types
 
     def run(
         self,

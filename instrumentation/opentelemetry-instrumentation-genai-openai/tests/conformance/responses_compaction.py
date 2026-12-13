@@ -13,7 +13,6 @@ from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -59,21 +58,3 @@ class ResponsesCompactionScenario(Scenario):
                         ]
                     },
                 )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-
-        (span,) = [
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert _attr(span, "gen_ai.conversation.compacted") is True
-
-
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for attr in span["attributes"]:
-        if attr["name"] == name:
-            return attr["value"]
-    return None

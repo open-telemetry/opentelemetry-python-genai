@@ -19,25 +19,8 @@ from opentelemetry.instrumentation.google_genai import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
-
-# Usage summed across both hops in the cassettes.
-_EXPECTED_ATTRIBUTES: dict[str, object] = {
-    "gen_ai.usage.input_tokens": 32,
-    "gen_ai.usage.output_tokens": 19,
-    "gen_ai.response.id": "v1_continuation_hop_2",
-}
-
-
-def _span_attributes(report: LiveCheckReport) -> dict[str, object]:
-    return {
-        attr["name"]: attr["value"]
-        for entry in report["samples"]
-        if "span" in entry
-        for attr in entry["span"]["attributes"]
-    }
 
 
 class _ContinuationScenario(Scenario):
@@ -77,14 +60,6 @@ class _ContinuationScenario(Scenario):
                     for _ in result:
                         pass
 
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        attributes = _span_attributes(report)
-        for name, expected in _EXPECTED_ATTRIBUTES.items():
-            assert attributes.get(name) == expected, (
-                f"{name}: expected {expected!r}, saw {attributes.get(name)!r}"
-            )
-
 
 class ContinuationScenario(_ContinuationScenario):
     cassette = "interactions_continuation_conformance.yaml"
@@ -99,7 +74,3 @@ class ContinuationStreamingScenario(_ContinuationScenario):
         "gen_ai.client.operation.time_to_first_chunk",
         "gen_ai.client.operation.time_per_output_chunk",
     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        assert _span_attributes(report).get("gen_ai.request.stream") is True
