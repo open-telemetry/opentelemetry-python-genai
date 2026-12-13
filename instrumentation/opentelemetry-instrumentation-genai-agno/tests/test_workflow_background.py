@@ -28,6 +28,7 @@ from opentelemetry.semconv._incubating.attributes.error_attributes import (
 )
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_CONVERSATION_ID,
+    GEN_AI_INPUT_MESSAGES,
     GEN_AI_OPERATION_NAME,
 )
 from opentelemetry.trace.status import StatusCode
@@ -685,3 +686,217 @@ def test_workflow_aexecute_stream_non_async_iterator_ends_invocation(
     span = spans[0]
     assert span.name == "invoke_workflow wf-non-stream-result"
     assert span.status.status_code != StatusCode.ERROR
+
+
+def _run_background_step_workflow(
+    payload: dict[str, object],
+    *,
+    stream: bool,
+) -> None:
+    if stream:
+
+        async def stream_step(step_input: object):
+            yield "chunk"
+
+        workflow = Workflow(
+            name="test-bg-dict-stream-workflow",
+            steps=[stream_step],
+            telemetry=False,
+        )
+        _setup_mock_db_if_needed(workflow)
+
+        async def _run_stream() -> None:
+            res = workflow.arun(
+                payload,
+                background=True,
+                stream=True,
+                websocket=AsyncMock(),
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            if hasattr(res, "__aiter__"):
+                async for _ in res:
+                    pass
+            await _wait_for_background_tasks()
+
+        asyncio.run(_run_stream())
+    else:
+
+        async def async_step(step_input: object) -> str:
+            return "done"
+
+        workflow = Workflow(
+            name="test-bg-dict-workflow",
+            steps=[async_step],
+            telemetry=False,
+        )
+
+        async def _run() -> None:
+            placeholder = await workflow.arun(payload, background=True)
+            assert placeholder.status == RunStatus.pending
+            await _wait_for_background_tasks()
+            assert placeholder.status == RunStatus.completed
+
+        asyncio.run(_run())
+
+
+def _run_background_agent_workflow(
+    payload: dict[str, object],
+    *,
+    stream: bool,
+) -> None:
+    import agno
+    import packaging.version
+
+    if not stream and packaging.version.parse(
+        agno.__version__
+    ) < packaging.version.parse("3.0.0"):
+        pytest.skip(
+            "Agno < 3.0.0 execute_workflow_background does not await _aexecute_workflow_agent"
+        )
+
+    assert WorkflowAgent is not None
+    workflow = Workflow(
+        name=(
+            "test-bg-dict-wf-agent-stream"
+            if stream
+            else "test-bg-dict-wf-agent"
+        ),
+        agent=WorkflowAgent(model=MockModel(id="mock-model")),
+        telemetry=False,
+    )
+
+    if stream:
+        _setup_mock_db_if_needed(workflow)
+
+        async def _fake_astream(*args, **kwargs):
+            yield ModelResponse(content="ack")
+
+        async def _run_stream() -> None:
+            with patch(
+                "agno.models.base.Model.aresponse_stream",
+                side_effect=_fake_astream,
+            ):
+                res = workflow.arun(
+                    payload,
+                    background=True,
+                    stream=True,
+                    websocket=AsyncMock(),
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if hasattr(res, "__aiter__"):
+                    async for _ in res:
+                        pass
+                await _wait_for_background_tasks()
+
+        asyncio.run(_run_stream())
+    else:
+        mock_output = ModelResponse(content="ack")
+
+        async def _run() -> None:
+            with patch(
+                "agno.models.base.Model.aresponse",
+                return_value=mock_output,
+            ):
+                placeholder = await workflow.arun(payload, background=True)
+                assert placeholder.status == RunStatus.pending
+                await _wait_for_background_tasks()
+
+        asyncio.run(_run())
+
+
+def _assert_single_json_input_message(
+    span, expected: dict[str, object]
+) -> None:
+    input_messages = span.attributes[GEN_AI_INPUT_MESSAGES]
+    assert len(input_messages) == 1
+    assert input_messages[0]["role"] == "user"
+    parts = input_messages[0]["parts"]
+    assert len(parts) == 1
+    assert parts[0]["type"] == "text"
+    content = parts[0]["content"]
+    assert isinstance(content, str)
+    assert json.loads(content) == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_workflow_background_dict_input_preserves_full_payload(
+    instrument_agno_content_capture,
+    span_exporter,
+    stream: bool,
+) -> None:
+    """Test background workflow preserves full JSON for dict inputs with role and content."""
+    payload = {"role": "admin", "content": "urgent", "order_id": 42}
+    _run_background_step_workflow(payload, stream=stream)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes.get(GEN_AI_OPERATION_NAME) == "invoke_workflow"
+    assert span.status.status_code != StatusCode.ERROR
+    _assert_single_json_input_message(span, payload)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_workflow_background_dict_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    stream: bool,
+) -> None:
+    """Test background workflow omits dict input content when capture is disabled."""
+    payload = {"role": "admin", "content": "secret", "order_id": 42}
+    _run_background_step_workflow(payload, stream=stream)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes.get(GEN_AI_OPERATION_NAME) == "invoke_workflow"
+    assert span.status.status_code != StatusCode.ERROR
+    assert GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.skipif(
+    WorkflowAgent is None,
+    reason="WorkflowAgent not available in this agno version",
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_workflow_background_agent_dict_input_preserves_full_payload(
+    instrument_agno_content_capture,
+    span_exporter,
+    stream: bool,
+) -> None:
+    """Test background WorkflowAgent preserves full JSON for dict inputs with role and content."""
+    payload = {"role": "admin", "content": "urgent", "order_id": 42}
+    _run_background_agent_workflow(payload, stream=stream)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    wf_spans = _workflow_spans(span_exporter)
+    assert len(wf_spans) == 1
+    wf_span = wf_spans[0]
+    assert wf_span.status.status_code != StatusCode.ERROR
+    _assert_single_json_input_message(wf_span, payload)
+
+
+@pytest.mark.skipif(
+    WorkflowAgent is None,
+    reason="WorkflowAgent not available in this agno version",
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_workflow_background_agent_dict_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    stream: bool,
+) -> None:
+    """Test background WorkflowAgent omits dict input content when capture is disabled."""
+    payload = {"role": "admin", "content": "secret", "order_id": 42}
+    _run_background_agent_workflow(payload, stream=stream)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    wf_spans = _workflow_spans(span_exporter)
+    assert len(wf_spans) == 1
+    assert wf_spans[0].status.status_code != StatusCode.ERROR
+    for span in spans:
+        assert GEN_AI_INPUT_MESSAGES not in span.attributes

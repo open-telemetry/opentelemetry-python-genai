@@ -1,0 +1,1 @@
+Record `gen_ai.request.temperature`, `gen_ai.request.top_p`, `gen_ai.request.presence_penalty` and `gen_ai.request.frequency_penalty` from chat and completion requests as doubles, as the semantic conventions define, also when the value is a whole number such as `1`.

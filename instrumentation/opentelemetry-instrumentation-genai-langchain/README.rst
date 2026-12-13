@@ -15,7 +15,10 @@ application:
   LangGraph ``StateGraph`` — capturing the overall input and output of the run.
 * **Agent spans** for agent invocations nested inside a workflow, including the
   agent name, id, description, and conversation/session id when available.
-* **Tool spans** for tool calls made during a run.
+* **Tool spans** for tool calls made during a run, recording
+  ``gen_ai.conversation.id`` from runnable metadata (``thread_id``,
+  ``session_id``, or ``conversation_id``) when provided and otherwise
+  inheriting it from the enclosing workflow or agent context.
 * **Retrieval spans** for retriever invocations, capturing the query and retrieved
   document IDs and relevance scores when available.
 

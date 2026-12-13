@@ -315,8 +315,8 @@ def extract_converse_request(
     """Populate request attributes from converse kwargs onto the invocation."""
     inf_config = kwargs.get("inferenceConfig")
     if _is_dict(inf_config):
-        invocation.temperature = inf_config.get("temperature")
-        invocation.top_p = inf_config.get("topP")
+        invocation.temperature = _safe_float(inf_config.get("temperature"))
+        invocation.top_p = _safe_float(inf_config.get("topP"))
         invocation.max_tokens = inf_config.get("maxTokens")
         invocation.stop_sequences = inf_config.get("stopSequences")
         invocation.top_k = _safe_int(

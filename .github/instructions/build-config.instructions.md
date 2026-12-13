@@ -30,7 +30,7 @@ so no edit is needed there.
 
 A new package must also be wired into releases, and start at the repo's current version series
 (compare `version.py` with an existing package). Flag a package missing from `eachdist.ini` or
-from the package lists in `.github/workflows/prepare-release.yml`, `release-package.yml`, or
+from the package lists in `.github/workflows/release-package.yml` or
 `prepare-backport-patch.yml`.
 
 ## 2. Lower bounds

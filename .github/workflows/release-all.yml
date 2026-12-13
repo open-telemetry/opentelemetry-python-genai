@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-slim
     outputs:
       packages: ${{ steps.enumerate.outputs.packages }}
+      util: ${{ steps.enumerate.outputs.util }}
+      instrumentations: ${{ steps.enumerate.outputs.instrumentations }}
       ref: ${{ steps.release_ref.outputs.ref }}
     steps:
       - name: Set release ref
@@ -49,11 +51,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           packages=()
+          util_is_dev=false
           while IFS= read -r package; do
             [[ -z "$package" ]] && continue
             version=$(./scripts/eachdist.py version --package "$package")
             if [[ "$version" == *.dev ]]; then
               echo "Skipping ${package}: version still has .dev suffix (${version})"
+              [[ "$package" == "opentelemetry-util-genai" ]] && util_is_dev=true
               continue
             fi
             tag="${package}==${version}"
@@ -71,7 +75,15 @@ jobs:
           fi
 
           json=$(printf '%s\n' "${packages[@]}" | jq -R . | jq -s -c .)
+          instrumentations=$(jq -c 'map(select(. != "opentelemetry-util-genai"))' <<< "$json")
+          if [[ "$util_is_dev" == "true" && "$instrumentations" != "[]" ]]; then
+            echo "Cannot release instrumentations while opentelemetry-util-genai is still at a .dev version"
+            exit 1
+          fi
+
           echo "packages=${json}" >> "$GITHUB_OUTPUT"
+          echo "util=$(jq -r 'index("opentelemetry-util-genai") != null' <<< "$json")" >> "$GITHUB_OUTPUT"
+          echo "instrumentations=${instrumentations}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: enumerate
@@ -89,13 +101,37 @@ jobs:
       ref: ${{ needs.enumerate.outputs.ref }}
       on_main: true
 
-  publish:
+  # Instrumentations pin the new util-genai minor, so they'd be uninstallable if it isn't on PyPI.
+  publish_util:
     needs: [enumerate, build]
+    if: needs.enumerate.outputs.util == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-opentelemetry-util-genai
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+  publish:
+    needs: [enumerate, build, publish_util]
+    if: |
+      !cancelled() && needs.build.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.publish_util.result) &&
+      needs.enumerate.outputs.instrumentations != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJson(needs.enumerate.outputs.packages) }}
+        package: ${{ fromJson(needs.enumerate.outputs.instrumentations) }}
     environment: pypi
     permissions:
       id-token: write
@@ -112,7 +148,11 @@ jobs:
           skip-existing: true
 
   github_release:
-    needs: [enumerate, publish]
+    needs: [enumerate, build, publish_util, publish]
+    if: |
+      !cancelled() && needs.build.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.publish_util.result) &&
+      contains(fromJSON('["success", "skipped"]'), needs.publish.result)
     permissions:
       contents: write
     strategy:
@@ -125,11 +165,10 @@ jobs:
       ref: ${{ needs.enumerate.outputs.ref }}
       on_main: true
       sync_main: false
-      bump_after_release: false
 
   finalize:
-    needs: [enumerate, publish, github_release]
-    if: always() && needs.enumerate.result == 'success' && needs.publish.result == 'success' && needs.github_release.result == 'success'
+    needs: [enumerate, github_release]
+    if: always() && needs.enumerate.result == 'success' && needs.github_release.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-slim
@@ -140,7 +179,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Bump repository version to next dev version
         run: uv run --only-group packaging ./scripts/version_utils.py bump --dev
@@ -169,7 +208,7 @@ jobs:
           fi
 
           message="Post-release version bump and updates"
-          body="Regenerate instrumentation README and bump package versions in eachdist.ini and all package version.py files to the next \`.dev\` version."
+          body="Regenerate instrumentation README, bump eachdist.ini and all package version.py files to the next \`.dev\` version, and move the instrumentations' \`opentelemetry-util-genai\` pin to that minor."
           branch="otelbot/bump-after-release-all-$(date +%Y%m%d)"
 
           git commit -a -m "$message"

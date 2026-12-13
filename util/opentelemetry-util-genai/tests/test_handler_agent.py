@@ -16,9 +16,12 @@ from opentelemetry.sdk.trace.sampling import Decision, SamplingResult
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.attributes import server_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.test.test_base import TestBase
-from opentelemetry.trace import INVALID_SPAN, SpanKind
+from opentelemetry.trace import INVALID_SPAN, SpanKind, StatusCode
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
@@ -660,6 +663,8 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         invocation.stop()
 
         attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs[GenAI.GEN_AI_PROVIDER_NAME] == "openai"
+        assert isinstance(attrs[GenAI.GEN_AI_PROVIDER_NAME], str)
         assert attrs[GenAI.GEN_AI_AGENT_NAME] == "Remote Agent"
         assert attrs[GenAI.GEN_AI_AGENT_ID] == "agent-123"
         assert attrs[GenAI.GEN_AI_AGENT_DESCRIPTION] == "A remote test agent"
@@ -740,10 +745,7 @@ class TestRemoteAgentInvocation(unittest.TestCase):
             == "ValueError"
         )
 
-    def test_start_invoke_agent_passes_sampling_attributes_at_span_creation(
-        self,
-    ):
-        """Verify that sampling-relevant attributes are available at start_span() time for agent invocations."""
+    def _capture_remote_start_attributes(self, invoke):
         captured_attributes = {}
 
         class AttributeCapturingSampler:  # pylint: disable=no-self-use
@@ -767,15 +769,23 @@ class TestRemoteAgentInvocation(unittest.TestCase):
             SimpleSpanProcessor(self.span_exporter)
         )
         handler = TelemetryHandler(tracer_provider=sampler_provider)
-
-        invocation = handler.invoke_remote_agent(
-            "test-provider",
-            request_model="agent-model",
-            agent_name="Math Tutor",
-            server_address="agent.example.com",
-            server_port=8080,
-        )
+        invocation = invoke(handler)
         invocation.stop()
+        return captured_attributes
+
+    def test_start_invoke_agent_passes_sampling_attributes_at_span_creation(
+        self,
+    ):
+        """Verify that sampling-relevant attributes are available at start_span() time for agent invocations."""
+        captured_attributes = self._capture_remote_start_attributes(
+            lambda handler: handler.invoke_remote_agent(
+                "test-provider",
+                request_model="agent-model",
+                agent_name="Math Tutor",
+                server_address="agent.example.com",
+                server_port=8080,
+            )
+        )
 
         assert (
             captured_attributes[GenAI.GEN_AI_OPERATION_NAME] == "invoke_agent"
@@ -783,6 +793,7 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         assert (
             captured_attributes[GenAI.GEN_AI_PROVIDER_NAME] == "test-provider"
         )
+        assert isinstance(captured_attributes[GenAI.GEN_AI_PROVIDER_NAME], str)
         assert captured_attributes[GenAI.GEN_AI_REQUEST_MODEL] == "agent-model"
         assert captured_attributes[GenAI.GEN_AI_AGENT_NAME] == "Math Tutor"
         assert (
@@ -790,6 +801,95 @@ class TestRemoteAgentInvocation(unittest.TestCase):
             == "agent.example.com"
         )
         assert captured_attributes[server_attributes.SERVER_PORT] == 8080
+
+    def test_start_invoke_agent_omits_provider_at_span_creation_when_none(
+        self,
+    ):
+        captured_attributes = self._capture_remote_start_attributes(
+            lambda handler: handler.invoke_remote_agent(
+                agent_name="calendar-agent",
+                server_address="agent.example.com",
+                server_port=443,
+            )
+        )
+
+        assert (
+            captured_attributes[GenAI.GEN_AI_OPERATION_NAME] == "invoke_agent"
+        )
+        assert GenAI.GEN_AI_PROVIDER_NAME not in captured_attributes
+        assert captured_attributes[GenAI.GEN_AI_AGENT_NAME] == "calendar-agent"
+        assert (
+            captured_attributes[server_attributes.SERVER_ADDRESS]
+            == "agent.example.com"
+        )
+        assert captured_attributes[server_attributes.SERVER_PORT] == 443
+
+    def test_provider_optional_omitted(self):
+        for label, invoke in (
+            ("no_args", lambda: self.handler.invoke_remote_agent()),
+            (
+                "explicit_none",
+                lambda: self.handler.invoke_remote_agent(
+                    None,
+                    agent_name="calendar-agent",
+                    server_address="agent.example.com",
+                    server_port=443,
+                ),
+            ),
+            (
+                "keyword_only_without_provider",
+                lambda: self.handler.invoke_remote_agent(
+                    agent_name="calendar-agent",
+                    server_address="agent.example.com",
+                    server_port=443,
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                self.span_exporter.clear()
+                invocation = invoke()
+                assert invocation.provider is None
+                invocation.stop()
+
+                span = self.span_exporter.get_finished_spans()[0]
+                assert span.kind == SpanKind.CLIENT
+                attrs = span.attributes
+                assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "invoke_agent"
+                assert isinstance(attrs[GenAI.GEN_AI_OPERATION_NAME], str)
+                assert GenAI.GEN_AI_PROVIDER_NAME not in attrs
+                if label == "no_args":
+                    assert span.name == "invoke_agent"
+                else:
+                    assert span.name == "invoke_agent calendar-agent"
+                    assert attrs[GenAI.GEN_AI_AGENT_NAME] == "calendar-agent"
+                    assert isinstance(attrs[GenAI.GEN_AI_AGENT_NAME], str)
+                    assert (
+                        attrs[server_attributes.SERVER_ADDRESS]
+                        == "agent.example.com"
+                    )
+                    assert isinstance(
+                        attrs[server_attributes.SERVER_ADDRESS], str
+                    )
+                    assert attrs[server_attributes.SERVER_PORT] == 443
+                    assert isinstance(
+                        attrs[server_attributes.SERVER_PORT], int
+                    )
+
+    def test_provider_omitted_on_error(self):
+        invocation = self.handler.invoke_remote_agent(
+            agent_name="calendar-agent",
+            server_address="agent.example.com",
+        )
+        invocation.fail(RuntimeError("remote failure"))
+
+        span = self.span_exporter.get_finished_spans()[0]
+        assert span.kind == SpanKind.CLIENT
+        assert span.status.status_code == StatusCode.ERROR
+        attrs = span.attributes
+        assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "invoke_agent"
+        assert attrs[error_attributes.ERROR_TYPE] == "RuntimeError"
+        assert isinstance(attrs[error_attributes.ERROR_TYPE], str)
+        assert GenAI.GEN_AI_PROVIDER_NAME not in attrs
 
     def test_remote_agent_with_explicit_context(self):
         parent_inv = self.handler.invoke_remote_agent(
@@ -1117,6 +1217,74 @@ class TestAgentInvocationMetrics(TestBase):
         metrics = self._harvest_metrics()
         inf_point = metrics["gen_ai.invoke_agent.inference_calls"][0]
         self.assertEqual(dict(inf_point.attributes), {})
+
+    def test_remote_agent_omits_provider_from_metrics_when_none(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.invoke_remote_agent(
+            request_model="model",
+            agent_name="calendar-agent",
+            server_address="agent.example.com",
+            server_port=443,
+        )
+        invocation.input_tokens = 10
+        invocation.output_tokens = 20
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        self.assertIn("gen_ai.client.operation.duration", metrics)
+        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
+            "invoke_agent",
+        )
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "model"
+        )
+        self.assertEqual(
+            duration_point.attributes[server_attributes.SERVER_ADDRESS],
+            "agent.example.com",
+        )
+        self.assertEqual(
+            duration_point.attributes[server_attributes.SERVER_PORT], 443
+        )
+
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        span_attrs = spans[0].attributes or {}
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, span_attrs)
+        self.assertEqual(span_attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 10)
+        self.assertEqual(span_attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 20)
+
+    def test_remote_agent_fail_omits_provider_from_metrics_when_none(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.invoke_remote_agent(
+            server_address="agent.example.com",
+        )
+        invocation.fail(Error(message="boom", type="RuntimeError"))
+
+        metrics = self._harvest_metrics()
+        self.assertIn("gen_ai.client.operation.duration", metrics)
+        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
+            "invoke_agent",
+        )
+        self.assertEqual(
+            duration_point.attributes[error_attributes.ERROR_TYPE],
+            "RuntimeError",
+        )
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
 
     def _harvest_metrics(self):
         metrics = self.get_sorted_metrics()

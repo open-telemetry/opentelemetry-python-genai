@@ -72,7 +72,10 @@ def test_converse_stream_with_content(
     assert GenAIAttributes.GEN_AI_RESPONSE_ID not in span.attributes
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 1.0
+    # The request sends "topP": 1; the semconv type is double.
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
         "|",
     )

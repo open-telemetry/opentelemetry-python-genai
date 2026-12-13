@@ -8,11 +8,12 @@ from __future__ import annotations
 from typing import Any
 
 from google.genai import Client
+from google.genai.types import GenerateContentConfig
 
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -49,6 +50,7 @@ class GenerateContentScenario(Scenario):
                 client.models.generate_content(
                     model="gemini-2.5-flash",
                     contents="Say this is a test",
+                    config=GenerateContentConfig(top_k=40),
                 )
 
     def validate(self, report: LiveCheckReport) -> None:
@@ -63,3 +65,13 @@ class GenerateContentScenario(Scenario):
         assert response_ids == ["Ibo-aoj4EpSy1MkPsezpqQE"], (
             f"Expected gen_ai.response.id ['Ibo-aoj4EpSy1MkPsezpqQE'] but saw {response_ids}"
         )
+        top_k = [
+            attr
+            for entry in report["samples"]
+            if "span" in entry
+            for attr in entry["span"]["attributes"]
+            if attr["name"] == "gen_ai.request.top_k"
+        ]
+        assert [(attr["value"], attr["type"]) for attr in top_k] == [
+            (40, "int")
+        ], f"Expected gen_ai.request.top_k [(40, 'int')] but saw {top_k}"

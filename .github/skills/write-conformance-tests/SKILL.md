@@ -122,7 +122,7 @@ already-configured `vcr`, so a cassette-based scenario just calls
 from typing import Any
 
 from opentelemetry.instrumentation.genai.<lib> import <Lib>Instrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario

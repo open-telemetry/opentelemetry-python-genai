@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
+import base64
+import io
+import json
+import struct
 import unittest.mock
+import wave
+import zlib
 from typing import Any
 
 try:
@@ -262,3 +268,319 @@ def create_mock_step_event(
     event.step = step
     event.delta = delta
     return event
+
+
+def _make_minimal_png() -> bytes:
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        chunk = chunk_type + data
+        return (
+            struct.pack(">I", len(data))
+            + chunk
+            + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\xff\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _make_minimal_wav() -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * 400)
+    return buf.getvalue()
+
+
+SAMPLE_DOCUMENT_URI = "https://storage.googleapis.com/cloud-samples-data/generative-ai/pdf/salary_table.pdf"
+SAMPLE_INLINE_DOCUMENT = (
+    b"%PDF-1.4\n"
+    b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+    b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+    b"3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj\n"
+    b"4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+    b"5 0 obj<</Length 44>>stream\nBT /F1 12 Tf 20 100 Td (City: Paris) Tj ET\nendstream\nendobj\n"
+    b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n0000000111 00000 n \n0000000232 00000 n \n0000000297 00000 n \n"
+    b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n391\n%%EOF\n"
+)
+SAMPLE_INLINE_DOCUMENT_B64 = base64.b64encode(SAMPLE_INLINE_DOCUMENT).decode(
+    "ascii"
+)
+
+SAMPLE_IMAGE_URI = "https://storage.googleapis.com/cloud-samples-data/generative-ai/image/drawing1.png"
+SAMPLE_INLINE_IMAGE = _make_minimal_png()
+SAMPLE_INLINE_IMAGE_B64 = base64.b64encode(SAMPLE_INLINE_IMAGE).decode("ascii")
+
+SAMPLE_AUDIO_URI = "https://storage.googleapis.com/cloud-samples-data/generative-ai/audio/hello_gemini_are_you_there.wav"
+SAMPLE_INLINE_AUDIO = _make_minimal_wav()
+SAMPLE_INLINE_AUDIO_B64 = base64.b64encode(SAMPLE_INLINE_AUDIO).decode("ascii")
+
+SAMPLE_VIDEO_URI = "https://storage.googleapis.com/cloud-samples-data/generative-ai/video/cartwheel.mp4"
+# Minimal 16x16 H.264 MP4 generated with ffmpeg (no metadata/SEI).
+SAMPLE_INLINE_VIDEO_B64 = (
+    "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMGbW9vdgAAAGxtdmhkAAAAAAAAAA"
+    "AAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAA"
+    "AAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlV0cmFrAAAAXHRraGQAAA"
+    "ADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAB"
+    "AAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAA"
+    "AAAAABAAAAAAHNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIA"
+    "AAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABeG1pbmYAAAAUdm1oZAAAAA"
+    "EAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAThzdGJsAAAA"
+    "uHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASA"
+    "AAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAK"
+    "/+EAFmdCwArZHsBEAAADAAQAAAMACDxImSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYn"
+    "RydAAAAAAAAACIAAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAABAAAAAABRzdHNzAAAAAAAAAAEA"
+    "AAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGA"
+    "AAAAoAAAAUc3RjbwAAAAAAAAABAAADNgAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAA"
+    "AAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACptZGF0AAAAFGWIhAW8Ri"
+    "gAD9jHAAGwaOAAI0OAAAAABkGaOAr6gA=="
+)
+SAMPLE_INLINE_VIDEO = base64.b64decode(SAMPLE_INLINE_VIDEO_B64)
+
+
+def sample_media_sdk_items() -> list[Any]:
+    """Return live-valid SDK media content blocks across all four modalities."""
+    try:
+        from google.genai._interactions.types import (
+            AudioContent,
+            DocumentContent,
+            ImageContent,
+            VideoContent,
+        )
+    except ImportError:
+        from google.genai._gaos.types.interactions import (
+            AudioContent,
+            DocumentContent,
+            ImageContent,
+            VideoContent,
+        )
+
+    return [
+        DocumentContent(
+            type="document",
+            mime_type="application/pdf",
+            uri=SAMPLE_DOCUMENT_URI,
+        ),
+        DocumentContent(
+            type="document",
+            mime_type="application/pdf",
+            data=SAMPLE_INLINE_DOCUMENT_B64,
+        ),
+        ImageContent(
+            type="image",
+            mime_type="image/png",
+            uri=SAMPLE_IMAGE_URI,
+        ),
+        ImageContent(
+            type="image",
+            mime_type="image/png",
+            data=SAMPLE_INLINE_IMAGE_B64,
+        ),
+        AudioContent(
+            type="audio",
+            mime_type="audio/wav",
+            uri=SAMPLE_AUDIO_URI,
+        ),
+        AudioContent(
+            type="audio",
+            mime_type="audio/wav",
+            data=SAMPLE_INLINE_AUDIO_B64,
+        ),
+        VideoContent(
+            type="video",
+            mime_type="video/mp4",
+            uri=SAMPLE_VIDEO_URI,
+        ),
+        VideoContent(
+            type="video",
+            mime_type="video/mp4",
+            data=SAMPLE_INLINE_VIDEO_B64,
+        ),
+    ]
+
+
+def sample_media_dict_items() -> list[dict[str, Any]]:
+    """Return live-valid dict media content blocks across all four modalities."""
+    return [
+        {
+            "type": "document",
+            "mime_type": "application/pdf",
+            "uri": SAMPLE_DOCUMENT_URI,
+        },
+        {
+            "type": "document",
+            "mime_type": "application/pdf",
+            "data": SAMPLE_INLINE_DOCUMENT_B64,
+        },
+        {
+            "type": "image",
+            "mime_type": "image/png",
+            "uri": SAMPLE_IMAGE_URI,
+        },
+        {
+            "type": "image",
+            "mime_type": "image/png",
+            "data": SAMPLE_INLINE_IMAGE_B64,
+        },
+        {
+            "type": "audio",
+            "mime_type": "audio/wav",
+            "uri": SAMPLE_AUDIO_URI,
+        },
+        {
+            "type": "audio",
+            "mime_type": "audio/wav",
+            "data": SAMPLE_INLINE_AUDIO_B64,
+        },
+        {
+            "type": "video",
+            "mime_type": "video/mp4",
+            "uri": SAMPLE_VIDEO_URI,
+        },
+        {
+            "type": "video",
+            "mime_type": "video/mp4",
+            "data": SAMPLE_INLINE_VIDEO_B64,
+        },
+    ]
+
+
+def sample_media_expected_parts() -> list[dict[str, Any]]:
+    """Return expected OTel uri/blob parts for the sample media inputs."""
+    return [
+        {
+            "type": "uri",
+            "modality": "document",
+            "mime_type": "application/pdf",
+            "uri": SAMPLE_DOCUMENT_URI,
+        },
+        {
+            "type": "blob",
+            "modality": "document",
+            "mime_type": "application/pdf",
+            "content": SAMPLE_INLINE_DOCUMENT,
+        },
+        {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "image/png",
+            "uri": SAMPLE_IMAGE_URI,
+        },
+        {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": SAMPLE_INLINE_IMAGE,
+        },
+        {
+            "type": "uri",
+            "modality": "audio",
+            "mime_type": "audio/wav",
+            "uri": SAMPLE_AUDIO_URI,
+        },
+        {
+            "type": "blob",
+            "modality": "audio",
+            "mime_type": "audio/wav",
+            "content": SAMPLE_INLINE_AUDIO,
+        },
+        {
+            "type": "uri",
+            "modality": "video",
+            "mime_type": "video/mp4",
+            "uri": SAMPLE_VIDEO_URI,
+        },
+        {
+            "type": "blob",
+            "modality": "video",
+            "mime_type": "video/mp4",
+            "content": SAMPLE_INLINE_VIDEO,
+        },
+    ]
+
+
+def expected_interaction_output_parts(
+    interaction: Any,
+) -> list[dict[str, Any]]:
+    """Derive expected assistant output parts from a parsed Interaction."""
+    parts: list[dict[str, Any]] = []
+    for step in interaction.steps or []:
+        step_type = getattr(step, "type", None)
+        if step_type == "function_call":
+            parts.append(
+                {
+                    "type": "tool_call",
+                    "id": step.id,
+                    "name": step.name,
+                    "arguments": step.arguments,
+                }
+            )
+        elif step_type == "model_output":
+            for item in step.content or []:
+                if getattr(item, "type", None) == "text" and isinstance(
+                    getattr(item, "text", None), str
+                ):
+                    parts.append({"type": "text", "content": item.text})
+    return parts
+
+
+def expected_streamed_output_parts(events: list[Any]) -> list[dict[str, Any]]:
+    """Derive expected assistant output parts from parsed SSE events."""
+    steps: dict[Any, dict[str, Any]] = {}
+    for event in events:
+        event_type = getattr(event, "event_type", None)
+        if event_type == "step.start":
+            step = getattr(event, "step", None)
+            steps[getattr(event, "index", None)] = {
+                "step": step,
+                "text": [],
+                "arg_fragments": [],
+            }
+        elif event_type == "step.delta":
+            entry = steps.get(getattr(event, "index", None))
+            if entry is None:
+                continue
+            delta = getattr(event, "delta", None)
+            if delta is None:
+                continue
+            if isinstance(getattr(delta, "text", None), str):
+                entry["text"].append(delta.text)
+            if isinstance(getattr(delta, "arguments", None), str):
+                entry["arg_fragments"].append(delta.arguments)
+
+    parts: list[dict[str, Any]] = []
+    for entry in steps.values():
+        step = entry["step"]
+        step_type = getattr(step, "type", None)
+        if step_type == "function_call":
+            arguments = (
+                json.loads("".join(entry["arg_fragments"]))
+                if entry["arg_fragments"]
+                else step.arguments
+            )
+            parts.append(
+                {
+                    "type": "tool_call",
+                    "id": step.id,
+                    "name": step.name,
+                    "arguments": arguments,
+                }
+            )
+        elif step_type == "model_output":
+            initial_text = "".join(
+                item.text
+                for item in (getattr(step, "content", None) or [])
+                if getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "text", None), str)
+            )
+            text = initial_text + "".join(entry["text"])
+            if text:
+                parts.append({"type": "text", "content": text})
+    return parts

@@ -16,8 +16,8 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -62,6 +62,7 @@ from opentelemetry.util.genai.types import (
     TextPart,
     ToolCallRequestPart,
     ToolCallResponsePart,
+    TranscriptionPart,
     Uri,
     UriPart,
 )
@@ -420,6 +421,10 @@ class TestTelemetryHandler(unittest.TestCase):
         )
         factories = (
             ("inference", lambda: handler.inference("test-provider")),
+            (
+                "realtime_inference",
+                lambda: handler.realtime_inference("test-provider"),
+            ),
             ("local_agent", handler.invoke_local_agent),
             (
                 "remote_agent",
@@ -511,6 +516,7 @@ class TestTelemetryHandler(unittest.TestCase):
         parts = [
             TextPart(content=""),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             CompactionPart(id="", content=""),
             BlobPart(
@@ -535,6 +541,7 @@ class TestTelemetryHandler(unittest.TestCase):
         expected = (
             {"content": "", "type": "text"},
             {"content": "thinking", "type": "reasoning"},
+            {"content": "spoken", "type": "transcription"},
             {"type": "compaction"},
             {"id": "", "content": "", "type": "compaction"},
             {"modality": "image", "content": b"\x00\xff", "type": "blob"},
@@ -1965,6 +1972,12 @@ class TestRole(unittest.TestCase):
 
         self.assertEqual(serialized["role"], "assistant")
 
+    def test_str_and_format_return_the_value(self) -> None:
+        for role in Role:
+            with self.subTest(role=role):
+                self.assertEqual(str(role), role.value)
+                self.assertEqual(f"{role}", role.value)
+
 
 class TestModality(unittest.TestCase):
     def test_values(self) -> None:
@@ -2002,6 +2015,7 @@ class TestMessageModels(unittest.TestCase):
             RetrievalDocument(),
             TextPart(content="hello"),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             BlobPart(mime_type=None, modality="image", content=b"data"),
             FilePart(mime_type=None, modality="document", file_id="file"),
