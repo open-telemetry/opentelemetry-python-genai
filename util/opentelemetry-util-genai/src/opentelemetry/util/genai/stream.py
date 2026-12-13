@@ -7,7 +7,16 @@ import inspect
 import logging
 import timeit
 from abc import ABCMeta, abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+)
 from contextlib import AbstractContextManager, nullcontext
 from functools import wraps
 from types import TracebackType
@@ -253,6 +262,14 @@ class SyncStreamWrapper(
             self.close()
             return False
 
+    def _finalize_on_close(self, wrapped: WrappedT) -> WrappedT:
+        """Proxy ``wrapped`` so closing it finalizes this wrapper."""
+        return finalize_on_close(
+            wrapped,
+            self._finalize_success,
+            execution_context=self._execution_context,
+        )
+
     def close(self) -> None:
         with self._execution_context():
             try:
@@ -455,6 +472,14 @@ class AsyncStreamWrapper(
                 return self._await_close(res)
             self._finalize_success()
             return res
+
+    def _finalize_on_aclose(self, wrapped: WrappedT) -> WrappedT:
+        """Proxy ``wrapped`` so async-closing it finalizes this wrapper."""
+        return finalize_on_aclose(
+            wrapped,
+            self._finalize_success,
+            execution_context=self._execution_context,
+        )
 
     if TYPE_CHECKING:
         # Declared for type checkers only. Defining them for real would make
@@ -689,6 +714,126 @@ def finalize_on_aclose(
     )
 
 
+class RawBodyState:
+    """Exhaustion and failure state for a tracked HTTP response byte stream.
+
+    Returned by :func:`track_raw_body` so a raw-response close hook can
+    distinguish a caller-interrupted stream from one that drained to EOF or
+    failed mid-read.
+    """
+
+    __slots__ = ("exhausted", "failed")
+    exhausted: bool
+    failed: bool
+
+    def __init__(self, *, exhausted: bool = False) -> None:
+        self.exhausted = exhausted
+        self.failed = False
+
+
+class _BaseTrackingByteStream(_ObjectProxy):
+    """Transparent proxy base for tracking HTTP byte-stream EOF and errors."""
+
+    def __init__(self, stream: object, state: RawBodyState) -> None:
+        super().__init__(stream)
+        self._self_state = state
+
+
+class _SyncTrackingByteStream(_BaseTrackingByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            iterator = iter(self.__wrapped__)
+        except BaseException:
+            self._self_state.failed = True
+            raise
+
+        def _drive() -> Iterator[bytes]:
+            try:
+                while True:
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        self._self_state.exhausted = True
+                        return
+                    except BaseException:
+                        self._self_state.failed = True
+                        raise
+                    yield chunk
+            finally:
+                if isinstance(iterator, Generator):
+                    iterator.close()
+
+        return _drive()
+
+
+class _AsyncTrackingByteStream(_BaseTrackingByteStream):
+    # wrapt.ObjectProxy defines __iter__ unconditionally; hide it on async-only
+    # streams so isinstance(..., Iterable) and iter() match the wrapped stream.
+    if not TYPE_CHECKING:
+        __iter__ = None
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            iterator = aiter(self.__wrapped__)
+        except BaseException:
+            self._self_state.failed = True
+            raise
+
+        async def _drive() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    try:
+                        chunk = await anext(iterator)
+                    except StopAsyncIteration:
+                        self._self_state.exhausted = True
+                        return
+                    except BaseException:
+                        self._self_state.failed = True
+                        raise
+                    yield chunk
+            finally:
+                if isinstance(iterator, AsyncGenerator):
+                    await iterator.aclose()
+
+        return _drive()
+
+
+class _DualTrackingByteStream(
+    _SyncTrackingByteStream, _AsyncTrackingByteStream
+):
+    pass
+
+
+def track_raw_body(http_response: object) -> RawBodyState:
+    """Track whether an HTTP response's byte stream reaches EOF or fails.
+
+    Wraps ``http_response.stream`` in place when present and not already
+    consumed (for example on ``httpx`` / ``httpx2`` responses, where
+    ``is_stream_consumed`` flips when iteration starts rather than at EOF).
+    """
+    state = RawBodyState(
+        exhausted=bool(getattr(http_response, "is_stream_consumed", False))
+    )
+    stream: object = getattr(http_response, "stream", None)
+    if state.exhausted or stream is None:
+        return state
+    has_sync = callable(getattr(stream, "__iter__", None))
+    has_async = callable(getattr(stream, "__aiter__", None))
+    if has_sync and has_async:
+        proxy: _BaseTrackingByteStream = _DualTrackingByteStream(stream, state)
+    elif has_sync:
+        proxy = _SyncTrackingByteStream(stream, state)
+    elif has_async:
+        proxy = _AsyncTrackingByteStream(stream, state)
+    else:
+        return state
+    try:
+        setattr(http_response, "stream", proxy)
+    except (AttributeError, TypeError):
+        pass
+    return state
+
+
 class SyncStreamManagerWrapper(
     _ObjectProxy,
     Generic[StreamT, InvocationT, SyncStreamWrapperT],
@@ -853,9 +998,11 @@ __all__ = [
     "AsyncStreamManagerWrapper",
     "AsyncStreamWrapper",
     "AsyncToolStreamWrapper",
+    "RawBodyState",
     "SyncStreamManagerWrapper",
     "SyncStreamWrapper",
     "SyncToolStreamWrapper",
     "finalize_on_aclose",
     "finalize_on_close",
+    "track_raw_body",
 ]

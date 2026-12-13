@@ -7,7 +7,13 @@ import asyncio
 import gc
 import inspect
 import timeit
-from collections.abc import AsyncGenerator, Generator, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    Generator,
+    Iterable,
+    Iterator,
+)
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
@@ -36,11 +42,13 @@ from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
     AsyncStreamWrapper,
     AsyncToolStreamWrapper,
+    RawBodyState,
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
     SyncToolStreamWrapper,
     finalize_on_aclose,
     finalize_on_close,
+    track_raw_body,
 )
 from opentelemetry.util.genai.types import ContentCapturingMode
 
@@ -2677,3 +2685,338 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.stream requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+def test_sync_stream_wrapper_finalize_on_close_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        def close(self):
+            seen.append(active.get())
+            super().close()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            pass
+
+    class Wrapper(SyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_close(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    wrapper.response.close()
+    wrapper.close()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_finalize_on_aclose_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        async def aclose(self):
+            seen.append(active.get())
+            await super().aclose()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        async def __aiter__(self):
+            if False:
+                yield 0
+
+        async def aclose(self):
+            pass
+
+    class Wrapper(AsyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_aclose(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    await wrapper.response.aclose()
+    await wrapper.aclose()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+class _FakeSyncByteStream:
+    def __init__(
+        self, chunks: list[bytes], *, error: BaseException | None = None
+    ):
+        self._chunks = chunks
+        self._error = error
+        self.generator_closed = False
+        self.tag = "sync-byte-stream"
+
+    def __iter__(self) -> Generator[bytes, None, None]:
+        try:
+            yield from self._chunks
+            if self._error is not None:
+                raise self._error
+        finally:
+            self.generator_closed = True
+
+
+class _FakeAsyncByteStream:
+    def __init__(
+        self, chunks: list[bytes], *, error: BaseException | None = None
+    ):
+        self._chunks = chunks
+        self._error = error
+        self.generator_closed = False
+        self.tag = "async-byte-stream"
+
+    async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        try:
+            for chunk in self._chunks:
+                yield chunk
+            if self._error is not None:
+                raise self._error
+        finally:
+            self.generator_closed = True
+
+
+class _FakeHttpResponse:
+    def __init__(self, stream: object, *, is_stream_consumed: bool = False):
+        self.stream = stream
+        self.is_stream_consumed = is_stream_consumed
+
+
+def test_track_raw_body_sync_exhausted():
+    raw_stream = _FakeSyncByteStream([b"a", b"b"])
+    response = _FakeHttpResponse(raw_stream)
+
+    state = track_raw_body(response)
+
+    assert isinstance(state, RawBodyState)
+    assert response.stream.tag == "sync-byte-stream"
+    assert not state.exhausted
+    assert not state.failed
+
+    assert list(response.stream) == [b"a", b"b"]
+    assert state.exhausted
+    assert not state.failed
+    assert raw_stream.generator_closed
+
+
+def test_track_raw_body_sync_partial_read_not_exhausted_or_failed():
+    raw_stream = _FakeSyncByteStream([b"a", b"b"])
+    response = _FakeHttpResponse(raw_stream)
+    state = track_raw_body(response)
+
+    it = iter(response.stream)
+    assert next(it) == b"a"
+    it.close()
+
+    assert not state.exhausted
+    assert not state.failed
+    assert raw_stream.generator_closed
+
+
+def test_track_raw_body_sync_error_sets_failed():
+    raw_stream = _FakeSyncByteStream([b"a"], error=RuntimeError("boom"))
+    response = _FakeHttpResponse(raw_stream)
+    state = track_raw_body(response)
+
+    it = iter(response.stream)
+    assert next(it) == b"a"
+    with pytest.raises(RuntimeError, match="boom"):
+        next(it)
+
+    assert not state.exhausted
+    assert state.failed
+    assert raw_stream.generator_closed
+
+
+@pytest.mark.asyncio
+async def test_track_raw_body_async_exhausted():
+    raw_stream = _FakeAsyncByteStream([b"a", b"b"])
+    response = _FakeHttpResponse(raw_stream)
+
+    state = track_raw_body(response)
+
+    assert response.stream.tag == "async-byte-stream"
+    assert [chunk async for chunk in response.stream] == [b"a", b"b"]
+    assert state.exhausted
+    assert not state.failed
+    assert raw_stream.generator_closed
+
+
+@pytest.mark.asyncio
+async def test_track_raw_body_async_partial_read_not_exhausted_or_failed():
+    raw_stream = _FakeAsyncByteStream([b"a", b"b"])
+    response = _FakeHttpResponse(raw_stream)
+    state = track_raw_body(response)
+
+    ait = aiter(response.stream)
+    assert await anext(ait) == b"a"
+    await ait.aclose()
+
+    assert not state.exhausted
+    assert not state.failed
+    assert raw_stream.generator_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("boom"), asyncio.CancelledError()],
+)
+async def test_track_raw_body_async_error_sets_failed(error):
+    raw_stream = _FakeAsyncByteStream([b"a"], error=error)
+    response = _FakeHttpResponse(raw_stream)
+    state = track_raw_body(response)
+
+    ait = aiter(response.stream)
+    assert await anext(ait) == b"a"
+    with pytest.raises(type(error)):
+        await anext(ait)
+
+    assert not state.exhausted
+    assert state.failed
+    assert raw_stream.generator_closed
+
+
+def test_track_raw_body_preserves_sync_async_stream_shape():
+    sync_response = _FakeHttpResponse(_FakeSyncByteStream([b"a"]))
+    track_raw_body(sync_response)
+    assert isinstance(sync_response.stream, Iterable)
+    assert not isinstance(sync_response.stream, AsyncIterable)
+    assert not hasattr(sync_response.stream, "__aiter__")
+
+    async_response = _FakeHttpResponse(_FakeAsyncByteStream([b"a"]))
+    track_raw_body(async_response)
+    assert isinstance(async_response.stream, AsyncIterable)
+    assert not isinstance(async_response.stream, Iterable)
+    with pytest.raises(TypeError):
+        iter(async_response.stream)
+
+    class _DualStream:
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"s"
+
+        async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+            yield b"a"
+
+    dual_response = _FakeHttpResponse(_DualStream())
+    dual_state = track_raw_body(dual_response)
+    assert isinstance(dual_response.stream, Iterable)
+    assert isinstance(dual_response.stream, AsyncIterable)
+    assert list(dual_response.stream) == [b"s"]
+    assert dual_state.exhausted
+
+
+def test_track_raw_body_iter_and_aiter_errors_set_failed():
+    class _FailingSyncIter:
+        def __iter__(self) -> Iterator[bytes]:
+            raise RuntimeError("iter boom")
+
+    sync_response = _FakeHttpResponse(_FailingSyncIter())
+    sync_state = track_raw_body(sync_response)
+    with pytest.raises(RuntimeError, match="iter boom"):
+        iter(sync_response.stream)
+    assert not sync_state.exhausted
+    assert sync_state.failed
+
+    class _FailingAsyncIter:
+        def __aiter__(self):
+            raise RuntimeError("aiter boom")
+
+    async_response = _FakeHttpResponse(_FailingAsyncIter())
+    async_state = track_raw_body(async_response)
+    with pytest.raises(RuntimeError, match="aiter boom"):
+        aiter(async_response.stream)
+    assert not async_state.exhausted
+    assert async_state.failed
+
+
+def test_track_raw_body_readonly_stream_does_not_raise():
+    raw_stream = _FakeSyncByteStream([b"a"])
+
+    class _ReadOnlyResponse:
+        is_stream_consumed = False
+
+        @property
+        def stream(self):
+            return raw_stream
+
+    response = _ReadOnlyResponse()
+    state = track_raw_body(response)
+    assert not state.exhausted
+    assert not state.failed
+    assert response.stream is raw_stream
+
+
+def test_track_raw_body_already_consumed_or_missing_stream():
+    raw_stream = _FakeSyncByteStream([b"a"])
+    consumed = _FakeHttpResponse(raw_stream, is_stream_consumed=True)
+    consumed_state = track_raw_body(consumed)
+    assert consumed_state.exhausted
+    assert not consumed_state.failed
+    assert consumed.stream is raw_stream
+
+    no_stream = _FakeHttpResponse(None)
+    no_stream_state = track_raw_body(no_stream)
+    assert not no_stream_state.exhausted
+    assert not no_stream_state.failed
+    assert no_stream.stream is None

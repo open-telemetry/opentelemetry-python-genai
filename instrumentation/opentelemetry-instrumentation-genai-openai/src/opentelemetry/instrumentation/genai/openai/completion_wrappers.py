@@ -15,8 +15,6 @@ from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamWrapper,
-    finalize_on_aclose,
-    finalize_on_close,
 )
 
 from ._raw_response import _http_lib
@@ -148,11 +146,7 @@ class CompletionStreamWrapper(
     def response(self) -> _http_lib.Response:
         # A caller can close this HTTP response instead of the stream, so
         # that close has to finalize telemetry too.
-        return finalize_on_close(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_close(self._self_stream.response)
 
 
 class AsyncCompletionStreamWrapper(
@@ -188,11 +182,7 @@ class AsyncCompletionStreamWrapper(
     @property
     def response(self) -> _http_lib.Response:
         # See CompletionStreamWrapper.response.
-        return finalize_on_aclose(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 __all__ = [

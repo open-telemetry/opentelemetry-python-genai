@@ -802,6 +802,49 @@ async def test_async_interactions_create_stream_closed_early(
     _assert_closed_early_span(otel_mocker, content_mode, received_text)
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_stream")
+def test_sync_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = client.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_stream")
+@pytest.mark.asyncio
+async def test_async_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = await client.aio.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
 # `interactions.get` — the query string differs between the two SDK module
 # layouts (2.8 sends none on a plain get, 2.9+ sends `stream=false`), so these
 # match on the path alone and assert on the recorded request where the query
