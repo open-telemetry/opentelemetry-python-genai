@@ -327,7 +327,10 @@ def _apply_usage(
     if not hop_usages:
         return
     invocation.input_tokens = _sum_tokens(
-        usage.total_input_tokens for usage in hop_usages
+        _sum_tokens(
+            (usage.total_input_tokens, _get_field(usage, "total_tool_use_tokens"))
+        )
+        for usage in hop_usages
     )
     # total_output_tokens excludes thoughts; output_tokens must be the full
     # output count including reasoning tokens.
@@ -344,7 +347,11 @@ def _apply_usage(
             usage.total_thought_tokens for usage in hop_usages
         )
         invocation.set_input_tokens(
-            _modality_tokens(hop_usages, "input_tokens_by_modality")
+            _modality_tokens(
+                hop_usages,
+                "input_tokens_by_modality",
+                "tool_use_tokens_by_modality",
+            )
         )
         invocation.set_output_tokens(
             _modality_tokens(hop_usages, "output_tokens_by_modality")
@@ -360,22 +367,23 @@ def _sum_tokens(counts: Iterable[int | None]) -> int | None:
 
 
 def _modality_tokens(
-    hop_usages: Sequence[Usage], name: str
+    hop_usages: Sequence[Usage], *names: str
 ) -> ModalityTokens | None:
     totals: dict[str, int | None] = {}
     reported = False
     for usage in hop_usages:
-        entries = _get_field(usage, name)
-        if entries is None:
-            continue
-        reported = True
-        for entry in entries:
-            modality = _get_field(entry, "modality") or ""
-            tokens = _get_field(entry, "tokens")
-            if modality not in totals:
-                totals[modality] = tokens
-            else:
-                totals[modality] = _sum_tokens((totals[modality], tokens))
+        for name in names:
+            entries = _get_field(usage, name)
+            if entries is None:
+                continue
+            reported = True
+            for entry in entries:
+                modality = _get_field(entry, "modality") or ""
+                tokens = _get_field(entry, "tokens")
+                if modality not in totals:
+                    totals[modality] = tokens
+                else:
+                    totals[modality] = _sum_tokens((totals[modality], tokens))
     if not reported:
         return None
     return list(totals.items())

@@ -382,6 +382,24 @@ def _modality_tokens(
     return [(entry.modality or "", entry.token_count) for entry in entries]
 
 
+def _merge_modality_tokens(
+    *groups: ModalityTokens | None,
+) -> ModalityTokens | None:
+    totals: dict[str, int | None] = {}
+    present = False
+    for group in groups:
+        if group is None:
+            continue
+        present = True
+        for modality, count in group:
+            if modality not in totals:
+                totals[modality] = count
+            elif count is not None:
+                prev = totals[modality]
+                totals[modality] = count if prev is None else prev + count
+    return list(totals.items()) if present else None
+
+
 def _get_response_property(response: GenerateContentResponse, path: str):
     path_segments = path.split(".")
     current_context = response
@@ -391,7 +409,7 @@ def _get_response_property(response: GenerateContentResponse, path: str):
         if isinstance(current_context, dict):
             current_context = current_context.get(path_segment)
         else:
-            current_context = getattr(current_context, path_segment)
+            current_context = getattr(current_context, path_segment, None)
     return current_context
 
 
@@ -441,6 +459,9 @@ def _apply_response_attributes(
     input_tokens = _get_response_property(
         response, "usage_metadata.prompt_token_count"
     )
+    tool_use_tokens = _get_response_property(
+        response, "usage_metadata.tool_use_prompt_token_count"
+    )
     output_tokens = _get_response_property(
         response, "usage_metadata.candidates_token_count"
     )
@@ -454,6 +475,10 @@ def _apply_response_attributes(
         invocation.cache_read_input_tokens = cached_tokens
     if input_tokens is not None and isinstance(input_tokens, int):
         invocation.input_tokens = input_tokens
+    if tool_use_tokens is not None and isinstance(tool_use_tokens, int):
+        # prompt_token_count excludes built-in tool-use prompt tokens.
+        prompt_tokens = input_tokens if isinstance(input_tokens, int) else 0
+        invocation.input_tokens = prompt_tokens + tool_use_tokens
     if output_tokens is not None and isinstance(output_tokens, int):
         invocation.output_tokens = output_tokens
     if thinking_tokens is not None and isinstance(thinking_tokens, int):
@@ -466,7 +491,14 @@ def _apply_response_attributes(
         invocation.output_tokens = candidates_tokens + thinking_tokens
     if response.usage_metadata is not None:
         invocation.set_input_tokens(
-            _modality_tokens(response, "usage_metadata.prompt_tokens_details")
+            _merge_modality_tokens(
+                _modality_tokens(
+                    response, "usage_metadata.prompt_tokens_details"
+                ),
+                _modality_tokens(
+                    response, "usage_metadata.tool_use_prompt_tokens_details"
+                ),
+            )
         )
         invocation.set_output_tokens(
             _modality_tokens(
