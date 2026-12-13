@@ -1,1 +1,1 @@
-Include built-in tool-use prompt tokens (`tool_use_prompt_token_count` and `total_tool_use_tokens`) in `google-genai` span input token totals ([#1244](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1244))
+Include built-in tool-use prompt tokens in google-genai span input token totals
