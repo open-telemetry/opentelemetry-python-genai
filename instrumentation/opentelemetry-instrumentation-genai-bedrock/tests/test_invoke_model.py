@@ -35,6 +35,16 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
+
+from .bedrock_bodies import (
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_REQUEST,
+    LLAMA_MODEL_ID,
+    LLAMA_REQUEST,
+    TITAN_MODEL_ID,
+    TITAN_REQUEST,
+)
 
 
 def test_invoke_model_anthropic_messages(
@@ -554,31 +564,12 @@ def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
         assert invocation.seed == 0
 
 
-#: The request the cassettes below replay: a file-like body carrying the fields
-#: the extraction reads.
-ANTHROPIC_MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
-ANTHROPIC_REQUEST = json.dumps(
-    {
-        "anthropic_version": "bedrock-2023-05-31",
-        "max_tokens": 50,
-        "temperature": 0.3,
-        "top_p": 0.9,
-        "top_k": 40,
-        "system": "You are a helpful assistant.",
-        "messages": [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "hello"}],
-            }
-        ],
-    }
-).encode()
-
-
 @pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
 def test_file_like_body_attributes_are_recorded(
+    content_capture,
     bedrock_client,
-    instrument_with_content,
+    instrument_bedrock,
     span_exporter,
 ) -> None:
     """Request attributes come from the file-like body the SDK read."""
@@ -588,32 +579,27 @@ def test_file_like_body_attributes_are_recorded(
     )
     response["body"].read()
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    span = spans[0]
+    (span,) = span_exporter.get_finished_spans()
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
-    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    assert input_messages[0]["parts"][0]["content"] == "hello"
-
-
-#: The request the streaming cassette replays: a Llama body, which is text
-#: prompt shaped rather than message shaped.
-LLAMA_MODEL_ID = "meta.llama3-8b-instruct-v1:0"
-LLAMA_REQUEST = json.dumps(
-    {
-        "prompt": "Say this is a test",
-        "max_gen_len": 10,
-        "temperature": 0.8,
-        "top_p": 0.9,
-    }
-).encode()
+    if content_capture is ContentCapturingMode.NO_CONTENT:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert (
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        )
+    else:
+        input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert input_messages[0]["parts"][0]["content"] == "hello"
+        assert span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"content": "You are a helpful assistant.", "type": "text"},
+        )
 
 
 @pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
 def test_file_like_body_attributes_are_recorded_stream(
     bedrock_client,
     instrument_with_content,
@@ -624,14 +610,12 @@ def test_file_like_body_attributes_are_recorded_stream(
         modelId=LLAMA_MODEL_ID,
         body=io.BytesIO(LLAMA_REQUEST),
     )
-    # The response is a recorded event stream; draining it leaves the span to
-    # end the way a caller's loop would.
+    # The recorded response is an event stream; draining it ends the span the
+    # way a caller's loop would.
     for _ in response["body"]:
         pass
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    span = spans[0]
+    (span,) = span_exporter.get_finished_spans()
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
@@ -647,24 +631,16 @@ def test_embedding_request_body_is_recorded(
 ) -> None:
     """Embeddings read their request body the same way, and record it.
 
-    The response carries no embedding of its own, so the dimension count can
-    only have come from the request body the SDK read.
+    An embeddings span carries no content-bearing attribute, so there is no
+    second content-capture mode to assert here.
     """
-    request_body = json.dumps(
-        {
-            "inputText": "Hello world",
-            "dimensions": 512,
-            "normalize": True,
-        }
-    ).encode()
-
     response = bedrock_client.invoke_model(
-        modelId="amazon.titan-embed-text-v2:0",
-        body=io.BytesIO(request_body),
+        modelId=TITAN_MODEL_ID,
+        body=io.BytesIO(TITAN_REQUEST),
     )
     response["body"].read()
 
-    span = span_exporter.get_finished_spans()[0]
+    (span,) = span_exporter.get_finished_spans()
     assert (
         span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
         == 512
@@ -677,11 +653,10 @@ def test_a_failed_call_keeps_the_provider_error_and_the_body(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """Extraction still runs, and still does not raise, when the call fails.
+    """A failed call keeps the provider's error and still extracts.
 
-    The request is read out of the capture after the SDK call, while the
-    provider's exception is in flight, so a value or a shape the extractor
-    cannot handle has to be dropped rather than replace that exception.
+    Extraction runs after the SDK call, while the provider's exception is in
+    flight, so the body the SDK read has to cost the attributes nothing.
     """
     with pytest.raises(ClientError) as raised:
         bedrock_client.invoke_model(
@@ -690,11 +665,33 @@ def test_a_failed_call_keeps_the_provider_error_and_the_body(
         )
 
     assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
-    span = span_exporter.get_finished_spans()[0]
+    (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code is StatusCode.ERROR
-    # The body was already read, so the request attributes are still recorded.
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+
+
+@pytest.mark.vcr
+def test_a_retry_rereads_the_body_and_keeps_what_was_captured(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A 500 the SDK retries rereads the body; the capture survives it."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    # Two recorded interactions, so the SDK really did make a second call.
+    assert response["ResponseMetadata"]["RetryAttempts"] == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
 
 
 #: A JSON number too large for a float parses to ``inf``, and ``int(inf)``
@@ -709,11 +706,7 @@ TOO_LARGE_FOR_FLOAT = int("1" * 401)
 def test_extract_invoke_model_request_drops_a_number_too_large_for_int(
     tracer_provider,
 ) -> None:
-    """A max_tokens the extractor cannot convert is dropped, not raised.
-
-    Extraction runs while the provider's exception may be in flight, so an
-    unconvertible value must cost the attribute and nothing else.
-    """
+    """A max_tokens the extractor cannot convert is dropped, not raised."""
     handler = TelemetryHandler(tracer_provider=tracer_provider)
     with handler.inference(provider="aws.bedrock") as invocation:
         extract_invoke_model_request(
