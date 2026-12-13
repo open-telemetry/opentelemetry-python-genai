@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import threading
 from collections.abc import Mapping
+from contextlib import closing
 from typing import Any
 from unittest import mock
 
@@ -29,6 +32,7 @@ except ModuleNotFoundError:
     PromptTokensDetailsWrapper = None
     LiteLLMUsage = None
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.instrumentation.genai.dspy.utils import (
     extract_lm_input_messages,
@@ -46,6 +50,8 @@ from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
+_USES_CUSTOM_ENGINE = not hasattr(dspy.BaseLM, "forward")
+
 
 class AttrDict(dict):
     """Dictionary supporting attribute access for cross-DSPy-version compatibility."""
@@ -53,6 +59,117 @@ class AttrDict(dict):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.__dict__ = self
+
+
+def _build_lm15_usage(usage_spec: Mapping[str, Any] | object) -> Any:
+    if isinstance(usage_spec, dspy.lm15.Usage):
+        return usage_spec
+
+    def _get(obj: Any, key: str) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    prompt_details = _get(usage_spec, "prompt_tokens_details")
+    if prompt_details is None:
+        prompt_details = _get(usage_spec, "input_tokens_details")
+    completion_details = _get(usage_spec, "completion_tokens_details")
+    if completion_details is None:
+        completion_details = _get(usage_spec, "output_tokens_details")
+
+    in_tokens = _get(usage_spec, "prompt_tokens")
+    if in_tokens is None:
+        in_tokens = _get(usage_spec, "input_tokens")
+    out_tokens = _get(usage_spec, "completion_tokens")
+    if out_tokens is None:
+        out_tokens = _get(usage_spec, "output_tokens")
+
+    cache_read = _get(usage_spec, "cache_read_tokens")
+    if cache_read is None and prompt_details is not None:
+        cache_read = _get(prompt_details, "cached_tokens")
+
+    cache_write = _get(usage_spec, "cache_write_tokens")
+    if cache_write is None and prompt_details is not None:
+        cache_write = _get(prompt_details, "cache_write_tokens")
+        if cache_write is None:
+            cache_write = _get(prompt_details, "cache_creation_tokens")
+
+    reasoning = _get(usage_spec, "reasoning_tokens")
+    if reasoning is None and completion_details is not None:
+        reasoning = _get(completion_details, "reasoning_tokens")
+        if reasoning is None:
+            reasoning = _get(completion_details, "thinking_tokens")
+
+    input_audio = (
+        _get(prompt_details, "audio_tokens")
+        if prompt_details is not None
+        else None
+    )
+    if input_audio is None:
+        input_audio = _get(usage_spec, "input_audio_tokens")
+
+    output_audio = (
+        _get(completion_details, "audio_tokens")
+        if completion_details is not None
+        else None
+    )
+    if output_audio is None:
+        output_audio = _get(usage_spec, "output_audio_tokens")
+
+    return dspy.lm15.Usage(
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        reasoning_tokens=reasoning,
+        input_audio_tokens=input_audio,
+        output_audio_tokens=output_audio,
+    )
+
+
+class _ScriptedEngine:
+    def __init__(self, handler: Any, stream_handler: Any = None) -> None:
+        self._handler = handler
+        self._stream_handler = stream_handler
+        self.requests: list[Any] = []
+        self.stream_requests: list[Any] = []
+
+    def complete(self, request: Any) -> Any:
+        self.requests.append(request)
+        return self._handler(request)
+
+    def stream(self, request: Any) -> Any:
+        self.stream_requests.append(request)
+        if self._stream_handler is not None:
+            return self._stream_handler(request)
+        return dspy.lm15.response_to_events(self._handler(request))
+
+
+class _ScriptedAsyncEngine:
+    def __init__(self, handler: Any, stream_handler: Any = None) -> None:
+        self._handler = handler
+        self._stream_handler = stream_handler
+        self.requests: list[Any] = []
+        self.stream_requests: list[Any] = []
+
+    async def complete(self, request: Any) -> Any:
+        self.requests.append(request)
+        result = self._handler(request)
+        if hasattr(result, "__await__"):
+            return await result
+        return result
+
+    async def stream(self, request: Any) -> Any:
+        self.stream_requests.append(request)
+        if self._stream_handler is not None:
+            async for event in self._stream_handler(request):
+                yield event
+            return
+        result = self._handler(request)
+        if hasattr(result, "__await__"):
+            result = await result
+        for event in dspy.lm15.response_to_events(result):
+            yield event
 
 
 class FakeLM(dspy.LM):
@@ -65,14 +182,53 @@ class FakeLM(dspy.LM):
         model_type: str = "chat",
         **kwargs: Any,
     ) -> None:
-        super().__init__(
-            model=model,
-            api_key="fake-api-key",
-            model_type=model_type,
-            **kwargs,
-        )
         self._responses = list(responses or ["Paris"])
         self._idx = 0
+        if _USES_CUSTOM_ENGINE:
+            kwargs.pop("api_key", None)
+            kwargs.setdefault("cache", False)
+            super().__init__(
+                model=model,
+                model_type=model_type,
+                engine=_ScriptedEngine(self._complete_lm15),
+                async_engine=_ScriptedAsyncEngine(self._complete_lm15),
+                **kwargs,
+            )
+        else:
+            super().__init__(
+                model=model,
+                api_key="fake-api-key",
+                model_type=model_type,
+                **kwargs,
+            )
+
+    def _next_usage_spec(self) -> Mapping[str, Any] | object:
+        return {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+        }
+
+    def _complete_lm15(self, request: Any) -> Any:
+        resp_text = self._responses[self._idx % len(self._responses)]
+        self._idx += 1
+        usage_spec = self._next_usage_spec()
+        if isinstance(usage_spec, Mapping):
+            provider_data = {"usage": dict(usage_spec)}
+        elif hasattr(usage_spec, "model_dump"):
+            provider_data = {"usage": usage_spec.model_dump()}
+        else:
+            provider_data = None
+        return dspy.lm15.Response(
+            id="chatcmpl-123",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(
+                dspy.lm15.TextPart(str(resp_text))
+            ),
+            finish_reason="stop",
+            usage=_build_lm15_usage(usage_spec),
+            provider_data=provider_data,
+        )
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         resp_text = self._responses[self._idx % len(self._responses)]
@@ -95,11 +251,7 @@ class FakeLM(dspy.LM):
                 "choices": [choice],
                 "model": "gpt-4o-2024-05-13",
                 "id": "chatcmpl-123",
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 5,
-                    "total_tokens": 15,
-                },
+                "usage": self._next_usage_spec(),
             }
         )
 
@@ -167,7 +319,17 @@ def test_lm_call_sync_messages(
         content_capture="SPAN_ONLY",
     ):
         lm = FakeLM(responses=["Berlin"])
-        res = lm(messages=[{"role": "user", "content": "Capital of Germany?"}])
+        if _USES_CUSTOM_ENGINE:
+            res = lm(
+                dspy.lm15.Request(
+                    model=lm.model,
+                    messages=[dspy.lm15.Message.user("Capital of Germany?")],
+                )
+            )
+        else:
+            res = lm(
+                messages=[{"role": "user", "content": "Capital of Germany?"}]
+            )
 
     assert res is not None
 
@@ -235,32 +397,78 @@ def _make_request(lm: FakeLM, **kwargs: Any) -> Any:
     )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    "parameter,value,attribute",
+    "parameter,value,attribute,unset_attribute",
     [
-        ("temperature", 0.2, GenAI.GEN_AI_REQUEST_TEMPERATURE),
-        ("max_tokens", 37, GenAI.GEN_AI_REQUEST_MAX_TOKENS),
+        (
+            "temperature",
+            0.2,
+            GenAI.GEN_AI_REQUEST_TEMPERATURE,
+            GenAI.GEN_AI_REQUEST_MAX_TOKENS,
+        ),
+        (
+            "max_tokens",
+            37,
+            GenAI.GEN_AI_REQUEST_MAX_TOKENS,
+            GenAI.GEN_AI_REQUEST_TEMPERATURE,
+        ),
     ],
 )
-def test_explicit_request_parameters(
-    instrument_dspy: DSPyInstrumentor,
+async def test_explicit_request_parameters(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
     span_exporter,
+    use_async: bool,
     parameter: str,
     value: float,
     attribute: str,
+    unset_attribute: str,
 ) -> None:
-    lm = FakeLM(temperature=0.9, max_tokens=100)
-    request = _make_request(lm, **{parameter: value})
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        lm = FakeLM(temperature=0.9, max_tokens=100)
+        request = _make_request(lm, **{parameter: value})
 
-    with mock.patch.object(lm, "forward", wraps=lm.forward) as forward:
-        lm(request=request)
+        if _USES_CUSTOM_ENGINE:
+            if use_async:
+                await lm.acall(request=request)
+                recorded_request = lm.async_engine.requests[-1]
+            else:
+                lm(request=request)
+                recorded_request = lm.engine.requests[-1]
+            assert getattr(recorded_request.config, parameter) == value
+        else:
+            method = "aforward" if use_async else "forward"
+            with mock.patch.object(
+                lm, method, wraps=getattr(lm, method)
+            ) as forward:
+                if use_async:
+                    await lm.acall(request=request)
+                else:
+                    lm(request=request)
+            expected_kwarg = forward.call_args.kwargs.get(
+                parameter
+            ) or forward.call_args.kwargs.get("max_completion_tokens")
+            assert expected_kwarg == value
 
-    expected_kwarg = forward.call_args.kwargs.get(
-        parameter
-    ) or forward.call_args.kwargs.get("max_completion_tokens")
-    assert expected_kwarg == value
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[attribute] == value
+    if _USES_CUSTOM_ENGINE:
+        assert unset_attribute not in span.attributes
+    input_messages = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+    assert len(input_messages) == 1
+    assert input_messages[0]["role"] == "user"
+    assert input_messages[0]["parts"] == (
+        {"type": "text", "content": "Capital of France?"},
+    )
 
 
 def test_lm_call_typed_response(
@@ -395,20 +603,36 @@ def test_lm_call_error(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
 ) -> None:
-    lm = FakeLM()
+    if _USES_CUSTOM_ENGINE:
+        from dspy.utils.exceptions import LMUnexpectedError
 
-    with mock.patch.object(
-        lm, "forward", side_effect=RuntimeError("Model unreachable")
-    ):
-        with pytest.raises(RuntimeError, match="Model unreachable"):
+        def _fail(_request: Any) -> Any:
+            raise RuntimeError("Model unreachable")
+
+        lm = dspy.LM(
+            "openai/gpt-4o",
+            engine=_ScriptedEngine(_fail),
+            num_retries=0,
+            cache=False,
+        )
+        with pytest.raises(LMUnexpectedError, match="Model unreachable"):
             lm("Hello")
+        expected_error_type = "dspy.utils.exceptions.LMUnexpectedError"
+    else:
+        lm = FakeLM()
+        with mock.patch.object(
+            lm, "forward", side_effect=RuntimeError("Model unreachable")
+        ):
+            with pytest.raises(RuntimeError, match="Model unreachable"):
+                lm("Hello")
+        expected_error_type = "RuntimeError"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
 
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[error_attributes.ERROR_TYPE] == "RuntimeError"
+    assert span.attributes[error_attributes.ERROR_TYPE] == expected_error_type
 
 
 @pytest.mark.anyio
@@ -457,9 +681,17 @@ async def test_lm_acall_async_messages(
         content_capture="SPAN_ONLY",
     ):
         lm = FakeLM(responses=["London"])
-        res = await lm.acall(
-            messages=[{"role": "user", "content": "Capital of UK?"}]
-        )
+        if _USES_CUSTOM_ENGINE:
+            res = await lm.acall(
+                dspy.lm15.Request(
+                    model=lm.model,
+                    messages=[dspy.lm15.Message.user("Capital of UK?")],
+                )
+            )
+        else:
+            res = await lm.acall(
+                messages=[{"role": "user", "content": "Capital of UK?"}]
+            )
 
     assert res is not None
 
@@ -519,20 +751,37 @@ async def test_lm_acall_async_error(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
 ) -> None:
-    lm = FakeLM()
+    if _USES_CUSTOM_ENGINE:
+        from dspy.utils.exceptions import LMUnexpectedError
 
-    with mock.patch.object(
-        lm, "aforward", side_effect=ConnectionError("Network timeout")
-    ):
-        with pytest.raises(ConnectionError, match="Network timeout"):
+        async def _afail(_request: Any) -> Any:
+            raise ConnectionError("Network timeout")
+
+        lm = dspy.LM(
+            "openai/gpt-4o",
+            engine=_ScriptedEngine(lambda _req: None),
+            async_engine=_ScriptedAsyncEngine(_afail),
+            num_retries=0,
+            cache=False,
+        )
+        with pytest.raises(LMUnexpectedError, match="Network timeout"):
             await lm.acall("Hello")
+        expected_error_type = "dspy.utils.exceptions.LMUnexpectedError"
+    else:
+        lm = FakeLM()
+        with mock.patch.object(
+            lm, "aforward", side_effect=ConnectionError("Network timeout")
+        ):
+            with pytest.raises(ConnectionError, match="Network timeout"):
+                await lm.acall("Hello")
+        expected_error_type = "ConnectionError"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
 
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[error_attributes.ERROR_TYPE] == expected_error_type
 
 
 def test_lm_content_capture_disabled(
@@ -565,7 +814,12 @@ def test_dummy_lm_not_instrumented(
 ) -> None:
     dummy = DummyLM([{"answer": "Paris"}])
     res = dummy("What is the capital of France?")
-    assert res == ["[[ ## answer ## ]]\nParis"]
+    expected = (
+        ["<answer>\nParis\n</answer>"]
+        if _USES_CUSTOM_ENGINE
+        else ["[[ ## answer ## ]]\nParis"]
+    )
+    assert res == expected
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 0
@@ -1217,10 +1471,34 @@ def test_lm_multiple_choices_different_finish_reasons(
 ) -> None:
     class MultiChoiceLM(dspy.LM):
         def __init__(self) -> None:
-            super().__init__(
-                model="openai/gpt-4o",
-                api_key="fake-api-key",
-                model_type="chat",
+            self._choice_idx = 0
+            if _USES_CUSTOM_ENGINE:
+                super().__init__(
+                    model="openai/gpt-4o",
+                    model_type="chat",
+                    engine=_ScriptedEngine(self._complete_lm15),
+                    cache=False,
+                )
+            else:
+                super().__init__(
+                    model="openai/gpt-4o",
+                    api_key="fake-api-key",
+                    model_type="chat",
+                )
+
+        def _complete_lm15(self, _request: Any) -> Any:
+            choices = [
+                ("First choice", "stop"),
+                ("Second choice", "length"),
+            ]
+            text, finish_reason = choices[self._choice_idx % len(choices)]
+            self._choice_idx += 1
+            return dspy.lm15.Response(
+                id="chatcmpl-multi",
+                model="gpt-4o-2024-05-13",
+                message=dspy.lm15.Message.assistant(dspy.lm15.TextPart(text)),
+                finish_reason=finish_reason,
+                usage=dspy.lm15.Usage(input_tokens=5, output_tokens=10),
             )
 
         def forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -1299,10 +1577,36 @@ async def test_lm_concurrent_history_isolation(
 
     class InterleavedLM(dspy.LM):
         def __init__(self) -> None:
-            super().__init__(
-                model="openai/gpt-4o",
-                api_key="fake-api-key",
-                model_type="chat",
+            if _USES_CUSTOM_ENGINE:
+                super().__init__(
+                    model="openai/gpt-4o",
+                    model_type="chat",
+                    engine=_ScriptedEngine(lambda _req: None),
+                    async_engine=_ScriptedAsyncEngine(self._acomplete_lm15),
+                    cache=False,
+                )
+            else:
+                super().__init__(
+                    model="openai/gpt-4o",
+                    api_key="fake-api-key",
+                    model_type="chat",
+                )
+
+        async def _acomplete_lm15(self, request: Any) -> Any:
+            call_id = (request.config.extensions or {}).get("call_id")
+            delay = 0.05 if call_id == "call-1" else 0.01
+            await asyncio.sleep(delay)
+            return dspy.lm15.Response(
+                id=f"id-{call_id}",
+                model=f"gpt-4o-{call_id}",
+                message=dspy.lm15.Message.assistant(
+                    dspy.lm15.TextPart(f"Result for {call_id}")
+                ),
+                finish_reason="stop",
+                usage=dspy.lm15.Usage(
+                    input_tokens=5 if call_id == "call-1" else 10,
+                    output_tokens=5,
+                ),
             )
 
         async def aforward(self, *args: Any, **kwargs: Any) -> Any:
@@ -1507,10 +1811,8 @@ class DetailedUsageLM(FakeLM):
             )
         )
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        response = super().forward(*args, **kwargs)
-        response["usage"] = self._usage
-        return response
+    def _next_usage_spec(self) -> Mapping[str, Any] | object:
+        return self._usage
 
 
 @pytest.mark.anyio
@@ -1546,6 +1848,49 @@ class DetailedUsageLM(FakeLM):
             marks=pytest.mark.skipif(
                 LiteLLMUsage is None, reason="requires litellm"
             ),
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "prompt_tokens_details": {
+                    "cached_tokens": 4,
+                    "cache_write_tokens": 2,
+                    "text_tokens": 6,
+                    "image_tokens": 3,
+                    "audio_tokens": 1,
+                    "cached_tokens_details": {
+                        "text_tokens": 2,
+                        "image_tokens": 1,
+                        "audio_tokens": 1,
+                    },
+                },
+                "completion_tokens_details": {
+                    "reasoning_tokens": 3,
+                    "text_tokens": 4,
+                    "image_tokens": 1,
+                    "audio_tokens": 2,
+                },
+            },
+            {
+                GenAI.GEN_AI_USAGE_INPUT_TOKENS: 10,
+                GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 5,
+                GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 4,
+                "gen_ai.usage.cache_write.input_tokens": 2,
+                GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 3,
+                "gen_ai.usage.text.input_tokens": 6,
+                "gen_ai.usage.image.input_tokens": 3,
+                "gen_ai.usage.audio.input_tokens": 1,
+                "gen_ai.usage.text.cache_read.input_tokens": 2,
+                "gen_ai.usage.image.cache_read.input_tokens": 1,
+                "gen_ai.usage.audio.cache_read.input_tokens": 1,
+                "gen_ai.usage.text.output_tokens": 4,
+                "gen_ai.usage.image.output_tokens": 1,
+                "gen_ai.usage.audio.output_tokens": 2,
+            },
+            (),
+            id="prompt_and_completion_details_dict",
         ),
         pytest.param(
             {
@@ -1770,3 +2115,678 @@ async def test_lm_acall_disable_history_keeps_response_metadata(
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_lm_native_multi_candidate_usage_breakdown(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    responses = [
+        dspy.lm15.Response(
+            id="resp_1",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Paris")),
+            finish_reason="stop",
+            usage=dspy.lm15.Usage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_read_tokens=4,
+                cache_write_tokens=2,
+                reasoning_tokens=3,
+                input_audio_tokens=1,
+                output_audio_tokens=2,
+            ),
+            provider_data={
+                "usage": {
+                    "prompt_tokens_details": {
+                        "text_tokens": 6,
+                        "image_tokens": 3,
+                        "audio_tokens": 1,
+                        "cached_tokens_details": {
+                            "text_tokens": 2,
+                            "image_tokens": 1,
+                            "audio_tokens": 1,
+                        },
+                    },
+                    "completion_tokens_details": {
+                        "text_tokens": 4,
+                        "image_tokens": 1,
+                        "audio_tokens": 2,
+                    },
+                }
+            },
+        ),
+        dspy.lm15.Response(
+            id="resp_2",
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Lyon")),
+            finish_reason="length",
+            usage=dspy.lm15.Usage(
+                input_tokens=12,
+                output_tokens=7,
+                cache_read_tokens=5,
+                cache_write_tokens=3,
+                reasoning_tokens=2,
+                input_audio_tokens=2,
+                output_audio_tokens=3,
+            ),
+            provider_data={
+                "usage": {
+                    "input_tokens_details": {
+                        "text_tokens": 8,
+                        "image_tokens": 4,
+                        "audio_tokens": 2,
+                        "cached_tokens_details": {
+                            "text_tokens": 3,
+                            "audio_tokens": 2,
+                        },
+                    },
+                    "output_tokens_details": {
+                        "text_tokens": 5,
+                        "image_tokens": 2,
+                        "audio_tokens": 3,
+                    },
+                }
+            },
+        ),
+    ]
+    idx = 0
+
+    def _next(_request: Any) -> Any:
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        engine=_ScriptedEngine(_next),
+        async_engine=_ScriptedAsyncEngine(_next),
+        cache=True,
+    )
+    prompt = f"Two French cities ({use_async})?"
+    if use_async:
+        res = await lm.acall(prompt, n=2)
+    else:
+        res = lm(prompt, n=2)
+    assert res == ["Paris", "Lyon"]
+
+    (span,) = span_exporter.get_finished_spans()
+    expected_attrs = {
+        GenAI.GEN_AI_USAGE_INPUT_TOKENS: 22,
+        GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 12,
+        GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 9,
+        "gen_ai.usage.cache_write.input_tokens": 5,
+        GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 5,
+        "gen_ai.usage.text.input_tokens": 14,
+        "gen_ai.usage.image.input_tokens": 7,
+        "gen_ai.usage.audio.input_tokens": 3,
+        "gen_ai.usage.text.cache_read.input_tokens": 5,
+        "gen_ai.usage.image.cache_read.input_tokens": 1,
+        "gen_ai.usage.audio.cache_read.input_tokens": 3,
+        "gen_ai.usage.text.output_tokens": 9,
+        "gen_ai.usage.image.output_tokens": 3,
+        "gen_ai.usage.audio.output_tokens": 5,
+    }
+    for key, value in expected_attrs.items():
+        assert span.attributes[key] == value
+        assert type(span.attributes[key]) is int
+
+    # Cached repeat must not emit leaked provider_data modality breakdowns.
+    span_exporter.clear()
+    if use_async:
+        cached_res = await lm.acall(prompt, n=2)
+    else:
+        cached_res = lm(prompt, n=2)
+    assert cached_res == ["Paris", "Lyon"]
+    assert idx == 2
+
+    (cached_span,) = span_exporter.get_finished_spans()
+    for key in expected_attrs:
+        assert key not in cached_span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_lm_cached_explicit_request_omits_usage(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(dspy.cache, "enable_disk_cache", False)
+    dspy.cache.reset_memory_cache()
+
+    lm = DetailedUsageLM(
+        usage={
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {
+                "cached_tokens": 4,
+                "cache_write_tokens": 2,
+                "text_tokens": 6,
+                "image_tokens": 3,
+                "audio_tokens": 1,
+                "cached_tokens_details": {
+                    "text_tokens": 2,
+                    "image_tokens": 1,
+                    "audio_tokens": 1,
+                },
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 3,
+                "text_tokens": 4,
+                "image_tokens": 1,
+                "audio_tokens": 2,
+            },
+        },
+        cache=True,
+    )
+    request = dspy.lm15.Request(
+        model=lm.model,
+        messages=[dspy.lm15.Message.user(f"Cached request ({use_async})?")],
+    )
+
+    if use_async:
+        res1 = await lm.acall(request)
+    else:
+        res1 = lm(request)
+    assert res1.text == "Paris"
+
+    expected_attrs = {
+        GenAI.GEN_AI_USAGE_INPUT_TOKENS: 10,
+        GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 5,
+        GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 4,
+        "gen_ai.usage.cache_write.input_tokens": 2,
+        GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 3,
+        "gen_ai.usage.text.input_tokens": 6,
+        "gen_ai.usage.image.input_tokens": 3,
+        "gen_ai.usage.audio.input_tokens": 1,
+        "gen_ai.usage.text.cache_read.input_tokens": 2,
+        "gen_ai.usage.image.cache_read.input_tokens": 1,
+        "gen_ai.usage.audio.cache_read.input_tokens": 1,
+        "gen_ai.usage.text.output_tokens": 4,
+        "gen_ai.usage.image.output_tokens": 1,
+        "gen_ai.usage.audio.output_tokens": 2,
+    }
+    (miss_span,) = span_exporter.get_finished_spans()
+    for key, value in expected_attrs.items():
+        assert miss_span.attributes[key] == value
+
+    span_exporter.clear()
+    if use_async:
+        res2 = await lm.acall(request)
+        assert len(lm.async_engine.requests) == 1
+    else:
+        res2 = lm(request)
+        assert len(lm.engine.requests) == 1
+    assert res2.text == "Paris"
+
+    (hit_span,) = span_exporter.get_finished_spans()
+    for key in expected_attrs:
+        assert key not in hit_span.attributes
+
+
+class _StreamProgram(dspy.Module):
+    def __init__(
+        self,
+        lm: dspy.LM,
+        done_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.lm = lm
+        self.done_event = done_event
+
+    def forward(self, question: str) -> dspy.Prediction:
+        try:
+            outputs = self.lm(question)
+            return dspy.Prediction(answer=outputs[0])
+        finally:
+            if self.done_event is not None:
+                self.done_event.set()
+
+    async def aforward(self, question: str) -> dspy.Prediction:
+        try:
+            outputs = await self.lm.acall(question)
+            return dspy.Prediction(answer=outputs[0])
+        finally:
+            if self.done_event is not None:
+                self.done_event.set()
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sync_generator",
+        "sync_program_async_stream",
+        "async_program_async_stream",
+    ],
+)
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_lm_streamify_completion(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter,
+    mode: str,
+    content_capture: str,
+) -> None:
+    def _no_complete(_request: Any) -> Any:
+        raise AssertionError("complete() must not be called while streaming")
+
+    usage = dspy.lm15.Usage(
+        input_tokens=14,
+        output_tokens=8,
+        cache_read_tokens=4,
+        cache_write_tokens=2,
+        reasoning_tokens=3,
+        input_audio_tokens=1,
+        output_audio_tokens=2,
+    )
+    provider_data = {
+        "usage": {
+            "prompt_tokens": 14,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {
+                "cached_tokens": 4,
+                "cache_write_tokens": 2,
+                "text_tokens": 13,
+                "audio_tokens": 1,
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 3,
+                "text_tokens": 6,
+                "audio_tokens": 2,
+            },
+        }
+    }
+
+    def _sync_stream(_request: Any) -> Any:
+        yield dspy.lm15.StreamStartEvent(
+            id="resp-stream-1", model="gpt-4o-2024-05-13"
+        )
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("Hello "))
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("world"))
+        yield dspy.lm15.StreamEndEvent(
+            finish_reason="stop",
+            usage=usage,
+            provider_data=provider_data,
+        )
+
+    async def _async_stream(_request: Any) -> Any:
+        yield dspy.lm15.StreamStartEvent(
+            id="resp-stream-1", model="gpt-4o-2024-05-13"
+        )
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("Hello "))
+        await asyncio.sleep(0)
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("world"))
+        yield dspy.lm15.StreamEndEvent(
+            finish_reason="stop",
+            usage=usage,
+            provider_data=provider_data,
+        )
+
+    sync_engine = _ScriptedEngine(_no_complete, stream_handler=_sync_stream)
+    async_engine = _ScriptedAsyncEngine(
+        _no_complete, stream_handler=_async_stream
+    )
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        cache=False,
+        num_retries=0,
+        engine=sync_engine,
+        async_engine=async_engine,
+    )
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        program = _StreamProgram(lm)
+        if mode == "sync_generator":
+            stream_fn = dspy.streamify(
+                program, is_async_program=False, async_streaming=False
+            )
+            items = list(stream_fn(question="Greet me"))
+        else:
+            is_async = mode == "async_program_async_stream"
+            stream_fn = dspy.streamify(
+                program, is_async_program=is_async, async_streaming=True
+            )
+            items = [item async for item in stream_fn(question="Greet me")]
+
+    assert not trace.get_current_span().is_recording()
+    predictions = [i for i in items if isinstance(i, dspy.Prediction)]
+    assert len(predictions) == 1
+    assert predictions[0].answer == "Hello world"
+    assert len(items) > 1
+    assert sync_engine.requests == []
+    assert async_engine.requests == []
+    if mode == "async_program_async_stream":
+        assert len(async_engine.stream_requests) == 1
+        assert sync_engine.stream_requests == []
+    else:
+        assert len(sync_engine.stream_requests) == 1
+        assert async_engine.stream_requests == []
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_ID] == "resp-stream-1"
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-2024-05-13"
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    expected_usage = {
+        GenAI.GEN_AI_USAGE_INPUT_TOKENS: 14,
+        GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 8,
+        GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 4,
+        "gen_ai.usage.cache_write.input_tokens": 2,
+        GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 3,
+        "gen_ai.usage.text.input_tokens": 13,
+        "gen_ai.usage.audio.input_tokens": 1,
+        "gen_ai.usage.text.output_tokens": 6,
+        "gen_ai.usage.audio.output_tokens": 2,
+    }
+    for key, value in expected_usage.items():
+        assert span.attributes[key] == value
+        assert type(span.attributes[key]) is int
+
+    if content_capture == "SPAN_ONLY":
+        inputs = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        outputs = span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert len(inputs) == 1
+        assert inputs[0]["role"] == "user"
+        assert inputs[0]["parts"] == ({"type": "text", "content": "Greet me"},)
+        assert len(outputs) == 1
+        assert outputs[0]["role"] == "assistant"
+        assert outputs[0]["parts"] == (
+            {"type": "text", "content": "Hello world"},
+        )
+        assert outputs[0]["finish_reason"] == "stop"
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sync_generator",
+        "sync_program_async_stream",
+        "async_program_async_stream",
+    ],
+)
+async def test_lm_streamify_interruption(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter,
+    mode: str,
+) -> None:
+    def _no_complete(_request: Any) -> Any:
+        raise AssertionError("complete() must not be called while streaming")
+
+    def _sync_stream(_request: Any) -> Any:
+        yield dspy.lm15.StreamStartEvent(
+            id="resp-err-1", model="gpt-4o-2024-05-13"
+        )
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("partial"))
+        raise dspy.lm15.ProviderError("stream interrupted", provider="openai")
+
+    async def _async_stream(_request: Any) -> Any:
+        yield dspy.lm15.StreamStartEvent(
+            id="resp-err-1", model="gpt-4o-2024-05-13"
+        )
+        yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("partial"))
+        await asyncio.sleep(0)
+        raise dspy.lm15.ProviderError("stream interrupted", provider="openai")
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        cache=False,
+        num_retries=0,
+        engine=_ScriptedEngine(_no_complete, stream_handler=_sync_stream),
+        async_engine=_ScriptedAsyncEngine(
+            _no_complete, stream_handler=_async_stream
+        ),
+    )
+
+    chunks: list[Any] = []
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        program = _StreamProgram(lm)
+        with pytest.raises(dspy.utils.exceptions.LMProviderError):
+            if mode == "sync_generator":
+                stream_fn = dspy.streamify(
+                    program, is_async_program=False, async_streaming=False
+                )
+                for item in stream_fn(question="Greet me"):
+                    chunks.append(item)
+            else:
+                is_async = mode == "async_program_async_stream"
+                stream_fn = dspy.streamify(
+                    program, is_async_program=is_async, async_streaming=True
+                )
+                async for item in stream_fn(question="Greet me"):
+                    chunks.append(item)
+
+    assert len(chunks) >= 1
+    assert not trace.get_current_span().is_recording()
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == "dspy.utils.exceptions.LMProviderError"
+    )
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sync_generator",
+        "sync_program_async_stream",
+        "async_program_async_stream",
+    ],
+)
+async def test_lm_streamify_early_closure(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter,
+    mode: str,
+) -> None:
+    def _no_complete(_request: Any) -> Any:
+        raise AssertionError("complete() must not be called while streaming")
+
+    release_sync = threading.Event()
+    sync_stream_closed = threading.Event()
+    async_stream_closed = False
+    program_done = threading.Event()
+
+    def _sync_stream(_request: Any) -> Any:
+        try:
+            yield dspy.lm15.StreamStartEvent(
+                id="resp-close-1", model="gpt-4o-2024-05-13"
+            )
+            yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("chunk-0"))
+            if mode == "sync_program_async_stream":
+                release_sync.wait(timeout=5)
+            for idx in range(1, 5):
+                yield dspy.lm15.StreamDeltaEvent(
+                    dspy.lm15.TextDelta(f" chunk-{idx}")
+                )
+            yield dspy.lm15.StreamEndEvent(
+                finish_reason="stop",
+                usage=dspy.lm15.Usage(input_tokens=5, output_tokens=5),
+            )
+        finally:
+            sync_stream_closed.set()
+
+    async def _async_stream(_request: Any) -> Any:
+        nonlocal async_stream_closed
+        try:
+            yield dspy.lm15.StreamStartEvent(
+                id="resp-close-1", model="gpt-4o-2024-05-13"
+            )
+            yield dspy.lm15.StreamDeltaEvent(dspy.lm15.TextDelta("chunk-0"))
+            await asyncio.sleep(10)
+            yield dspy.lm15.StreamEndEvent(
+                finish_reason="stop",
+                usage=dspy.lm15.Usage(input_tokens=5, output_tokens=1),
+            )
+        finally:
+            async_stream_closed = True
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        cache=False,
+        num_retries=0,
+        engine=_ScriptedEngine(_no_complete, stream_handler=_sync_stream),
+        async_engine=_ScriptedAsyncEngine(
+            _no_complete, stream_handler=_async_stream
+        ),
+    )
+
+    received: list[Any] = []
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        program = _StreamProgram(lm, done_event=program_done)
+        if mode == "sync_generator":
+            stream_fn = dspy.streamify(
+                program, is_async_program=False, async_streaming=False
+            )
+            with closing(stream_fn(question="Greet me")) as gen:
+                for item in gen:
+                    received.append(item)
+                    break
+            assert program_done.wait(timeout=5)
+            assert sync_stream_closed.is_set()
+        else:
+            is_async = mode == "async_program_async_stream"
+            stream_fn = dspy.streamify(
+                program, is_async_program=is_async, async_streaming=True
+            )
+            got_first = asyncio.Event()
+
+            async def _consume() -> None:
+                async for item in stream_fn(question="Greet me"):
+                    received.append(item)
+                    got_first.set()
+
+            task = asyncio.create_task(_consume())
+            await got_first.wait()
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release_sync.set()
+            assert await asyncio.to_thread(program_done.wait, 5)
+            if is_async:
+                assert async_stream_closed
+            else:
+                assert sync_stream_closed.is_set()
+
+    assert len(received) == 1
+    assert not trace.get_current_span().is_recording()
+    (span,) = span_exporter.get_finished_spans()
+    if mode == "sync_generator":
+        assert span.status.status_code == StatusCode.UNSET
+        assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+            "stop",
+        )
+        assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 5
+        assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    else:
+        assert span.status.status_code == StatusCode.ERROR
+        expected_error = (
+            "asyncio.exceptions.CancelledError"
+            if mode == "async_program_async_stream"
+            else "dspy.utils.exceptions.LMUnexpectedError"
+        )
+        assert span.attributes[error_attributes.ERROR_TYPE] == expected_error
+        assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
+)
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+async def test_lm_response_id_falls_back_to_provider_data(
+    instrument_dspy: DSPyInstrumentor,
+    span_exporter,
+    use_async: bool,
+    explicit: bool,
+) -> None:
+    def _complete(_request: Any) -> Any:
+        return dspy.lm15.Response(
+            id=None,
+            model="gpt-4o-2024-05-13",
+            message=dspy.lm15.Message.assistant(dspy.lm15.TextPart("Paris")),
+            finish_reason="stop",
+            usage=dspy.lm15.Usage(input_tokens=4, output_tokens=2),
+            provider_data={"id": "chatcmpl-from-provider-data"},
+        )
+
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        cache=False,
+        num_retries=0,
+        engine=_ScriptedEngine(_complete),
+        async_engine=_ScriptedAsyncEngine(_complete),
+    )
+    arg: Any = (
+        dspy.lm15.Request(
+            model=lm.model,
+            messages=[dspy.lm15.Message.user("Capital of France?")],
+        )
+        if explicit
+        else "Capital of France?"
+    )
+    if use_async:
+        await lm.acall(arg)
+    else:
+        lm(arg)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAI.GEN_AI_RESPONSE_ID]
+        == "chatcmpl-from-provider-data"
+    )

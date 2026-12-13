@@ -175,11 +175,12 @@ _invoke_agent_expected["internal"] := {
 }
 
 # Invoke agent (client)
-# Required: gen_ai.operation.name, gen_ai.provider.name.
+# Required: gen_ai.operation.name.
 # Always-emit Recommended: server.address.
+# (gen_ai.provider.name is Conditionally Required: only when the GenAI
+# provider of the agent service is known.)
 _invoke_agent_expected["client"] := {
 	"gen_ai.operation.name",
-	"gen_ai.provider.name",
 	"server.address",
 }
 

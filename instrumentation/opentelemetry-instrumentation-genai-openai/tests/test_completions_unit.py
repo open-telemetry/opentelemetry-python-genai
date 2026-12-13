@@ -41,6 +41,7 @@ from opentelemetry.trace import SpanKind
 
 from .test_utils import (
     COMPLETION_MODEL,
+    DEFAULT_MODEL,
     TEXT_COMPLETION_OPERATION_NAME,
     assert_messages_attribute,
     format_text_output_messages,
@@ -730,3 +731,94 @@ def test_uninstrument_stops_tracing_completions(
         model=COMPLETION_MODEL, prompt=_PROMPTS
     ).parse()
     assert len(span_exporter.get_finished_spans()) == 0
+
+
+_CHAT_ANSWER = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": DEFAULT_MODEL,
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "hi"},
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("api", ["chat", "completions"])
+def test_whole_number_sampling_params_are_recorded_as_doubles(
+    span_exporter, instrument_no_content, api, asynchronous
+):
+    sampling = {
+        "temperature": 1,
+        "top_p": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 1,
+    }
+    if api == "chat":
+        handler = _json_handler(_CHAT_ANSWER)
+        kwargs = {
+            "model": DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            **sampling,
+        }
+    else:
+        handler = _json_handler(_ANSWER)
+        kwargs = {"model": COMPLETION_MODEL, "prompt": "hi", **sampling}
+
+    if asynchronous:
+        client = _async_client(handler)
+        create = (
+            client.chat.completions.create
+            if api == "chat"
+            else client.completions.create
+        )
+        asyncio.run(create(**kwargs))
+    else:
+        client = _client(handler)
+        create = (
+            client.chat.completions.create
+            if api == "chat"
+            else client.completions.create
+        )
+        create(**kwargs)
+
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, expected in (
+        (GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_TOP_P, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY, 0.0),
+        (GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY, 1.0),
+    ):
+        value = span.attributes[attribute]
+        assert value == expected
+        assert isinstance(value, float), attribute
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sampling_param_too_large_for_double_is_dropped(
+    span_exporter, instrument_no_content, asynchronous
+):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=_CHAT_ANSWER)
+
+    kwargs = {
+        "model": DEFAULT_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 10**400,
+    }
+    if asynchronous:
+        asyncio.run(_async_client(handler).chat.completions.create(**kwargs))
+    else:
+        _client(handler).chat.completions.create(**kwargs)
+
+    assert len(requests) == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes

@@ -41,7 +41,7 @@
 openai==2.54.0
 pydantic==2.14.4
 httpx==0.29.0
-opentelemetry-instrumentation-httpx==0.67b0
+opentelemetry-instrumentation-httpx==0.67b1
 importlib-metadata==9.1.0
 packaging==26.3
 wrapt==2.5.2

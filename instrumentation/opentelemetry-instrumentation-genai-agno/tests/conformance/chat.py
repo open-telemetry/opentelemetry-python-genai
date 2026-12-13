@@ -808,7 +808,7 @@ class ChatMultimodalScenario(Scenario):
         }
         assert provider_models == {
             ("openrouter", "gpt-4o"),
-            ("moonshot", "kimi-k2.5"),
+            ("moonshot_ai", "kimi-k2.5"),
         }, f"unexpected provider/model pairs: {provider_models}"
         input_parts: set[tuple[str, str | None]] = set()
         output_parts: set[tuple[str, str | None]] = set()
