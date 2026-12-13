@@ -528,6 +528,15 @@ class WorkflowInvocation(_InternalAgentInvocation):
         https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
     """
 
+    @property
+    def workflow_name(self) -> str | None:
+        """The workflow name provided at construction time.
+
+        .. deprecated:: 1.4b0
+            Use :attr:`agent_name` instead.
+        """
+        return self.agent_name
+
 
 class RemoteAgentInvocation(AgentInvocation):
     """Represents a remote agent invocation (CLIENT span kind).

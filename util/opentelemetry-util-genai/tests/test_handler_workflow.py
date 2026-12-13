@@ -54,6 +54,12 @@ class TelemetryHandlerWorkflowTest(_WorkflowTestBase):
         self.assertIsNot(invocation.span, INVALID_SPAN)
         invocation.stop()
 
+    def test_workflow_name_is_deprecated_alias_of_agent_name(self) -> None:
+        invocation = self.handler.workflow(name="wf")
+        invocation.stop()
+        self.assertEqual(invocation.workflow_name, "wf")
+        self.assertEqual(invocation.workflow_name, invocation.agent_name)
+
     def test_workflow_span_name(self) -> None:
         invocation = self.handler.workflow(name="my_pipeline")
         invocation.stop()
