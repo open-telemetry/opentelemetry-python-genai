@@ -3360,6 +3360,14 @@ def test_extract_token_usage_vertex_thinking_tokens():
         }
     ) == (None, 35)
 
+    # Raw Gemini/Vertex thinking-only payload without candidates_token_count
+    assert extract_token_usage(
+        {
+            "prompt_token_count": 100,
+            "thoughts_token_count": 30,
+        }
+    ) == (100, 30)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

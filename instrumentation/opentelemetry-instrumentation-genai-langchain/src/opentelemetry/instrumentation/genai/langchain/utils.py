@@ -734,6 +734,10 @@ def extract_token_usage(
             )
     else:
         output_tokens = None
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if _is_int(thoughts_tokens) and thoughts_tokens > 0:
+                output_tokens = thoughts_tokens
 
     return (input_tokens, output_tokens)
 
