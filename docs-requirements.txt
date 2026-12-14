@@ -9,7 +9,7 @@ wrapt>=2.5.2,<3.0.0
 # Required by instrumentation packages
 agno>=3.3.1
 anthropic>=2.20.0
-boto3>=1.43.126
+boto3>=1.44.23
 claude-agent-sdk>=0.2.190
 google-genai>=2.34.0
 langchain>=1.5.2
