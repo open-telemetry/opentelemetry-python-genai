@@ -454,6 +454,7 @@ def test_agent_run_metrics(
     agent.run("Test question")
 
     metrics = metrics_by_name(metric_reader)
+    assert set(metrics) == {"gen_ai.invoke_agent.duration"}
     duration = metrics["gen_ai.invoke_agent.duration"]
     assert {
         GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
@@ -461,9 +462,6 @@ def test_agent_run_metrics(
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
         "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
-    # A run reports no token counts of its own: each model call records its
-    # own, and totalling the steps here would count them a second time.
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )

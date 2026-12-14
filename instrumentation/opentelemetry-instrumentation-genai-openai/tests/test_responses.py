@@ -1061,7 +1061,7 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
         openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
     metrics = _collect_metrics(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
+    assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
 
     duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
     (point,) = duration.data.data_points

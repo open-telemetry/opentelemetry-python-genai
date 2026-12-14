@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from opentelemetry.metrics import Histogram, Meter
+from opentelemetry.metrics import Counter, Histogram, Meter
 from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS: Final = [
@@ -107,11 +107,48 @@ class _Instruments:
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS,
         )
-        self.token_usage: Histogram = meter.create_histogram(
-            name=gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
-            description="Number of input and output tokens used by GenAI clients",
+        self.inference_input_tokens: Histogram = meter.create_histogram(
+            name="gen_ai.client.inference.operation.input_tokens",
+            description="The number of input (prompt) tokens used per inference operation.",
             unit="{token}",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_TOKEN_USAGE_BUCKETS,
+        )
+        self.inference_output_tokens: Histogram = meter.create_histogram(
+            name="gen_ai.client.inference.operation.output_tokens",
+            description="The number of output (completion) tokens used per inference operation.",
+            unit="{token}",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_TOKEN_USAGE_BUCKETS,
+        )
+        self.embeddings_input_tokens: Histogram = meter.create_histogram(
+            name="gen_ai.client.embeddings.operation.input_tokens",
+            description="The number of input tokens used per embeddings operation.",
+            unit="{token}",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_TOKEN_USAGE_BUCKETS,
+        )
+        self.inference_usage_input_tokens: Counter = meter.create_counter(
+            name="gen_ai.client.inference.usage.input_tokens",
+            description="The number of input (prompt) tokens used, including cached tokens.",
+            unit="{token}",
+        )
+        self.inference_usage_output_tokens: Counter = meter.create_counter(
+            name="gen_ai.client.inference.usage.output_tokens",
+            description="The number of output (completion) tokens used, including reasoning tokens.",
+            unit="{token}",
+        )
+        self.inference_usage_cache_read_input_tokens: Counter = meter.create_counter(
+            name="gen_ai.client.inference.usage.cache_read.input_tokens",
+            description="The number of input tokens served from a provider-managed cache.",
+            unit="{token}",
+        )
+        self.inference_usage_cache_write_input_tokens: Counter = meter.create_counter(
+            name="gen_ai.client.inference.usage.cache_write.input_tokens",
+            description="The number of input tokens written to a provider-managed cache.",
+            unit="{token}",
+        )
+        self.inference_usage_reasoning_output_tokens: Counter = meter.create_counter(
+            name="gen_ai.client.inference.usage.reasoning.output_tokens",
+            description="The number of output tokens used for reasoning (e.g. chain-of-thought, extended thinking).",
+            unit="{token}",
         )
         self.time_to_first_chunk: Histogram = meter.create_histogram(
             name=gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK,

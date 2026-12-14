@@ -459,27 +459,22 @@ async def test_chat_openai_token_usage_fallback(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
+    expected_metrics = {
+        f"gen_ai.client.inference.operation.{direction}_tokens": (
+            1,
+            0 if count is None else count,
+        )
+        for direction, count in expected.items()
+    }
     points = [
-        point
+        (metric.name, (point.count, point.sum))
         for resource in metrics_data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name in expected_metrics
         for point in metric.data.data_points
     ]
-    expected_metrics = {
-        token_type: (1, count)
-        for token_type, count in expected.items()
-        if count is not None
-    }
-    assert len(points) == len(expected_metrics)
-    assert {
-        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
-            point.count,
-            point.sum,
-        )
-        for point in points
-    } == expected_metrics
+    assert sorted(points) == sorted(expected_metrics.items())
 
 
 # span_exporter, metric_reader, log_exporter, start_instrumentation, chat_openai_gpt_3_5_turbo_model are coming from fixtures defined in conftest.py
@@ -539,11 +534,20 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     assert len(resource_metrics) == 1
 
     metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 2
+    assert {metric.name for metric in metrics} == {
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+    }
     for metric in metrics:
         if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
+        if metric.name in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        ):
             assert_token_usage_metric(metric, spans[0])
 
     # verify logs
@@ -625,10 +629,26 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert metrics_data is not None
     resource_metrics = metrics_data.resource_metrics
     assert len(resource_metrics) == 1
-    metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 1
-    assert metrics[0].name == "gen_ai.client.inference.duration"
-    assert_duration_metric_when_error(metrics[0], spans[0])
+    metrics = {
+        metric.name: metric
+        for metric in resource_metrics[0].scope_metrics[0].metrics
+    }
+    token_histograms = (
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    )
+    assert set(metrics) == {
+        "gen_ai.client.inference.duration",
+        *token_histograms,
+    }
+    assert_duration_metric_when_error(
+        metrics["gen_ai.client.inference.duration"], spans[0]
+    )
+    for name in token_histograms:
+        (point,) = metrics[name].data.data_points
+        assert point.count == 1
+        assert point.sum == 0
+        assert point.attributes[error_attributes.ERROR_TYPE] == error_type
 
     # verify logs: the operation details event and the exception event
     logs = log_exporter.get_finished_logs()
@@ -1683,11 +1703,11 @@ def assert_duration_metric_attributes_when_error(attributes, parent_span):
 
 def assert_token_usage_metric(metric, parent_span):
     assert metric is not None
-    assert len(metric.data.data_points) == 2
+    assert len(metric.data.data_points) == 1
 
     assert metric.data.data_points[0].sum > 0
     assert_token_usage_metric_attributes(
-        metric.data.data_points[0].attributes, parent_span, "input"
+        metric.data.data_points[0].attributes, parent_span
     )
     assert_exemplars(
         metric.data.data_points[0].exemplars,
@@ -1695,19 +1715,9 @@ def assert_token_usage_metric(metric, parent_span):
         parent_span,
     )
 
-    assert metric.data.data_points[1].sum > 0
-    assert_token_usage_metric_attributes(
-        metric.data.data_points[1].attributes, parent_span, "output"
-    )
-    assert_exemplars(
-        metric.data.data_points[1].exemplars,
-        metric.data.data_points[1].sum,
-        parent_span,
-    )
 
-
-def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
-    assert len(attributes) == 5
+def assert_token_usage_metric_attributes(attributes, parent_span):
+    assert len(attributes) == 4
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1721,7 +1731,8 @@ def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
         attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == parent_span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
     )
-    assert attributes.get(gen_ai_attributes.GEN_AI_TOKEN_TYPE) == token_type
+    assert "gen_ai.token.type" not in attributes
+    assert "gen_ai.token.modality" not in attributes
 
 
 def assert_exemplars(exemplars, datapoint_sum, parent_span):
@@ -2140,19 +2151,17 @@ async def test_chat_anthropic_token_usage_fallback(
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
     metrics = metrics_data.resource_metrics[0].scope_metrics[0].metrics
-    (token_usage,) = [
-        metric
+    expected_metrics = {
+        "gen_ai.client.inference.operation.input_tokens": (2, 10034),
+        "gen_ai.client.inference.operation.output_tokens": (2, 28),
+    }
+    token_points = [
+        (metric.name, (point.count, point.sum))
         for metric in metrics
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
     ]
-    assert len(token_usage.data.data_points) == 2
-    assert {
-        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
-            point.count,
-            point.sum,
-        )
-        for point in token_usage.data.data_points
-    } == {"input": (2, 10034), "output": (2, 28)}
+    assert sorted(token_points) == sorted(expected_metrics.items())
 
 
 def test_chat_openai_streamed_response_model(

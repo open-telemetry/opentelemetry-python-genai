@@ -375,26 +375,24 @@ class TestInferenceContext(BaseContextTest):
             )
 
             # Token usage metric should be enriched from context token counts
-            self.assertIn("gen_ai.client.token.usage", metrics)
-            token_points = metrics["gen_ai.client.token.usage"]
             token_by_type = {
-                point.attributes[GenAI.GEN_AI_TOKEN_TYPE]: point
-                for point in token_points
+                direction: metrics[
+                    f"gen_ai.client.inference.operation.{direction}_tokens"
+                ][0]
+                for direction in ("input", "output")
             }
             self.assertEqual(len(token_by_type), 2)
             self.assertAlmostEqual(
-                token_by_type[GenAI.GenAiTokenTypeValues.INPUT.value].sum,
+                token_by_type["input"].sum,
                 15.0,
                 places=3,
             )
             self.assertAlmostEqual(
-                token_by_type[GenAI.GenAiTokenTypeValues.OUTPUT.value].sum,
+                token_by_type["output"].sum,
                 25.0,
                 places=3,
             )
-            input_token_point = token_by_type[
-                GenAI.GenAiTokenTypeValues.INPUT.value
-            ]
+            input_token_point = token_by_type["input"]
             self.assertEqual(
                 input_token_point.attributes.get(
                     server_attributes.SERVER_ADDRESS
@@ -551,17 +549,19 @@ class TestInferenceContext(BaseContextTest):
         )
 
         # Tokens: root input_tokens (10) takes precedence, output_tokens (50) enriched from context
-        token_points = metrics["gen_ai.client.token.usage"]
         token_by_type = {
-            p.attributes[GenAI.GEN_AI_TOKEN_TYPE]: p for p in token_points
+            direction: metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ][0]
+            for direction in ("input", "output")
         }
         self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.INPUT.value].sum,
+            token_by_type["input"].sum,
             10.0,
             places=3,
         )
         self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.OUTPUT.value].sum,
+            token_by_type["output"].sum,
             50.0,
             places=3,
         )
@@ -1251,12 +1251,11 @@ class TestInferenceContext(BaseContextTest):
         )
 
         metrics = self._harvest_metrics()
-        token_points = metrics["gen_ai.client.token.usage"]
-        token_by_type = {
-            p.attributes[GenAI.GEN_AI_TOKEN_TYPE]: p for p in token_points
-        }
+        (input_point,) = metrics[
+            "gen_ai.client.inference.operation.input_tokens"
+        ]
         self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.INPUT.value].sum,
+            input_point.sum,
             20.0,
             places=3,
         )

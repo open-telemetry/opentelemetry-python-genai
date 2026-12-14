@@ -19,12 +19,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
-    GEN_AI_TOKEN_TYPE,
-)
-from opentelemetry.semconv._incubating.metrics.gen_ai_metrics import (
-    GEN_AI_CLIENT_TOKEN_USAGE,
-)
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -319,19 +313,26 @@ async def test_sdk_detailed_usage(
     assert _usage_attributes(span_exporter) == expected
     metrics = metric_reader.get_metrics_data()
     assert metrics is not None
-    token_points = [
-        point
+    token_points = {
+        metric.name.rsplit(".", 1)[-1].removesuffix("_tokens"): (
+            point.count,
+            point.sum,
+        )
         for resource in metrics.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name == GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name
+        in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        )
         for point in metric.data.data_points
-    ]
-    assert len(token_points) == (2 if usage else 0)
-    assert {
-        point.attributes[GEN_AI_TOKEN_TYPE]: (point.count, point.sum)
-        for point in token_points
-    } == ({"input": (1, 100), "output": (1, 20)} if usage else {})
+    }
+    assert token_points == (
+        {"input": (1, 100), "output": (1, 20)}
+        if usage
+        else {"input": (1, 0), "output": (1, 0)}
+    )
 
 
 @pytest.mark.parametrize("error_source", ["sdk", "caller"])

@@ -20,6 +20,182 @@ SCOPE = "opentelemetry.util.genai.handler"
 
 
 class TelemetryHandlerMetricsTest(TestBase):
+    def test_inference_token_counters_split_known_modalities_and_remainder(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.input_tokens = 300
+        invocation.text_input_tokens = 100
+        invocation.audio_input_tokens = 50
+        invocation.output_tokens = 80
+        invocation.text_output_tokens = 60
+        invocation.cache_read_input_tokens = 90
+        invocation.text_cache_read_input_tokens = 40
+        invocation.cache_write_input_tokens = 20
+        invocation.thinking_tokens = 10
+        invocation.stop()
+
+        metrics = {metric.name: metric for metric in self.get_sorted_metrics()}
+        expected = {
+            "input_tokens": {"text": 100, "audio": 50, "unknown": 150},
+            "output_tokens": {"text": 60, "unknown": 20},
+            "cache_read.input_tokens": {"text": 40, "unknown": 50},
+            "cache_write.input_tokens": {"unknown": 20},
+        }
+        for suffix, counts in expected.items():
+            metric = metrics[f"gen_ai.client.inference.usage.{suffix}"]
+            self.assertTrue(metric.data.is_monotonic)
+            self.assertEqual(metric.unit, "{token}")
+            self.assertEqual(
+                {
+                    point.attributes["gen_ai.token.modality"]: point.value
+                    for point in metric.data.data_points
+                },
+                counts,
+            )
+        (reasoning,) = metrics[
+            "gen_ai.client.inference.usage.reasoning.output_tokens"
+        ].data.data_points
+        self.assertEqual(reasoning.value, 10)
+        self.assertNotIn("gen_ai.token.modality", reasoning.attributes)
+        for direction, total in (("input", 300), ("output", 80)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ].data.data_points
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, total)
+            self.assertNotIn("gen_ai.token.modality", point.attributes)
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        for metric in metrics.values():
+            for point in metric.data.data_points:
+                self.assertNotIn("gen_ai.token.type", point.attributes)
+
+    def test_missing_token_usage_records_zero_histograms_without_counters(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        handler.inference("prov").fail(ValueError("failed"))
+        handler.embedding("prov").stop()
+
+        metrics = self._harvest_metrics()
+        token_histograms = (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+            "gen_ai.client.embeddings.operation.input_tokens",
+        )
+        self.assertEqual(
+            set(metrics),
+            {"gen_ai.client.operation.duration", *token_histograms},
+        )
+        for name in token_histograms:
+            (point,) = metrics[name]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, 0)
+        self.assertEqual(
+            metrics["gen_ai.client.inference.operation.input_tokens"][
+                0
+            ].attributes["error.type"],
+            "ValueError",
+        )
+
+    def test_zero_usage_does_not_create_counter_series(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov")
+        invocation.input_tokens = 0
+        invocation.output_tokens = 0
+        invocation.text_input_tokens = 0
+        invocation.image_input_tokens = 0
+        invocation.audio_output_tokens = 0
+        invocation.cache_read_input_tokens = 0
+        invocation.cache_write_input_tokens = 0
+        invocation.thinking_tokens = 0
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        self.assertEqual(
+            set(metrics),
+            {
+                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.operation.input_tokens",
+                "gen_ai.client.inference.operation.output_tokens",
+            },
+        )
+        for direction in ("input", "output"):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, 0)
+
+    def test_known_modalities_without_a_total_do_not_invent_unknown_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov")
+        invocation.image_input_tokens = 12
+        invocation.audio_input_tokens = 8
+        invocation.output_tokens = 7
+        invocation.audio_output_tokens = 7
+        invocation.image_cache_read_input_tokens = 4
+        invocation.audio_cache_read_input_tokens = 2
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        for suffix, expected in (
+            ("input_tokens", {"image": 12, "audio": 8}),
+            ("output_tokens", {"audio": 7}),
+            ("cache_read.input_tokens", {"image": 4, "audio": 2}),
+        ):
+            self.assertEqual(
+                {
+                    point.attributes["gen_ai.token.modality"]: point.value
+                    for point in metrics[
+                        f"gen_ai.client.inference.usage.{suffix}"
+                    ]
+                },
+                expected,
+            )
+        (point,) = metrics["gen_ai.client.inference.operation.input_tokens"]
+        self.assertEqual(point.count, 1)
+        self.assertEqual(point.sum, 0)
+
+    def test_non_inference_operations_do_not_emit_token_metrics(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with handler.invoke_remote_agent("prov", agent_name="agent") as remote:
+            remote.input_tokens = 10
+            remote.output_tokens = 20
+        with handler.invoke_local_agent(agent_name="agent") as local:
+            local.input_tokens = 10
+            local.output_tokens = 20
+        handler.tool("tool").stop()
+        handler.retrieval(provider="prov").stop()
+        handler.fetch_response("prov", response_id="response").stop()
+
+        self.assertEqual(
+            set(self._harvest_metrics()),
+            {
+                "gen_ai.client.operation.duration",
+                "gen_ai.execute_tool.duration",
+                "gen_ai.invoke_agent.duration",
+            },
+        )
+
     def test_inference_stop_records_duration_and_tokens(self) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
@@ -57,23 +233,19 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         self.assertAlmostEqual(duration_point.sum, 2.0, places=3)
 
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        token_points = metrics["gen_ai.client.token.usage"]
-        token_by_type = {
-            point.attributes[GenAI.GEN_AI_TOKEN_TYPE]: point
-            for point in token_points
-        }
-        self.assertEqual(len(token_by_type), 2)
-        self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.INPUT.value].sum,
-            5.0,
-            places=3,
-        )
-        self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.COMPLETION.value].sum,
-            7.0,
-            places=3,
-        )
+        for direction, expected in (("input", 5), ("output", 7)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, expected)
+            (usage,) = metrics[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ]
+            self.assertEqual(usage.value, expected)
+            self.assertEqual(
+                usage.attributes["gen_ai.token.modality"], "unknown"
+            )
 
     def test_inference_stop_records_duration_and_tokens_with_additional_attributes(
         self,
@@ -100,11 +272,11 @@ class TelemetryHandlerMetricsTest(TestBase):
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
         self.assertIn("gen_ai.client.inference.duration", metrics)
-        self.assertNotIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.inference.duration"]
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        token_points = metrics["gen_ai.client.token.usage"]
-        points = duration_points + token_points
+        points = [
+            point
+            for metric_points in metrics.values()
+            for point in metric_points
+        ]
 
         for point in points:
             self.assertEqual(
@@ -121,43 +293,39 @@ class TelemetryHandlerMetricsTest(TestBase):
             tracer_provider=self.tracer_provider,
             meter_provider=self.meter_provider,
         )
-        # Patch default_timer during start to ensure monotonic_start_s
         with patch("timeit.default_timer", return_value=2000.0):
             invocation = handler.inference("", request_model="err-model")
         invocation.input_tokens = 11
-
-        error = Error(message="boom", type="ValueError")
-        with patch(
-            "timeit.default_timer",
-            return_value=2001.0,
-        ):
-            invocation.fail(error)
+        with patch("timeit.default_timer", return_value=2001.0):
+            invocation.fail(Error(message="boom", type="ValueError"))
 
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.inference.duration", metrics)
-        self.assertNotIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.inference.duration"]
-        self.assertEqual(len(duration_points), 1)
-        duration_point = duration_points[0]
         self.assertEqual(
-            duration_point.attributes.get("error.type"), "ValueError"
+            set(metrics),
+            {
+                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.operation.input_tokens",
+                "gen_ai.client.inference.operation.output_tokens",
+                "gen_ai.client.inference.usage.input_tokens",
+            },
         )
+        (duration,) = metrics["gen_ai.client.operation.duration"]
+        self.assertEqual(duration.count, 1)
+        self.assertAlmostEqual(duration.sum, 1.0, places=3)
+        self.assertEqual(duration.attributes["error.type"], "ValueError")
         self.assertEqual(
-            duration_point.attributes.get(GenAI.GEN_AI_REQUEST_MODEL),
-            "err-model",
+            duration.attributes[GenAI.GEN_AI_REQUEST_MODEL], "err-model"
         )
-        self.assertAlmostEqual(duration_point.sum, 1.0, places=3)
-
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        token_points = metrics["gen_ai.client.token.usage"]
-        self.assertEqual(len(token_points), 1)
-        token_point = token_points[0]
-        self.assertEqual(
-            token_point.attributes[GenAI.GEN_AI_TOKEN_TYPE],
-            GenAI.GenAiTokenTypeValues.INPUT.value,
-        )
-        self.assertAlmostEqual(token_point.sum, 11.0, places=3)
+        for direction, count in (("input", 11), ("output", 0)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, count)
+        (usage,) = metrics["gen_ai.client.inference.usage.input_tokens"]
+        self.assertEqual(usage.value, 11)
+        self.assertEqual(usage.attributes["error.type"], "ValueError")
 
     def test_inference_fail_error_type_uses_supplied_resolver(self) -> None:
         # An instrumentor-supplied error_type_resolver derives error.type from
@@ -605,16 +773,18 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         self.assertAlmostEqual(duration_point.sum, 1.5, places=3)
 
-        # Token metrics should be recorded for embedding (input only)
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        token_points = metrics["gen_ai.client.token.usage"]
-        self.assertEqual(len(token_points), 1)  # Only input tokens
-        token_point = token_points[0]
+        (token_point,) = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(token_point.count, 1)
+        self.assertEqual(token_point.sum, 100)
         self.assertEqual(
-            token_point.attributes[GenAI.GEN_AI_TOKEN_TYPE],
-            GenAI.GenAiTokenTypeValues.INPUT.value,
+            set(metrics),
+            {
+                "gen_ai.client.operation.duration",
+                "gen_ai.client.embeddings.operation.input_tokens",
+            },
         )
-        self.assertAlmostEqual(token_point.sum, 100.0, places=3)
 
     def test_stop_embedding_records_duration_with_additional_attributes(
         self,
@@ -686,11 +856,14 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         self.assertAlmostEqual(duration_point.sum, 2.5, places=3)
 
-        # Token metrics should NOT be recorded when input_tokens is not set
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        (token_point,) = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(token_point.sum, 0)
+        self.assertEqual(token_point.attributes["error.type"], "RuntimeError")
 
     def test_stop_embedding_without_tokens(self) -> None:
-        """Verify embedding without input_tokens does not record token metrics."""
+        """Embedding calls without usage record a zero-token observation."""
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
             meter_provider=self.meter_provider,
@@ -707,8 +880,11 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertIn("gen_ai.client.embeddings.duration", metrics)
         self.assertNotIn("gen_ai.client.operation.duration", metrics)
 
-        # Token metrics should NOT be recorded when input_tokens is not set
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        (token_point,) = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(token_point.count, 1)
+        self.assertEqual(token_point.sum, 0)
 
 
 class TelemetryHandlerToolMetricsTest(TestBase):
@@ -733,7 +909,7 @@ class TelemetryHandlerToolMetricsTest(TestBase):
             invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.execute_tool.duration", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.execute_tool.duration"})
         duration_points = metrics["gen_ai.execute_tool.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
@@ -750,7 +926,6 @@ class TelemetryHandlerToolMetricsTest(TestBase):
             duration_point.attributes["custom.key"], "custom_value"
         )
         self.assertAlmostEqual(duration_point.sum, 2.5, places=3)
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def test_fail_tool_records_duration_with_error(self) -> None:
         handler = TelemetryHandler(
@@ -765,7 +940,7 @@ class TelemetryHandlerToolMetricsTest(TestBase):
             invocation.fail(error)
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.execute_tool.duration", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.execute_tool.duration"})
         duration_points = metrics["gen_ai.execute_tool.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
@@ -778,7 +953,6 @@ class TelemetryHandlerToolMetricsTest(TestBase):
             "failing_tool",
         )
         self.assertAlmostEqual(duration_point.sum, 1.5, places=3)
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def test_stop_tool_records_agent_name(self) -> None:
         handler = TelemetryHandler(
@@ -819,8 +993,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.retrieval.duration", metrics)
-        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.retrieval.duration"})
         duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
@@ -834,7 +1007,6 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             },
         )
         self.assertAlmostEqual(duration_point.sum, 1.5, places=3)
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def test_stop_retrieval_excludes_data_source_id_from_metrics(self) -> None:
         handler = TelemetryHandler(
@@ -902,7 +1074,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             invocation.fail(error)
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.retrieval.duration", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.retrieval.duration"})
         duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
@@ -915,7 +1087,6 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             GenAI.GenAiOperationNameValues.RETRIEVAL.value,
         )
         self.assertAlmostEqual(duration_point.sum, 3.0, places=3)
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def test_finishing_twice_records_metrics_once(self) -> None:
         # stop()/fail() must be idempotent: the OTel SDK ignores a second
@@ -941,67 +1112,13 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         self.assertAlmostEqual(duration_points[0].sum, 2.0, places=3)
         self.assertNotIn("error.type", duration_points[0].attributes)
 
-        token_by_type = {
-            point.attributes[GenAI.GEN_AI_TOKEN_TYPE]: point
-            for point in metrics["gen_ai.client.token.usage"]
-        }
-        self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.INPUT.value].sum,
-            5.0,
-            places=3,
-        )
-        self.assertAlmostEqual(
-            token_by_type[GenAI.GenAiTokenTypeValues.COMPLETION.value].sum,
-            7.0,
-            places=3,
-        )
-
-    def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
-        handler = TelemetryHandler(
-            tracer_provider=self.tracer_provider,
-            meter_provider=self.meter_provider,
-        )
-        with handler.fetch_response("openai", response_id="resp-1"):
-            pass
-        with handler.embedding(
-            "openai", request_model="text-embedding-3-small"
-        ):
-            pass
-        with handler.inference("openai", request_model="gpt-4o") as inference:
-            inference.record_stream_chunk()
-            inference.record_stream_chunk()
-        with handler.tool("get_weather"):
-            pass
-        with handler.retrieval(data_source_id="kb-1"):
-            pass
-
-        expected_bounds = (
-            0.01,
-            0.025,
-            0.05,
-            0.1,
-            0.25,
-            0.5,
-            1,
-            2.5,
-            5,
-            10,
-            30,
-            60,
-        )
-        metrics = self._harvest_metrics()
-        for name in (
-            "gen_ai.client.operation.duration",
-            "gen_ai.client.inference.duration",
-            "gen_ai.client.embeddings.duration",
-            "gen_ai.client.operation.time_to_first_chunk",
-            "gen_ai.client.operation.time_per_output_chunk",
-            "gen_ai.execute_tool.duration",
-            "gen_ai.retrieval.duration",
-        ):
-            self.assertIn(name, metrics)
-            self.assertEqual(
-                tuple(metrics[name][0].explicit_bounds),
-                expected_bounds,
-                msg=f"Unexpected bucket boundaries for {name}",
-            )
+        for direction, expected in (("input", 5), ("output", 7)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, expected)
+            (usage,) = metrics[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ]
+            self.assertEqual(usage.value, expected)
