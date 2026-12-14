@@ -1,0 +1,1 @@
+Workflow spans for LangGraph graphs compiled without a `name` no longer record the default `"LangGraph"` as `gen_ai.agent.name`.

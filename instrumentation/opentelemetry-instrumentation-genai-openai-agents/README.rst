@@ -12,7 +12,8 @@ tracing processor with the Agents runtime and turns its trace/span callbacks
 into spans that mirror the structure of your agent run:
 
 * **Workflow spans** for an agent run — one per ``Runner.run`` / ``run_sync``
-  invocation, named after the run's ``RunConfig.workflow_name``.
+  invocation, named after the run's ``RunConfig.workflow_name`` when it is
+  set to something other than the SDK default (``"Agent workflow"``).
 * **Agent spans** for each agent invoked within the workflow, including the
   agent name.
 * **Tool spans** for function tool calls, capturing the tool arguments and

@@ -57,6 +57,9 @@ from opentelemetry.util.genai.utils import (
     tool_arguments_to_any_value,
 )
 
+# ``RunConfig.workflow_name`` default; not a user-provided workflow name.
+_DEFAULT_WORKFLOW_NAME = "Agent workflow"
+
 
 class GenAITracingProcessor(TracingProcessor):
     """Translate agents-library tracing into util-genai invocations.
@@ -89,7 +92,7 @@ class GenAITracingProcessor(TracingProcessor):
         # ``Trace`` ABC, hence the getattr.
         group_id: str | None = getattr(trace, "group_id", None)
         invocation = self._handler.workflow(
-            name=trace.name,
+            name=None if trace.name == _DEFAULT_WORKFLOW_NAME else trace.name,
             conversation_id=group_id,
         )
         self._invocations[trace] = invocation

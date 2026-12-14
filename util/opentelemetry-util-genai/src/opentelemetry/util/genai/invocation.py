@@ -21,6 +21,7 @@ from opentelemetry.util.genai._agent_invocation import (
     AgentInvocation,
     LocalAgentInvocation,
     RemoteAgentInvocation,
+    WorkflowInvocation,
 )
 from opentelemetry.util.genai._embedding_invocation import (
     CLIENT_EMBEDDING_CONTEXT_KEY,
@@ -54,9 +55,6 @@ from opentelemetry.util.genai._retrieval_invocation import (
 )
 from opentelemetry.util.genai._tool_invocation import (
     ToolInvocation,
-)
-from opentelemetry.util.genai._workflow_invocation import (
-    WorkflowInvocation,
 )
 
 __all__ = [
