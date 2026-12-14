@@ -1,0 +1,1 @@
+End each `generate_content` inference span before running tools during automatic function calling.
