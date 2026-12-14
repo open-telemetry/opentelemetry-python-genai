@@ -181,7 +181,11 @@ class GenAITracingProcessor(TracingProcessor):
 
 
 def _llm_response(
-    context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    response: ModelResponse,
+    *_args: Any,
+    **_kwargs: Any,
 ) -> ModelResponse:
     return response
 
