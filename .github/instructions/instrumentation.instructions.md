@@ -174,10 +174,8 @@ Investigate the library's real API and apply the litmus tests in
 [`instrumentation/AGENTS.md`](../../instrumentation/AGENTS.md).
 Flag, with a link to the rule:
 
-- An operation the library delegates to another instrumentable library (e.g. a framework calling
-  `openai`/`anthropic`/`google-genai` under the hood) — it belongs to that library, not here.
-- An operation the library has no concept of: inference/embeddings unless the library is itself the
-  model-call boundary; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
+- An operation the library has no concept of: inference/embeddings unless the library exposes a
+  model-call API; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
   workflows/graphs/complex agents.
 
 ## 4. Semantic conventions

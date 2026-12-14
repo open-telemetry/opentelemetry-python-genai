@@ -1,0 +1,1 @@
+Make `provider` optional on `TelemetryHandler.invoke_remote_agent()` and `RemoteAgentInvocation`, omitting `gen_ai.provider.name` on spans and metrics when not provided.
