@@ -599,7 +599,7 @@ def response_fields_from_generation(
         generation_info.get("model_name"),
         generation_info.get("model"),
     )
-    raw_message_id = getattr(message, "id", None)
+    raw_message_id = message.id if isinstance(message, BaseMessage) else None
     if isinstance(raw_message_id, str) and _LANGCHAIN_RUN_ID_RE.match(
         raw_message_id
     ):

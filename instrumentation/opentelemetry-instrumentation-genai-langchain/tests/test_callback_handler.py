@@ -1217,6 +1217,7 @@ async def test_streamed_chat_token_usage_fallback(
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     (
+        "message_id",
         "metadata",
         "generation_info",
         "llm_output",
@@ -1225,6 +1226,7 @@ async def test_streamed_chat_token_usage_fallback(
     ),
     [
         (
+            None,
             {"headers": {"x-ms-served-model": "served"}},
             {},
             None,
@@ -1232,14 +1234,16 @@ async def test_streamed_chat_token_usage_fallback(
             None,
         ),
         (
+            None,
             {"headers": {"X-MS-Served-Model": "served"}},
             {},
             {"model_name": "body", "id": "resp_123"},
             "served",
             "resp_123",
         ),
-        ({}, {}, {"model": "body"}, "body", None),
+        (None, {}, {}, {"model": "body"}, "body", None),
         (
+            None,
             {"model_name": "message-model", "id": "msg_123"},
             {"model_name": "generation-model"},
             None,
@@ -1247,6 +1251,7 @@ async def test_streamed_chat_token_usage_fallback(
             "msg_123",
         ),
         (
+            None,
             {},
             {"model_name": "generation-model", "id": "gen_123"},
             None,
@@ -1254,18 +1259,108 @@ async def test_streamed_chat_token_usage_fallback(
             "gen_123",
         ),
         (
+            None,
             {},
             {"model_name": "generation-model"},
             {"model_name": "body"},
             "body",
             None,
         ),
-        ({"headers": {"x-request-id": "ignored"}}, {}, None, None, None),
-        ({"headers": {"x-ms-served-model": " "}}, {}, None, None, None),
+        (None, {"headers": {"x-request-id": "ignored"}}, {}, None, None, None),
+        (None, {"headers": {"x-ms-served-model": " "}}, {}, None, None, None),
+        (
+            "chatcmpl-abc123",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            "chatcmpl-abc123",
+        ),
+        (
+            "msg_01XYZ",
+            {"model": "claude-3-5-sonnet-20241022"},
+            {},
+            None,
+            "claude-3-5-sonnet-20241022",
+            "msg_01XYZ",
+        ),
+        (
+            None,
+            {"model": "gpt-4o", "response_id": "resp_999"},
+            {},
+            None,
+            "gpt-4o",
+            "resp_999",
+        ),
+        (
+            None,
+            {"model": "gpt-4o"},
+            {"response_id": "resp_gen_info"},
+            None,
+            "gpt-4o",
+            "resp_gen_info",
+        ),
+        (
+            "msg_fallback",
+            {"model": "gpt-4o", "id": "meta_id", "response_id": "resp_meta"},
+            {"id": "gen_primary_id", "response_id": "resp_gen"},
+            None,
+            "gpt-4o",
+            "meta_id",
+        ),
+        (
+            "msg_fallback",
+            {"model": "gpt-4o", "response_id": "resp_meta"},
+            {"id": "gen_primary_id", "response_id": "resp_gen"},
+            None,
+            "gpt-4o",
+            "gen_primary_id",
+        ),
+        (
+            "msg_fallback",
+            {"model": "gpt-4o", "response_id": "resp_meta"},
+            {"response_id": "resp_gen"},
+            None,
+            "gpt-4o",
+            "resp_meta",
+        ),
+        (
+            "msg_fallback",
+            {"model": "gpt-4o"},
+            {"response_id": "resp_gen"},
+            None,
+            "gpt-4o",
+            "resp_gen",
+        ),
+        (
+            "lc_run--00000000-0000-0000-0000-000000000000",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            None,
+        ),
+        (
+            "run-00000000-0000-0000-0000-000000000000",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            None,
+        ),
+        (
+            "run-00000000-0000-0000-0000-000000000000-0",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            None,
+        ),
     ],
 )
 async def test_chat_response_model_and_id_resolution(
     asynchronous: bool,
+    message_id: str | None,
     metadata: dict[str, object],
     generation_info: dict[str, object],
     llm_output: dict[str, object] | None,
@@ -1275,14 +1370,21 @@ async def test_chat_response_model_and_id_resolution(
     instrument_langchain: None,
 ) -> None:
     model = FakeChatModel(
-        responses=[AIMessage(content="hello", response_metadata=metadata)],
+        responses=[
+            AIMessage(
+                content="hello", id=message_id, response_metadata=metadata
+            )
+        ],
         generation_info={"finish_reason": "stop", **generation_info},
         llm_output=llm_output,
     )
     assert (await invoke(model, "Hello", asynchronous)).content == "hello"
     attrs = finished_chat(span_exporter).attributes
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == expected_model
-    assert attrs.get(GenAI.GEN_AI_RESPONSE_ID) == expected_id
+    if expected_id is None:
+        assert GenAI.GEN_AI_RESPONSE_ID not in attrs
+    else:
+        assert attrs.get(GenAI.GEN_AI_RESPONSE_ID) == expected_id
 
 
 @pytest.mark.asyncio
@@ -3310,60 +3412,4 @@ def test_response_fields_from_generation_falls_back_to_message_id() -> None:
     assert response_fields_from_generation(primary_id_priority_gen) == (
         "gpt-4o",
         "gen_primary_id",
-    )
-
-
-def test_chat_span_exports_message_id_when_metadata_id_missing(
-    tracer_provider,
-    logger_provider,
-    meter_provider,
-    span_exporter,
-) -> None:
-    from uuid import uuid4
-
-    from langchain_core.callbacks.manager import CallbackManager
-    from langchain_core.outputs import ChatGeneration, LLMResult
-
-    with instrument(
-        LangChainInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-    ):
-        handler = next(
-            h
-            for h in CallbackManager([]).handlers
-            if isinstance(h, OpenTelemetryLangChainCallbackHandler)
-        )
-        run_id = uuid4()
-        handler.on_chat_model_start(
-            serialized={
-                "id": ["langchain_openai", "chat_models", "ChatOpenAI"]
-            },
-            messages=[[HumanMessage(content="hi")]],
-            run_id=run_id,
-            invocation_params={"model": "gpt-4o"},
-        )
-        handler.on_llm_end(
-            response=LLMResult(
-                generations=[
-                    [
-                        ChatGeneration(
-                            message=AIMessage(
-                                content="hello",
-                                id="chatcmpl-span-fallback",
-                                response_metadata={"model_name": "gpt-4o"},
-                            )
-                        )
-                    ]
-                ]
-            ),
-            run_id=run_id,
-        )
-
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    assert (
-        spans[0].attributes[GenAI.GEN_AI_RESPONSE_ID]
-        == "chatcmpl-span-fallback"
     )
