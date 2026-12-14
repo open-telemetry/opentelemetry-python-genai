@@ -1,5 +1,5 @@
 llama-index-core~=0.14
-llama-index-llms-openai~=0.8
+llama-index-llms-openai~=0.9
 
 opentelemetry-sdk~=1.46.1
 opentelemetry-exporter-otlp-proto-grpc~=1.46.1
