@@ -64,6 +64,7 @@ from .test_utils import (
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
+    ErrorInjectingStreamDelegate,
     assert_all_attributes,
     assert_cache_attributes,
     assert_fetch_response_attributes,
@@ -826,28 +827,6 @@ def test_responses_retrieve_streaming_mid_stream_error(
     """A mid-stream error on retrieve re-raises and keeps request.stream=True."""
     _skip_if_not_latest()
 
-    class ErrorInjectingStreamDelegate:
-        def __init__(self, inner):
-            self._inner = inner
-            self._count = 0
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self._count == 1:
-                raise ConnectionError(
-                    "connection reset during retrieve stream"
-                )
-            self._count += 1
-            return next(self._inner)
-
-        def close(self):
-            return self._inner.close()
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
     with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
         stream = openai_client.responses.retrieve(
             RETRIEVE_STREAM_RESPONSE_ID,
@@ -855,7 +834,12 @@ def test_responses_retrieve_streaming_mid_stream_error(
             starting_after=RETRIEVE_STREAM_CURSOR,
         )
         monkeypatch.setattr(
-            stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+            stream,
+            "stream",
+            ErrorInjectingStreamDelegate(
+                stream.stream,
+                ConnectionError("connection reset during retrieve stream"),
+            ),
         )
 
         with pytest.raises(
@@ -1697,28 +1681,12 @@ def test_responses_create_stream_propagation_error(
         stream=True,
     )
 
-    class ErrorInjectingStreamDelegate:
-        def __init__(self, inner):
-            self._inner = inner
-            self._count = 0
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self._count == 1:
-                raise ConnectionError("connection reset during stream")
-            self._count += 1
-            return next(self._inner)
-
-        def close(self):
-            return self._inner.close()
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
     monkeypatch.setattr(
-        stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+        stream,
+        "stream",
+        ErrorInjectingStreamDelegate(
+            stream.stream, ConnectionError("connection reset during stream")
+        ),
     )
 
     with pytest.raises(

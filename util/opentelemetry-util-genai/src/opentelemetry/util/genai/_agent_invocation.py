@@ -602,7 +602,6 @@ class RemoteAgentInvocation(AgentInvocation):
         self._provider: str | None = provider
         self._server_address: str | None = server_address
         self._server_port: int | None = server_port
-        self._request_stream: bool | None = request_stream
         self._data.provider_name = provider
         self._data.server_address = server_address
         self._data.server_port = server_port
@@ -653,15 +652,10 @@ class RemoteAgentInvocation(AgentInvocation):
 
         Recorded as ``gen_ai.request.stream`` on the span only when ``True``.
         """
-        return (
-            self._request_stream
-            if self._request_stream is not None
-            else self._data.request_stream
-        )
+        return self._data.request_stream
 
     @request_stream.setter
     def request_stream(self, value: bool | None) -> None:
-        self._request_stream = value
         self._data.request_stream = value
 
     @property

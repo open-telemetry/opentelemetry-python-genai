@@ -942,6 +942,52 @@ def assert_embedding_attributes(
         )
 
 
+class ErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return next(self._inner)
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class AsyncErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return await self._inner.__anext__()
+
+    async def close(self):
+        return await self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def test_prepare_input_messages_reduces_tool_content_to_data():
     """A tool result may hold SDK models, which the span serializer rejects."""
     from pydantic import BaseModel

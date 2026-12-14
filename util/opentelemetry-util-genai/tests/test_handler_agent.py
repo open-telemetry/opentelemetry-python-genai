@@ -752,6 +752,10 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         inv.previous_response_id = "prev-resp-1"
         self.assertEqual(inv._data.request_previous_response_id, "prev-resp-1")
 
+        inv.request_stream = True
+        self.assertIs(inv._data.request_stream, True)
+        self.assertIs(inv.request_stream, True)
+
         inv.cache_write_input_tokens = 10
         inv.cache_read_input_tokens = 20
         self.assertEqual(inv._data.usage_cache_write_input_tokens, 10)

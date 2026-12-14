@@ -71,6 +71,7 @@ from .test_utils import (
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
+    AsyncErrorInjectingStreamDelegate,
     assert_all_attributes,
     assert_cache_attributes,
     assert_fetch_response_attributes,
@@ -736,28 +737,6 @@ async def test_async_responses_retrieve_streaming_mid_stream_error(
     """A mid-stream error on async retrieve re-raises and keeps request.stream=True."""
     _skip_if_not_latest()
 
-    class ErrorInjectingStreamDelegate:
-        def __init__(self, inner):
-            self._inner = inner
-            self._count = 0
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            if self._count == 1:
-                raise ConnectionError(
-                    "connection reset during retrieve stream"
-                )
-            self._count += 1
-            return await self._inner.__anext__()
-
-        async def close(self):
-            return await self._inner.close()
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
     with vcr.use_cassette(ASYNC_RETRIEVE_STREAM_CASSETTE):
         stream = await async_openai_client.responses.retrieve(
             RETRIEVE_STREAM_RESPONSE_ID,
@@ -765,7 +744,12 @@ async def test_async_responses_retrieve_streaming_mid_stream_error(
             starting_after=RETRIEVE_STREAM_CURSOR,
         )
         monkeypatch.setattr(
-            stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+            stream,
+            "stream",
+            AsyncErrorInjectingStreamDelegate(
+                stream.stream,
+                ConnectionError("connection reset during retrieve stream"),
+            ),
         )
 
         with pytest.raises(
@@ -1666,28 +1650,13 @@ async def test_async_responses_create_stream_propagation_error(
             stream=True,
         )
 
-        class ErrorInjectingStreamDelegate:
-            def __init__(self, inner):
-                self._inner = inner
-                self._count = 0
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                if self._count == 1:
-                    raise ConnectionError("connection reset during stream")
-                self._count += 1
-                return await self._inner.__anext__()
-
-            async def close(self):
-                return await self._inner.close()
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
         monkeypatch.setattr(
-            stream, "stream", ErrorInjectingStreamDelegate(stream.stream)
+            stream,
+            "stream",
+            AsyncErrorInjectingStreamDelegate(
+                stream.stream,
+                ConnectionError("connection reset during stream"),
+            ),
         )
 
         with pytest.raises(

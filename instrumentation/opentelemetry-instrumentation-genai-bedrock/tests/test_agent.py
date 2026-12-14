@@ -73,15 +73,15 @@ def _encode_eventstream_header(name: str, value: str) -> bytes:
     )
 
 
-def _encode_eventstream_chunk(data: bytes) -> bytes:
+def _encode_eventstream_event(
+    event_type: str, payload_dict: dict[str, Any]
+) -> bytes:
     headers = (
-        _encode_eventstream_header(":event-type", "chunk")
+        _encode_eventstream_header(":event-type", event_type)
         + _encode_eventstream_header(":content-type", "application/json")
         + _encode_eventstream_header(":message-type", "event")
     )
-    payload = json.dumps(
-        {"bytes": base64.b64encode(data).decode("ascii")}
-    ).encode("utf-8")
+    payload = json.dumps(payload_dict).encode("utf-8")
     total_len = 12 + len(headers) + len(payload) + 4
     prelude = struct.pack("!II", total_len, len(headers))
     prelude_crc = struct.pack("!I", zlib.crc32(prelude) & 0xFFFFFFFF)
@@ -90,11 +90,23 @@ def _encode_eventstream_chunk(data: bytes) -> bytes:
     return body + message_crc
 
 
+def _encode_eventstream_chunk(data: bytes) -> bytes:
+    return _encode_eventstream_event(
+        "chunk", {"bytes": base64.b64encode(data).decode("ascii")}
+    )
+
+
 class _RawEventStreamBody:
     """HTTP-body stand-in backing a real ``botocore.eventstream.EventStream``."""
 
-    def __init__(self, frames: list[bytes]) -> None:
+    def __init__(
+        self,
+        frames: list[bytes],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
         self._frames = frames
+        self._error = error
         self.frames_yielded = 0
         self.closed = False
 
@@ -102,27 +114,42 @@ class _RawEventStreamBody:
         for frame in self._frames:
             self.frames_yielded += 1
             yield frame
+        if self._error is not None:
+            raise self._error
 
     def close(self) -> None:
         self.closed = True
 
 
 class _AsyncRawEventStreamContent:
-    def __init__(self, frames: list[bytes]) -> None:
+    def __init__(
+        self,
+        frames: list[bytes],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
         self._frames = frames
+        self._error = error
         self.frames_yielded = 0
 
     async def iter_chunks(self) -> AsyncIterator[tuple[bytes, bool]]:
         for frame in self._frames:
             self.frames_yielded += 1
             yield frame, True
+        if self._error is not None:
+            raise self._error
 
 
 class _AsyncRawEventStreamBody:
     """HTTP-body stand-in backing a real ``aiobotocore.eventstream.AioEventStream``."""
 
-    def __init__(self, frames: list[bytes]) -> None:
-        self.content = _AsyncRawEventStreamContent(frames)
+    def __init__(
+        self,
+        frames: list[bytes],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        self.content = _AsyncRawEventStreamContent(frames, error=error)
         self.closed = False
 
     @property
@@ -138,23 +165,37 @@ def _stub_agent_eventstream(
     client: Any,
     operation: str,
     session_id: str,
-    chunks: list[bytes],
+    chunks: list[bytes] | None = None,
     *,
+    events: list[tuple[str, dict[str, Any]]] | None = None,
+    error: BaseException | None = None,
     asynchronous: bool = False,
 ) -> Iterator[_RawEventStreamBody | _AsyncRawEventStreamBody]:
     """Intercept ``before-send`` with raw binary frames so SDK parsing runs."""
-    frames = [_encode_eventstream_chunk(chunk) for chunk in chunks]
-    headers = {
-        "Content-Type": "application/vnd.amazon.eventstream",
-        "x-amzn-bedrock-agent-content-type": "application/json",
-        "x-amz-bedrock-agent-session-id": session_id,
-    }
+    if events is not None:
+        frames = [
+            _encode_eventstream_event(event_type, payload)
+            for event_type, payload in events
+        ]
+    else:
+        frames = [_encode_eventstream_chunk(chunk) for chunk in (chunks or [])]
+    if operation == "RetrieveAndGenerateStream":
+        headers = {
+            "Content-Type": "application/vnd.amazon.eventstream",
+            "x-amzn-bedrock-knowledge-base-session-id": session_id,
+        }
+    else:
+        headers = {
+            "Content-Type": "application/vnd.amazon.eventstream",
+            "x-amzn-bedrock-agent-content-type": "application/json",
+            "x-amz-bedrock-agent-session-id": session_id,
+        }
     raw_body: _RawEventStreamBody | _AsyncRawEventStreamBody
     if asynchronous:
-        raw_body = _AsyncRawEventStreamBody(frames)
+        raw_body = _AsyncRawEventStreamBody(frames, error=error)
         response_cls: type[AWSResponse | AioAWSResponse] = AioAWSResponse
     else:
-        raw_body = _RawEventStreamBody(frames)
+        raw_body = _RawEventStreamBody(frames, error=error)
         response_cls = AWSResponse
 
     def _respond(request: Any, **_kwargs: Any) -> AWSResponse | AioAWSResponse:
@@ -168,39 +209,6 @@ def _stub_agent_eventstream(
         client.meta.events.unregister(event_name, _respond)
 
 
-class _MockAsyncEventStream:
-    def __init__(self, events: list[dict[str, Any]]) -> None:
-        self._events = events
-
-    def __aiter__(self) -> _MockAsyncEventStream:
-        self._iter = iter(self._events)
-        return self
-
-    async def __anext__(self) -> dict[str, Any]:
-        try:
-            return next(self._iter)
-        except StopIteration:
-            raise StopAsyncIteration
-
-
-class _FailingAsyncEventStream:
-    def __init__(self, events: list[dict[str, Any]]) -> None:
-        self._events = events
-
-    def __aiter__(self) -> _FailingAsyncEventStream:
-        self._iter = iter(self._events)
-        return self
-
-    async def __anext__(self) -> dict[str, Any]:
-        try:
-            item = next(self._iter)
-            if "fail" in item:
-                raise ConnectionError("Async stream disconnected")
-            return item
-        except StopIteration:
-            raise StopAsyncIteration
-
-
 # --- Sync invoke_agent tests ---
 
 
@@ -209,33 +217,19 @@ def test_invoke_agent_sync_with_content(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-123",
-            "completion": [
-                {"chunk": {"bytes": b"Hello "}},
-                {"chunk": {"bytes": b"from agent!"}},
-            ],
-        },
-        expected_params={
-            "agentId": "agent-12345",
-            "agentAliasId": "alias-12345",
-            "sessionId": "session-123",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-123",
+        [b"Hello ", b"from agent!"],
+    ):
         response = agent_client.invoke_agent(
             agentId="agent-12345",
             agentAliasId="alias-12345",
             sessionId="session-123",
             inputText="Hi",
         )
+        assert isinstance(response["completion"], EventStream)
         chunks = list(response["completion"])
         assert len(chunks) == 2
 
@@ -285,26 +279,12 @@ def test_invoke_agent_sync_no_content(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-456",
-            "completion": [
-                {"chunk": {"bytes": b"Secret answer"}},
-            ],
-        },
-        expected_params={
-            "agentId": "agent-12345",
-            "agentAliasId": "alias-12345",
-            "sessionId": "session-456",
-            "inputText": "Secret question",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-456",
+        [b"Secret answer"],
+    ):
         response = agent_client.invoke_agent(
             agentId="agent-12345",
             agentAliasId="alias-12345",
@@ -312,6 +292,7 @@ def test_invoke_agent_sync_no_content(
             inputText="Secret question",
         )
         stream = response["completion"]
+        assert isinstance(stream, EventStream)
         list(stream)
 
     assert stream._self_accumulated_text == []
@@ -371,36 +352,21 @@ def test_invoke_agent_sync_stream_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    class FailingEventStream:
-        def __iter__(self):
-            yield {"chunk": {"bytes": b"part 1"}}
-            raise ConnectionError("Stream broke")
-
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-123",
-            "completion": FailingEventStream(),
-        },
-        expected_params={
-            "agentId": "agent-12345",
-            "agentAliasId": "alias-12345",
-            "sessionId": "session-123",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-123",
+        [b"part 1"],
+        error=ConnectionError("Stream broke"),
+    ):
         response = agent_client.invoke_agent(
             agentId="agent-12345",
             agentAliasId="alias-12345",
             sessionId="session-123",
             inputText="Hi",
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["completion"], EventStream)
+        with pytest.raises(ConnectionError, match="Stream broke"):
             list(response["completion"])
 
     spans = span_exporter.get_finished_spans()
@@ -416,37 +382,25 @@ def test_invoke_agent_sync_caller_error_during_stream(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-123",
-            "completion": [
-                {"chunk": {"bytes": b"part 1"}},
-                {"chunk": {"bytes": b"part 2"}},
-            ],
-        },
-        expected_params={
-            "agentId": "agent-12345",
-            "agentAliasId": "alias-12345",
-            "sessionId": "session-123",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-123",
+        [b"part 1", b"part 2"],
+    ) as raw_body:
         response = agent_client.invoke_agent(
             agentId="agent-12345",
             agentAliasId="alias-12345",
             sessionId="session-123",
             inputText="Hi",
         )
-        with pytest.raises(RuntimeError):
+        assert isinstance(response["completion"], EventStream)
+        with pytest.raises(RuntimeError, match="caller error"):
             with response["completion"] as stream:
                 for _ in stream:
                     raise RuntimeError("caller error")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -505,58 +459,12 @@ def test_invoke_inline_agent_sync_with_content(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-inline-123",
-            "completion": [
-                {"chunk": {"bytes": b"Hello from "}},
-                {"chunk": {"bytes": b"inline agent!"}},
-            ],
-        },
-        expected_params={
-            "foundationModel": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
-            "instruction": "You are a helpful inline assistant for testing OpenTelemetry.",
-            "sessionId": "session-inline-123",
-            "inputText": "Hi",
-            "agentName": "test-inline-agent",
-            "guardrailConfiguration": {
-                "guardrailIdentifier": "gr-inline-1",
-                "guardrailVersion": "1",
-            },
-            "knowledgeBases": [
-                {
-                    "knowledgeBaseId": "kb-inline-1",
-                    "description": "Test KB description",
-                },
-            ],
-            "actionGroups": [
-                {
-                    "actionGroupName": "CodeInterpreter",
-                    "parentActionGroupSignature": "AMAZON.CodeInterpreter",
-                },
-                {
-                    "actionGroupName": "CustomTools",
-                    "functionSchema": {
-                        "functions": [
-                            {
-                                "name": "get_weather",
-                                "description": "Get weather for a city",
-                                "parameters": {
-                                    "city": {"type": "string"},
-                                },
-                            }
-                        ]
-                    },
-                },
-            ],
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-123",
+        [b"Hello from ", b"inline agent!"],
+    ):
         response = agent_client.invoke_inline_agent(
             foundationModel="arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
             instruction="You are a helpful inline assistant for testing OpenTelemetry.",
@@ -594,6 +502,7 @@ def test_invoke_inline_agent_sync_with_content(
                 },
             ],
         )
+        assert isinstance(response["completion"], EventStream)
         chunks = list(response["completion"])
         assert len(chunks) == 2
 
@@ -677,26 +586,12 @@ def test_invoke_inline_agent_sync_no_content(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-inline-no-content",
-            "completion": [{"chunk": {"bytes": b"Secret answer"}}],
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Secret instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "session-inline-no-content",
-            "inputText": "Secret prompt",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-no-content",
+        [b"Secret answer"],
+    ):
         response = agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -705,6 +600,7 @@ def test_invoke_inline_agent_sync_no_content(
             sessionId="session-inline-no-content",
             inputText="Secret prompt",
         )
+        assert isinstance(response["completion"], EventStream)
         list(response["completion"])
 
     spans = span_exporter.get_finished_spans()
@@ -772,33 +668,13 @@ def test_invoke_inline_agent_sync_stream_error(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    class FailingEventStream:
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            raise ConnectionError("connection lost")
-
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-err",
-            "completion": FailingEventStream(),
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "session-err",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-err",
+        [],
+        error=ConnectionError("connection lost"),
+    ):
         response = agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -807,7 +683,8 @@ def test_invoke_inline_agent_sync_stream_error(
             sessionId="session-err",
             inputText="Hi",
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["completion"], EventStream)
+        with pytest.raises(ConnectionError, match="connection lost"):
             list(response["completion"])
 
     spans = span_exporter.get_finished_spans()
@@ -823,26 +700,12 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-caller-err",
-            "completion": [{"chunk": {"bytes": b"chunk 1"}}],
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "session-caller-err",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-caller-err",
+        [b"chunk 1"],
+    ) as raw_body:
         response = agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -851,10 +714,13 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
             sessionId="session-caller-err",
             inputText="Hi",
         )
-        with pytest.raises(RuntimeError):
+        assert isinstance(response["completion"], EventStream)
+        with pytest.raises(RuntimeError, match="caller error"):
             with response["completion"] as stream:
                 for _ in stream:
                     raise RuntimeError("caller error")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -913,27 +779,13 @@ def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
     span_exporter,
     tracer_provider,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "session-inline-nested",
-            "completion": [{"chunk": {"bytes": b"chunk 1"}}],
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "session-inline-nested",
-            "inputText": "Hi",
-        },
-    )
-
     handler = TelemetryHandler(tracer_provider=tracer_provider)
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-nested",
+        [b"chunk 1"],
+    ):
         with handler.workflow(
             "outer-workflow", conversation_id="outer-session"
         ):
@@ -945,6 +797,7 @@ def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
                 sessionId="session-inline-nested",
                 inputText="Hi",
             )
+            assert isinstance(response["completion"], EventStream)
             for _ in response["completion"]:
                 with handler.inference(provider="aws.bedrock"):
                     pass
@@ -1242,35 +1095,20 @@ async def test_async_invoke_agent_with_content(
     span_exporter,
     metric_reader,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-123",
-            "completion": _MockAsyncEventStream(
-                [
-                    {"chunk": {"bytes": b"Async "}},
-                    {"chunk": {"bytes": b"agent response"}},
-                ]
-            ),
-        },
-        expected_params={
-            "agentId": "async-agent-1",
-            "agentAliasId": "async-alias-1",
-            "sessionId": "async-session-123",
-            "inputText": "Hello async agent",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-123",
+        [b"Async ", b"agent response"],
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_agent(
             agentId="async-agent-1",
             agentAliasId="async-alias-1",
             sessionId="async-session-123",
             inputText="Hello async agent",
         )
+        assert isinstance(response["completion"], AioEventStream)
         collected = [chunk async for chunk in response["completion"]]
 
     assert len(collected) == 2
@@ -1315,26 +1153,13 @@ async def test_async_invoke_agent_no_content(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-123",
-            "completion": _MockAsyncEventStream(
-                [{"chunk": {"bytes": b"Async agent response"}}]
-            ),
-        },
-        expected_params={
-            "agentId": "async-agent-1",
-            "agentAliasId": "async-alias-1",
-            "sessionId": "async-session-123",
-            "inputText": "Hello async agent",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-123",
+        [b"Async agent response"],
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_agent(
             agentId="async-agent-1",
             agentAliasId="async-alias-1",
@@ -1342,6 +1167,7 @@ async def test_async_invoke_agent_no_content(
             inputText="Hello async agent",
         )
         stream = response["completion"]
+        assert isinstance(stream, AioEventStream)
         async for _ in stream:
             pass
 
@@ -1399,33 +1225,22 @@ async def test_async_invoke_agent_stream_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-123",
-            "completion": _FailingAsyncEventStream(
-                [{"chunk": {"bytes": b"Async part 1"}}, {"fail": True}]
-            ),
-        },
-        expected_params={
-            "agentId": "async-agent-1",
-            "agentAliasId": "async-alias-1",
-            "sessionId": "async-session-123",
-            "inputText": "Hello async agent",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-123",
+        [b"Async part 1"],
+        error=ConnectionError("Async stream disconnected"),
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_agent(
             agentId="async-agent-1",
             agentAliasId="async-alias-1",
             sessionId="async-session-123",
             inputText="Hello async agent",
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["completion"], AioEventStream)
+        with pytest.raises(ConnectionError, match="Async stream disconnected"):
             async for _ in response["completion"]:
                 pass
 
@@ -1443,39 +1258,26 @@ async def test_async_invoke_agent_caller_error_during_stream(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-123",
-            "completion": _MockAsyncEventStream(
-                [
-                    {"chunk": {"bytes": b"part 1"}},
-                    {"chunk": {"bytes": b"part 2"}},
-                ]
-            ),
-        },
-        expected_params={
-            "agentId": "async-agent-1",
-            "agentAliasId": "async-alias-1",
-            "sessionId": "async-session-123",
-            "inputText": "Hello async agent",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-123",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ) as raw_body:
         response = await async_agent_client.invoke_agent(
             agentId="async-agent-1",
             agentAliasId="async-alias-1",
             sessionId="async-session-123",
             inputText="Hello async agent",
         )
-        with pytest.raises(RuntimeError):
+        assert isinstance(response["completion"], AioEventStream)
+        with pytest.raises(RuntimeError, match="caller error"):
             async with response["completion"] as stream:
                 async for _ in stream:
                     raise RuntimeError("caller error")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1535,63 +1337,13 @@ async def test_async_invoke_inline_agent_with_content(
     span_exporter,
     metric_reader,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-inline-123",
-            "completion": _MockAsyncEventStream(
-                [
-                    {"chunk": {"bytes": b"Async hello "}},
-                    {"chunk": {"bytes": b"from inline agent!"}},
-                ]
-            ),
-        },
-        expected_params={
-            "foundationModel": "anthropic.claude-3-5-haiku-20241022-v1:0",
-            "instruction": (
-                "You are a helpful async inline assistant for testing"
-                " OpenTelemetry."
-            ),
-            "sessionId": "async-session-inline-123",
-            "inputText": "Hi async",
-            "agentName": "async-inline-agent",
-            "guardrailConfiguration": {
-                "guardrailIdentifier": "gr-async-1",
-                "guardrailVersion": "1",
-            },
-            "knowledgeBases": [
-                {
-                    "knowledgeBaseId": "kb-async-1",
-                    "description": "Async KB description",
-                }
-            ],
-            "actionGroups": [
-                {
-                    "actionGroupName": "CodeInterpreter",
-                    "parentActionGroupSignature": "AMAZON.CodeInterpreter",
-                },
-                {
-                    "actionGroupName": "CustomTools",
-                    "functionSchema": {
-                        "functions": [
-                            {
-                                "name": "get_weather",
-                                "description": "Get weather for a city",
-                                "parameters": {
-                                    "city": {"type": "string"},
-                                },
-                            }
-                        ]
-                    },
-                },
-            ],
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-123",
+        [b"Async hello ", b"from inline agent!"],
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_inline_agent(
             foundationModel="anthropic.claude-3-5-haiku-20241022-v1:0",
             instruction=(
@@ -1632,6 +1384,7 @@ async def test_async_invoke_inline_agent_with_content(
                 },
             ],
         )
+        assert isinstance(response["completion"], AioEventStream)
         collected = [chunk async for chunk in response["completion"]]
         assert len(collected) == 2
 
@@ -1721,28 +1474,13 @@ async def test_async_invoke_inline_agent_no_content(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-inline-no-content",
-            "completion": _MockAsyncEventStream(
-                [{"chunk": {"bytes": b"Secret async answer"}}]
-            ),
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Secret instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "async-session-inline-no-content",
-            "inputText": "Secret prompt",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-no-content",
+        [b"Secret async answer"],
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -1751,6 +1489,7 @@ async def test_async_invoke_inline_agent_no_content(
             sessionId="async-session-inline-no-content",
             inputText="Secret prompt",
         )
+        assert isinstance(response["completion"], AioEventStream)
         async for _ in response["completion"]:
             pass
 
@@ -1821,28 +1560,14 @@ async def test_async_invoke_inline_agent_stream_error(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-err",
-            "completion": _FailingAsyncEventStream(
-                [{"chunk": {"bytes": b"chunk 1"}}, {"fail": True}]
-            ),
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "async-session-err",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-err",
+        [b"chunk 1"],
+        error=ConnectionError("Async stream disconnected"),
+        asynchronous=True,
+    ):
         response = await async_agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -1851,7 +1576,8 @@ async def test_async_invoke_inline_agent_stream_error(
             sessionId="async-session-err",
             inputText="Hi",
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["completion"], AioEventStream)
+        with pytest.raises(ConnectionError, match="Async stream disconnected"):
             async for _ in response["completion"]:
                 pass
 
@@ -1869,28 +1595,13 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
     instrument_no_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-caller-err",
-            "completion": _MockAsyncEventStream(
-                [{"chunk": {"bytes": b"chunk 1"}}]
-            ),
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "async-session-caller-err",
-            "inputText": "Hi",
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-caller-err",
+        [b"chunk 1"],
+        asynchronous=True,
+    ) as raw_body:
         response = await async_agent_client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction=(
@@ -1899,10 +1610,13 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
             sessionId="async-session-caller-err",
             inputText="Hi",
         )
-        with pytest.raises(RuntimeError):
+        assert isinstance(response["completion"], AioEventStream)
+        with pytest.raises(RuntimeError, match="caller error"):
             async with response["completion"] as stream:
                 async for _ in stream:
                     raise RuntimeError("caller error")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1964,29 +1678,14 @@ async def test_async_invoke_inline_agent_call_between_reads_is_not_nested(
     span_exporter,
     tracer_provider,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "invoke_inline_agent",
-        service_response={
-            "contentType": "application/json",
-            "sessionId": "async-session-inline-nested",
-            "completion": _MockAsyncEventStream(
-                [{"chunk": {"bytes": b"chunk 1"}}]
-            ),
-        },
-        expected_params={
-            "foundationModel": "amazon.nova-micro-v1:0",
-            "instruction": (
-                "Test instruction for testing OpenTelemetry inline agent."
-            ),
-            "sessionId": "async-session-inline-nested",
-            "inputText": "Hi async",
-        },
-    )
-
     handler = TelemetryHandler(tracer_provider=tracer_provider)
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-nested",
+        [b"chunk 1"],
+        asynchronous=True,
+    ):
         with handler.workflow(
             "outer-async-workflow", conversation_id="outer-async-session"
         ):
@@ -1998,6 +1697,7 @@ async def test_async_invoke_inline_agent_call_between_reads_is_not_nested(
                 sessionId="async-session-inline-nested",
                 inputText="Hi async",
             )
+            assert isinstance(response["completion"], AioEventStream)
             async for _ in response["completion"]:
                 with handler.inference(provider="aws.bedrock"):
                     pass
@@ -2520,30 +2220,15 @@ def test_retrieve_and_generate_stream_sync_with_content(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "session-stream-1",
-            "stream": [
-                {"output": {"text": "Hello "}},
-                {"output": {"text": "RAG stream!"}},
-            ],
-        },
-        expected_params={
-            "input": {"text": "Stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "kb-stream-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "RetrieveAndGenerateStream",
+        "session-stream-1",
+        events=[
+            ("output", {"text": "Hello "}),
+            ("output", {"text": "RAG stream!"}),
+        ],
+    ):
         response = agent_client.retrieve_and_generate_stream(
             input={"text": "Stream question"},
             retrieveAndGenerateConfiguration={
@@ -2554,6 +2239,7 @@ def test_retrieve_and_generate_stream_sync_with_content(
                 },
             },
         )
+        assert isinstance(response["stream"], EventStream)
         assert len(span_exporter.get_finished_spans()) == 0
         events = list(response["stream"])
         assert len(events) == 2
@@ -2594,30 +2280,15 @@ def test_retrieve_and_generate_stream_sync_guardrail_intervened(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "session-stream-2",
-            "stream": [
-                {"output": {"text": "Blocked"}},
-                {"guardrail": {"action": "INTERVENED"}},
-            ],
-        },
-        expected_params={
-            "input": {"text": "Stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "kb-stream-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "RetrieveAndGenerateStream",
+        "session-stream-2",
+        events=[
+            ("output", {"text": "Blocked"}),
+            ("guardrail", {"action": "INTERVENED"}),
+        ],
+    ):
         response = agent_client.retrieve_and_generate_stream(
             input={"text": "Stream question"},
             retrieveAndGenerateConfiguration={
@@ -2628,6 +2299,7 @@ def test_retrieve_and_generate_stream_sync_guardrail_intervened(
                 },
             },
         )
+        assert isinstance(response["stream"], EventStream)
         list(response["stream"])
 
     spans = span_exporter.get_finished_spans()
@@ -2643,32 +2315,13 @@ def test_retrieve_and_generate_stream_sync_stream_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    class FailingEventStream:
-        def __iter__(self):
-            yield {"output": {"text": "part 1"}}
-            raise ConnectionError("Stream dropped")
-
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "session-stream-err",
-            "stream": FailingEventStream(),
-        },
-        expected_params={
-            "input": {"text": "Stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "kb-stream-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "RetrieveAndGenerateStream",
+        "session-stream-err",
+        events=[("output", {"text": "part 1"})],
+        error=ConnectionError("Stream dropped"),
+    ):
         response = agent_client.retrieve_and_generate_stream(
             input={"text": "Stream question"},
             retrieveAndGenerateConfiguration={
@@ -2679,7 +2332,8 @@ def test_retrieve_and_generate_stream_sync_stream_error(
                 },
             },
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["stream"], EventStream)
+        with pytest.raises(ConnectionError, match="Stream dropped"):
             list(response["stream"])
 
     spans = span_exporter.get_finished_spans()
@@ -2694,30 +2348,15 @@ def test_retrieve_and_generate_stream_sync_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "session-stream-caller-err",
-            "stream": [
-                {"output": {"text": "part 1"}},
-                {"output": {"text": "part 2"}},
-            ],
-        },
-        expected_params={
-            "input": {"text": "Stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "kb-stream-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        agent_client,
+        "RetrieveAndGenerateStream",
+        "session-stream-caller-err",
+        events=[
+            ("output", {"text": "part 1"}),
+            ("output", {"text": "part 2"}),
+        ],
+    ) as raw_body:
         response = agent_client.retrieve_and_generate_stream(
             input={"text": "Stream question"},
             retrieveAndGenerateConfiguration={
@@ -2728,10 +2367,13 @@ def test_retrieve_and_generate_stream_sync_caller_error(
                 },
             },
         )
-        with pytest.raises(ValueError):
+        assert isinstance(response["stream"], EventStream)
+        with pytest.raises(ValueError, match="caller failed"):
             with response["stream"] as stream:
                 for _ in stream:
                     raise ValueError("caller failed")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2844,32 +2486,16 @@ async def test_async_retrieve_and_generate_stream_with_content(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "async-stream-session-1",
-            "stream": _MockAsyncEventStream(
-                [
-                    {"output": {"text": "Async "}},
-                    {"output": {"text": "streamed RAG!"}},
-                ]
-            ),
-        },
-        expected_params={
-            "input": {"text": "Async stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "async-kb-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "RetrieveAndGenerateStream",
+        "async-stream-session-1",
+        events=[
+            ("output", {"text": "Async "}),
+            ("output", {"text": "streamed RAG!"}),
+        ],
+        asynchronous=True,
+    ):
         response = await async_agent_client.retrieve_and_generate_stream(
             input={"text": "Async stream question"},
             retrieveAndGenerateConfiguration={
@@ -2880,6 +2506,7 @@ async def test_async_retrieve_and_generate_stream_with_content(
                 },
             },
         )
+        assert isinstance(response["stream"], AioEventStream)
         assert len(span_exporter.get_finished_spans()) == 0
         events = [event async for event in response["stream"]]
         assert len(events) == 2
@@ -2906,34 +2533,14 @@ async def test_async_retrieve_and_generate_stream_stream_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    class FailingAsyncStream:
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            raise ConnectionError("Async stream dropped")
-
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "async-stream-err",
-            "stream": FailingAsyncStream(),
-        },
-        expected_params={
-            "input": {"text": "Async stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "async-kb-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "RetrieveAndGenerateStream",
+        "async-stream-err",
+        events=[],
+        error=ConnectionError("Async stream dropped"),
+        asynchronous=True,
+    ):
         response = await async_agent_client.retrieve_and_generate_stream(
             input={"text": "Async stream question"},
             retrieveAndGenerateConfiguration={
@@ -2944,7 +2551,8 @@ async def test_async_retrieve_and_generate_stream_stream_error(
                 },
             },
         )
-        with pytest.raises(ConnectionError):
+        assert isinstance(response["stream"], AioEventStream)
+        with pytest.raises(ConnectionError, match="Async stream dropped"):
             async for _ in response["stream"]:
                 pass
 
@@ -2961,32 +2569,16 @@ async def test_async_retrieve_and_generate_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    stubber = Stubber(async_agent_client)
-    stubber._validate_response = lambda *args, **kwargs: None
-    stubber.add_response(
-        "retrieve_and_generate_stream",
-        service_response={
-            "sessionId": "async-stream-caller-err",
-            "stream": _MockAsyncEventStream(
-                [
-                    {"output": {"text": "part 1"}},
-                    {"output": {"text": "part 2"}},
-                ]
-            ),
-        },
-        expected_params={
-            "input": {"text": "Async stream question"},
-            "retrieveAndGenerateConfiguration": {
-                "type": "KNOWLEDGE_BASE",
-                "knowledgeBaseConfiguration": {
-                    "knowledgeBaseId": "async-kb-123",
-                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
-                },
-            },
-        },
-    )
-
-    with stubber:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "RetrieveAndGenerateStream",
+        "async-stream-caller-err",
+        events=[
+            ("output", {"text": "part 1"}),
+            ("output", {"text": "part 2"}),
+        ],
+        asynchronous=True,
+    ) as raw_body:
         response = await async_agent_client.retrieve_and_generate_stream(
             input={"text": "Async stream question"},
             retrieveAndGenerateConfiguration={
@@ -2997,10 +2589,13 @@ async def test_async_retrieve_and_generate_stream_caller_error(
                 },
             },
         )
-        with pytest.raises(RuntimeError):
+        assert isinstance(response["stream"], AioEventStream)
+        with pytest.raises(RuntimeError, match="async caller failed"):
             async with response["stream"] as stream:
                 async for _ in stream:
                     raise RuntimeError("async caller failed")
+
+    assert raw_body.closed
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
