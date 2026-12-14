@@ -522,11 +522,8 @@ class _InternalAgentInvocation(AgentInvocation):
 class LocalAgentInvocation(_InternalAgentInvocation):
     """Represents an in-process agent invocation (INTERNAL span kind).
 
-    Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at creation
-    time) and on ``gen_ai.invoke_agent.duration`` when no in-process agent or
-    workflow invocation is already active in the parent Context; leaves it
-    unset when nested. Marks this invocation's Context as having an active
-    in-process agent invocation regardless of span sampling.
+    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+    or workflow invocation.
 
     Use handler.invoke_local_agent() rather than constructing this directly.
 
@@ -546,11 +543,8 @@ class WorkflowInvocation(_InternalAgentInvocation):
     ``gen_ai.operation.name`` set to ``invoke_workflow`` and the workflow name
     as ``gen_ai.agent.name``.
 
-    Sets ``gen_ai.agent.invocation.root`` to ``True`` on the span (at creation
-    time) and on the duration metric when no in-process agent or workflow
-    invocation is already active in the parent Context; leaves it unset when
-    nested. Marks this invocation's Context as having an active in-process
-    agent invocation regardless of span sampling.
+    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+    or workflow invocation.
 
     Use handler.workflow(name) rather than constructing this directly.
 
@@ -602,8 +596,6 @@ class RemoteAgentInvocation(AgentInvocation):
         start_attributes: dict[str, AttributeValue] = {
             k: v
             for k, v in (
-                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                (GenAI.GEN_AI_AGENT_NAME, agent_name),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
