@@ -1,0 +1,1 @@
+Preserve the full JSON payload when passing non-message dictionary inputs containing a `content` key to Agno runs.

@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, fields
 from types import TracebackType
 from typing import Any, ClassVar, Final, Self, TypeAlias, cast
 
-from opentelemetry._logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.context import (
     Context,
     attach,
@@ -20,6 +19,7 @@ from opentelemetry.context import (
     get_current,
     set_value,
 )
+from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -247,7 +247,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             else get_ambient_conversation_id(context)
         )
         """Emitted as ``gen_ai.conversation.id`` by the operations semconv
-        defines it on: inference, invoke_agent, invoke_workflow."""
+        defines it on: inference, invoke_agent, invoke_workflow, execute_tool."""
         if self.conversation_id:
             context = with_conversation_id(
                 self.conversation_id, context=context

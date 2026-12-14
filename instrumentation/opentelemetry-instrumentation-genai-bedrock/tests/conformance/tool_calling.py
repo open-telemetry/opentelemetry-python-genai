@@ -10,7 +10,7 @@ from typing import Any
 import boto3
 
 from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (

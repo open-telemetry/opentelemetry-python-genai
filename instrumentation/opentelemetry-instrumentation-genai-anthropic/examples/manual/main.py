@@ -5,16 +5,16 @@
 import anthropic
 
 # NOTE: OpenTelemetry Python Logs and Events APIs are in beta
-from opentelemetry import _logs, trace
-from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+from opentelemetry import logs, trace
+from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
     OTLPLogExporter,
 )
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
@@ -25,8 +25,8 @@ trace.get_tracer_provider().add_span_processor(
 )
 
 # configure logging and events
-_logs.set_logger_provider(LoggerProvider())
-_logs.get_logger_provider().add_log_record_processor(
+logs.set_logger_provider(LoggerProvider())
+logs.get_logger_provider().add_log_record_processor(
     BatchLogRecordProcessor(OTLPLogExporter())
 )
 

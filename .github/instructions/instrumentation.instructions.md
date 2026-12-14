@@ -174,10 +174,8 @@ Investigate the library's real API and apply the litmus tests in
 [`instrumentation/AGENTS.md`](../../instrumentation/AGENTS.md).
 Flag, with a link to the rule:
 
-- An operation the library delegates to another instrumentable library (e.g. a framework calling
-  `openai`/`anthropic`/`google-genai` under the hood) — it belongs to that library, not here.
-- An operation the library has no concept of: inference/embeddings unless the library is itself the
-  model-call boundary; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
+- An operation the library has no concept of: inference/embeddings unless the library exposes a
+  model-call API; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
   workflows/graphs/complex agents.
 
 ## 4. Semantic conventions
@@ -270,7 +268,8 @@ New instrumentations must ship a minimal example under the package's `examples/`
 
 - Reject dependency changes in `pyproject.toml` that unnecessarily pin versions to exact patch ranges (like `== x.y.z` or `~= x.y.z`).
 - Prefer ranges that allow minor updates (e.g., `~= x.y` or `>= x.y.z, < (x+1)`).
-- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`, `opentelemetry-util-genai`), enforce the use of `>=` specifiers while pinning the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) instead of `~=`.
+- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`), enforce the use of `>=` specifiers while pinning the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) instead of `~=`.
+- `opentelemetry-util-genai` is the exception: instrumentations pin it to the current util minor (e.g., `>= 1.4b0.dev, <1.5`).
 
 
 See also [AGENTS.md](../../AGENTS.md) for general repo rules.

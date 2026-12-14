@@ -21,7 +21,7 @@ on:
         - opentelemetry-instrumentation-genai-qwenpaw
         - opentelemetry-instrumentation-genai-smolagents
         - opentelemetry-util-genai
-        description: 'Package to release'
+        description: 'Package to patch-release from its package-release/<pkg>/v* branch'
         required: true
 
 permissions:
@@ -30,7 +30,22 @@ permissions:
 run-name: "Release: ${{ inputs.package }}"
 
 jobs:
+  verify:
+    runs-on: ubuntu-slim
+    steps:
+      - name: Verify backport branch
+        run: |
+          # Minor releases go through Prepare release + Release all so every package
+          # ships against the same opentelemetry-util-genai minor.
+          if [[ "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
+            echo "Run on a package-release/${INPUTS_PACKAGE}/v* branch, got '$GITHUB_REF_NAME'"
+            exit 1
+          fi
+        env:
+          INPUTS_PACKAGE: ${{ inputs.package }}
+
   build:
+    needs: verify
     permissions:
       contents: read
       id-token: write
@@ -65,6 +80,5 @@ jobs:
     with:
       package: ${{ inputs.package }}
       ref: ${{ needs.build.outputs.built_sha }}
-      bump_after_release: true
     secrets:
       OTELBOT_PRIVATE_KEY: ${{ secrets.OTELBOT_PRIVATE_KEY }}

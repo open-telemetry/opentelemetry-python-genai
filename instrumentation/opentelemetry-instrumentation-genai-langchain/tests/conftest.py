@@ -24,7 +24,7 @@ from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
@@ -52,7 +52,7 @@ pytest_plugins = [
 _DURATION_METRICS = {
     "execute_tool": "gen_ai.execute_tool.duration",
     "invoke_agent": "gen_ai.invoke_agent.duration",
-    "invoke_workflow": "gen_ai.invoke_workflow.duration",
+    "invoke_workflow": "gen_ai.invoke_agent.duration",
     "retrieval": gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
     "chat": gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
 }

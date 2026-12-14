@@ -17,10 +17,6 @@ on:
         required: false
         type: boolean
         default: true
-      bump_after_release:
-        required: false
-        type: boolean
-        default: false
     secrets:
       OTELBOT_PRIVATE_KEY:
         required: false
@@ -37,15 +33,10 @@ jobs:
       contents: write
     runs-on: ubuntu-slim
     steps:
-      - name: Resolve release target
-        id: target
+      - name: Verify release target
         run: |
-          if [[ "${{ inputs.on_main }}" == "true" || "$GITHUB_REF_NAME" == "main" ]]; then
-            echo "on_main=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF_NAME" == package-release/${INPUTS_PACKAGE}/v* ]]; then
-            echo "on_main=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Run on main or package-release/${INPUTS_PACKAGE}/v*"
+          if [[ "${{ inputs.on_main }}" != "true" && "$GITHUB_REF_NAME" != package-release/${INPUTS_PACKAGE}/v* ]]; then
+            echo "Run on package-release/${INPUTS_PACKAGE}/v* or via Release all"
             exit 1
           fi
         env:
@@ -93,7 +84,6 @@ jobs:
           echo "RELEASE_TARGET=$(git rev-parse HEAD)" >> $GITHUB_ENV
         env:
           INPUTS_PACKAGE: ${{ inputs.package }}
-          STEPS_TARGET_OUTPUTS_ON_MAIN: ${{ steps.target.outputs.on_main }}
 
       - name: Generate release notes
         env:
@@ -116,19 +106,11 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Install uv
-        if: inputs.sync_main
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-
       - name: Copy changelog updates to main
         if: inputs.sync_main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/merge_changelog_to_main.sh
-
-      - name: Bump package version on main after release
-        if: inputs.sync_main && inputs.bump_after_release && steps.target.outputs.on_main == 'true'
-        run: uv run --only-group packaging ./scripts/version_utils.py bump --dev
 
       - name: Regenerate instrumentations README
         if: inputs.sync_main
@@ -157,13 +139,8 @@ jobs:
             exit 0
           fi
 
-          if [[ -n "$PRIOR_VERSION_WHEN_PATCH" ]]; then
-            message="Finalize patch release for ${PACKAGE_NAME} v${VERSION}"
-            body="Copy patch changelog updates to main and regenerate instrumentation README for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
-          else
-            message="Finalize release for ${PACKAGE_NAME} v${VERSION}"
-            body="Regenerate instrumentation README and bump package versions to next dev version after releasing \`${PACKAGE_NAME}\` v\`${VERSION}\`."
-          fi
+          message="Finalize patch release for ${PACKAGE_NAME} v${VERSION}"
+          body="Copy patch changelog updates to main and regenerate instrumentation README for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
           branch="otelbot/finalize-${PACKAGE_NAME}-${VERSION}"
 
           git commit -a -m "$message"
