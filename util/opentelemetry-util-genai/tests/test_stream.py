@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import trio
 
 from opentelemetry.context import attach, detach
 from opentelemetry.sdk.metrics import MeterProvider
@@ -624,6 +625,33 @@ def test_explicit_close_from_another_task_ends_stream(
         assert wrapper._self_failures == []
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("other_task", [False, True], ids=["sdk", "caller"])
+def test_trio_close_during_failed_read(other_task: bool) -> None:
+    error = ConnectionError("disconnected")
+
+    class Stream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            if other_task:
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(wrapper.close)
+            else:
+                await wrapper.close()
+            assert wrapper._self_finalized is other_task
+            raise error
+
+    async def exercise() -> None:
+        with pytest.raises(ConnectionError) as raised:
+            await anext(wrapper)
+        assert raised.value is error
+
+    stream = Stream()
+    wrapper = _TestAsyncStreamWrapper(stream)
+    trio.run(exercise)
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == (1 if other_task else 0)
+    assert wrapper._self_failures == ([] if other_task else [error])
 
 
 @pytest.mark.asyncio

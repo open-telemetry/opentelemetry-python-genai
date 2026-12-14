@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sys
 import threading
 import timeit
 from abc import ABCMeta, abstractmethod
@@ -13,10 +14,16 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
+    Hashable,
     Iterable,
     Iterator,
 )
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import (
+    AbstractContextManager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import dataclass
 from functools import wraps
 from types import TracebackType
@@ -130,12 +137,20 @@ def _activation(
     return nullcontext()
 
 
-def _reader() -> asyncio.Task[object] | int:
+def _async_reader() -> Hashable:
     try:
         task = asyncio.current_task()
     except RuntimeError:
         task = None
-    return task if task is not None else threading.get_ident()
+    if task is not None:
+        return task
+
+    # Trio is optional and may be imported after instrumentation starts.
+    trio = sys.modules.get("trio.lowlevel")
+    if trio is not None:
+        with suppress(RuntimeError):
+            return trio.current_task()
+    return threading.get_ident()
 
 
 @dataclass(slots=True)
@@ -147,11 +162,12 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
     _self_finalized: bool
-    _self_readers: dict[asyncio.Task[object] | int, _StreamRead]
+    _self_get_reader: Callable[[], Hashable]
+    _self_readers: dict[Hashable, _StreamRead]
 
     @contextmanager
     def _reading(self) -> Iterator[_StreamRead]:
-        reader = _reader()
+        reader = self._self_get_reader()
         active = self._self_readers.get(reader)
         if active is not None:
             yield active
@@ -168,7 +184,7 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
             return
         # SDK cleanup can close the response inside a read before raising.
         # A close from another task or thread still ends the stream immediately.
-        read = self._self_readers.get(_reader())
+        read = self._self_readers.get(self._self_get_reader())
         if read is not None:
             read.close_requested = True
             return
@@ -259,6 +275,7 @@ class SyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_get_reader = threading.get_ident
         self._self_readers = {}
         self._self_invocation = invocation
         _mark_streamed(invocation)
@@ -390,6 +407,7 @@ class AsyncStreamWrapper(
     ):
         super().__init__(stream)
         self._self_finalized = False
+        self._self_get_reader = _async_reader
         self._self_readers = {}
         self._self_invocation = invocation
         _mark_streamed(invocation)
