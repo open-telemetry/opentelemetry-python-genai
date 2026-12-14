@@ -373,6 +373,115 @@ def test_chat_openai_chat_prompt_template(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+@pytest.mark.parametrize(
+    "token_usage",
+    [
+        pytest.param(None, id="provider-usage"),
+        pytest.param(
+            {"prompt_tokens": 0, "completion_tokens": 0},
+            id="zero",
+        ),
+        pytest.param({"prompt_tokens": 11}, id="input-only"),
+        pytest.param({"completion_tokens": 7}, id="output-only"),
+        pytest.param({}, id="missing"),
+    ],
+)
+async def test_chat_openai_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    token_usage,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_openai_gpt_3_5_turbo_model,
+    vcr,
+    monkeypatch,
+):
+    create_chat_result = ChatOpenAI._create_chat_result
+
+    def without_message_usage(self, response, generation_info=None):
+        result = create_chat_result(self, response, generation_info)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        if token_usage is not None:
+            result.llm_output["token_usage"] = token_usage
+        return result
+
+    monkeypatch.setattr(
+        ChatOpenAI, "_create_chat_result", without_message_usage
+    )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        with vcr.use_cassette(
+            _openai_cassette_name(
+                chat_openai_gpt_3_5_turbo_model,
+                "test_chat_openai_gpt_3_5_turbo_model_llm_call",
+            )
+        ):
+            response = (
+                await chat_openai_gpt_3_5_turbo_model.ainvoke(messages)
+                if asynchronous
+                else chat_openai_gpt_3_5_turbo_model.invoke(messages)
+            )
+    assert response.content == "The capital of France is Paris."
+    assert response.usage_metadata is None
+
+    usage = response.response_metadata["token_usage"]
+    expected = {
+        "input": usage.get("prompt_tokens"),
+        "output": usage.get("completion_tokens"),
+    }
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, count in (
+        (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, expected["input"]),
+        (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, expected["output"]),
+    ):
+        if count is None:
+            assert attribute not in span.attributes
+        else:
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    points = [
+        point
+        for resource in metrics_data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+        for point in metric.data.data_points
+    ]
+    expected_metrics = {
+        token_type: (1, count)
+        for token_type, count in expected.items()
+        if count is not None
+    }
+    assert len(points) == len(expected_metrics)
+    assert {
+        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
+            point.count,
+            point.sum,
+        )
+        for point in points
+    } == expected_metrics
+
+
 # span_exporter, metric_reader, log_exporter, start_instrumentation, chat_openai_gpt_3_5_turbo_model are coming from fixtures defined in conftest.py
 @pytest.mark.parametrize(
     "capture_content",
@@ -1960,6 +2069,90 @@ def test_chat_anthropic_claude_sonnet_cache_token_details(
             span.attributes.get(gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS)
             == 5017
         )
+
+
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_chat_anthropic_claude_sonnet_cache_token_details")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_chat_anthropic_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_anthropic_claude_sonnet,
+    monkeypatch,
+):
+    format_output = ChatAnthropic._format_output
+
+    def without_message_usage(self, data, **kwargs):
+        result = format_output(self, data, **kwargs)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        return result
+
+    monkeypatch.setattr(ChatAnthropic, "_format_output", without_message_usage)
+
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model": "claude-sonnet-5-5", "temperature": None}
+    )
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(
+                content=[
+                    {
+                        "type": "text",
+                        "text": "You are a helpful assistant! " * 500,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            ),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        for _ in range(2):
+            response = (
+                await llm.ainvoke(messages)
+                if asynchronous
+                else llm.invoke(messages)
+            )
+            assert response.usage_metadata is None
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        for attribute, count in (
+            (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, 5017),
+            (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, 14),
+        ):
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metrics = metrics_data.resource_metrics[0].scope_metrics[0].metrics
+    (token_usage,) = [
+        metric
+        for metric in metrics
+        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+    ]
+    assert len(token_usage.data.data_points) == 2
+    assert {
+        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
+            point.count,
+            point.sum,
+        )
+        for point in token_usage.data.data_points
+    } == {"input": (2, 10034), "output": (2, 28)}
 
 
 def test_chat_openai_streamed_response_model(

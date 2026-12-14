@@ -14,7 +14,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import fsspec
 
-from opentelemetry._logs import LogRecord
+from opentelemetry.logs import LogRecord
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai import types
 from opentelemetry.util.genai._upload.completion_hook import (

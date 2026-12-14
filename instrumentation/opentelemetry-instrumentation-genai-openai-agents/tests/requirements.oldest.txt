@@ -15,7 +15,7 @@
 # Oldest test-only dependency pins.
 #
 # The package's own declared deps (openai-agents via the instruments extra, opentelemetry-api,
-# opentelemetry-instrumentation, opentelemetry-semantic-conventions, opentelemetry-util-genai)
+# opentelemetry-instrumentation, opentelemetry-semantic-conventions)
 # are resolved to their pyproject.toml floors by UV_RESOLUTION=lowest-direct on the oldest tox
 # factor, so they are NOT pinned here — pyproject.toml is the single source of truth. The
 # OpenTelemetry SDK and test utilities come transitively from opentelemetry-test-util-genai, which

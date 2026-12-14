@@ -23,7 +23,7 @@ from google import genai
 from google.genai.types import HttpOptions
 
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -808,7 +808,7 @@ class ChatMultimodalScenario(Scenario):
         }
         assert provider_models == {
             ("openrouter", "gpt-4o"),
-            ("moonshot", "kimi-k2.5"),
+            ("moonshot_ai", "kimi-k2.5"),
         }, f"unexpected provider/model pairs: {provider_models}"
         input_parts: set[tuple[str, str | None]] = set()
         output_parts: set[tuple[str, str | None]] = set()

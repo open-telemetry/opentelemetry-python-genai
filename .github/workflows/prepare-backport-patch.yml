@@ -45,6 +45,5 @@ jobs:
       - uses: $/.github/actions/bump-package
         with:
           package: ${{ inputs.package }}
-          operation: bump-patch
           otelbot-client-id: ${{ vars.OTELBOT_CLIENT_ID }}
           otelbot-private-key: ${{ secrets.OTELBOT_PRIVATE_KEY }}

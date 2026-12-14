@@ -16,8 +16,8 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -1971,6 +1971,12 @@ class TestRole(unittest.TestCase):
         serialized = json.loads(gen_ai_json_dumps(asdict(message)))
 
         self.assertEqual(serialized["role"], "assistant")
+
+    def test_str_and_format_return_the_value(self) -> None:
+        for role in Role:
+            with self.subTest(role=role):
+                self.assertEqual(str(role), role.value)
+                self.assertEqual(f"{role}", role.value)
 
 
 class TestModality(unittest.TestCase):

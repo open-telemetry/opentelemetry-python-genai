@@ -27,7 +27,7 @@ from agents import Agent, Runner, function_tool
 from opentelemetry.instrumentation.genai.openai_agents import (
     OpenAIAgentsInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -80,7 +80,6 @@ class OrchestrationScenario(Scenario):
         "gen_ai.invoke_agent.inference_calls",
         "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
-        "gen_ai.invoke_workflow.duration",
     )
     expected_violations = (
         # `FunctionSpanData` in the openai-agents library doesn't expose
