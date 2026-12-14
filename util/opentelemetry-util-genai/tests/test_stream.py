@@ -40,7 +40,6 @@ from opentelemetry.util.genai.stream import (
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
     SyncToolStreamWrapper,
-    _active_reads,
     finalize_on_aclose,
     finalize_on_close,
 )
@@ -181,12 +180,18 @@ def test_sync_stream_wrapper_fails_base_exception_stream_errors():
     assert wrapper._self_failures == [error]
 
 
-def test_close_during_nested_stream_read_preserves_error() -> None:
+@pytest.mark.parametrize("copied_context", [False, True])
+def test_close_during_nested_stream_read_preserves_error(
+    copied_context: bool,
+) -> None:
     error = ConnectionError("disconnected")
 
     class ClosingStream(_FakeSyncStream):
         def __next__(self) -> str:
-            outer.close()
+            if copied_context:
+                copy_context().run(outer.close)
+            else:
+                outer.close()
             raise error
 
     stream = ClosingStream()
@@ -200,23 +205,6 @@ def test_close_during_nested_stream_read_preserves_error() -> None:
     for wrapper in (inner, outer):
         assert wrapper._self_stop_count == 0
         assert wrapper._self_failures == [error]
-
-
-def test_copied_read_context_only_keeps_current_nested_reads() -> None:
-    continuation = copy_context()
-
-    class CopyingStream(_FakeSyncStream):
-        def __next__(self) -> str:
-            nonlocal continuation
-            continuation = copy_context()
-            return super().__next__()
-
-    chunks = ["first", "second", "third"]
-    inner = _TestSyncStreamWrapper(CopyingStream(chunks))
-    with _TestSyncStreamWrapper(inner) as outer:
-        for chunk in chunks:
-            assert continuation.run(next, outer) == chunk
-            assert len(continuation[_active_reads]) == 2
 
 
 def test_sync_stream_wrapper_close_stops_once():
@@ -676,7 +664,32 @@ async def test_overlapping_reads_in_shared_context_preserve_errors(
         assert stream.wrapper._self_stop_count == 0
         assert stream.wrapper._self_failures == [stream.error]
 
-    assert context.run(_active_reads.get) == ()
+
+@pytest.mark.asyncio
+async def test_overlapping_reads_on_one_stream_preserve_error() -> None:
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    error = ConnectionError("disconnected")
+
+    class Stream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            if started.is_set():
+                return "chunk"
+            started.set()
+            await resume.wait()
+            await wrapper.close()
+            raise error
+
+    wrapper = _TestAsyncStreamWrapper(Stream())
+    pending = asyncio.create_task(anext(wrapper))
+    await started.wait()
+    assert await anext(wrapper) == "chunk"
+    resume.set()
+    with pytest.raises(ConnectionError) as raised:
+        await pending
+    assert raised.value is error
+    assert wrapper._self_stop_count == 0
+    assert wrapper._self_failures == [error]
 
 
 def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
