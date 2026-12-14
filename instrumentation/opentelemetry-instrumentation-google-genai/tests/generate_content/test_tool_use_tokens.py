@@ -149,15 +149,15 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
             logger_provider=logger_provider,
             content_capture="NO_CONTENT",
         ),
-        Client(
+    ):
+        client = Client(
             api_key="test-key",
             vertexai=False,
             http_options=types.HttpOptions(
                 base_url=base_url,
                 headers={"accept-encoding": "identity"},
             ),
-        ) as client,
-    ):
+        )
         if asynchronous:
             if streaming:
                 stream = await client.aio.models.generate_content_stream(
