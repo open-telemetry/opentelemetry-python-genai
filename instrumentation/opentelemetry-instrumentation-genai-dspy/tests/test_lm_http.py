@@ -6,19 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
-import io
-import json
-import threading
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+import inspect
 from typing import Any
 
 import dspy
 import pytest
 from dspy.utils.exceptions import LMInvalidRequestError
-from genai_mock_server import app
-from werkzeug.serving import make_server
+from tests.conftest import MockServer
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
@@ -34,44 +30,31 @@ ANSWER = "This is a response from the mock server."
 ENGINES = ["lm15"] if hasattr(dspy, "lm15") else []
 if importlib.util.find_spec("litellm"):
     ENGINES.append("litellm")
+DEFAULT_MODEL_TYPE = (
+    inspect.signature(dspy.LM.__init__).parameters["model_type"].default
+)
+MODEL_TYPES = [None, "chat"] if DEFAULT_MODEL_TYPE == "auto" else [None]
 
 
-@dataclass
-class MockServer:
-    url: str = ""
-    requests: list[dict[str, Any]] = field(default_factory=list)
-
-    def __call__(self, environ: dict[str, Any], start_response: Any) -> Any:
-        size = int(environ.get("CONTENT_LENGTH") or 0)
-        raw = environ["wsgi.input"].read(size)
-        environ["wsgi.input"] = io.BytesIO(raw)
-        if environ["REQUEST_METHOD"] == "POST":
-            self.requests.append(
-                {"path": environ["PATH_INFO"], "body": json.loads(raw)}
-            )
-        return app(environ, start_response)
+def _uses_responses(model_type: str | None) -> bool:
+    if model_type is not None:
+        return model_type == "responses"
+    return DEFAULT_MODEL_TYPE == "auto"
 
 
-@pytest.fixture
-def mock_server() -> Iterator[MockServer]:
-    recorded = MockServer()
-    server = make_server("127.0.0.1", 0, recorded, threaded=True)
-    recorded.url = f"http://127.0.0.1:{server.server_port}/v1"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield recorded
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-
-
-def make_lm(server: MockServer, engine: str = "lm15") -> dspy.LM:
+def make_lm(
+    server: MockServer,
+    engine: str = "lm15",
+    model_type: str | None = None,
+) -> dspy.LM:
+    extra: dict[str, Any] = {}
+    if hasattr(dspy, "lm15"):
+        extra["engine"] = engine
+    if model_type is not None:
+        extra["model_type"] = model_type
     return dspy.LM(
         MODEL,
-        **({"engine": engine} if hasattr(dspy, "lm15") else {}),
+        **extra,
         api_base=server.url,
         api_key="local-test-key",
         cache=False,
@@ -104,19 +87,26 @@ def call_lm(lm: dspy.LM, *, asynchronous: bool, explicit: bool) -> Any:
     return lm(argument)
 
 
-def assert_http(server: MockServer) -> None:
+def assert_http(server: MockServer, *, uses_responses: bool) -> None:
     assert len(server.requests) == 1
     request = server.requests[0]
-    assert request["path"] == "/v1/chat/completions"
     assert request["body"]["model"] == "gpt-4o-mini"
-    assert request["body"]["messages"] == [{"role": "user", "content": PROMPT}]
     assert request["body"]["temperature"] == 0.2
-    assert (
-        request["body"].get(
-            "max_tokens", request["body"].get("max_completion_tokens")
+    if uses_responses:
+        assert request["path"] == "/v1/responses"
+        assert request["body"]["max_output_tokens"] == 40
+        assert PROMPT in str(request["body"]["input"])
+    else:
+        assert request["path"] == "/v1/chat/completions"
+        assert request["body"]["messages"] == [
+            {"role": "user", "content": PROMPT}
+        ]
+        assert (
+            request["body"].get(
+                "max_tokens", request["body"].get("max_completion_tokens")
+            )
+            == 40
         )
-        == 40
-    )
 
 
 def assert_result(result: Any, explicit: bool) -> None:
@@ -128,6 +118,7 @@ def assert_result(result: Any, explicit: bool) -> None:
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+@pytest.mark.parametrize("model_type", MODEL_TYPES)
 @pytest.mark.parametrize("engine", ENGINES)
 def test_http_inference(
     mock_server: MockServer,
@@ -137,8 +128,10 @@ def test_http_inference(
     span_exporter: Any,
     asynchronous: bool,
     explicit: bool,
+    model_type: str | None,
     engine: str,
 ) -> None:
+    uses_responses = _uses_responses(model_type)
     with instrument(
         DSPyInstrumentor(),
         tracer_provider=tracer_provider,
@@ -147,13 +140,13 @@ def test_http_inference(
         content_capture="SPAN_ONLY",
     ):
         result = call_lm(
-            make_lm(mock_server, engine),
+            make_lm(mock_server, engine, model_type=model_type),
             asynchronous=asynchronous,
             explicit=explicit,
         )
 
     assert_result(result, explicit)
-    assert_http(mock_server)
+    assert_http(mock_server, uses_responses=uses_responses)
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -163,12 +156,27 @@ def test_http_inference(
     assert attributes[GenAI.GEN_AI_PROVIDER_NAME] == "openai"
     assert attributes[GenAI.GEN_AI_REQUEST_MODEL] == "gpt-4o-mini"
     assert attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-mini"
-    assert attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-001"
+    if uses_responses and engine == "litellm":
+        response_id = attributes[GenAI.GEN_AI_RESPONSE_ID]
+        assert isinstance(response_id, str)
+        assert response_id.startswith("resp_")
+        decoded_id = base64.b64decode(
+            response_id.removeprefix("resp_")
+        ).decode("utf-8")
+        assert "response_id:resp-mock-001" in decoded_id
+    else:
+        assert attributes[GenAI.GEN_AI_RESPONSE_ID] == (
+            "resp-mock-001" if uses_responses else "chatcmpl-mock-001"
+        )
     assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
     assert attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
     assert type(attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS]) is int
     assert type(attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS]) is int
+    if uses_responses:
+        assert attributes[GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 5
+        assert attributes["gen_ai.usage.cache_write.input_tokens"] == 8
+        assert attributes[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 3
     assert attributes[GenAI.GEN_AI_REQUEST_TEMPERATURE] == 0.2
     assert attributes[GenAI.GEN_AI_REQUEST_MAX_TOKENS] == 40
     inputs = attributes[GenAI.GEN_AI_INPUT_MESSAGES]
@@ -183,6 +191,7 @@ def test_http_inference(
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
+@pytest.mark.parametrize("model_type", MODEL_TYPES)
 @pytest.mark.parametrize("engine", ENGINES)
 def test_http_after_uninstrumentation(
     mock_server: MockServer,
@@ -192,8 +201,10 @@ def test_http_after_uninstrumentation(
     span_exporter: Any,
     asynchronous: bool,
     explicit: bool,
+    model_type: str | None,
     engine: str,
 ) -> None:
+    uses_responses = _uses_responses(model_type)
     with instrument(
         DSPyInstrumentor(),
         tracer_provider=tracer_provider,
@@ -201,23 +212,23 @@ def test_http_after_uninstrumentation(
         meter_provider=meter_provider,
     ):
         result = call_lm(
-            make_lm(mock_server, engine),
+            make_lm(mock_server, engine, model_type=model_type),
             asynchronous=asynchronous,
             explicit=explicit,
         )
         assert_result(result, explicit)
-        assert_http(mock_server)
+        assert_http(mock_server, uses_responses=uses_responses)
         assert len(span_exporter.get_finished_spans()) == 1
 
     span_exporter.clear()
     mock_server.requests.clear()
     result = call_lm(
-        make_lm(mock_server, engine),
+        make_lm(mock_server, engine, model_type=model_type),
         asynchronous=asynchronous,
         explicit=explicit,
     )
     assert_result(result, explicit)
-    assert_http(mock_server)
+    assert_http(mock_server, uses_responses=uses_responses)
     assert span_exporter.get_finished_spans() == ()
 
 
@@ -231,6 +242,7 @@ def test_native_http_error(
     span_exporter: Any,
     asynchronous: bool,
 ) -> None:
+    uses_responses = _uses_responses(None)
     lm = make_lm(mock_server)
     with pytest.raises(LMInvalidRequestError, match="mock server rejected"):
         if asynchronous:
@@ -239,10 +251,16 @@ def test_native_http_error(
             lm("[MOCK_BAD_REQUEST]")
 
     assert len(mock_server.requests) == 1
-    assert mock_server.requests[0]["path"] == "/v1/chat/completions"
-    assert mock_server.requests[0]["body"]["messages"] == [
-        {"role": "user", "content": "[MOCK_BAD_REQUEST]"}
-    ]
+    if uses_responses:
+        assert mock_server.requests[0]["path"] == "/v1/responses"
+        assert "[MOCK_BAD_REQUEST]" in str(
+            mock_server.requests[0]["body"]["input"]
+        )
+    else:
+        assert mock_server.requests[0]["path"] == "/v1/chat/completions"
+        assert mock_server.requests[0]["body"]["messages"] == [
+            {"role": "user", "content": "[MOCK_BAD_REQUEST]"}
+        ]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.ERROR

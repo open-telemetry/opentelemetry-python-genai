@@ -89,6 +89,14 @@
       "allowedVersions": "<2.9"
     },
     {
+      // Keep coverage on DSPy 3.4's standalone ReActV2.forward/aforward methods.
+      "matchFileNames": [
+        "instrumentation/opentelemetry-instrumentation-genai-dspy/tests/requirements.v3.4.txt"
+      ],
+      "matchPackageNames": ["dspy"],
+      "allowedVersions": "<3.5"
+    },
+    {
       "matchUpdateTypes": ["minor", "major"],
       "schedule": ["before 8am on Monday"]
     },

@@ -287,15 +287,18 @@ class TestAgentInvocationRoot(TestBase):
         )
 
         metrics = self._metrics_by_name()
-        wf_points = {
-            p.attributes[GenAI.GEN_AI_WORKFLOW_NAME]: p.attributes
-            for p in metrics["gen_ai.invoke_workflow.duration"]
+        points = {
+            (
+                p.attributes[GenAI.GEN_AI_OPERATION_NAME],
+                p.attributes[GenAI.GEN_AI_AGENT_NAME],
+            ): p.attributes
+            for p in metrics["gen_ai.invoke_agent.duration"]
         }
-        self.assertIs(wf_points["outer_wf"][_ROOT_ATTR], True)
-        self.assertNotIn(_ROOT_ATTR, wf_points["inner_wf"])
-
-        agent_point = metrics["gen_ai.invoke_agent.duration"][0]
-        self.assertNotIn(_ROOT_ATTR, agent_point.attributes)
+        self.assertIs(
+            points[("invoke_workflow", "outer_wf")][_ROOT_ATTR], True
+        )
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_agent", "worker")])
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_workflow", "inner_wf")])
 
     def test_workflow_nested_in_local_agent_omits_root(self) -> None:
         handler = self._make_handler()
@@ -312,14 +315,18 @@ class TestAgentInvocationRoot(TestBase):
         )
 
         metrics = self._metrics_by_name()
+        points = {
+            (
+                p.attributes[GenAI.GEN_AI_OPERATION_NAME],
+                p.attributes[GenAI.GEN_AI_AGENT_NAME],
+            ): p.attributes
+            for p in metrics["gen_ai.invoke_agent.duration"]
+        }
         self.assertIs(
-            metrics["gen_ai.invoke_agent.duration"][0].attributes[_ROOT_ATTR],
+            points[("invoke_agent", "orchestrator")][_ROOT_ATTR],
             True,
         )
-        self.assertNotIn(
-            _ROOT_ATTR,
-            metrics["gen_ai.invoke_workflow.duration"][0].attributes,
-        )
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_workflow", "sub_wf")])
 
     def test_sequential_top_level_invocations_each_set_root_true(self) -> None:
         handler = self._make_handler()
@@ -371,17 +378,27 @@ class TestAgentInvocationRoot(TestBase):
 
         metrics = self._metrics_by_name()
         points = {
-            p.attributes[GenAI.GEN_AI_AGENT_NAME]: p.attributes
+            (
+                p.attributes[GenAI.GEN_AI_OPERATION_NAME],
+                p.attributes[GenAI.GEN_AI_AGENT_NAME],
+            ): p.attributes
             for p in metrics["gen_ai.invoke_agent.duration"]
         }
-        self.assertIs(points["outer"][_ROOT_ATTR], True)
-        self.assertEqual(points["outer"]["error.type"], "RuntimeError")
-        self.assertNotIn(_ROOT_ATTR, points["inner"])
-        self.assertEqual(points["inner"]["error.type"], "ValueError")
-
-        wf_point = metrics["gen_ai.invoke_workflow.duration"][0]
-        self.assertIs(wf_point.attributes[_ROOT_ATTR], True)
-        self.assertEqual(wf_point.attributes["error.type"], "RuntimeError")
+        self.assertIs(points[("invoke_agent", "outer")][_ROOT_ATTR], True)
+        self.assertEqual(
+            points[("invoke_agent", "outer")]["error.type"], "RuntimeError"
+        )
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_agent", "inner")])
+        self.assertEqual(
+            points[("invoke_agent", "inner")]["error.type"], "ValueError"
+        )
+        self.assertIs(
+            points[("invoke_workflow", "failing_wf")][_ROOT_ATTR], True
+        )
+        self.assertEqual(
+            points[("invoke_workflow", "failing_wf")]["error.type"],
+            "RuntimeError",
+        )
 
     def test_unsampled_outer_span_still_tracks_nesting_for_metrics(
         self,
@@ -402,16 +419,17 @@ class TestAgentInvocationRoot(TestBase):
         self.assertEqual(exporter.get_finished_spans(), ())
 
         metrics = self._metrics_by_name()
-        agent_points = {
-            p.attributes[GenAI.GEN_AI_AGENT_NAME]: p.attributes
+        points = {
+            (
+                p.attributes[GenAI.GEN_AI_OPERATION_NAME],
+                p.attributes[GenAI.GEN_AI_AGENT_NAME],
+            ): p.attributes
             for p in metrics["gen_ai.invoke_agent.duration"]
         }
-        self.assertIs(agent_points["outer"][_ROOT_ATTR], True)
-        self.assertNotIn(_ROOT_ATTR, agent_points["inner"])
-        self.assertNotIn(_ROOT_ATTR, agent_points["wf_inner"])
-
-        wf_point = metrics["gen_ai.invoke_workflow.duration"][0]
-        self.assertIs(wf_point.attributes[_ROOT_ATTR], True)
+        self.assertIs(points[("invoke_agent", "outer")][_ROOT_ATTR], True)
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_agent", "inner")])
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_agent", "wf_inner")])
+        self.assertIs(points[("invoke_workflow", "wf")][_ROOT_ATTR], True)
 
     def test_remote_agent_omits_root_and_does_not_mark_active(self) -> None:
         handler = self._make_handler()
@@ -457,14 +475,15 @@ class TestAgentInvocationRoot(TestBase):
         )
 
         metrics = self._metrics_by_name()
-        self.assertNotIn(
-            _ROOT_ATTR,
-            metrics["gen_ai.invoke_agent.duration"][0].attributes,
-        )
-        self.assertNotIn(
-            _ROOT_ATTR,
-            metrics["gen_ai.invoke_workflow.duration"][0].attributes,
-        )
+        points = {
+            (
+                p.attributes[GenAI.GEN_AI_OPERATION_NAME],
+                p.attributes[GenAI.GEN_AI_AGENT_NAME],
+            ): p.attributes
+            for p in metrics["gen_ai.invoke_agent.duration"]
+        }
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_agent", "nested_agent")])
+        self.assertNotIn(_ROOT_ATTR, points[("invoke_workflow", "nested_wf")])
 
     def test_explicit_clean_context_overrides_ambient_active_invocation(
         self,
