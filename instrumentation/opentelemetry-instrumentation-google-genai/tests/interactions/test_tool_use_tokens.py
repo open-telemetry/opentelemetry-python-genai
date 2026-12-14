@@ -4,10 +4,8 @@
 from __future__ import annotations
 
 import json
-import threading
-from collections.abc import Callable
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,6 +27,12 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+from ..common.local_server import local_server
+
+_CONFORMANCE_CASSETTES_DIR = (
+    Path(__file__).resolve().parent.parent / "cassettes"
+)
 
 if not _HAS_INTERACTIONS:
     pytest.skip("This SDK has no Interactions API", allow_module_level=True)
@@ -92,35 +96,6 @@ def _sse_interaction(interaction: dict[str, Any]) -> bytes:
     )
 
 
-@contextmanager
-def _local_server(
-    handler_fn: Callable[[], tuple[int, str, bytes]],
-):
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length:
-                self.rfile.read(length)
-            status, content_type, body = handler_fn()
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}"
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
@@ -139,7 +114,7 @@ async def test_interactions_create_includes_tool_use_tokens(
         return 200, "application/json", json.dumps(payload).encode()
 
     with (
-        _local_server(respond) as base_url,
+        local_server(respond) as base_url,
         instrument(
             GoogleGenAiSdkInstrumentor(),
             tracer_provider=tracer_provider,
@@ -240,7 +215,7 @@ def test_interactions_continuation_sums_tool_use_tokens_across_hops(
         )
 
     with (
-        _local_server(respond) as base_url,
+        local_server(respond) as base_url,
         instrument(
             GoogleGenAiSdkInstrumentor(),
             tracer_provider=tracer_provider,
@@ -270,3 +245,41 @@ def test_interactions_continuation_sums_tool_use_tokens_across_hops(
     attrs = dict(spans[0].attributes or {})
     assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 520
     assert attrs["gen_ai.usage.text.input_tokens"] == 520
+
+
+def test_interactions_server_tool_calling_cassette_tokens(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    vcr: Any,
+) -> None:
+    cassette = str(
+        _CONFORMANCE_CASSETTES_DIR
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with (
+        instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+            content_capture="NO_CONTENT",
+        ),
+        vcr.use_cassette(cassette),
+        Client(
+            api_key=os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key"),
+            vertexai=False,
+        ) as client,
+    ):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    attrs = dict(spans[0].attributes or {})
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 71
+    assert attrs["gen_ai.usage.text.input_tokens"] == 71
