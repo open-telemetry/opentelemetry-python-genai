@@ -28,6 +28,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
@@ -70,7 +73,10 @@ def _assert_agent_call_metrics(
             assert name not in metrics
         else:
             (point,) = metrics[name].data.data_points
-            assert point.attributes == {"gen_ai.agent.name": "test_agent"}
+            assert point.attributes == {
+                "gen_ai.operation.name": "invoke_agent",
+                "gen_ai.agent.name": "test_agent",
+            }
             assert point.count == invocations
             assert point.sum == calls
             assert isinstance(point.sum, int)
@@ -188,6 +194,48 @@ def test_instrument_with_disable_openai_trace_export_replaces_processors() -> (
         assert isinstance(post[0], GenAITracingProcessor)
     finally:
         instrumentor.uninstrument()
+
+
+@pytest.mark.parametrize(
+    ("env_value", "argument", "replaces_default"),
+    [
+        ("true", None, True),
+        (" TRUE ", None, True),
+        ("1", None, False),
+        ("FALSE", None, False),
+        ("invalid", None, False),
+        ("true", False, False),
+        ("false", True, True),
+    ],
+)
+def test_disable_openai_trace_export_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str,
+    argument: bool | None,
+    replaces_default: bool,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT",
+        env_value,
+    )
+    baseline = _registered_processors()
+    kwargs = (
+        {} if argument is None else {"disable_openai_trace_export": argument}
+    )
+    instrumentor = OpenAIAgentsInstrumentor()
+    try:
+        instrumentor.instrument(**kwargs)
+        processors = _registered_processors()
+        if replaces_default:
+            assert len(processors) == 1
+            assert isinstance(processors[0], GenAITracingProcessor)
+        else:
+            assert len(processors) == len(baseline) + 1
+            assert processors[:-1] == baseline
+            assert isinstance(processors[-1], GenAITracingProcessor)
+    finally:
+        instrumentor.uninstrument()
+    assert _registered_processors() == baseline
 
 
 def test_uninstrument_restores_processors_in_replace_mode() -> None:
@@ -783,7 +831,8 @@ async def test_spans_are_current_only_inside_their_work(
 
     spans = {s.name: s for s in span_exporter.get_finished_spans()}
     caller_span = spans["caller"]
-    workflow_span = spans["invoke_workflow Agent workflow"]
+    workflow_span = spans["invoke_workflow"]
+    assert "gen_ai.agent.name" not in (workflow_span.attributes or {})
     agent_span = spans["invoke_agent test_agent"]
     tool_span = spans["execute_tool get_weather"]
     assert workflow_span.parent is not None
@@ -794,3 +843,34 @@ async def test_spans_are_current_only_inside_their_work(
     assert tool_span.parent.span_id == agent_span.context.span_id
     assert current["model"] == [agent_span.context.span_id] * 2
     assert current["tool"] == [tool_span.context.span_id]
+
+
+def test_function_span_inherits_trace_group_id_as_conversation_id(
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("Agent workflow", group_id="chat-thread-42"),
+            agents.agent_span(name="weather_specialist"),
+            agents.function_span(name="get_weather"),
+        ):
+            pass
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "chat-thread-42"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str)
