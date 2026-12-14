@@ -3,6 +3,8 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import json
+
 import openai._base_client as base_client
 import pytest
 from openai import (
@@ -14,6 +16,7 @@ from openai import (
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
+from opentelemetry import trace
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -26,6 +29,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -1910,3 +1914,53 @@ async def async_chat_completion_multiple_tools_streaming(
         assert_message_in_logs(
             logs[2], "gen_ai.choice", choice_event, spans[0]
         )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_with_raw_response_streaming_mid_stream_error(
+    span_exporter, instrument_with_content
+):
+    chunk_payload = json.dumps(
+        {
+            "id": "chatcmpl-err",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": DEFAULT_MODEL,
+            "choices": [
+                {"index": 0, "delta": {"content": "hi"}, "finish_reason": None}
+            ],
+        }
+    )
+
+    class _FailingAsyncByteStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"data: {chunk_payload}\n\n".encode()
+            raise ConnectionError("async mid-stream failure")
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://test",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_FailingAsyncByteStream(),
+                )
+            )
+        ),
+    )
+
+    raw_response = await client.chat.completions.with_raw_response.create(
+        model=DEFAULT_MODEL,
+        messages=USER_ONLY_PROMPT,
+        stream=True,
+    )
+    with pytest.raises(ConnectionError, match="async mid-stream failure"):
+        async for _ in raw_response.parse():
+            pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+    assert not trace.get_current_span().get_span_context().is_valid

@@ -2677,3 +2677,132 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.stream requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+def test_sync_stream_wrapper_ignores_close_hook_during_mid_stream_error():
+    close_hooks: list[Any] = []
+
+    class _StreamClosingOnError:
+        def __init__(self, error: BaseException) -> None:
+            self._error = error
+            self._yielded = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            if not self._yielded:
+                self._yielded = True
+                return "chunk-1"
+            for hook in close_hooks:
+                hook()
+            raise self._error
+
+        def close(self) -> None:
+            pass
+
+    error = ConnectionError("mid-stream boom")
+    wrapper = _TestSyncStreamWrapper(_StreamClosingOnError(error))
+    close_hooks.append(wrapper._finalize_success)
+
+    assert next(wrapper) == "chunk-1"
+    with pytest.raises(ConnectionError, match="mid-stream boom"):
+        next(wrapper)
+
+    assert wrapper._self_stop_count == 0
+    assert wrapper._self_failures == [error]
+
+
+def test_sync_stream_wrapper_finalizes_once_when_read_closes_before_stop():
+    close_hooks: list[Any] = []
+
+    class _StreamClosingOnStop:
+        def __init__(self) -> None:
+            self._yielded = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            if not self._yielded:
+                self._yielded = True
+                return "chunk-1"
+            for hook in close_hooks:
+                hook()
+            raise StopIteration
+
+        def close(self) -> None:
+            pass
+
+    wrapper = _TestSyncStreamWrapper(_StreamClosingOnStop())
+    close_hooks.append(wrapper._finalize_success)
+
+    assert list(wrapper) == ["chunk-1"]
+    assert wrapper._self_stop_count == 1
+    assert wrapper._self_failures == []
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_ignores_close_hook_during_mid_stream_error():
+    close_hooks: list[Any] = []
+
+    class _AsyncStreamClosingOnError:
+        def __init__(self, error: BaseException) -> None:
+            self._error = error
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            if not self._yielded:
+                self._yielded = True
+                return "chunk-1"
+            for hook in close_hooks:
+                hook()
+            raise self._error
+
+        async def aclose(self) -> None:
+            pass
+
+    error = ConnectionError("async mid-stream boom")
+    wrapper = _TestAsyncStreamWrapper(_AsyncStreamClosingOnError(error))
+    close_hooks.append(wrapper._finalize_success)
+
+    assert await anext(wrapper) == "chunk-1"
+    with pytest.raises(ConnectionError, match="async mid-stream boom"):
+        await anext(wrapper)
+
+    assert wrapper._self_stop_count == 0
+    assert wrapper._self_failures == [error]
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_finalizes_once_when_read_closes_before_stop():
+    close_hooks: list[Any] = []
+
+    class _AsyncStreamClosingOnStop:
+        def __init__(self) -> None:
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            if not self._yielded:
+                self._yielded = True
+                return "chunk-1"
+            for hook in close_hooks:
+                hook()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            pass
+
+    wrapper = _TestAsyncStreamWrapper(_AsyncStreamClosingOnStop())
+    close_hooks.append(wrapper._finalize_success)
+
+    chunks = [chunk async for chunk in wrapper]
+    assert chunks == ["chunk-1"]
+    assert wrapper._self_stop_count == 1
+    assert wrapper._self_failures == []
