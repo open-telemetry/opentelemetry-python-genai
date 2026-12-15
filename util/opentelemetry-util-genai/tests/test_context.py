@@ -2177,7 +2177,7 @@ class TestEmbeddingContext(BaseContextTest):
         self.assertEqual(span.attributes.get("custom.embed"), "val")
 
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.client.embeddings.duration"][0]
         self.assertEqual(
             duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
             "outer-provider",
