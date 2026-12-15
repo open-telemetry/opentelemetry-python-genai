@@ -23,10 +23,11 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-# Usage summed across both hops in the cassettes.
+# Usage summed across both hops in the cassettes; output includes the
+# 3 + 2 thought tokens.
 _EXPECTED_ATTRIBUTES: dict[str, object] = {
     "gen_ai.usage.input_tokens": 32,
-    "gen_ai.usage.output_tokens": 19,
+    "gen_ai.usage.output_tokens": 24,
     "gen_ai.response.id": "v1_continuation_hop_2",
 }
 
