@@ -40,6 +40,7 @@ from opentelemetry.semconv.attributes import (
     error_attributes as ErrorAttributes,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.types import AttributeValue
@@ -75,22 +76,6 @@ class _StubLLM:
 
 def _spans_named(span_exporter, name):
     return [s for s in span_exporter.get_finished_spans() if s.name == name]
-
-
-def _collect_metric_attributes(
-    metric_reader: InMemoryMetricReader,
-) -> dict[str, list[tuple[str, dict[str, AttributeValue]]]]:
-    metrics_data = metric_reader.get_metrics_data()
-    assert metrics_data is not None
-    by_name: dict[str, list[tuple[str, dict[str, AttributeValue]]]] = {}
-    for resource_metrics in metrics_data.resource_metrics:
-        for scope_metrics in resource_metrics.scope_metrics:
-            scope_name = scope_metrics.scope.name
-            for metric in scope_metrics.metrics:
-                points = by_name.setdefault(metric.name, [])
-                for point in metric.data.data_points:
-                    points.append((scope_name, dict(point.attributes or {})))
-    return by_name
 
 
 @pytest.mark.vcr()
@@ -392,7 +377,7 @@ def test_unnamed_agent_run_with_tool_call_omits_agent_name(
         else:
             assert GenAIAttributes.GEN_AI_AGENT_NAME not in start_attrs
 
-    metrics = _collect_metric_attributes(metric_reader)
+    metrics = collect_metric_attributes(metric_reader)
     agent_points = metrics["gen_ai.invoke_agent.duration"]
     qwen_agent_points = [
         attrs for scope, attrs in agent_points if scope == qwen_scope

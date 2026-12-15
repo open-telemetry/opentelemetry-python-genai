@@ -10,7 +10,6 @@ from unittest import mock
 
 import dspy
 import pytest
-from tests.test_react import collect_metric_attributes
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
@@ -26,6 +25,7 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.types import AttributeValue

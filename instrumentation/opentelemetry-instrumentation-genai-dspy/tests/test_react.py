@@ -30,6 +30,7 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.types import AttributeValue
@@ -198,22 +199,6 @@ def assert_agent_finish_reason(
     else:
         assert output_msgs is not None
         assert output_msgs[0].get("finish_reason") is None
-
-
-def collect_metric_attributes(
-    metric_reader: InMemoryMetricReader,
-) -> dict[str, list[tuple[str, dict[str, AttributeValue]]]]:
-    metrics_data = metric_reader.get_metrics_data()
-    assert metrics_data is not None
-    by_name: dict[str, list[tuple[str, dict[str, AttributeValue]]]] = {}
-    for resource_metrics in metrics_data.resource_metrics:
-        for scope_metrics in resource_metrics.scope_metrics:
-            scope_name = scope_metrics.scope.name
-            for metric in scope_metrics.metrics:
-                points = by_name.setdefault(metric.name, [])
-                for point in metric.data.data_points:
-                    points.append((scope_name, dict(point.attributes or {})))
-    return by_name
 
 
 def assert_react_omits_outer_agent_name(
