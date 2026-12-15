@@ -156,7 +156,7 @@ def _mock_openai_client(
 class ChatScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.inference.operation.input_tokens",
         "gen_ai.client.inference.operation.output_tokens",
         "gen_ai.client.inference.usage.input_tokens",
@@ -358,8 +358,8 @@ class ChatStreamingScenario(Scenario):
         "gen_ai.client.inference.usage.input_tokens",
         "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.client.inference.usage.reasoning.output_tokens",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _OPENAI_CHAT_GAPS
 
@@ -494,8 +494,8 @@ class ChatGeminiStreamingScenario(Scenario):
         "gen_ai.client.inference.usage.input_tokens",
         "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.client.inference.usage.reasoning.output_tokens",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _GEMINI_CHAT_GAPS
 
@@ -896,8 +896,8 @@ class ChatAudioOutputScenario(Scenario):
         "gen_ai.client.inference.operation.output_tokens",
         "gen_ai.client.inference.usage.input_tokens",
         "gen_ai.client.inference.usage.output_tokens",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _OPENAI_AUDIO_STREAM_GAPS
 

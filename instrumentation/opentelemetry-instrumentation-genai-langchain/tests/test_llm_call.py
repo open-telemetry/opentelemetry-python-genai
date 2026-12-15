@@ -37,7 +37,6 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -535,7 +534,7 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
 
     metrics = resource_metrics[0].scope_metrics[0].metrics
     assert {metric.name for metric in metrics} == {
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+        "gen_ai.client.inference.duration",
         "gen_ai.client.inference.operation.input_tokens",
         "gen_ai.client.inference.operation.output_tokens",
         "gen_ai.client.inference.usage.input_tokens",

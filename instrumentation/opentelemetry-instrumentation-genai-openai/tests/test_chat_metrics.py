@@ -215,9 +215,7 @@ def _assert_streaming_timing_metrics(metric_reader):
     """
     metrics = _metrics_by_name(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     # Exactly one time-to-first-chunk record per stream.
@@ -234,9 +232,7 @@ def _assert_streaming_timing_metrics(metric_reader):
         == "gpt-4-0613"
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     # One record per inter-chunk gap; the streaming cassette has several

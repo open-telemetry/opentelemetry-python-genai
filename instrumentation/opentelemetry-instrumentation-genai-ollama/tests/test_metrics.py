@@ -13,7 +13,6 @@ import pytest
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
@@ -105,10 +104,10 @@ def test_chat_stream_chunk_timings_share_one_series(
 
     metrics = _metrics(metric_reader)
     (first_chunk,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     (per_chunk,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     assert first_chunk.count == 1
     assert per_chunk.count == len(chunks) - 1
@@ -132,7 +131,7 @@ def test_chat_error_records_duration_with_error_type(
         == "ollama._types.ResponseError"
     )
     assert set(metrics) == {
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+        "gen_ai.client.inference.duration",
         "gen_ai.client.inference.operation.input_tokens",
         "gen_ai.client.inference.operation.output_tokens",
     }

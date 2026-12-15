@@ -1,1 +1,1 @@
-Support new token usage metrics
+Support new token usage metrics and rename the streaming timing metrics to match the GenAI semantic conventions.

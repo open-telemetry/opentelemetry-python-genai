@@ -775,12 +775,8 @@ def test_generate_stream_records_chunk_metrics(
     assert "gen_ai.client.inference.duration" in metrics
     assert "gen_ai.client.inference.usage.input_tokens" in metrics
     assert "gen_ai.client.inference.usage.output_tokens" in metrics
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" in metrics
 
 
 def test_generate_stream_no_content(instrument_no_content, span_exporter):

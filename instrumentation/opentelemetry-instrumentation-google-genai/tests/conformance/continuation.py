@@ -101,8 +101,8 @@ class ContinuationStreamingScenario(_ContinuationScenario):
     stream = True
     expected_metrics = (
         *_ContinuationScenario.expected_metrics,
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:

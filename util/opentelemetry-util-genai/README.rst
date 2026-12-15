@@ -14,9 +14,11 @@ Key Components
 - ``CompletionHook`` -- protocol for uploading content to external storage (built-in ``fsspec`` support)
 - Metrics -- ``gen_ai.client.inference.duration``, ``gen_ai.client.embeddings.duration``,
   ``gen_ai.client.invoke_agent.duration``, ``gen_ai.retrieval.duration``,
-  ``gen_ai.client.operation.duration``, and ``gen_ai.client.token.usage`` histograms, plus
-  the streaming timing histograms ``gen_ai.client.operation.time_to_first_chunk`` and
-  ``gen_ai.client.operation.time_per_output_chunk``, recorded for streamed inference calls
+  and ``gen_ai.client.operation.duration`` histograms, plus inference token usage and per-operation token
+  counts. Streamed inference also records
+  ``gen_ai.client.inference.time_to_first_chunk`` and
+  ``gen_ai.client.inference.time_per_output_chunk``. Update queries for those
+  two histograms from the old ``gen_ai.client.operation.*`` names.
 
 
 Usage

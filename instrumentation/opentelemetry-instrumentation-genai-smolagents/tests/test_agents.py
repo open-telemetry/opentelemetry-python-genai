@@ -34,7 +34,6 @@ from opentelemetry.instrumentation.genai.smolagents import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
 
@@ -419,14 +418,8 @@ def test_streaming_run_records_no_chunk_metrics(
 
     metrics = metrics_by_name(metric_reader)
     assert "gen_ai.invoke_agent.duration" in metrics
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_streaming_run_with_stream_outputs(

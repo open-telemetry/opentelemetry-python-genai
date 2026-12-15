@@ -5903,8 +5903,8 @@ def test_recorded_gemini_stream_generate_content(
                             prev_count + dp.count,
                             prev_sum + dp.sum,
                         )
-    assert "gen_ai.client.operation.time_to_first_chunk" in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" in metric_names
     assert token_sums_by_type == {
         "input": (2, 32.0),
         "output": (2, 1740.0),

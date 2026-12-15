@@ -306,9 +306,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
     """
     metrics = _collect_metrics(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     assert ttfc_point.count == 1
@@ -318,9 +316,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
         == GenAIAttributes.GenAiOperationNameValues.CHAT.value
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     assert per_chunk_point.count >= 1

@@ -763,8 +763,8 @@ def test_agent_stream_no_llm_client_metrics(
         for sm in rm.scope_metrics
         for m in sm.metrics
     ]
-    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metric_names
 
 
 def test_workflow_stream_step_completed_event_preserves_final_content(

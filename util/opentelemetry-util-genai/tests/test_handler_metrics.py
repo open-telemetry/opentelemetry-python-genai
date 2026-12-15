@@ -92,7 +92,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         self.assertEqual(
             set(metrics),
-            {"gen_ai.client.operation.duration", *token_histograms},
+            {"gen_ai.client.inference.duration", *token_histograms},
         )
         for name in token_histograms:
             (point,) = metrics[name]
@@ -125,7 +125,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(
             set(metrics),
             {
-                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.duration",
                 "gen_ai.client.inference.operation.input_tokens",
                 "gen_ai.client.inference.operation.output_tokens",
             },
@@ -190,7 +190,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(
             set(self._harvest_metrics()),
             {
-                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.duration",
                 "gen_ai.execute_tool.duration",
                 "gen_ai.invoke_agent.duration",
             },
@@ -243,6 +243,56 @@ class TelemetryHandlerMetricsTest(TestBase):
                 f"gen_ai.client.inference.usage.{direction}_tokens"
             ]
             self.assertEqual(usage.value, expected)
+
+    def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with handler.fetch_response("openai", response_id="resp-1"):
+            pass
+        with handler.embedding(
+            "openai", request_model="text-embedding-3-small"
+        ):
+            pass
+        with handler.inference("openai", request_model="gpt-4o") as inference:
+            inference.record_stream_chunk()
+            inference.record_stream_chunk()
+        with handler.tool("get_weather"):
+            pass
+        with handler.retrieval(data_source_id="kb-1"):
+            pass
+
+        expected_bounds = (
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1,
+            2.5,
+            5,
+            10,
+            30,
+            60,
+        )
+        metrics = self._harvest_metrics()
+        for name in (
+            "gen_ai.client.operation.duration",
+            "gen_ai.client.inference.duration",
+            "gen_ai.client.embeddings.duration",
+            "gen_ai.client.inference.time_to_first_chunk",
+            "gen_ai.client.inference.time_per_output_chunk",
+            "gen_ai.execute_tool.duration",
+            "gen_ai.retrieval.duration",
+        ):
+            self.assertIn(name, metrics)
+            self.assertEqual(
+                tuple(metrics[name][0].explicit_bounds),
+                expected_bounds,
+                msg=f"Unexpected bucket boundaries for {name}",
+            )
             self.assertEqual(
                 usage.attributes["gen_ai.token.modality"], "unknown"
             )
@@ -304,13 +354,13 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(
             set(metrics),
             {
-                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.duration",
                 "gen_ai.client.inference.operation.input_tokens",
                 "gen_ai.client.inference.operation.output_tokens",
                 "gen_ai.client.inference.usage.input_tokens",
             },
         )
-        (duration,) = metrics["gen_ai.client.operation.duration"]
+        (duration,) = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(duration.count, 1)
         self.assertAlmostEqual(duration.sum, 1.0, places=3)
         self.assertEqual(duration.attributes["error.type"], "ValueError")
@@ -390,8 +440,8 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         metrics = self._harvest_metrics()
 
-        self.assertIn("gen_ai.client.operation.time_to_first_chunk", metrics)
-        ttfc_points = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        self.assertIn("gen_ai.client.inference.time_to_first_chunk", metrics)
+        ttfc_points = metrics["gen_ai.client.inference.time_to_first_chunk"]
         self.assertEqual(len(ttfc_points), 1)
         ttfc_point = ttfc_points[0]
         self.assertEqual(ttfc_point.count, 1)
@@ -406,8 +456,8 @@ class TelemetryHandlerMetricsTest(TestBase):
             ttfc_point.attributes[GenAI.GEN_AI_PROVIDER_NAME], "prov"
         )
 
-        self.assertIn("gen_ai.client.operation.time_per_output_chunk", metrics)
-        chunk_points = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        self.assertIn("gen_ai.client.inference.time_per_output_chunk", metrics)
+        chunk_points = metrics["gen_ai.client.inference.time_per_output_chunk"]
         self.assertEqual(len(chunk_points), 1)
         chunk_point = chunk_points[0]
         # One data point per inter-chunk gap (3 gaps for 4 chunks).
@@ -601,7 +651,7 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         metrics = self._harvest_metrics()
 
-        ttfc_points = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        ttfc_points = metrics["gen_ai.client.inference.time_to_first_chunk"]
         self.assertEqual(len(ttfc_points), 1)
         self.assertEqual(ttfc_points[0].count, 1)
         self.assertAlmostEqual(ttfc_points[0].sum, 0.35, places=6)
@@ -610,7 +660,7 @@ class TelemetryHandlerMetricsTest(TestBase):
             "model-2025",
         )
 
-        chunk_points = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        chunk_points = metrics["gen_ai.client.inference.time_per_output_chunk"]
         self.assertEqual(len(chunk_points), 1)
         self.assertEqual(chunk_points[0].count, 3)
         self.assertAlmostEqual(chunk_points[0].sum, 0.25, places=6)
@@ -637,10 +687,10 @@ class TelemetryHandlerMetricsTest(TestBase):
             invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.time_to_first_chunk", metrics)
+        self.assertIn("gen_ai.client.inference.time_to_first_chunk", metrics)
         # A single chunk has no predecessor, so there is no gap to record.
         self.assertNotIn(
-            "gen_ai.client.operation.time_per_output_chunk", metrics
+            "gen_ai.client.inference.time_per_output_chunk", metrics
         )
 
         (span,) = self.get_finished_spans()
@@ -675,10 +725,10 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         metrics = self._harvest_metrics()
         self.assertNotIn(
-            "gen_ai.client.operation.time_to_first_chunk", metrics
+            "gen_ai.client.inference.time_to_first_chunk", metrics
         )
         self.assertNotIn(
-            "gen_ai.client.operation.time_per_output_chunk", metrics
+            "gen_ai.client.inference.time_per_output_chunk", metrics
         )
         for span in self.get_finished_spans():
             self.assertNotIn(GenAI.GEN_AI_REQUEST_STREAM, span.attributes)
@@ -695,10 +745,10 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         metrics = self._harvest_metrics()
         self.assertNotIn(
-            "gen_ai.client.operation.time_to_first_chunk", metrics
+            "gen_ai.client.inference.time_to_first_chunk", metrics
         )
         self.assertNotIn(
-            "gen_ai.client.operation.time_per_output_chunk", metrics
+            "gen_ai.client.inference.time_per_output_chunk", metrics
         )
         (span,) = self.get_finished_spans()
         self.assertNotIn(
@@ -781,7 +831,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(
             set(metrics),
             {
-                "gen_ai.client.operation.duration",
+                "gen_ai.client.embeddings.duration",
                 "gen_ai.client.embeddings.operation.input_tokens",
             },
         )

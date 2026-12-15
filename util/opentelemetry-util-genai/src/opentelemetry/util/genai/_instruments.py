@@ -151,13 +151,13 @@ class _Instruments:
             unit="{token}",
         )
         self.time_to_first_chunk: Histogram = meter.create_histogram(
-            name=gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK,
+            name="gen_ai.client.inference.time_to_first_chunk",
             description="Time to receive the first chunk, measured from when the client issues the generation request to when the first chunk is received in the response stream.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )
         self.time_per_output_chunk: Histogram = meter.create_histogram(
-            name=gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK,
+            name="gen_ai.client.inference.time_per_output_chunk",
             description="Time per output chunk, recorded for each chunk received after the first one, measured as the time elapsed from the end of the previous chunk to the end of the current chunk.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
