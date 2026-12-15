@@ -273,6 +273,47 @@ class TelemetryHandlerMetricsTest(TestBase):
             )
             self.assertNotIn("gen_ai.request.service_tier", point.attributes)
 
+    def test_inference_fail_records_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(span.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.service_tier"], "default"
+        )
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertEqual(point.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            point.attributes["gen_ai.response.service_tier"], "default"
+        )
+
+    def test_inference_fail_omits_unknown_response_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertNotIn("gen_ai.response.service_tier", span.attributes)
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+
     def test_streaming_metrics_use_service_tier_known_at_first_chunk(
         self,
     ) -> None:
