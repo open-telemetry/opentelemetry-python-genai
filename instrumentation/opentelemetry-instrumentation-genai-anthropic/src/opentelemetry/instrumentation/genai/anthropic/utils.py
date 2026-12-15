@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from io import IOBase
 from os import PathLike
 from typing import TYPE_CHECKING, Any, cast
 
@@ -154,7 +155,7 @@ def _extract_base64_blob(
     mime_type = media_type if isinstance(media_type, str) else None
     data = source_dict.get("data")
     if not isinstance(data, str):
-        if isinstance(data, PathLike) or callable(getattr(data, "read", None)):
+        if isinstance(data, (IOBase, PathLike)):
             return BlobPart(mime_type=mime_type, modality=modality)
         return None
     decoded = decode_base64(data)

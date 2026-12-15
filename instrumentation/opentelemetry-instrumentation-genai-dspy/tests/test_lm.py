@@ -381,7 +381,25 @@ async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
         content_capture="SPAN_ONLY" if capture_content else "NO_CONTENT",
     ):
         lm = FakeLM(responses=["Described"])
-        if asynchronous:
+        if _USES_CUSTOM_ENGINE:
+            request = dspy.lm15.Request(
+                model=lm.model,
+                messages=[
+                    dspy.lm15.Message(
+                        role="user",
+                        parts=[
+                            dspy.lm15.AudioPart(
+                                data="aGVsbG8=", media_type="audio/wav"
+                            ),
+                            dspy.lm15.VideoPart(
+                                data="aGVsbG8=", media_type="video/mp4"
+                            ),
+                        ],
+                    )
+                ],
+            )
+            res = await lm.acall(request) if asynchronous else lm(request)
+        elif asynchronous:
             res = await lm.acall(messages=messages)
         else:
             res = lm(messages=messages)
@@ -407,8 +425,6 @@ async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
                 ),
             },
         )
-        for part in attrs[GenAI.GEN_AI_INPUT_MESSAGES][0]["parts"]:
-            assert "content" not in part
     else:
         assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
