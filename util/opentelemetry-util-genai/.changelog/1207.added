@@ -1,0 +1,1 @@
+Emit `gen_ai.agent.invocation.root` on outermost in-process agent and workflow runs, and add `has_active_agent_invocation` and `with_active_agent_invocation` helpers.
