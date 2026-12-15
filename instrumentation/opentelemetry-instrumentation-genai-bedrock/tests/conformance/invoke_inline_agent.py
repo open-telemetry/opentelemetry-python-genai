@@ -27,7 +27,11 @@ class InvokeInlineAgentScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_span_only_streaming(report, "invoke_inline_agent")
+        assert_span_only_streaming(
+            report,
+            "invoke_inline_agent",
+            expected_metrics=self.expected_metrics,
+        )
 
     def run(
         self,

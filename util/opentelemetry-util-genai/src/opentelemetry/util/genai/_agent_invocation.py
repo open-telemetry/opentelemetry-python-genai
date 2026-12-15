@@ -11,7 +11,6 @@ from typing import Final
 
 from opentelemetry.context import Context
 from opentelemetry.logs import Logger
-from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -753,9 +752,6 @@ class RemoteAgentInvocation(AgentInvocation):
             )
         return attrs
 
-    def _get_duration_histogram(self) -> Histogram:
-        return self._instruments.client_invoke_agent_duration
-
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (
@@ -786,49 +782,13 @@ class RemoteAgentInvocation(AgentInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        # gen_ai.client.token.usage requires gen_ai.provider.name; suppress
-        # token metric samples when provider is unknown (semconv #707 only
-        # relaxed provider on the client invoke_agent span and duration metric).
-        if not self.provider:
-            return {}
-        counts: dict[str, int] = {}
-        if self._data.usage_input_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (
-                self._data.usage_input_tokens
-            )
-        if self._data.usage_output_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.OUTPUT.value] = (
-                self._data.usage_output_tokens
-            )
-        return counts
-
     def _record_metrics(self) -> None:
-        attributes = self._get_metric_attributes()
         duration_seconds = max(
             timeit.default_timer() - self._monotonic_start_s,
             0.0,
         )
-        self._get_duration_histogram().record(
+        self._instruments.client_invoke_agent_duration.record(
             duration_seconds,
-            attributes=attributes,
+            attributes=self._get_metric_attributes(),
             context=self._span_context,
         )
-
-        token_counts = self._get_metric_token_counts()
-        if token_counts:
-            # gen_ai.client.token.usage does not include gen_ai.agent.name;
-            # keep token metric attributes compatible until token metrics are
-            # removed from remote agent invocations.
-            token_attributes = {
-                k: v
-                for k, v in attributes.items()
-                if k != GenAI.GEN_AI_AGENT_NAME or k in self.metric_attributes
-            }
-            for token_type, token_count in token_counts.items():
-                self._instruments.token_usage.record(
-                    token_count,
-                    attributes=token_attributes
-                    | {GenAI.GEN_AI_TOKEN_TYPE: token_type},
-                    context=self._span_context,
-                )

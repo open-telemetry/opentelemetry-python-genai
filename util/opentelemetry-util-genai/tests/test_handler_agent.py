@@ -1384,7 +1384,7 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
         self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, duration_point.attributes)
 
-    def test_remote_agent_records_agent_name_on_duration_not_token_usage(
+    def test_remote_agent_records_duration_only_without_token_usage(
         self,
     ) -> None:
         handler = TelemetryHandler(
@@ -1405,9 +1405,7 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "remote-agent"
         )
-        self.assertIn("gen_ai.client.token.usage", metrics)
-        for token_point in metrics["gen_ai.client.token.usage"]:
-            self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, token_point.attributes)
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def _harvest_metrics(self):
         metrics = self.get_sorted_metrics()

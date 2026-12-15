@@ -37,9 +37,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
@@ -1072,7 +1069,7 @@ def _assert_agent_streaming_metrics(
     duration_metrics = [
         metric
         for metric in metrics
-        if metric.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+        if metric.name == "gen_ai.client.invoke_agent.duration"
     ]
     assert duration_metrics
     for duration_metric in duration_metrics:
