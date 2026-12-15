@@ -1047,7 +1047,7 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )

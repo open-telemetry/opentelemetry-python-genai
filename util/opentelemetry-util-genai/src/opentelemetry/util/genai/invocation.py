@@ -23,6 +23,10 @@ from opentelemetry.util.genai._agent_invocation import (
     RemoteAgentInvocation,
     WorkflowInvocation,
 )
+from opentelemetry.util.genai._agent_invocation_context import (
+    has_active_agent_invocation,
+    with_active_agent_invocation,
+)
 from opentelemetry.util.genai._embedding_invocation import (
     CLIENT_EMBEDDING_CONTEXT_KEY,
     EmbeddingData,
@@ -81,4 +85,6 @@ __all__ = [
     "ToolInvocation",
     "UserSpeechInvocation",
     "WorkflowInvocation",
+    "has_active_agent_invocation",
+    "with_active_agent_invocation",
 ]

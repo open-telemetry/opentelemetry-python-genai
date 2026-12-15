@@ -26,8 +26,6 @@ from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
-    finalize_on_aclose,
-    finalize_on_close,
 )
 from opentelemetry.util.genai.types import MessagePart, OutputMessage
 
@@ -527,9 +525,7 @@ class MessagesStreamWrapper(
 
     @property
     def response(self) -> _http_lib.Response:
-        return finalize_on_close(
-            self.stream.response, self._stop, self._execution_context
-        )
+        return self._finalize_on_close(self.stream.response)
 
     @property
     def stream(
@@ -590,9 +586,7 @@ class AsyncMessagesStreamWrapper(
 
     @property
     def response(self) -> _http_lib.Response:
-        return finalize_on_aclose(
-            self.stream.response, self._stop, self._execution_context
-        )
+        return self._finalize_on_aclose(self.stream.response)
 
     @property
     def stream(

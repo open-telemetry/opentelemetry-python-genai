@@ -474,6 +474,9 @@ class TelemetryHandler:
         the fetched response's token counts must not be recorded here.
 
         Args:
+            request_stream: Set to ``True`` when the fetch request is made in
+                streaming mode (recorded as ``gen_ai.request.stream`` on the
+                span only when ``True``).
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
@@ -574,6 +577,9 @@ class TelemetryHandler:
 
         Use for agents running within the same process (e.g. LangChain, CrewAI).
 
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
+
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
 
@@ -600,6 +606,7 @@ class TelemetryHandler:
         server_address: str | None = None,
         server_port: int | None = None,
         agent_name: str | None = None,
+        request_stream: bool | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
@@ -613,6 +620,9 @@ class TelemetryHandler:
                 to a protocol or framework name. Recorded as
                 ``gen_ai.provider.name`` on the span and metrics only when
                 provided.
+            request_stream: Set to ``True`` when the remote agent request is
+                made in streaming mode (recorded as ``gen_ai.request.stream``
+                on the span only when ``True``).
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
@@ -634,6 +644,7 @@ class TelemetryHandler:
             provider=provider,
             request_model=request_model,
             agent_name=agent_name,
+            request_stream=request_stream,
             server_address=server_address,
             server_port=server_port,
             content_capturing_mode=self._content_capturing_mode,
@@ -661,6 +672,9 @@ class TelemetryHandler:
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
+
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
