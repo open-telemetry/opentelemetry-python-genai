@@ -42,7 +42,7 @@ class AgentScenario(Scenario):
     agent_name: str | None = None
     expected_spans = {"invoke_agent": 1, "chat": 3, "execute_tool": 2}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
         "gen_ai.invoke_agent.duration",
         "gen_ai.execute_tool.duration",

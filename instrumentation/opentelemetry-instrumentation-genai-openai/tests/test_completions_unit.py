@@ -246,7 +246,7 @@ def test_completion_records_text_completion_span(
         for metric in resource_metrics.scope_metrics[0].metrics
     }
     for name in (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+        "gen_ai.client.inference.duration",
         gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
     ):
         for point in metrics[name].data.data_points:

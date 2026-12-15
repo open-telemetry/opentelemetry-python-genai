@@ -124,7 +124,7 @@ def test_chat_completion_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -201,7 +201,7 @@ async def test_async_chat_completion_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )

@@ -346,8 +346,8 @@ class TestInferenceContext(BaseContextTest):
 
             # Check metrics - exactly 1 operation duration point for the deduplicated invocation
             metrics = self._harvest_metrics()
-            self.assertIn("gen_ai.client.operation.duration", metrics)
-            duration_points = metrics["gen_ai.client.operation.duration"]
+            self.assertIn("gen_ai.client.inference.duration", metrics)
+            duration_points = metrics["gen_ai.client.inference.duration"]
             self.assertEqual(len(duration_points), 1)
             duration_point = duration_points[0]
             self.assertEqual(
@@ -471,7 +471,7 @@ class TestInferenceContext(BaseContextTest):
         self.assertNotEqual(root_span.status.status_code, StatusCode.ERROR)
 
         metrics = self._harvest_metrics()
-        duration_points = metrics.get("gen_ai.client.operation.duration", [])
+        duration_points = metrics.get("gen_ai.client.inference.duration", [])
         self.assertEqual(len(duration_points), 1)
         self.assertNotIn(
             error_attributes.ERROR_TYPE, duration_points[0].attributes
@@ -528,7 +528,7 @@ class TestInferenceContext(BaseContextTest):
                     raise ValueError("network reset")
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         point = duration_points[0]
 
@@ -762,7 +762,7 @@ class TestInferenceContext(BaseContextTest):
             )
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         point = duration_points[0]
         # Root metric attribute takes precedence over inner metric attribute
@@ -1189,7 +1189,7 @@ class TestInferenceContext(BaseContextTest):
 
         # Metrics preserve outer typed fields
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.client.inference.duration"][0]
         self.assertEqual(
             duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
             "outer-provider",

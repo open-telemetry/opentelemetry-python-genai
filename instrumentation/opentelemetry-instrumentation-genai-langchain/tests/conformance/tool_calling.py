@@ -72,7 +72,7 @@ def _execute_weather_tool(arguments: str) -> str:
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 2, "execute_tool": 2}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
