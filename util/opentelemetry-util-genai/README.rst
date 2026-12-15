@@ -236,8 +236,8 @@ session together. Use ``TranscriptionPart`` for text transcripts of spoken audio
 ``TelemetryHandler.emit_evaluation_result()`` emits a ``gen_ai.evaluation.result`` event with
 the result of evaluating a GenAI operation, such as the score of an evaluation metric. The event
 is parented to the current span. Pass the context of the evaluated operation's span as
-``context`` when it is no longer current, or the evaluated ``response_id`` when it is not
-available.
+``context`` when it is no longer current. When it is not available, pass the evaluated
+``response_id`` and an empty ``Context()`` so the event is not parented to an unrelated span.
 
 When an inference, embeddings, retrieval, fetch response, agent invocation, or tool execution
 operation fails with an exception, the package also emits the operation's exception event (for

@@ -429,7 +429,9 @@ class TelemetryHandler:
         """Emit a ``gen_ai.evaluation.result`` event.
 
         Pass the context of the evaluated operation's span as ``context`` when
-        it is no longer current, or ``response_id`` when it is not available.
+        it is no longer current. When it is not available, pass
+        ``response_id`` and an empty ``Context()`` so the event is not
+        parented to an unrelated span.
         """
         emit_evaluation_result_event(
             self._logger,

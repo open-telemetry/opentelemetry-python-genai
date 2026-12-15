@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from opentelemetry.context import get_current
+from opentelemetry.context import Context, get_current
 from opentelemetry.logs import SeverityNumber
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
@@ -17,6 +17,7 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.trace import INVALID_SPAN_ID, INVALID_TRACE_ID
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import Error
 
@@ -121,6 +122,22 @@ def test_evaluation_result_is_parented_to_the_evaluated_operation():
     assert explicit.span_id == evaluated.get_span_context().span_id
     assert explicit.trace_id == evaluated.get_span_context().trace_id
     assert implicit.span_id == current.get_span_context().span_id
+
+
+def test_evaluation_result_with_empty_context_ignores_current_span():
+    handler, tracer_provider, log_exporter = _make_handler()
+    tracer = tracer_provider.get_tracer(__name__)
+
+    with tracer.start_as_current_span("unrelated"):
+        handler.emit_evaluation_result(
+            "Relevance", response_id="chatcmpl-123", context=Context()
+        )
+
+    (log,) = log_exporter.get_finished_logs()
+    record = log.log_record
+    assert record.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-123"
+    assert record.span_id == INVALID_SPAN_ID
+    assert record.trace_id == INVALID_TRACE_ID
 
 
 def test_evaluation_result_respects_logger_enabled():
