@@ -839,3 +839,44 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             7.0,
             places=3,
         )
+
+    def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with handler.fetch_response("openai", response_id="resp-1"):
+            pass
+        with handler.inference("openai", request_model="gpt-4o") as inference:
+            inference.record_stream_chunk()
+            inference.record_stream_chunk()
+        with handler.tool("get_weather"):
+            pass
+
+        expected_bounds = (
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1,
+            2.5,
+            5,
+            10,
+            30,
+            60,
+        )
+        metrics = self._harvest_metrics()
+        for name in (
+            "gen_ai.client.operation.duration",
+            "gen_ai.client.operation.time_to_first_chunk",
+            "gen_ai.client.operation.time_per_output_chunk",
+            "gen_ai.execute_tool.duration",
+        ):
+            self.assertIn(name, metrics)
+            self.assertEqual(
+                tuple(metrics[name][0].explicit_bounds),
+                expected_bounds,
+                msg=f"Unexpected bucket boundaries for {name}",
+            )
