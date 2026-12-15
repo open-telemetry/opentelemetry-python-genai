@@ -1,0 +1,1 @@
+Emit `gen_ai.client.invoke_agent.duration` (with agent duration buckets up to 24h and `gen_ai.agent.name`) instead of `gen_ai.client.operation.duration` for `RemoteAgentInvocation`.
