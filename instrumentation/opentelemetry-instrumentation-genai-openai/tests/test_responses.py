@@ -1064,6 +1064,48 @@ def test_responses_create_streaming(
         request_service_tier="default",
         response_service_tier=getattr(response, "service_tier", None),
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="openai SDK too old to support 'tools' parameter on Responses.create",
+)
+def test_responses_create_records_server_tool_call(
+    span_exporter, openai_client, instrument_with_content, vcr
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("responses_server_tool_calling_conformance.yaml"):
+        response = openai_client.responses.create(
+            model="gpt-4o-mini",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "web_search"}],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    tool_message, text_message = _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert tool_message["parts"] == [
+        {
+            "type": "server_tool_call",
+            "id": "ws_06c917418b3ed119006af335ca865487d28a7b3cc64c107d7b",
+            "name": "web_search",
+            "server_tool_call": {
+                "type": "web_search",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "OpenTelemetry overview and features",
+                    "queries": ["OpenTelemetry overview and features"],
+                },
+            },
+        },
+    ]
+    assert text_message["parts"] == [
+        {"type": "text", "content": response.output_text}
+    ]
 
 
 def test_responses_with_raw_response_streaming(

@@ -388,6 +388,10 @@ async def test_two_hops_produce_one_span_with_summed_usage(
     assert attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
+    if stream:
+        assert attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    else:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
     if content_mode == "NO_CONTENT":
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attributes
     else:

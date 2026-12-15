@@ -1348,6 +1348,7 @@ def test_chat_completion_streaming(
         response_stream_usage.prompt_tokens,
         response_stream_usage.completion_tokens,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert_cache_attributes(spans[0], response_stream_usage)
     assert_reasoning_attributes(spans[0], response_stream_usage)
 

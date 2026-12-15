@@ -2250,6 +2250,268 @@ def test_real_openai_chat_sync_and_async(
     )
 
 
+def test_real_openai_chat_request_params_and_usage_details(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Real OpenAIChat records request params and all usage detail token counts."""
+    import httpx
+    import openai
+    from agno.models.openai import OpenAIChat
+
+    payload = {
+        "id": "chatcmpl-usage-details",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-2024-08-06",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 15,
+            "total_tokens": 35,
+            "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 3,
+                "audio_tokens": 4,
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 5,
+                "audio_tokens": 6,
+            },
+        },
+    }
+    client = openai.OpenAI(
+        api_key="test-key",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+    model = OpenAIChat(
+        id="gpt-4o",
+        client=client,
+        temperature=0.7,
+        top_p=0.9,
+        max_tokens=256,
+        frequency_penalty=0.5,
+        presence_penalty=0.2,
+        seed=42,
+        stop=["END"],
+    )
+    model.response(messages=[Message(role="user", content="hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    expected = {
+        GenAIAttributes.GEN_AI_RESPONSE_ID: "chatcmpl-usage-details",
+        GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE: 0.7,
+        GenAIAttributes.GEN_AI_REQUEST_TOP_P: 0.9,
+        GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS: 256,
+        GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY: 0.5,
+        GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY: 0.2,
+        GenAIAttributes.GEN_AI_REQUEST_SEED: 42,
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 20,
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 15,
+        GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 8,
+        "gen_ai.usage.cache_write.input_tokens": 3,
+        GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 5,
+        "gen_ai.usage.audio.input_tokens": 4,
+        "gen_ai.usage.audio.output_tokens": 6,
+    }
+    assert {k: span.attributes.get(k) for k in expected} == expected
+    assert span.attributes.get(
+        GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES
+    ) == ("END",)
+
+
+def test_real_gemini_request_params_and_usage_details(
+    instrument_agno,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    """Real Gemini records direct request params, cached and reasoning tokens."""
+    import httpx
+    from agno.models.google import Gemini
+    from google import genai
+    from google.genai.types import HttpOptions
+
+    for env_var in (
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    payload = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 30,
+            "cachedContentTokenCount": 10,
+            "candidatesTokenCount": 12,
+            "thoughtsTokenCount": 8,
+            "totalTokenCount": 50,
+        },
+    }
+    client = genai.Client(
+        api_key="test-key",
+        http_options=HttpOptions(
+            httpx_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=payload)
+                )
+            )
+        ),
+    )
+    model = Gemini(
+        id="gemini-2.5-flash",
+        client=client,
+        temperature=0.4,
+        top_p=0.85,
+        top_k=40,
+        max_output_tokens=128,
+        stop_sequences=["HALT"],
+    )
+    model.response(messages=[Message(role="user", content="hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "gcp.gemini"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE) == 0.4
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_P) == 0.85
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_K) == 40
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS) == 128
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES) == (
+        "HALT",
+    )
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 30
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    assert (
+        attrs.get(GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS) == 10
+    )
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS) == 8
+
+
+def test_real_openrouter_and_moonshot_multimodal_blobs(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Inline image, document and video bytes are captured as blobs with the adapter's provider name."""
+    import base64
+
+    import httpx
+    import openai
+    from agno.media import File, Image, Video
+    from agno.models.moonshot import MoonShot
+    from agno.models.openrouter import OpenRouter
+
+    png_bytes = b"\x89PNG\r\n\x1a\n"
+    pdf_bytes = b"%PDF-1.4\nmultimodal"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42"
+    out_png_b64 = base64.b64encode(png_bytes).decode()
+    payload = {
+        "id": "chatcmpl-multimodal",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-2024-08-06",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Described media.",
+                    "images": [
+                        {
+                            "image_url": {
+                                "url": f"data:image/png;base64,{out_png_b64}"
+                            }
+                        }
+                    ],
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 30,
+            "completion_tokens": 12,
+            "total_tokens": 42,
+        },
+    }
+    client = openai.OpenAI(
+        api_key="test-key",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+
+    def _blobs(messages: Any) -> list[tuple[str, bytes]]:
+        return [
+            (part["modality"], part["content"])
+            for msg in messages
+            for part in msg["parts"]
+            if part["type"] == "blob"
+        ]
+
+    OpenRouter(id="gpt-4o", client=client).response(
+        messages=[
+            Message(
+                role="user",
+                content="Describe",
+                images=[Image(content=png_bytes, format="png")],
+                files=[
+                    File(
+                        content=pdf_bytes,
+                        mime_type="application/pdf",
+                        filename="report.pdf",
+                    )
+                ],
+            )
+        ]
+    )
+    (openrouter_span,) = span_exporter.get_finished_spans()
+    attrs = openrouter_span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openrouter"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "gpt-4o"
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_INPUT_MESSAGES]) == [
+        ("image", png_bytes),
+        ("document", pdf_bytes),
+    ]
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]) == [
+        ("image", png_bytes)
+    ]
+
+    span_exporter.clear()
+
+    MoonShot(id="kimi-k2.5", client=client).response(
+        messages=[
+            Message(
+                role="user",
+                content="Describe this video",
+                videos=[Video(content=mp4_bytes, format="mp4")],
+            )
+        ]
+    )
+    (moonshot_span,) = span_exporter.get_finished_spans()
+    attrs = moonshot_span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "moonshot_ai"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "kimi-k2.5"
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_INPUT_MESSAGES]) == [
+        ("video", mp4_bytes)
+    ]
+
+
 def test_real_openai_chat_stream_sync_and_async(
     instrument_agno_content_capture,
     span_exporter,
@@ -2820,6 +3082,10 @@ def test_real_openai_chat_audio_response_and_stream_not_double_encoded(
     model.response(messages=[Message(role="user", content="Speak")])
 
     (sync_span,) = span_exporter.get_finished_spans()
+    assert (
+        sync_span.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
+        == "chatcmpl-audio-1"
+    )
     sync_out: Any = sync_span.attributes[
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     ]
@@ -5013,11 +5279,22 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
     import openai
     from agno.models.openai import OpenAIChat
 
+    request_params: dict[str, Any] = {
+        "temperature": 0.5,
+        "top_p": 0.8,
+        "max_tokens": 128,
+        "frequency_penalty": 0.1,
+        "presence_penalty": 0.2,
+        "seed": 7,
+        "stop": ["STOP"],
+    }
+
     # 1. Sync and async streaming replay with real reasoning tokens
     with vcr.use_cassette("openai_chat_streaming_reasoning.yaml"):
         sync_model = OpenAIChat(
             id="gpt-5.1",
             client=openai.OpenAI(api_key="test_openai_api_key"),
+            **request_params,
         )
         sync_chunks = list(
             sync_model.response_stream(
@@ -5035,6 +5312,7 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
         async_model = OpenAIChat(
             id="gpt-5.1",
             async_client=openai.AsyncOpenAI(api_key="test_openai_api_key"),
+            **request_params,
         )
         collected: list[Any] = []
         async for chunk in async_model.aresponse_stream(
@@ -5065,6 +5343,19 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
         assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "gpt-5.1"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE) == 0.5
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_P) == 0.8
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS) == 128
+        assert (
+            attrs.get(GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY) == 0.1
+        )
+        assert (
+            attrs.get(GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY) == 0.2
+        )
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_SEED) == 7
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES) == (
+            "STOP",
+        )
         assert attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 29
         assert attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 92
         assert (
@@ -5234,9 +5525,28 @@ def test_recorded_openai_responses_streaming_and_tool_calling(
             turn2.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
             == "resp_06846aae2b482d8e006a9b1775645c87d08005ec0fb2110764"
         )
-        for span in (turn1, turn2):
-            assert span.attributes.get("server.address") == "api.openai.com"
-            assert "server.port" not in span.attributes
+        for span, (input_tokens, output_tokens) in (
+            (turn1, (64, 52)),
+            (turn2, (138, 60)),
+        ):
+            attrs = span.attributes
+            assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
+                == "gpt-4o-mini"
+            )
+            assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attrs
+            assert attrs.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS)
+                == input_tokens
+            )
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS)
+                == output_tokens
+            )
+            assert attrs.get("server.address") == "api.openai.com"
+            assert "server.port" not in attrs
         turn1_call_ids = [
             part["id"]
             for msg in (
