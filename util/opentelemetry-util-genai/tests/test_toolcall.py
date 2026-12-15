@@ -690,6 +690,76 @@ def test_tool_agent_name_propagation_with_remote_agent():
     )
 
 
+def test_tool_agent_name_propagation_with_workflow():
+    """Workflow invocations propagate their name as gen_ai.agent.name and unnamed ones clear outer names."""
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    captured_spans, span_exporter, handler = _make_sampling_handler(
+        meter_provider=meter_provider
+    )
+
+    with handler.invoke_local_agent(agent_name="local_outer"):
+        with handler.workflow(name="named_workflow"):
+            handler.tool("tool_in_named_workflow", tool_type="function").stop()
+        with handler.workflow():
+            handler.tool(
+                "tool_in_unnamed_workflow", tool_type="function"
+            ).stop()
+
+    start_by_name = dict(captured_spans)
+    assert (
+        start_by_name["execute_tool tool_in_named_workflow"][
+            GenAI.GEN_AI_AGENT_NAME
+        ]
+        == "named_workflow"
+    )
+    assert isinstance(
+        start_by_name["execute_tool tool_in_named_workflow"][
+            GenAI.GEN_AI_AGENT_NAME
+        ],
+        str,
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in start_by_name["execute_tool tool_in_unnamed_workflow"]
+    )
+
+    finished_by_name = {
+        s.name: s.attributes for s in span_exporter.get_finished_spans()
+    }
+    assert (
+        finished_by_name["execute_tool tool_in_named_workflow"][
+            GenAI.GEN_AI_AGENT_NAME
+        ]
+        == "named_workflow"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in finished_by_name["execute_tool tool_in_unnamed_workflow"]
+    )
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    points_by_tool = {
+        point.attributes[GenAI.GEN_AI_TOOL_NAME]: point.attributes
+        for point in tool_metric.data.data_points
+    }
+    assert (
+        points_by_tool["tool_in_named_workflow"][GenAI.GEN_AI_AGENT_NAME]
+        == "named_workflow"
+    )
+    assert (
+        GenAI.GEN_AI_AGENT_NAME
+        not in points_by_tool["tool_in_unnamed_workflow"]
+    )
+
+
 def test_tool_should_capture_content_defaults_to_false():
     handler = _make_handler()
     invocation = handler.tool("get_weather")

@@ -1329,7 +1329,12 @@ def test_workflow_run_stream_is_current_only_while_read(
     for _ in stream:
         assert get_current_span() is INVALID_SPAN
 
-    _assert_scoped(span_exporter, seen, "invoke_workflow scoped-workflow")
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_workflow scoped-workflow",
+        expected_agent_name="scoped-workflow",
+    )
 
 
 class _Pending:

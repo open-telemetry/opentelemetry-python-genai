@@ -528,9 +528,9 @@ class TelemetryHandler:
         Args:
             context: An optional OpenTelemetry Context to parent the span.
 
-        ``agent_name`` defaults to the name of the enclosing agent invocation
-        in ``context`` (or the current context) when ``None``. Pass ``""`` to
-        suppress inheritance and omit ``gen_ai.agent.name``.
+        ``agent_name`` defaults to the name of the enclosing agent or workflow
+        invocation in ``context`` (or the current context) when ``None``. Pass
+        ``""`` to suppress inheritance and omit ``gen_ai.agent.name``.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
