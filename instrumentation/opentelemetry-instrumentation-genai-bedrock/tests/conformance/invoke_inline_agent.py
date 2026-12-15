@@ -13,13 +13,21 @@ from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import Scenario
+from opentelemetry.test.weaver_live_check import LiveCheckReport
+from opentelemetry.test_util_genai.conformance import (
+    Scenario,
+    assert_span_only_streaming,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
 class InvokeInlineAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_span_only_streaming(report, "invoke_inline_agent")
 
     def run(
         self,

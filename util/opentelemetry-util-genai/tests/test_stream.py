@@ -23,6 +23,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.trace import get_current_span, set_span_in_context
 from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai._inference_invocation import (
@@ -988,6 +991,79 @@ def test_async_wrapper_records_no_chunk_metrics_when_subclass_holds_invocation(
         assert not _metric_names(reader) & _CHUNK_METRICS
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("name", "factory", "expected_stream"),
+    [
+        (
+            "remote_agent",
+            _NON_INFERENCE_INVOCATIONS["remote_agent"],
+            True,
+        ),
+        (
+            "fetch_response",
+            _NON_INFERENCE_INVOCATIONS["fetch_response"],
+            True,
+        ),
+        (
+            "local_agent",
+            _NON_INFERENCE_INVOCATIONS["local_agent"],
+            False,
+        ),
+        (
+            "workflow",
+            _NON_INFERENCE_INVOCATIONS["workflow"],
+            False,
+        ),
+        (
+            "tool",
+            lambda handler: handler.tool("get_weather", tool_type="function"),
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_stream_wrapper_request_stream_attribute_by_operation(
+    name: str,
+    factory,
+    expected_stream: bool,
+    asynchronous: bool,
+):
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reader = InMemoryMetricReader()
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    invocation = factory(handler)
+
+    if asynchronous:
+
+        async def exercise():
+            wrapper = _TimingAsyncWrapper(
+                _FakeAsyncStream(chunks=["a", "b"]), invocation=invocation
+            )
+            assert [chunk async for chunk in wrapper] == ["a", "b"]
+
+        asyncio.run(exercise())
+    else:
+        wrapper = _TimingSyncWrapper(
+            _FakeSyncStream(chunks=["a", "b"]), invocation=invocation
+        )
+        assert list(wrapper) == ["a", "b"]
+
+    invocation.stop()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes is not None
+    if expected_stream:
+        assert span.attributes[GenAI.GEN_AI_REQUEST_STREAM] is True, name
+        assert isinstance(span.attributes[GenAI.GEN_AI_REQUEST_STREAM], bool)
+    else:
+        assert GenAI.GEN_AI_REQUEST_STREAM not in span.attributes, name
+    assert not _metric_names(reader) & _CHUNK_METRICS
 
 
 def test_sync_wrapper_records_chunk_metrics_for_inference_invocation():

@@ -22,6 +22,10 @@ from typing import (
 )
 
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
+from opentelemetry.util.genai._agent_invocation import RemoteAgentInvocation
+from opentelemetry.util.genai._fetch_response_invocation import (
+    FetchResponseInvocation,
+)
 from opentelemetry.util.genai._inference_invocation import InferenceInvocation
 from opentelemetry.util.genai._invocation import GenAIInvocation
 from opentelemetry.util.genai._tool_invocation import ToolInvocation
@@ -63,10 +67,13 @@ class _StreamInvocation(Protocol):
 
 
 def _mark_streamed(invocation: _StreamInvocation | None) -> None:
-    # Chunk timing is defined for inference only; other invocation types can
-    # be passed to the wrappers for context scoping without emitting it.
-    if isinstance(invocation, InferenceInvocation):
-        invocation._request_stream = True
+    # Chunk timing is defined for inference only, while gen_ai.request.stream
+    # is defined for inference, fetch_response, and client invoke_agent spans.
+    if isinstance(
+        invocation,
+        (InferenceInvocation, FetchResponseInvocation, RemoteAgentInvocation),
+    ):
+        invocation.request_stream = True
 
 
 class _StreamingInvocation(_StreamInvocation, Protocol):
