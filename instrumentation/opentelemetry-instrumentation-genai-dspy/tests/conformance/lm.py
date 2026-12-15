@@ -106,7 +106,7 @@ class FakeLM(dspy.LM):
 class LMScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     expected_violations = (
@@ -165,7 +165,7 @@ class LMScenario(Scenario):
 class LMResponsesScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     expected_violations = (
@@ -257,7 +257,7 @@ class _StreamProgram(dspy.Module):
 class LMStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     expected_violations = (

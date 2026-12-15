@@ -37,7 +37,7 @@ class MultimodalScenario(Scenario):
     """
 
     expected_spans = {"chat": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.inference.duration",)
     expected_violations = IN_PROCESS_GAPS
 
     def run(

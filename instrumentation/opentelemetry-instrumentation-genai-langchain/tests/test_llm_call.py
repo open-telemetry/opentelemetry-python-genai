@@ -318,7 +318,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metric_names
+    assert "gen_ai.client.inference.duration" in metric_names
 
 
 @pytest.mark.skipif(
@@ -541,7 +541,7 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     metrics = resource_metrics[0].scope_metrics[0].metrics
     assert len(metrics) == 2
     for metric in metrics:
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION:
+        if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
         if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
             assert_token_usage_metric(metric, spans[0])
@@ -627,7 +627,7 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert len(resource_metrics) == 1
     metrics = resource_metrics[0].scope_metrics[0].metrics
     assert len(metrics) == 1
-    assert metrics[0].name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    assert metrics[0].name == "gen_ai.client.inference.duration"
     assert_duration_metric_when_error(metrics[0], spans[0])
 
     # verify logs: the operation details event and the exception event

@@ -38,3 +38,10 @@ exclude = ["missing_metric"]
 signal_type = "metric"
 sample_names = ["gen_ai.retrieval.duration"]
 exclude = ["missing_metric"]
+
+# Added in open-telemetry/semantic-conventions-genai#521 after the pinned
+# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #521.
+[[live-check.finding_filters]]
+signal_type = "metric"
+sample_names = ["gen_ai.client.inference.duration"]
+exclude = ["missing_metric"]
