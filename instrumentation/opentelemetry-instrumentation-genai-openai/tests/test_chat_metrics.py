@@ -344,6 +344,29 @@ async def test_async_chat_completion_streaming_timing_metrics(
     _assert_streaming_timing_metrics(metric_reader)
 
 
+_REASONING_STREAM_KWARGS = {
+    "messages": REASONING_PROMPT,
+    "model": REASONING_MODEL,
+    "stream": True,
+    "stream_options": {"include_usage": True},
+    "extra_body": {
+        "max_completion_tokens": 1024,
+        "reasoning_effort": "medium",
+    },
+}
+
+
+def _assert_streaming_metrics_response_service_tier(metric_reader):
+    metrics = _metrics_by_name(metric_reader)
+    for name in (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK,
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK,
+        "gen_ai.client.inference.duration",
+    ):
+        for point in metrics[name].data.data_points:
+            assert point.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
+
+
 def test_chat_completion_streaming_metrics_record_response_service_tier(
     metric_reader, openai_client, instrument_with_content, vcr
 ):
@@ -353,23 +376,27 @@ def test_chat_completion_streaming_metrics_record_response_service_tier(
         "test_chat_completion_streaming_reasoning_tokens.yaml"
     ):
         response = openai_client.chat.completions.create(
-            messages=REASONING_PROMPT,
-            model=REASONING_MODEL,
-            stream=True,
-            stream_options={"include_usage": True},
-            extra_body={
-                "max_completion_tokens": 1024,
-                "reasoning_effort": "medium",
-            },
+            **_REASONING_STREAM_KWARGS
         )
         for _ in response:
             pass
 
-    metrics = _metrics_by_name(metric_reader)
-    for name in (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK,
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK,
-        "gen_ai.client.inference.duration",
+    _assert_streaming_metrics_response_service_tier(metric_reader)
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_streaming_metrics_record_response_service_tier(
+    metric_reader, async_openai_client, instrument_with_content, vcr
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    with vcr.use_cassette(
+        "test_chat_completion_streaming_reasoning_tokens.yaml"
     ):
-        for point in metrics[name].data.data_points:
-            assert point.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
+        response = await async_openai_client.chat.completions.create(
+            **_REASONING_STREAM_KWARGS
+        )
+        async for _ in response:
+            pass
+
+    _assert_streaming_metrics_response_service_tier(metric_reader)
