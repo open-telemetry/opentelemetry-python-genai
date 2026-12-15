@@ -25,6 +25,7 @@ from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _PromptContext,
 )
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
+    LANGGRAPH_IDENTIFIER,
     OperationName,
     classify_chain_run,
     resolve_agent_name,
@@ -321,6 +322,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         if operation == OperationName.INVOKE_WORKFLOW:
             workflow_name = kwargs.get("name") or serialized.get("name")
+            # LangGraph names graphs compiled without a `name` "LangGraph".
+            if workflow_name == LANGGRAPH_IDENTIFIER:
+                workflow_name = None
             workflow_name_override = (
                 metadata.get("workflow_name") if metadata else None
             )
@@ -895,6 +899,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             agent_name=agent_name,
             context=parent_context,
             _attach_to_context=False,
+            conversation_id=_conversation_id(metadata),
         )
         tool_invocation.tool_description = description
         if tool_invocation.should_capture_content:

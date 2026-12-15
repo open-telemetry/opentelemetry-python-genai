@@ -324,9 +324,10 @@ def _assert_streamed_create_span(
         span.attributes["gen_ai.usage.input_tokens"]
         == interaction.usage.total_input_tokens
     )
-    assert (
-        span.attributes["gen_ai.usage.output_tokens"]
-        == interaction.usage.total_output_tokens
+    assert span.attributes[
+        "gen_ai.usage.output_tokens"
+    ] == interaction.usage.total_output_tokens + (
+        interaction.usage.total_thought_tokens or 0
     )
     assert isinstance(span.attributes["gen_ai.response.id"], str)
     assert isinstance(span.attributes["gen_ai.response.model"], str)
@@ -802,6 +803,49 @@ async def test_async_interactions_create_stream_closed_early(
     _assert_closed_early_span(otel_mocker, content_mode, received_text)
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_stream")
+def test_sync_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = client.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_stream")
+@pytest.mark.asyncio
+async def test_async_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = await client.aio.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
 # `interactions.get` — the query string differs between the two SDK module
 # layouts (2.8 sends none on a plain get, 2.9+ sends `stream=false`), so these
 # match on the path alone and assert on the recorded request where the query
@@ -1045,6 +1089,82 @@ def test_sync_interactions_get_streaming(
         for part in messages[0]["parts"]
         if part["type"] == "text"
     ] == [streamed]
+
+
+def _assert_fetch_closed_early_span(
+    otel_mocker: OTelMocker, content_mode: str, received_text: str
+) -> None:
+    [span] = [
+        span
+        for span in otel_mocker.get_finished_spans()
+        if span.attributes.get("gen_ai.operation.name") == "fetch_response"
+    ]
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+    # Closing before the completion event leaves no status to report.
+    assert "gen_ai.response.status" not in span.attributes
+    if content_mode == "no_content_capture":
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    [message] = get_content_attribute(
+        span.attributes, "gen_ai.output.messages"
+    )
+    assert message["parts"] == [{"type": "text", "content": received_text}]
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -1424,9 +1544,10 @@ def _assert_tool_call_and_steps_spans(
             span.attributes["gen_ai.usage.input_tokens"]
             == interaction.usage.total_input_tokens
         )
-        assert (
-            span.attributes["gen_ai.usage.output_tokens"]
-            == interaction.usage.total_output_tokens
+        assert span.attributes[
+            "gen_ai.usage.output_tokens"
+        ] == interaction.usage.total_output_tokens + (
+            interaction.usage.total_thought_tokens or 0
         )
         if interaction.usage.total_cached_tokens:
             assert (

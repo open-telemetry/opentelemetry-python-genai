@@ -17,6 +17,11 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._agent_context import with_agent_name
+from opentelemetry.util.genai._agent_invocation_context import (
+    GEN_AI_AGENT_INVOCATION_ROOT,
+    has_active_agent_invocation,
+    with_active_agent_invocation,
+)
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
@@ -104,6 +109,7 @@ class AgentInvocation(GenAIInvocation, ABC):
         completion_hook: CompletionHook,
         *,
         span_kind: SpanKind,
+        operation_name: str = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value,
         start_attributes: dict[str, AttributeValue] | None = None,
         request_model: str | None = None,
         agent_name: str | None = None,
@@ -112,16 +118,16 @@ class AgentInvocation(GenAIInvocation, ABC):
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
     ) -> None:
-        _operation_name = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value
-        if start_attributes is None:
-            start_attributes = {
-                k: v
-                for k, v in (
-                    (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                    (GenAI.GEN_AI_AGENT_NAME, agent_name),
-                )
-                if v is not None
-            }
+        merged_start_attributes: dict[str, AttributeValue] = {
+            k: v
+            for k, v in (
+                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
+                (GenAI.GEN_AI_AGENT_NAME, agent_name),
+            )
+            if v is not None
+        }
+        if start_attributes:
+            merged_start_attributes.update(start_attributes)
         self._data: AgentData = AgentData(
             agent_name=agent_name,
             request_model=request_model,
@@ -130,18 +136,17 @@ class AgentInvocation(GenAIInvocation, ABC):
             output_messages=[],
             system_instructions=[],
         )
-        context = with_agent_name(agent_name or None, context=context)
         super().__init__(
             tracer,
             instruments,
             logger,
             completion_hook,
-            operation_name=_operation_name,
-            span_name=f"{_operation_name} {agent_name}"
+            operation_name=operation_name,
+            span_name=f"{operation_name} {agent_name}"
             if agent_name
-            else _operation_name,
+            else operation_name,
             span_kind=span_kind,
-            start_attributes=start_attributes,
+            start_attributes=merged_start_attributes,
             context=context,
             conversation_id=conversation_id,
             content_capturing_mode=content_capturing_mode,
@@ -153,6 +158,9 @@ class AgentInvocation(GenAIInvocation, ABC):
         self._agent_name: str | None = agent_name
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
+
+    def _build_span_context(self, context: Context) -> Context:
+        return with_agent_name(self._data.agent_name or None, context=context)
 
     @property
     def agent_name(self) -> str | None:
@@ -416,10 +424,8 @@ class AgentInvocation(GenAIInvocation, ABC):
         """Record invocation metrics."""
 
 
-class LocalAgentInvocation(AgentInvocation):
-    """Represents an in-process agent invocation (INTERNAL span kind).
-
-    Use handler.invoke_local_agent() rather than constructing this directly.
+class _InternalAgentInvocation(AgentInvocation):
+    """In-process agent or workflow invocation (INTERNAL span kind).
 
     Reference:
         https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
@@ -434,6 +440,7 @@ class LocalAgentInvocation(AgentInvocation):
         logger: Logger,
         completion_hook: CompletionHook,
         *,
+        operation_name: str = GenAI.GenAiOperationNameValues.INVOKE_AGENT.value,
         request_model: str | None = None,
         agent_name: str | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
@@ -441,12 +448,18 @@ class LocalAgentInvocation(AgentInvocation):
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
     ) -> None:
+        self._is_root: bool = not has_active_agent_invocation(context)
+        start_attributes: dict[str, AttributeValue] | None = (
+            {GEN_AI_AGENT_INVOCATION_ROOT: True} if self._is_root else None
+        )
         super().__init__(
             tracer,
             instruments,
             logger,
             completion_hook,
             span_kind=SpanKind.INTERNAL,
+            operation_name=operation_name,
+            start_attributes=start_attributes,
             request_model=request_model,
             agent_name=agent_name,
             content_capturing_mode=content_capturing_mode,
@@ -457,12 +470,22 @@ class LocalAgentInvocation(AgentInvocation):
         self.inference_calls: int | None = None
         self.tool_calls: int | None = None
 
+    def _build_span_context(self, context: Context) -> Context:
+        context = super()._build_span_context(context)
+        if self._is_root:
+            return with_active_agent_invocation(context)
+        return context
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
-        attrs: dict[str, AttributeValue] = {}
+        attrs: dict[str, AttributeValue] = {
+            GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
+        }
         if self._data.agent_name is not None:
             attrs[GenAI.GEN_AI_AGENT_NAME] = self._data.agent_name
         if self._data.request_model is not None:
             attrs[GenAI.GEN_AI_REQUEST_MODEL] = self._data.request_model
+        if self._is_root:
+            attrs[GEN_AI_AGENT_INVOCATION_ROOT] = True
         attrs.update(self.metric_attributes)
         return attrs
 
@@ -493,10 +516,55 @@ class LocalAgentInvocation(AgentInvocation):
             attributes=attributes,
             context=self._span_context,
         )
-        call_attributes: dict[str, AttributeValue] = {}
+        call_attributes: dict[str, AttributeValue] = {
+            GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
+        }
         if self._agent_name is not None:
             call_attributes[GenAI.GEN_AI_AGENT_NAME] = self._agent_name
         self._record_call_metrics(call_attributes)
+
+
+class LocalAgentInvocation(_InternalAgentInvocation):
+    """Represents an in-process agent invocation (INTERNAL span kind).
+
+    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+    or workflow invocation.
+
+    Use handler.invoke_local_agent() rather than constructing this directly.
+
+    Reference:
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
+    """
+
+
+# A sibling of LocalAgentInvocation, not an alias: released instrumentations
+# tell workflows from agents with isinstance checks between the two classes.
+class WorkflowInvocation(_InternalAgentInvocation):
+    """Represents a workflow invocation: a predetermined sequence of
+    operations (e.g. agent, LLM, tool, and retrieval invocations) that
+    accepts input(s) and produces final output(s).
+
+    Recorded as an ``invoke_agent`` INTERNAL span with
+    ``gen_ai.operation.name`` set to ``invoke_workflow`` and the workflow name
+    as ``gen_ai.agent.name``.
+
+    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+    or workflow invocation.
+
+    Use handler.workflow(name) rather than constructing this directly.
+
+    Reference:
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
+    """
+
+    @property
+    def workflow_name(self) -> str | None:
+        """The workflow name provided at construction time.
+
+        .. deprecated:: 1.4b0
+            Use :attr:`agent_name` instead.
+        """
+        return self.agent_name
 
 
 class RemoteAgentInvocation(AgentInvocation):
@@ -504,8 +572,11 @@ class RemoteAgentInvocation(AgentInvocation):
 
     Use handler.invoke_remote_agent() rather than constructing this directly.
 
+    ``gen_ai.provider.name`` is set at span creation and recorded on metrics
+    only when ``provider`` is provided.
+
     Reference:
-        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-client-span
+        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-invoke-agent.md
     """
 
     _exception_event_name = "gen_ai.client.invoke_agent.exception"
@@ -516,7 +587,7 @@ class RemoteAgentInvocation(AgentInvocation):
         instruments: _Instruments,
         logger: Logger,
         completion_hook: CompletionHook,
-        provider: str,
+        provider: str | None = None,
         *,
         request_model: str | None = None,
         server_address: str | None = None,
@@ -530,8 +601,6 @@ class RemoteAgentInvocation(AgentInvocation):
         start_attributes: dict[str, AttributeValue] = {
             k: v
             for k, v in (
-                (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-                (GenAI.GEN_AI_AGENT_NAME, agent_name),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
@@ -552,7 +621,7 @@ class RemoteAgentInvocation(AgentInvocation):
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
-        self._provider: str = provider
+        self._provider: str | None = provider
         self._server_address: str | None = server_address
         self._server_port: int | None = server_port
         self._data.provider_name = provider
@@ -560,7 +629,7 @@ class RemoteAgentInvocation(AgentInvocation):
         self._data.server_port = server_port
 
     @property
-    def provider(self) -> str:
+    def provider(self) -> str | None:
         """The provider name provided at construction time."""
         return self._data.provider_name or self._provider
 
@@ -693,6 +762,11 @@ class RemoteAgentInvocation(AgentInvocation):
         return attrs
 
     def _get_metric_token_counts(self) -> dict[str, int]:
+        # gen_ai.client.token.usage requires gen_ai.provider.name; suppress
+        # token metric samples when provider is unknown (semconv #707 only
+        # relaxed provider on the client invoke_agent span and duration metric).
+        if not self.provider:
+            return {}
         counts: dict[str, int] = {}
         if self._data.usage_input_tokens is not None:
             counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (

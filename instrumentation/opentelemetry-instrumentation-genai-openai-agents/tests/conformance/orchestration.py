@@ -80,7 +80,6 @@ class OrchestrationScenario(Scenario):
         "gen_ai.invoke_agent.inference_calls",
         "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
-        "gen_ai.invoke_workflow.duration",
     )
     expected_violations = (
         # `FunctionSpanData` in the openai-agents library doesn't expose

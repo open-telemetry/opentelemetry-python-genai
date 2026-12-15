@@ -1045,6 +1045,25 @@ def test_resolve_model_provider_prefers_class() -> None:
     assert resolve_model_provider(WatsonX(id="m")) == "ibm.watsonx.ai"
 
 
+@pytest.mark.parametrize("class_name", ["MistralChat", "Mistral"])
+def test_mistral_model_class_provider_span(
+    instrument_agno,
+    span_exporter,
+    class_name: str,
+) -> None:
+    """Test that MistralChat and Mistral model classes emit provider 'mistral'."""
+    model_cls = type(class_name, (_SyncModel,), {})
+    model = model_cls(id="custom-mistral-alias", provider=None)
+    model.response(messages=[Message(role="user", content="ping")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat custom-mistral-alias"
+    assert span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME) == "chat"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "mistral"
+    )
+
+
 def test_resolve_model_provider_openai_like() -> None:
     """Test that OpenAILike with inherited default provider resolves to unknown."""
     from dataclasses import dataclass
@@ -6715,7 +6734,9 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         ({"id": "vertex_ai/gemini-2.5-flash"}, "gcp.vertex_ai"),
         ({"id": "litellm_proxy/groq/llama-3.3-70b-versatile"}, "groq"),
         ({"id": "moonshot/kimi-k2.5"}, "moonshot_ai"),
-        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral_ai"),
+        ({"id": "sarvam/sarvam-105b"}, "sarvam"),
+        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral"),
+        ({"id": "mistral-large-latest"}, "mistral"),
         # Unresolvable alias or non-provider org/model slug falls back to "unknown"
         ({"id": "my-custom-alias"}, "unknown"),
         ({"id": "meta-llama/Llama-3-8B"}, "unknown"),
@@ -6792,7 +6813,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         "gcp.vertex_ai",
         "groq",
         "cohere",
-        "mistral_ai",
+        "mistral",
         "unknown",
     }.issubset(metric_providers)
 
@@ -7215,4 +7236,62 @@ def test_model_none_token_usage_fields_do_not_raise(
             GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS
         )
         == 4
+    )
+
+
+def test_sarvam_model_resolves_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Sarvam (Agno 3.3+) resolves gen_ai.provider.name via class mapping."""
+    import httpx
+
+    from opentelemetry.semconv.attributes import (
+        server_attributes as ServerAttributes,
+    )
+
+    sarvam_mod = pytest.importorskip("agno.models.sarvam")
+    payload = {
+        "id": "chatcmpl-sarvam-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "sarvam-105b",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Namaste!"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 6,
+            "total_tokens": 17,
+        },
+    }
+    # Override provider to ensure class-based mapping ("Sarvam" -> "sarvam") wins.
+    model = sarvam_mod.Sarvam(
+        id="sarvam-105b",
+        api_key="test-key",
+        provider="OpenAI",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+
+    model.response(messages=[Message(role="user", content="Hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat sarvam-105b"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "sarvam"
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
+        == "sarvam-105b"
+    )
+    assert (
+        span.attributes.get(ServerAttributes.SERVER_ADDRESS) == "api.sarvam.ai"
     )

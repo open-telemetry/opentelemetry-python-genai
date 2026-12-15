@@ -551,7 +551,7 @@ def test_resolve_embedder_provider_unit() -> None:
 
     assert resolve_embedder_provider(AwsBedrockEmbedder()) == "aws.bedrock"
     assert resolve_embedder_provider(CohereEmbedder()) == "cohere"
-    assert resolve_embedder_provider(MistralEmbedder()) == "mistral_ai"
+    assert resolve_embedder_provider(MistralEmbedder()) == "mistral"
     assert resolve_embedder_provider(OllamaEmbedder()) == "ollama"
     assert (
         resolve_embedder_provider(FireworksEmbedder(api_key="fake"))
