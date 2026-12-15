@@ -101,7 +101,7 @@ class InferenceBetaRawResponseStreamingScenario(Scenario):
                 content_capture="SPAN_ONLY",
             ):
                 with vcr.use_cassette(
-                    "test_sync_messages_beta_create_streaming_with_raw_response.yaml"
+                    "test_sync_messages_create_streaming_iteration.yaml"
                 ):
                     raw_response = (
                         Anthropic().beta.messages.with_raw_response.create(
@@ -110,7 +110,7 @@ class InferenceBetaRawResponseStreamingScenario(Scenario):
                             messages=[
                                 {
                                     "role": "user",
-                                    "content": "Say hello in one word.",
+                                    "content": "Say hi.",
                                 }
                             ],
                             stream=True,

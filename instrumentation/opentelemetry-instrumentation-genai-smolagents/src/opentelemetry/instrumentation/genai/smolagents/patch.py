@@ -322,6 +322,18 @@ class _ModelStreamWrapper(SyncStreamWrapper["ChatMessageStreamDelta"]):
             self._self_input_tokens += token_usage.input_tokens
             self._self_output_tokens += token_usage.output_tokens
 
+    def _is_output_chunk(self, chunk: ChatMessageStreamDelta) -> bool:
+        if chunk.content:
+            return True
+        if chunk.tool_calls:
+            for tool_call in chunk.tool_calls:
+                function = tool_call.function
+                if function is not None and (
+                    function.name or function.arguments
+                ):
+                    return True
+        return False
+
     def _output_message(self) -> OutputMessage | None:
         content = "".join(self._self_content)
         if not content:

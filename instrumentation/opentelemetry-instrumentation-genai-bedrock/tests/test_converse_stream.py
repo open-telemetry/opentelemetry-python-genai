@@ -21,6 +21,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
@@ -604,3 +605,158 @@ def test_converse_stream_prompt_variables(
         }
     else:
         assert "gen_ai.prompt.variables" not in attrs
+
+
+def _metric_points(metric_reader):
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        metric.name: list(metric.data.data_points)
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+    }
+
+
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+def test_converse_stream_excludes_metadata_events_from_ttfc_and_tpoc(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    metric_reader,
+    content_capture,
+) -> None:
+    params = {
+        "modelId": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+    }
+    events = [
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockStart": {"contentBlockIndex": 0, "start": {}}},
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"signature": "sig-only"}},
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"redactedContent": b"opaque"}},
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"text": ""},
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 1,
+                "start": {
+                    "toolUse": {"toolUseId": "t1", "name": "get_weather"}
+                },
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 1,
+                "delta": {"toolUse": {"input": '{"city": "NYC"}'}},
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"messageStop": {"stopReason": "tool_use"}},
+        {"metadata": {"usage": {"inputTokens": 5, "outputTokens": 3}}},
+    ]
+    # start=100.0; 11 events at +0.1 each -> qualifying outputs at idx 3 (100.4),
+    # idx 6 (100.7), idx 7 (100.8); stop=102.0.
+    clock = iter([100.0 + 0.1 * i for i in range(12)] + [102.0])
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "converse_stream", {"stream": iter(events)}, params
+        )
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture,
+        ):
+            with mock.patch("timeit.default_timer", side_effect=clock):
+                response = bedrock_client.converse_stream(**params)
+                assert list(response["stream"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.4)
+
+    points = _metric_points(metric_reader)
+    (ttfc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ]
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.4)
+
+    (tpoc,) = points[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ]
+    assert tpoc.count == 2
+    assert tpoc.sum == pytest.approx(0.4)
+    assert tpoc.min == pytest.approx(0.1)
+    assert tpoc.max == pytest.approx(0.3)
+
+
+def test_converse_stream_metadata_only_omits_ttfc_and_tpoc(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    metric_reader,
+) -> None:
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+    }
+    events = [
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockStart": {"contentBlockIndex": 0, "start": {}}},
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"text": ""},
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {"metadata": {"usage": {"inputTokens": 2, "outputTokens": 0}}},
+    ]
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "converse_stream", {"stream": iter(events)}, params
+        )
+        response = bedrock_client.converse_stream(**params)
+        assert list(response["stream"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    points = _metric_points(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in points
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in points
+    )

@@ -16,9 +16,17 @@ import gc
 import inspect
 from collections.abc import Generator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from smolagents.models import ChatMessage, MessageRole
+from smolagents.models import (
+    ChatMessage,
+    ChatMessageStreamDelta,
+    ChatMessageToolCallFunction,
+    ChatMessageToolCallStreamDelta,
+    MessageRole,
+)
+from smolagents.monitoring import TokenUsage
 
 from opentelemetry.instrumentation.genai.smolagents import (
     patch as patch_module,
@@ -777,6 +785,147 @@ def test_generate_stream_records_chunk_metrics(
     assert (
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK in metrics
     )
+
+
+def test_generate_stream_excludes_metadata_deltas_from_ttfc_and_tpoc(
+    instrument_no_content, span_exporter, metric_reader
+) -> None:
+    model = transformers_model(stream_chunks=["", "In ", "", "Paris", ""])
+
+    # start=100.0; 5 deltas at 100.1..100.5 -> qualifying outputs at idx 1
+    # (100.2) and idx 3 (100.4); stop=101.0.
+    clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 101.0])
+    with patch("timeit.default_timer", side_effect=clock):
+        _drain_stream(model)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(span, GenAI.GEN_AI_REQUEST_STREAM) is True
+    assert attr(
+        span, GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ) == pytest.approx(0.2)
+
+    metrics = metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.2)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.2)
+
+
+def test_generate_stream_metadata_only_omits_ttfc_and_tpoc(
+    instrument_no_content, span_exporter, metric_reader
+) -> None:
+    model = transformers_model(stream_chunks=["", ""])
+
+    _drain_stream(model)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(span, GenAI.GEN_AI_REQUEST_STREAM) is True
+    assert attr(span, GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK) is None
+
+    metrics = metrics_by_name(metric_reader)
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        not in metrics
+    )
+    assert (
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        not in metrics
+    )
+
+
+def test_generate_stream_counts_tool_call_name_and_arguments_not_id_only(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    metric_reader,
+    monkeypatch,
+) -> None:
+    from smolagents.models import TransformersModel
+
+    from opentelemetry.instrumentation.genai.smolagents import (
+        SmolagentsInstrumentor,
+    )
+    from opentelemetry.test_util_genai.instrumentor import instrument
+
+    def fake_generate_stream(
+        self: Any, messages: Any, **kwargs: Any
+    ) -> Generator[ChatMessageStreamDelta, None, None]:
+        yield ChatMessageStreamDelta(
+            content=None,
+            tool_calls=[
+                ChatMessageToolCallStreamDelta(
+                    index=0, id="call-1", type="function", function=None
+                )
+            ],
+        )
+        yield ChatMessageStreamDelta(
+            content=None,
+            tool_calls=[
+                ChatMessageToolCallStreamDelta(
+                    index=0,
+                    id="call-1",
+                    type="function",
+                    function=ChatMessageToolCallFunction(
+                        name="search", arguments=""
+                    ),
+                )
+            ],
+        )
+        yield ChatMessageStreamDelta(
+            content=None,
+            token_usage=TokenUsage(input_tokens=4, output_tokens=1),
+        )
+        yield ChatMessageStreamDelta(
+            content=None,
+            tool_calls=[
+                ChatMessageToolCallStreamDelta(
+                    index=0,
+                    function=ChatMessageToolCallFunction(
+                        name="", arguments='{"q": "hi"}'
+                    ),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(
+        TransformersModel, "generate_stream", fake_generate_stream
+    )
+    model = transformers_model()
+    # start=100.0; 4 deltas at 100.1..100.4 -> outputs at idx 1 (100.2) and
+    # idx 3 (100.4); stop=101.0.
+    clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 101.0])
+    with instrument(
+        SmolagentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        with patch("timeit.default_timer", side_effect=clock):
+            list(model.generate_stream(messages=MESSAGES))
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(
+        span, GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ) == pytest.approx(0.2)
+    metrics = metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.2)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    assert tpoc.count == 1
+    assert tpoc.sum == pytest.approx(0.2)
 
 
 def test_generate_stream_no_content(instrument_no_content, span_exporter):

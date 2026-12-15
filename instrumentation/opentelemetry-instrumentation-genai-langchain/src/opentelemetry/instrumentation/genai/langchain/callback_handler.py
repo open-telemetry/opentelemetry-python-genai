@@ -36,7 +36,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _normalize_role,
     extract_token_details,
     extract_token_usage,
-    is_stream_end_marker,
+    is_output_stream_chunk,
     make_input_message,
     make_last_output_message,
     modality_tokens,
@@ -620,14 +620,13 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         tags: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
-        if is_stream_end_marker(token, chunk):
-            return
-
         llm_invocation = self._invocation_manager.get_invocation(run_id=run_id)
         if not isinstance(llm_invocation, InferenceInvocation):
             return
 
-        llm_invocation.record_stream_chunk()
+        llm_invocation.request_stream = True
+        if is_output_stream_chunk(token, chunk):
+            llm_invocation.record_stream_chunk()
 
     def on_llm_end(
         self,

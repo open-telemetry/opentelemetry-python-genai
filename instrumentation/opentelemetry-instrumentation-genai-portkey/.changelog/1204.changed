@@ -1,0 +1,1 @@
+Exclude metadata-only stream events from `gen_ai.response.time_to_first_chunk`, `gen_ai.client.operation.time_to_first_chunk`, and `gen_ai.client.operation.time_per_output_chunk`, omitting them when no qualifying output chunks arrive.

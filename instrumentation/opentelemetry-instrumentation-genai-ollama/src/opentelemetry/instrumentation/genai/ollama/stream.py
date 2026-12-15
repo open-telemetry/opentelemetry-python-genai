@@ -65,6 +65,18 @@ class _ChatStreamMixin:
                 "eval_count": chunk.eval_count,
             }
 
+    def _is_output_chunk(self, chunk: ChatResponse) -> bool:
+        message = chunk.message
+        return bool(
+            message.content
+            or message.get("thinking")
+            or message.images
+            or any(
+                tc.function.name or tc.function.arguments
+                for tc in message.tool_calls or ()
+            )
+        )
+
     def _record_response(self) -> None:
         invocation = self._self_invocation
         if self._self_final_metadata is not None:
