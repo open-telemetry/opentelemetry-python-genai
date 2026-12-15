@@ -1278,3 +1278,26 @@ def test_tool_calling_agent_with_tuple_images(
     }
     assert agent_inputs[0]["parts"][1]["type"] == "blob"
     assert agent_inputs[0]["parts"][1]["modality"] == "image"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_run_with_a_raising_step_callback_reports_token_usage(
+    instrument_with_content, span_exporter, stream: bool
+) -> None:
+    def _raise(step: ActionStep, agent: CodeAgent) -> None:
+        raise KeyError("callback")
+
+    agent = CodeAgent(
+        tools=[], model=FakeCodeModel(), max_steps=3, step_callbacks=[_raise]
+    )
+    with pytest.raises(KeyError):
+        if stream:
+            list(agent.run("Test question", stream=True))
+        else:
+            agent.run("Test question")
+
+    (agent_span,) = spans_by_operation(
+        span_exporter.get_finished_spans(), "invoke_agent"
+    )
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 11
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
