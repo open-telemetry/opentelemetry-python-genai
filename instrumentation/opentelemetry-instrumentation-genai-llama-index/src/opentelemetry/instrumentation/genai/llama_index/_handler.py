@@ -1213,9 +1213,14 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     # https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/agent/workflow/base_agent.py
                     # Record error.type = "_OTHER" without synthesizing a fake
                     # exception or leaking tool result content into status.
-                    error: Error | BaseException = (
+                    exc = (
                         tool_output.exception
                         if isinstance(tool_output.exception, BaseException)
+                        else None
+                    )
+                    error: Error | BaseException = (
+                        exc
+                        if exc is not None
                         else Error(
                             type=ErrorTypeValues.OTHER.value,
                             message=None,
@@ -1225,6 +1230,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     self._finish_workflow_tool(
                         span,
                         handoff_succeeded=False,
+                        error=exc,
                     )
                     return span
         span._invocation.stop()

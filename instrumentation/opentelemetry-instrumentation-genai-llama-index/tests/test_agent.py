@@ -1633,10 +1633,18 @@ async def test_agent_workflow_handoff_turn_contains_its_sibling_tools(
 
 
 @pytest.mark.asyncio
-async def test_agent_workflow_handoff_sibling_tool_result_error_keeps_member_agent_healthy(
-    span_exporter, log_exporter, instrument_llama_index
+@pytest.mark.parametrize(
+    "tool_exception",
+    [None, RuntimeError("boom")],
+    ids=["non_exception_error", "preserved_exception"],
+)
+async def test_agent_workflow_handoff_sibling_tool_result_error(
+    tool_exception: BaseException | None,
+    span_exporter,
+    log_exporter,
+    instrument_llama_index,
 ) -> None:
-    """A sibling tool returning ToolOutput(is_error=True) does not fail a healthy handing-off agent."""
+    """Only real exceptions on a sibling ToolOutput(is_error=True) fail a handing-off agent."""
 
     def handoff_and_fetch(messages, **kwargs):
         return ChatMessage(
@@ -1662,6 +1670,7 @@ async def test_agent_workflow_handoff_sibling_tool_result_error_keeps_member_age
             raw_input={"city": "Paris"},
             raw_output=raw,
             is_error=True,
+            exception=tool_exception,
         )
 
     fetch_tool = FunctionTool.from_defaults(
@@ -1704,22 +1713,33 @@ async def test_agent_workflow_handoff_sibling_tool_result_error_keeps_member_age
     assert fetch_span.parent is not None
     assert fetch_span.parent.span_id == first_span.context.span_id
     assert fetch_span.status.status_code == StatusCode.ERROR
-    assert fetch_span.status.description is None
-    assert (
-        fetch_span.attributes[ErrorAttributes.ERROR_TYPE]
-        == ErrorAttributes.ErrorTypeValues.OTHER.value
-    )
-    assert first_span.status.status_code == StatusCode.UNSET
-    assert ErrorAttributes.ERROR_TYPE not in (first_span.attributes or {})
+    tool_exception_logs = [
+        log
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name == "gen_ai.execute_tool.exception"
+    ]
+    if tool_exception is None:
+        assert fetch_span.status.description is None
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE]
+            == ErrorAttributes.ErrorTypeValues.OTHER.value
+        )
+        assert first_span.status.status_code == StatusCode.UNSET
+        assert ErrorAttributes.ERROR_TYPE not in (first_span.attributes or {})
+        assert tool_exception_logs == []
+    else:
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert first_span.status.status_code == StatusCode.ERROR
+        assert (
+            first_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert len(tool_exception_logs) == 1
     assert second_span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in (second_span.attributes or {})
     assert workflow_span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in (workflow_span.attributes or {})
-    assert [
-        log
-        for log in log_exporter.get_finished_logs()
-        if log.log_record.event_name == "gen_ai.execute_tool.exception"
-    ] == []
 
 
 @pytest.mark.asyncio
