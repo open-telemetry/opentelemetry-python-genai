@@ -8,16 +8,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from opentelemetry.context import Context, get_current
-from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+from opentelemetry.context import Context
+from opentelemetry.logs import Logger
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.attributes import (
-    error_attributes,
-    server_attributes,
-)
+from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._events import emit_event
 from opentelemetry.util.genai._inference_base import (
     _BaseInferenceInvocation,
 )
@@ -348,7 +346,6 @@ class UserSpeechInvocation(GenAIInvocation):
 def _emit_realtime_session_event(
     logger: Logger,
     event_name: str,
-    severity_number: SeverityNumber,
     provider: str,
     *,
     request_model: str | None = None,
@@ -360,34 +357,19 @@ def _emit_realtime_session_event(
     context: Context | None = None,
 ) -> None:
     """Emit a realtime session lifecycle event when the logger is enabled."""
-    ctx = context if context is not None else get_current()
-    if not logger.enabled(
-        context=ctx,
-        severity_number=severity_number,
-        event_name=event_name,
-    ):
-        return
-    resolved_error_type: str | None = None
-    if error is not None:
-        if isinstance(error, BaseException):
-            error = Error.from_exception(error, error_type_resolver)
-        resolved_error_type = error.type
-    optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
-        (GenAI.GEN_AI_PROVIDER_NAME, provider),
-        (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-        (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
-        (server_attributes.SERVER_ADDRESS, server_address),
-        (server_attributes.SERVER_PORT, server_port),
-        (error_attributes.ERROR_TYPE, resolved_error_type),
-    )
-    attributes = {k: v for k, v in optional_attrs if v is not None}
-    logger.emit(
-        LogRecord(
-            event_name=event_name,
-            severity_number=severity_number,
-            attributes=attributes,
-            context=ctx,
-        )
+    emit_event(
+        logger,
+        event_name,
+        (
+            (GenAI.GEN_AI_PROVIDER_NAME, provider),
+            (GenAI.GEN_AI_REQUEST_MODEL, request_model),
+            (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
+            (server_attributes.SERVER_ADDRESS, server_address),
+            (server_attributes.SERVER_PORT, server_port),
+        ),
+        error=error,
+        error_type_resolver=error_type_resolver,
+        context=context,
     )
 
 
@@ -412,7 +394,6 @@ def emit_realtime_session_started_event(
     _emit_realtime_session_event(
         logger,
         _REALTIME_SESSION_STARTED_EVENT_NAME,
-        SeverityNumber.INFO,
         provider,
         request_model=request_model,
         realtime_session_id=realtime_session_id,
@@ -444,13 +425,9 @@ def emit_realtime_session_ended_event(
     ``server.address``, ``server.port``, and ``error.type`` (resolved from
     ``error``).
     """
-    severity = (
-        SeverityNumber.WARN if error is not None else SeverityNumber.INFO
-    )
     _emit_realtime_session_event(
         logger,
         _REALTIME_SESSION_ENDED_EVENT_NAME,
-        severity,
         provider,
         request_model=request_model,
         realtime_session_id=realtime_session_id,
