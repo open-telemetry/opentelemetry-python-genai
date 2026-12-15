@@ -6,7 +6,9 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import sys
 
+import openai
 import pytest
 from openai import (
     APIConnectionError,
@@ -1070,6 +1072,10 @@ def test_responses_create_streaming(
 @pytest.mark.skipif(
     not _has_tools_param,
     reason="openai SDK too old to support 'tools' parameter on Responses.create",
+)
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15) and openai.__version__.startswith("1."),
+    reason="openai 1.x SDK bug: setting __discriminator__ on typing.Union fails on Python 3.15",
 )
 def test_responses_create_records_server_tool_call(
     span_exporter, openai_client, instrument_with_content, vcr

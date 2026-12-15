@@ -15,6 +15,7 @@ import dspy
 import pytest
 from dspy.utils.exceptions import LMInvalidRequestError
 from tests.conftest import MockServer
+from tests.stream_program import StreamProgram
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
@@ -190,15 +191,6 @@ def test_http_inference(
     assert outputs[0]["finish_reason"] == "stop"
 
 
-class _StreamProgram(dspy.Module):
-    def __init__(self, lm: dspy.LM) -> None:
-        super().__init__()
-        self.lm = lm
-
-    def forward(self, question: str) -> dspy.Prediction:
-        return dspy.Prediction(answer=self.lm(question)[0])
-
-
 def test_http_streaming(
     mock_server: MockServer,
     tracer_provider: Any,
@@ -214,7 +206,7 @@ def test_http_streaming(
         content_capture="SPAN_ONLY",
     ):
         stream_fn = dspy.streamify(
-            _StreamProgram(make_lm(mock_server, model_type="chat")),
+            StreamProgram(make_lm(mock_server, model_type="chat")),
             is_async_program=False,
             async_streaming=False,
         )

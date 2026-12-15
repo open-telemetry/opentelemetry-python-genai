@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -34,6 +35,11 @@ from opentelemetry.semconv._incubating.attributes.error_attributes import (
 )
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import StatusCode
+
+_IS_AGNO_V2 = importlib.metadata.version("agno").startswith("2.")
+_requires_agno_v3 = pytest.mark.skipif(
+    _IS_AGNO_V2, reason="Agno 2.x does not report these response fields"
+)
 
 
 class _SyncModel(MockModel):
@@ -2269,6 +2275,7 @@ def test_real_openai_chat_sync_and_async(
     )
 
 
+@_requires_agno_v3
 def test_real_openai_chat_request_params_and_usage_details(
     instrument_agno,
     span_exporter,
@@ -2349,6 +2356,7 @@ def test_real_openai_chat_request_params_and_usage_details(
     ) == ("END",)
 
 
+@_requires_agno_v3
 def test_real_gemini_request_params_and_usage_details(
     instrument_agno,
     span_exporter,
@@ -2421,6 +2429,7 @@ def test_real_gemini_request_params_and_usage_details(
     assert attrs.get(GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS) == 8
 
 
+@_requires_agno_v3
 def test_real_openrouter_and_moonshot_multimodal_blobs(
     instrument_agno_content_capture,
     span_exporter,
@@ -3101,10 +3110,11 @@ def test_real_openai_chat_audio_response_and_stream_not_double_encoded(
     model.response(messages=[Message(role="user", content="Speak")])
 
     (sync_span,) = span_exporter.get_finished_spans()
-    assert (
-        sync_span.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
-        == "chatcmpl-audio-1"
-    )
+    if not _IS_AGNO_V2:
+        assert (
+            sync_span.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
+            == "chatcmpl-audio-1"
+        )
     sync_out: Any = sync_span.attributes[
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     ]

@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 import dspy
+from tests.stream_program import StreamProgram
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -175,15 +176,6 @@ class LMResponsesScenario(Scenario):
             assert server.requests[0]["path"] == "/v1/responses"
 
 
-class _StreamProgram(dspy.Module):
-    def __init__(self, lm: dspy.LM) -> None:
-        super().__init__()
-        self.lm = lm
-
-    def forward(self, question: str) -> dspy.Prediction:
-        return dspy.Prediction(answer=self.lm(question)[0])
-
-
 class LMStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
@@ -229,7 +221,7 @@ class LMStreamingScenario(Scenario):
                 max_tokens=40,
             )
             stream_fn = dspy.streamify(
-                _StreamProgram(lm),
+                StreamProgram(lm),
                 is_async_program=False,
                 async_streaming=False,
             )
