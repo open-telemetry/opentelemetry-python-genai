@@ -11,6 +11,7 @@ from typing import Final
 
 from opentelemetry.context import Context
 from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -752,11 +753,18 @@ class RemoteAgentInvocation(AgentInvocation):
             )
         return attrs
 
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.client_invoke_agent_duration
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (
                 GenAI.GEN_AI_PROVIDER_NAME,
                 self._data.provider_name or self._provider,
+            ),
+            (
+                GenAI.GEN_AI_AGENT_NAME,
+                self._data.agent_name or self._agent_name,
             ),
             (
                 GenAI.GEN_AI_REQUEST_MODEL,
@@ -796,4 +804,31 @@ class RemoteAgentInvocation(AgentInvocation):
         return counts
 
     def _record_metrics(self) -> None:
-        self._record_client_metrics()
+        attributes = self._get_metric_attributes()
+        duration_seconds = max(
+            timeit.default_timer() - self._monotonic_start_s,
+            0.0,
+        )
+        self._get_duration_histogram().record(
+            duration_seconds,
+            attributes=attributes,
+            context=self._span_context,
+        )
+
+        token_counts = self._get_metric_token_counts()
+        if token_counts:
+            # gen_ai.client.token.usage does not include gen_ai.agent.name;
+            # keep token metric attributes compatible until token metrics are
+            # removed from remote agent invocations.
+            token_attributes = {
+                k: v
+                for k, v in attributes.items()
+                if k != GenAI.GEN_AI_AGENT_NAME or k in self.metric_attributes
+            }
+            for token_type, token_count in token_counts.items():
+                self._instruments.token_usage.record(
+                    token_count,
+                    attributes=token_attributes
+                    | {GenAI.GEN_AI_TOKEN_TYPE: token_type},
+                    context=self._span_context,
+                )

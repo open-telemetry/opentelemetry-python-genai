@@ -1042,8 +1042,9 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
@@ -1051,7 +1052,9 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_PROVIDER_NAME], "prov"
         )
-        self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, duration_point.attributes)
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "RemoteAgent"
+        )
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "model"
         )
@@ -1061,6 +1064,29 @@ class TestAgentInvocationMetrics(TestBase):
         )
         self.assertEqual(
             duration_point.attributes[server_attributes.SERVER_PORT], 443
+        )
+        self.assertEqual(
+            tuple(duration_point.explicit_bounds),
+            (
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+                30,
+                60,
+                120,
+                300,
+                600,
+                1800,
+                3600,
+                7200,
+                21600,
+                43200,
+                86400,
+            ),
         )
 
     def test_fail_agent_records_error_metric(self) -> None:
@@ -1204,10 +1230,10 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
         self.assertNotIn(
             GenAI.GEN_AI_REQUEST_STREAM,
-            metrics["gen_ai.client.operation.duration"][0].attributes,
+            metrics["gen_ai.client.invoke_agent.duration"][0].attributes,
         )
         self.assertNotIn("gen_ai.invoke_agent.inference_calls", metrics)
         self.assertNotIn("gen_ai.invoke_agent.tool_calls", metrics)
@@ -1301,13 +1327,17 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
         )
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME],
+            "calendar-agent",
+        )
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "model"
         )
@@ -1341,8 +1371,8 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.fail(Error(message="boom", type="RuntimeError"))
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
@@ -1352,6 +1382,32 @@ class TestAgentInvocationMetrics(TestBase):
             "RuntimeError",
         )
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, duration_point.attributes)
+
+    def test_remote_agent_records_agent_name_on_duration_not_token_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.invoke_remote_agent(
+            "openai",
+            agent_name="remote-agent",
+            request_model="gpt-4o",
+        )
+        invocation.input_tokens = 12
+        invocation.output_tokens = 8
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "remote-agent"
+        )
+        self.assertIn("gen_ai.client.token.usage", metrics)
+        for token_point in metrics["gen_ai.client.token.usage"]:
+            self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, token_point.attributes)
 
     def _harvest_metrics(self):
         metrics = self.get_sorted_metrics()
