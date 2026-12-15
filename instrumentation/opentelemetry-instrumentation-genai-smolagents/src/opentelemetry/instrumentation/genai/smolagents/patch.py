@@ -460,9 +460,11 @@ def agent_finalize_step(
 ) -> Any:
     usage = _current_run_usage.get()
     step = args[0] if args else kwargs.get("memory_step")
-    if usage is not None and isinstance(step, (ActionStep, PlanningStep)):
-        usage.add(step)
-    return wrapped(*args, **kwargs)
+    try:
+        return wrapped(*args, **kwargs)
+    finally:
+        if usage is not None and isinstance(step, (ActionStep, PlanningStep)):
+            usage.add(step)
 
 
 class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
