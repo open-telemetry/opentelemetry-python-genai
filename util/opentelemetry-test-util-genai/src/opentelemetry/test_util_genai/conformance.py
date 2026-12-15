@@ -127,6 +127,50 @@ class Scenario(ABC):
         )
 
 
+def assert_span_only_streaming(
+    report: LiveCheckReport,
+    operation: str,
+    *,
+    expected_metrics: Sequence[str] = ("gen_ai.client.operation.duration",),
+) -> None:
+    """Assert ``gen_ai.request.stream=true`` is recorded on the span only.
+
+    Checks that a single ``gen_ai.request.stream`` span attribute is present
+    with boolean ``True``, that each metric in ``expected_metrics`` has data
+    points without ``gen_ai.request.stream``, and that inference-only
+    chunk-timing metrics are not emitted.
+    """
+    stream_values = [
+        attr["value"]
+        for entry in report["samples"]
+        if "span" in entry
+        for attr in entry["span"]["attributes"]
+        if attr["name"] == "gen_ai.request.stream"
+    ]
+    assert stream_values == [True] and type(stream_values[0]) is bool, (
+        f"{operation} should set gen_ai.request.stream=true on the span; "
+        f"saw {stream_values!r}"
+    )
+    metric_entries = [
+        entry["metric"] for entry in report["samples"] if "metric" in entry
+    ]
+    metric_names = {metric["name"] for metric in metric_entries}
+    for metric_name in expected_metrics:
+        matching_metrics = [
+            metric
+            for metric in metric_entries
+            if metric["name"] == metric_name
+        ]
+        assert matching_metrics, f"expected {metric_name}"
+        for metric in matching_metrics:
+            assert metric["data_points"]
+            for point in metric["data_points"]:
+                attr_names = {attr["name"] for attr in point["attributes"]}
+                assert "gen_ai.request.stream" not in attr_names
+    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+
+
 def _build_providers(
     endpoint: str,
 ) -> tuple[
