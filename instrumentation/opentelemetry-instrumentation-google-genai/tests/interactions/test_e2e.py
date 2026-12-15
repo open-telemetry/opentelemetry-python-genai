@@ -1091,6 +1091,82 @@ def test_sync_interactions_get_streaming(
     ] == [streamed]
 
 
+def _assert_fetch_closed_early_span(
+    otel_mocker: OTelMocker, content_mode: str, received_text: str
+) -> None:
+    [span] = [
+        span
+        for span in otel_mocker.get_finished_spans()
+        if span.attributes.get("gen_ai.operation.name") == "fetch_response"
+    ]
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+    # Closing before the completion event leaves no status to report.
+    assert "gen_ai.response.status" not in span.attributes
+    if content_mode == "no_content_capture":
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    [message] = get_content_attribute(
+        span.attributes, "gen_ai.output.messages"
+    )
+    assert message["parts"] == [{"type": "text", "content": received_text}]
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
 def test_sync_interactions_get_stream_error(client, otel_mocker: OTelMocker):
     """A real recording in which the generation failed mid-stream.
