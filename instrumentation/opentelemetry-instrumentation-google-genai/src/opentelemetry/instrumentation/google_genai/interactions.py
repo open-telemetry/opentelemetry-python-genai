@@ -944,6 +944,10 @@ class InteractionsStreamWrapper(
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncInteractionsStreamWrapper(
     _CreateStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -959,6 +963,10 @@ class AsyncInteractionsStreamWrapper(
         self._self_hop_usages = []
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 def _maybe_json(value: str) -> Any:
@@ -1244,6 +1252,10 @@ class FetchInteractionStreamWrapper(
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncFetchInteractionStreamWrapper(
     _FetchStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -1260,6 +1272,10 @@ class AsyncFetchInteractionStreamWrapper(
         self._self_invocation = invocation
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 _GENERIC_TOOL_TYPES = frozenset(

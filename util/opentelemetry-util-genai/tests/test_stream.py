@@ -2677,3 +2677,183 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.stream requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+def test_sync_stream_wrapper_finalize_on_close_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        def close(self):
+            seen.append(active.get())
+            super().close()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            pass
+
+    class Wrapper(SyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_close(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    wrapper.response.close()
+    wrapper.close()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_finalize_on_aclose_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        async def aclose(self):
+            seen.append(active.get())
+            await super().aclose()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        async def __aiter__(self):
+            if False:
+                yield 0
+
+        async def aclose(self):
+            pass
+
+    class Wrapper(AsyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_aclose(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    await wrapper.response.aclose()
+    await wrapper.aclose()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+class _ResponseStream:
+    def __init__(self, response):
+        self.response = response
+
+    def __iter__(self):
+        return iter(())
+
+    async def __aiter__(self):
+        if False:
+            yield 0
+
+    def close(self):
+        pass
+
+
+def test_sync_stream_wrapper_finalize_on_close_records_close_error():
+    errors: list[BaseException] = []
+    close_error = RuntimeError("close failed")
+
+    class Wrapper(SyncStreamWrapper[int]):
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            raise AssertionError("unexpected success")
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            errors.append(error)
+
+    wrapper = Wrapper(_ResponseStream(_FakeClosable(close_error)))
+    response = wrapper._finalize_on_close(wrapper._self_stream.response)
+
+    with pytest.raises(RuntimeError) as raised:
+        response.close()
+
+    assert raised.value is close_error
+    assert errors == [close_error]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "close_error", [RuntimeError("close failed"), asyncio.CancelledError()]
+)
+async def test_async_stream_wrapper_finalize_on_aclose_records_close_error(
+    close_error: BaseException,
+):
+    errors: list[BaseException] = []
+
+    class Wrapper(AsyncStreamWrapper[int]):
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            raise AssertionError("unexpected success")
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            errors.append(error)
+
+    wrapper = Wrapper(_ResponseStream(_FakeClosable(close_error)))
+    response = wrapper._finalize_on_aclose(wrapper._self_stream.response)
+
+    with pytest.raises(type(close_error)) as raised:
+        await response.aclose()
+
+    assert raised.value is close_error
+    assert errors == [close_error]
