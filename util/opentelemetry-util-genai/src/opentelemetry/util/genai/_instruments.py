@@ -44,6 +44,7 @@ _GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS: Final = (
     _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS
 )
 
+_GEN_AI_CLIENT_EMBEDDINGS_DURATION: Final = "gen_ai.client.embeddings.duration"
 _GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
 _GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
 _GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
@@ -80,6 +81,12 @@ class _Instruments:
         self.operation_duration: Histogram = meter.create_histogram(
             name=gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
             description="Duration of GenAI client operation",
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
+        )
+        self.embeddings_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_CLIENT_EMBEDDINGS_DURATION,
+            description="GenAI client embeddings operation duration.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )

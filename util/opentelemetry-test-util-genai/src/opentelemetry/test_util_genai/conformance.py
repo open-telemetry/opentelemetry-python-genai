@@ -22,7 +22,8 @@ Each ``tests/conformance/<op>.py`` defines a :class:`Scenario` subclass with:
 - ``expected_spans`` — maps each ``gen_ai.operation.name`` to the exact number
   of spans the report must carry it on, with no undeclared operations present.
 - ``expected_metrics`` — metric names that must appear in
-  ``statistics.seen_registry_metrics``.
+  ``statistics.seen_registry_metrics`` or
+  ``statistics.seen_non_registry_metrics``.
 - ``expected_violations`` — :class:`ExpectedViolation` entries for known
   gaps. ``run_conformance`` fails on undeclared violations and on declared
   entries weaver no longer reports.
@@ -186,8 +187,18 @@ def _build_providers(
 
 def _seen_metric_names(report: LiveCheckReport) -> set[str]:
     """Names of metrics weaver observed at least one data point for."""
-    seen = report["statistics"]["seen_registry_metrics"]
-    return {name for name, count in seen.items() if count}
+    stats = report["statistics"]
+    seen = {
+        name
+        for name, count in stats.get("seen_registry_metrics", {}).items()
+        if count
+    }
+    seen.update(
+        name
+        for name, count in stats.get("seen_non_registry_metrics", {}).items()
+        if count
+    )
+    return seen
 
 
 def _seen_span_operations(report: LiveCheckReport) -> dict[str, int]:

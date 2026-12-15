@@ -9,6 +9,7 @@ from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -169,6 +170,9 @@ class EmbeddingInvocation(GenAIInvocation):
         Outer (root) attributes take precedence over inner values.
         """
         self._merge_context_data(self._data, data)
+
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.embeddings_duration
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (

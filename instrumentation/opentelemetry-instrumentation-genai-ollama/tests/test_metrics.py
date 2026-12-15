@@ -144,9 +144,7 @@ def test_embed_records_duration_and_input_token_usage(
         )
 
     metrics = _metrics(metric_reader)
-    (duration,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
-    ].data.data_points
+    (duration,) = metrics["gen_ai.client.embeddings.duration"].data.data_points
     assert duration.count == 1
     assert duration.attributes[GenAI.GEN_AI_OPERATION_NAME] == "embeddings"
     assert error_attributes.ERROR_TYPE not in duration.attributes
@@ -167,9 +165,7 @@ def test_embed_error_records_duration_with_error_type(
             )
 
     metrics = _metrics(metric_reader)
-    (duration,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
-    ].data.data_points
+    (duration,) = metrics["gen_ai.client.embeddings.duration"].data.data_points
     assert (
         duration.attributes[error_attributes.ERROR_TYPE]
         == "ollama._types.ResponseError"
