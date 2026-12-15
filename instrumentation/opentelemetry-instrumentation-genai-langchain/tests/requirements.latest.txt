@@ -15,6 +15,7 @@
 # Latest version requirements for langchain unit tests.
 
 langchain==1.5.2
+langchain-core==1.9.5
 langchain-openai==1.8.8
 langchain-aws==1.10.2
 langchain-google-genai==4.6.0
