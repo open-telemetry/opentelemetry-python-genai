@@ -19,7 +19,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class InvokeInlineAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.invoke_agent.duration",)
 
     def run(
         self,
