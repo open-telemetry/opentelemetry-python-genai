@@ -1,0 +1,1 @@
+Add `TelemetryHandler.emit_evaluation_result()` to emit the `gen_ai.evaluation.result` event.
