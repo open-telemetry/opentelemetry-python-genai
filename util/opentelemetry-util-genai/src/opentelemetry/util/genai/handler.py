@@ -65,6 +65,7 @@ from opentelemetry.trace import (
 from opentelemetry.util.genai._embedding_invocation import (
     SuppressedEmbeddingInvocation,
 )
+from opentelemetry.util.genai._evaluation import emit_evaluation_result_event
 from opentelemetry.util.genai._fetch_response_invocation import (
     SuppressedFetchResponseInvocation,
 )
@@ -408,6 +409,35 @@ class TelemetryHandler:
             realtime_session_id=realtime_session_id,
             server_address=server_address,
             server_port=server_port,
+            error=error,
+            error_type_resolver=error_type_resolver,
+            context=context,
+        )
+
+    def emit_evaluation_result(
+        self,
+        name: str,
+        *,
+        score_value: float | None = None,
+        score_label: str | None = None,
+        explanation: str | None = None,
+        response_id: str | None = None,
+        error: Error | BaseException | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+    ) -> None:
+        """Emit a ``gen_ai.evaluation.result`` event.
+
+        Pass the context of the evaluated operation's span as ``context`` when
+        it is no longer current, or ``response_id`` when it is not available.
+        """
+        emit_evaluation_result_event(
+            self._logger,
+            name,
+            score_value=score_value,
+            score_label=score_label,
+            explanation=explanation,
+            response_id=response_id,
             error=error,
             error_type_resolver=error_type_resolver,
             context=context,

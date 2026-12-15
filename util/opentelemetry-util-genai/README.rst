@@ -233,6 +233,12 @@ and ``TelemetryHandler.user_speech()`` tracks one user utterance.
 session opens and closes. Pass the same ``realtime_session_id`` to all of them to tie one
 session together. Use ``TranscriptionPart`` for text transcripts of spoken audio.
 
+``TelemetryHandler.emit_evaluation_result()`` emits a ``gen_ai.evaluation.result`` event with
+the result of evaluating a GenAI operation, such as the score of an evaluation metric. The event
+is parented to the current span. Pass the context of the evaluated operation's span as
+``context`` when it is no longer current, or the evaluated ``response_id`` when it is not
+available.
+
 When an inference, embeddings, retrieval, fetch response, agent invocation, or tool execution
 operation fails with an exception, the package also emits the operation's exception event (for
 example ``gen_ai.client.inference.exception``) with ``WARN`` severity, carrying ``exception.type``,
