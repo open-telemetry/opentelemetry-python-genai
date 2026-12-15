@@ -23,11 +23,15 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class InvokeInlineAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.invoke_agent.duration",)
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_span_only_streaming(report, "invoke_inline_agent")
+        assert_span_only_streaming(
+            report,
+            "invoke_inline_agent",
+            expected_metrics=self.expected_metrics,
+        )
 
     def run(
         self,

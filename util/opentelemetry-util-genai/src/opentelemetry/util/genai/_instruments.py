@@ -45,7 +45,11 @@ _GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS: Final = (
 )
 
 _GEN_AI_CLIENT_EMBEDDINGS_DURATION: Final = "gen_ai.client.embeddings.duration"
+_GEN_AI_CLIENT_INVOKE_AGENT_DURATION: Final = (
+    "gen_ai.client.invoke_agent.duration"
+)
 _GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
+_GEN_AI_RETRIEVAL_DURATION: Final = "gen_ai.retrieval.duration"
 _GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
 _GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
     "gen_ai.invoke_agent.inference_calls"
@@ -90,6 +94,12 @@ class _Instruments:
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )
+        self.client_invoke_agent_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_CLIENT_INVOKE_AGENT_DURATION,
+            description="GenAI client invoke agent operation duration.",
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS,
+        )
         self.token_usage: Histogram = meter.create_histogram(
             name=gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
             description="Number of input and output tokens used by GenAI clients",
@@ -113,6 +123,16 @@ class _Instruments:
             description="Measures the duration of a tool execution.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS,
+        )
+        self.retrieval_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_RETRIEVAL_DURATION,
+            description=(
+                "The duration of a retrieval operation - an execution of a"
+                " framework retrieval pipeline that returns documents relevant"
+                " to a query."
+            ),
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )
         self.invoke_agent_duration: Histogram = meter.create_histogram(
             name=_GEN_AI_INVOKE_AGENT_DURATION,

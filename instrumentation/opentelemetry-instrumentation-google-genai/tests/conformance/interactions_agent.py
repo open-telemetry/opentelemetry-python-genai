@@ -38,10 +38,7 @@ class InteractionsAgentStreamingScenario(Scenario):
     """Streaming managed-agent interaction sets ``gen_ai.request.stream=true`` on the span only."""
 
     expected_spans = {"invoke_agent": 1}
-    expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
-    )
+    expected_metrics = ("gen_ai.client.invoke_agent.duration",)
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
