@@ -101,6 +101,13 @@ class _PortkeyStreamMixin:
             if model:
                 self._self_invocation.response_model_name = str(model)
 
+        # Set eagerly so the per-chunk streaming timing metrics carry
+        # gen_ai.response.service_tier.
+        if not self._self_invocation.response_service_tier:
+            service_tier = get_property_value(chunk, "service_tier")
+            if service_tier:
+                self._self_invocation.response_service_tier = str(service_tier)
+
         set_usage_properties(
             self._self_invocation, get_property_value(chunk, "usage")
         )

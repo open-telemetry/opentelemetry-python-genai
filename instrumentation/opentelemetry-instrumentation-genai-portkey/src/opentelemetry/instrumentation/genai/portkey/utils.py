@@ -388,6 +388,8 @@ def _apply_request_parameters(
     if (choice_count := get_value(kwargs.get("n"))) is not None:
         if isinstance(choice_count, int) and choice_count != 1:
             invocation.request_choice_count = choice_count
+    if isinstance(service_tier := kwargs.get("service_tier"), str):
+        invocation.request_service_tier = service_tier
 
     if (
         response_format := get_value(kwargs.get("response_format"))
@@ -461,6 +463,9 @@ def set_response_properties(
 
     if (model := get_property_value(result, "model")) is not None:
         invocation.response_model_name = str(model)
+
+    if service_tier := get_property_value(result, "service_tier"):
+        invocation.response_service_tier = str(service_tier)
 
     choices = get_property_value(result, "choices")
     if choices is not None and isinstance(choices, Iterable):
