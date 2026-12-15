@@ -329,8 +329,11 @@ def _apply_usage(
     invocation.input_tokens = _sum_tokens(
         usage.total_input_tokens for usage in hop_usages
     )
+    # total_output_tokens excludes thoughts; output_tokens must be the full
+    # output count including reasoning tokens.
     invocation.output_tokens = _sum_tokens(
-        usage.total_output_tokens for usage in hop_usages
+        _sum_tokens((usage.total_output_tokens, usage.total_thought_tokens))
+        for usage in hop_usages
     )
     invocation.cache_read_input_tokens = _sum_tokens(
         usage.total_cached_tokens for usage in hop_usages

@@ -78,7 +78,9 @@ _KNOWN_PROVIDERS: dict[str, str] = {
     "gemini": GenAiProviderNameValues.GCP_GEMINI.value,
     "google": GenAiProviderNameValues.GCP_GEMINI.value,
     "groq": GenAiProviderNameValues.GROQ.value,
-    "mistral": GenAiProviderNameValues.MISTRAL_AI.value,
+    # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
+    "mistral": "mistral",
+    "mistral_ai": "mistral",
     "deepseek": GenAiProviderNameValues.DEEPSEEK.value,
     "azure": GenAiProviderNameValues.AZURE_AI_OPENAI.value,
     "watsonx": GenAiProviderNameValues.IBM_WATSONX_AI.value,
@@ -161,7 +163,7 @@ _MODEL_PREFIX_TO_PROVIDER: tuple[tuple[str, str], ...] = (
     ("embed-", GenAiProviderNameValues.COHERE.value),
     ("amazon.titan-embed", GenAiProviderNameValues.AWS_BEDROCK.value),
     ("gemini-embedding", GenAiProviderNameValues.GCP_GEMINI.value),
-    ("mistral-embed", GenAiProviderNameValues.MISTRAL_AI.value),
+    ("mistral-embed", "mistral"),
 )
 
 

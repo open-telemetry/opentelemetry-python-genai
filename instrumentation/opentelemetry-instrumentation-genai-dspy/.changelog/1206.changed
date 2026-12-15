@@ -1,0 +1,1 @@
+Rename the emitted `gen_ai.provider.name` value for Mistral from `mistral_ai` to `mistral` per `open-telemetry/semantic-conventions-genai#506`.

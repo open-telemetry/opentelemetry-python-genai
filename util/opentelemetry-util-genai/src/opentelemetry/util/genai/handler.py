@@ -54,6 +54,9 @@ from opentelemetry.logs import (
     get_logger,
 )
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace import (
     TracerProvider,
@@ -571,6 +574,9 @@ class TelemetryHandler:
 
         Use for agents running within the same process (e.g. LangChain, CrewAI).
 
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
+
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
 
@@ -650,11 +656,17 @@ class TelemetryHandler:
         """Returns a Workflow invocation. Starts a span when called.
 
         Args:
+            name: The workflow name, recorded as ``gen_ai.agent.name``. It must
+                have low cardinality; leave it unset rather than passing a
+                framework default or type name.
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
+
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
@@ -666,7 +678,8 @@ class TelemetryHandler:
             self._instruments,
             self._logger,
             self._completion_hook,
-            name,
+            operation_name=GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value,
+            agent_name=name,
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,
