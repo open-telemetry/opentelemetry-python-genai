@@ -324,9 +324,10 @@ def _assert_streamed_create_span(
         span.attributes["gen_ai.usage.input_tokens"]
         == interaction.usage.total_input_tokens
     )
-    assert (
-        span.attributes["gen_ai.usage.output_tokens"]
-        == interaction.usage.total_output_tokens
+    assert span.attributes[
+        "gen_ai.usage.output_tokens"
+    ] == interaction.usage.total_output_tokens + (
+        interaction.usage.total_thought_tokens or 0
     )
     assert isinstance(span.attributes["gen_ai.response.id"], str)
     assert isinstance(span.attributes["gen_ai.response.model"], str)
@@ -1424,9 +1425,10 @@ def _assert_tool_call_and_steps_spans(
             span.attributes["gen_ai.usage.input_tokens"]
             == interaction.usage.total_input_tokens
         )
-        assert (
-            span.attributes["gen_ai.usage.output_tokens"]
-            == interaction.usage.total_output_tokens
+        assert span.attributes[
+            "gen_ai.usage.output_tokens"
+        ] == interaction.usage.total_output_tokens + (
+            interaction.usage.total_thought_tokens or 0
         )
         if interaction.usage.total_cached_tokens:
             assert (

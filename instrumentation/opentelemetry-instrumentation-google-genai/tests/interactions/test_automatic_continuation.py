@@ -34,6 +34,7 @@ from opentelemetry.instrumentation.google_genai.interactions import (
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -335,7 +336,8 @@ def _assert_summed_usage(span: ReadableSpan) -> None:
     assert attributes is not None
     expected = {
         GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 25,
-        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 12,
+        # 5 + 7 output tokens plus 3 + 1 thought tokens across both hops.
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 16,
         GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 10,
         GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 4,
         "gen_ai.usage.text.input_tokens": 25,
@@ -436,7 +438,8 @@ async def test_interrupted_continuation_keeps_completed_hops(
         == "google.genai.errors.ContinuationInterruptedError"
     )
     assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
-    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    # The first hop's 5 output tokens plus its 3 thought tokens.
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     # The completed hop's id is the one the caller resumes from.
     assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
     assert (
@@ -537,7 +540,67 @@ async def test_disabled_continuation_records_one_span_per_call(
         assert (
             attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS]
             == hop["usage"]["total_output_tokens"]
+            + hop["usage"]["total_thought_tokens"]
         )
+
+
+# One completed hop whose model thought before answering.
+_THINKING_HOP: dict[str, Any] = {
+    "id": "v1_thinking",
+    "status": "completed",
+    "text": "Answer",
+    "usage": {
+        "total_input_tokens": 17,
+        "total_output_tokens": 28,
+        "total_thought_tokens": 222,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 17}],
+        "output_tokens_by_modality": [{"modality": "text", "tokens": 28}],
+    },
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_output_tokens_include_thought_tokens(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    # total_output_tokens excludes thoughts, so output_tokens adds them on
+    # top, and the token metric stays consistent with the span.
+    server = _Server(hops=[_THINKING_HOP])
+    await _create(
+        server,
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="Think first",
+        stream=stream,
+    )
+
+    attributes = _only_span(span_exporter).attributes
+    assert attributes is not None
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 17
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 28 + 222
+    assert (
+        attributes[GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 222
+    )
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    output_sums = [
+        point.sum
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == "gen_ai.client.token.usage"
+        for point in metric.data.data_points
+        if point.attributes is not None
+        and point.attributes["gen_ai.token.type"] == "output"
+    ]
+    assert output_sums == [28 + 222]
 
 
 # Each continuation hop numbers its steps from 0 again, so the second hop
