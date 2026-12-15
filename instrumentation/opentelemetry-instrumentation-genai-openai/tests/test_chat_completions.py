@@ -38,7 +38,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import ContentCapturingMode
 from opentelemetry.util.genai.utils import is_experimental_mode
@@ -2358,8 +2357,8 @@ def test_chat_completion_raw_response_stream_eof_without_finish_reason(
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
     )
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         assert_messages_attribute(

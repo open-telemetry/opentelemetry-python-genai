@@ -3193,7 +3193,7 @@ async def test_async_stream_wrapper_defers_reentrant_close_during_read() -> (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_invocation", [False, True])
-async def test_async_stream_wrapper_concurrent_close_during_pending_read(
+async def test_async_stream_wrapper_close_during_read_preserves_exhaustion_and_errors(
     with_invocation: bool,
 ) -> None:
     class _RecordingAsyncWrapper(_TestAsyncStreamWrapper):
@@ -3207,18 +3207,18 @@ async def test_async_stream_wrapper_concurrent_close_during_pending_read(
             self._self_processed_at_end.append(list(self._self_processed))
             super()._on_stream_end()
 
-    class _PendingReadAsyncStream:
+    class _ClosingDuringReadAsyncStream:
         def __init__(self, outcome: str | BaseException | None):
-            self.started = asyncio.Event()
-            self.release = asyncio.Event()
             self._outcome = outcome
+            self.wrapper: _RecordingAsyncWrapper | None = None
 
         def __aiter__(self):
             return self
 
         async def __anext__(self):
-            self.started.set()
-            await self.release.wait()
+            assert self.wrapper is not None
+            await self.wrapper.close()
+            assert self.wrapper._self_stop_count == 0
             if isinstance(self._outcome, BaseException):
                 raise self._outcome
             if self._outcome is None:
@@ -3241,16 +3241,12 @@ async def test_async_stream_wrapper_concurrent_close_during_pending_read(
         invocation._on_stream_chunk = invocation.chunk_times.append
         return invocation, exporter
 
-    # Pending read yields a buffered chunk after close() finishes in another task.
-    chunk_stream = _PendingReadAsyncStream("buffered")
+    # Same-task close during read that yields a chunk: processes chunk, exhausted=False.
+    chunk_stream = _ClosingDuringReadAsyncStream("buffered")
     invocation, exporter = _make_invocation()
     chunk_wrapper = _RecordingAsyncWrapper(chunk_stream, invocation=invocation)
-    read_task = asyncio.create_task(anext(chunk_wrapper))
-    await chunk_stream.started.wait()
-    await chunk_wrapper.close()
-    assert chunk_wrapper._self_stop_count == 0
-    chunk_stream.release.set()
-    assert await read_task == "buffered"
+    chunk_stream.wrapper = chunk_wrapper
+    assert await anext(chunk_wrapper) == "buffered"
     assert chunk_wrapper._self_stop_count == 1
     assert chunk_wrapper._self_exhausted_at_end == [False]
     assert chunk_wrapper._self_processed_at_end == [["buffered"]]
@@ -3264,28 +3260,22 @@ async def test_async_stream_wrapper_concurrent_close_during_pending_read(
     gc.collect()
     assert failures == []
 
-    # Pending read hits EOF after close() finishes: preserves exhausted=True.
-    eof_stream = _PendingReadAsyncStream(None)
+    # Same-task close during read that hits EOF: preserves exhausted=True.
+    eof_stream = _ClosingDuringReadAsyncStream(None)
     eof_wrapper = _RecordingAsyncWrapper(eof_stream)
-    read_task = asyncio.create_task(anext(eof_wrapper))
-    await eof_stream.started.wait()
-    await eof_wrapper.close()
-    eof_stream.release.set()
+    eof_stream.wrapper = eof_wrapper
     with pytest.raises(StopAsyncIteration):
-        await read_task
+        await anext(eof_wrapper)
     assert eof_wrapper._self_stop_count == 1
     assert eof_wrapper._self_exhausted_at_end == [True]
 
-    # Pending read raises an error after close() finishes: preserves error.
+    # Same-task close during read that raises an error: preserves error.
     boom = ConnectionError("dropped")
-    err_stream = _PendingReadAsyncStream(boom)
+    err_stream = _ClosingDuringReadAsyncStream(boom)
     err_wrapper = _RecordingAsyncWrapper(err_stream)
-    read_task = asyncio.create_task(anext(err_wrapper))
-    await err_stream.started.wait()
-    await err_wrapper.close()
-    err_stream.release.set()
+    err_stream.wrapper = err_wrapper
     with pytest.raises(ConnectionError) as raised:
-        await read_task
+        await anext(err_wrapper)
     assert raised.value is boom
     assert err_wrapper._self_stop_count == 0
     assert err_wrapper._self_failures == [boom]

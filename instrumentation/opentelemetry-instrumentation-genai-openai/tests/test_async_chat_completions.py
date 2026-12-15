@@ -2000,8 +2000,8 @@ async def test_async_chat_completion_raw_response_stream_eof_without_finish_reas
 
     (span,) = span_exporter.get_finished_spans()
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
     )
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         assert_messages_attribute(

@@ -811,6 +811,7 @@ def test_responses_retrieve_streaming_raw_accessor_closed_without_parsing(
     assert_fetch_response_attributes(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        finish_reasons=("interrupted",),
         request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
     )
@@ -841,6 +842,7 @@ def test_responses_retrieve_streaming_early_close(
     assert_fetch_response_attributes(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        finish_reasons=("interrupted",),
         request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
     )

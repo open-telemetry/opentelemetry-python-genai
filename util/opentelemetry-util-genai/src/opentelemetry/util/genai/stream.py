@@ -200,7 +200,6 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     def _finalize_failure(self, error: BaseException) -> None:
         if self._self_finalized:
             return
-        self._self_close_pending = False
         self._self_finalized = True
         self._on_stream_error(error)
 

@@ -187,7 +187,7 @@ class _SyncContextStream(SyncStreamWrapper[Any]):
         pass
 
     def _on_stream_end(self) -> None:
-        self._self_scope.finish()
+        self._self_scope.finish(closed_early=not self._self_exhausted)
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_scope.finish(error)

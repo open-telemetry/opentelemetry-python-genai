@@ -626,21 +626,63 @@ async def test_composite_stream_attaches_each_context_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_agent_stream_early_close_records_interrupted_finish_reason(
-    clients, span_exporter
+    clients, span_exporter, asynchronous: bool
 ) -> None:
-    async def produce(text: str) -> AsyncIterator[str]:
+    async def aproduce(text: str) -> AsyncIterator[str]:
         yield text
         yield "rest"
 
-    # RunnableLambda.astream does not forward aclose() to its inner transform
-    # iterator, so neither end nor error callback fires and _RunScope.finish
-    # finalizes the open agent invocation.
-    stream = RunnableLambda(produce).astream(
-        "part", config={"metadata": {"agent_name": "streamer"}}
-    )
-    assert await anext(stream) == "part"
-    await stream.aclose()
+    class _SyncIterator:
+        def __init__(self, values: list[str], config: dict[str, Any]) -> None:
+            self._values = values
+            self._config = config
+            self._index = 0
+            self._run_manager: Any = None
+
+        def __iter__(self) -> _SyncIterator:
+            return self
+
+        def __next__(self) -> str:
+            if self._run_manager is None:
+                manager = CallbackManager.configure(
+                    inheritable_callbacks=self._config.get("callbacks"),
+                    inheritable_metadata=self._config.get("metadata"),
+                )
+                self._run_manager = manager.on_chain_start(
+                    {"name": "streamer"},
+                    {"input": self._values[0]},
+                    run_id=self._config.get("run_id"),
+                    name="streamer",
+                )
+            if self._index >= len(self._values):
+                self._run_manager.on_chain_end({"output": self._values[-1]})
+                raise StopIteration
+            value = self._values[self._index]
+            self._index += 1
+            return value
+
+    class _SyncAgentStreamLambda(RunnableLambda[str, str]):
+        def transform(
+            self, input: Iterator[str], config: Any = None, **kwargs: Any
+        ) -> Iterator[str]:
+            return _SyncIterator([next(input), "rest"], config or {})
+
+    # When closing a stream early leaves the agent invocation open without an
+    # end/error callback firing, both sync and async stream wrappers must pass
+    # closed_early to _RunScope.finish so "interrupted" is recorded.
+    config = {"metadata": {"agent_name": "streamer"}}
+    if asynchronous:
+        stream = RunnableLambda(aproduce).astream("part", config=config)
+        assert await anext(stream) == "part"
+        await stream.aclose()
+    else:
+        stream = _SyncAgentStreamLambda(lambda text: text).stream(
+            "part", config=config
+        )
+        assert next(stream) == "part"
+        stream.close()
 
     (span,) = _spans(span_exporter, _LC_SCOPE)
     assert span.name == "invoke_agent streamer"

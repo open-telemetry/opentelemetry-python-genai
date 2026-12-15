@@ -48,7 +48,6 @@ from .test_utils import (
     DEFAULT_MODEL,
     TEXT_COMPLETION_OPERATION_NAME,
     assert_messages_attribute,
-    format_simple_expected_output_message,
     format_text_output_messages,
 )
 
@@ -483,6 +482,85 @@ async def test_async_completion_stream_closed_early(
     )
 
 
+_MIXED_FINISH_CHUNKS = [
+    _completion([(0, "Done", "stop"), (1, "Part", None)]),
+    _completion([(1, " two", "stop")]),
+]
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+def test_completion_stream_mixed_choices_closed_early(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        stream = _client(
+            _sse_handler(_MIXED_FINISH_CHUNKS)
+        ).completions.create(**_STREAM_KWARGS)
+        next(stream)
+        stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+        "interrupted",
+    )
+    if content_capture == "SPAN_ONLY":
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_text_output_messages("Done", "Part"),
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_async_completion_stream_mixed_choices_closed_early(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        stream = await _async_client(
+            _sse_handler(_MIXED_FINISH_CHUNKS)
+        ).completions.create(**_STREAM_KWARGS)
+        await anext(stream)
+        await stream.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+        "interrupted",
+    )
+    if content_capture == "SPAN_ONLY":
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_text_output_messages("Done", "Part"),
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
 _OUT_OF_ORDER_CHUNKS = [
     _completion([(1, "Hi", None)]),
     _completion([(0, "This is a test.", "stop")]),
@@ -742,6 +820,9 @@ async def test_chat_with_raw_response_stream_error_mid_read(
     assert span.name == "chat gpt-4"
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
     if content_mode[1] == "span_only":
         assert_messages_attribute(
             span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
@@ -749,9 +830,7 @@ async def test_chat_with_raw_response_stream_error_mid_read(
         )
         assert_messages_attribute(
             span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
-            format_simple_expected_output_message(
-                "hello", finish_reason="error"
-            ),
+            format_text_output_messages("hello"),
         )
     else:
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import inspect
 import json
@@ -723,6 +722,7 @@ async def test_async_responses_retrieve_streaming_raw_accessor_closed_without_pa
     assert_fetch_response_attributes(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        finish_reasons=("interrupted",),
         request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
     )
@@ -754,6 +754,7 @@ async def test_async_responses_retrieve_streaming_early_close(
     assert_fetch_response_attributes(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
+        finish_reasons=("interrupted",),
         request_stream=True,
         stream_cursor=str(RETRIEVE_STREAM_CURSOR),
     )
@@ -2451,13 +2452,14 @@ async def test_async_responses_stream_response_aclose_during_pending_read_preser
     class _PendingReadAsyncStream(_httpx.AsyncByteStream):
         def __init__(self, body: bytes) -> None:
             self._body = body
-            self.started = asyncio.Event()
-            self.release = asyncio.Event()
             self.closed = False
+            self.stream = None
 
         async def __aiter__(self):
-            self.started.set()
-            await self.release.wait()
+            assert self.stream is not None
+            await self.stream.response.aclose()
+            assert self.closed
+            assert not span_exporter.get_finished_spans()
             yield self._body
 
         async def aclose(self) -> None:
@@ -2482,16 +2484,7 @@ async def test_async_responses_stream_response_aclose_during_pending_read_preser
         stream = await client.responses.create(
             model=DEFAULT_MODEL, input="hi", stream=True
         )
-        read_task = asyncio.create_task(anext(stream))
-        try:
-            await byte_stream.started.wait()
-            await stream.response.aclose()
-            assert byte_stream.closed
-            assert not span_exporter.get_finished_spans()
-        finally:
-            byte_stream.release.set()
-            if not read_task.done():
-                await asyncio.gather(read_task, return_exceptions=True)
-        event = await read_task
+        byte_stream.stream = stream
+        event = await anext(stream)
 
     _assert_completed_stream_span(span_exporter, event)

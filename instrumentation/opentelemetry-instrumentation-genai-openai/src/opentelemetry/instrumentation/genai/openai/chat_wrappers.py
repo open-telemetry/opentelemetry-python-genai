@@ -212,7 +212,6 @@ class _ChatStreamMixin:
             finish_reasons = [
                 map_finish_reason(choice.finish_reason)
                 for choice in self._self_choice_buffers
-                if choice.finish_reason
             ]
             if finish_reasons:
                 self._self_invocation.finish_reasons = finish_reasons

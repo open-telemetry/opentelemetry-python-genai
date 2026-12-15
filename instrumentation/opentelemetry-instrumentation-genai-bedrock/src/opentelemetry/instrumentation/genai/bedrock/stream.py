@@ -89,6 +89,7 @@ class _BedrockConverseStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
     _self_exhausted: bool
+    _self_has_output: bool
     _self_role: str
     _self_stop_reason: str | None
     _self_input_tokens: int | None
@@ -108,6 +109,7 @@ class _BedrockConverseStreamMixin:
     ) -> None:
         self._self_invocation = invocation
         self._self_capture_content = capture_content
+        self._self_has_output = False
         self._self_role = Role.ASSISTANT.value
         self._self_stop_reason = None
         self._self_input_tokens = None
@@ -123,6 +125,8 @@ class _BedrockConverseStreamMixin:
         if "messageStart" in chunk and "role" in chunk["messageStart"]:
             self._self_role = chunk["messageStart"]["role"]
 
+        if "contentBlockStart" in chunk:
+            self._self_has_output = True
         if self._self_capture_content and "contentBlockStart" in chunk:
             cb_start = chunk["contentBlockStart"]
             idx = cb_start.get("contentBlockIndex", 0)
@@ -137,6 +141,8 @@ class _BedrockConverseStreamMixin:
                     "input_chunks": [],
                 }
 
+        if "contentBlockDelta" in chunk:
+            self._self_has_output = True
         if self._self_capture_content and "contentBlockDelta" in chunk:
             cb_delta = chunk["contentBlockDelta"]
             idx = cb_delta.get("contentBlockIndex", 0)
@@ -188,9 +194,14 @@ class _BedrockConverseStreamMixin:
 
     def _on_stream_end(self) -> None:
         provider_finish_reason = map_finish_reason(self._self_stop_reason)
-        finish_reason = provider_finish_reason or (
-            "interrupted" if not self._self_exhausted else None
-        )
+        if provider_finish_reason:
+            finish_reason: str | None = provider_finish_reason
+        elif not self._self_exhausted:
+            finish_reason = "interrupted"
+        elif self._self_has_output:
+            finish_reason = "error"
+        else:
+            finish_reason = None
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
@@ -266,6 +277,7 @@ class _BedrockInvokeModelStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
     _self_exhausted: bool
+    _self_has_output: bool
     _self_role: str
     _self_stop_reason: str | None
     _self_input_tokens: int | None
@@ -286,6 +298,7 @@ class _BedrockInvokeModelStreamMixin:
     ) -> None:
         self._self_invocation = invocation
         self._self_capture_content = capture_content
+        self._self_has_output = False
         self._self_role = "assistant"
         self._self_stop_reason = None
         self._self_input_tokens = None
@@ -358,6 +371,7 @@ class _BedrockInvokeModelStreamMixin:
                             )
                         )
         elif msg_type == "content_block_start":
+            self._self_has_output = True
             if self._self_capture_content:
                 idx = chunk_data.get("index", 0)
                 if idx not in self._self_all_block_indices:
@@ -378,6 +392,8 @@ class _BedrockInvokeModelStreamMixin:
                         self._self_reasoning_blocks[idx] = thinking
         elif msg_type == "content_block_delta":
             delta = chunk_data.get("delta", {})
+            if _is_dict(delta):
+                self._self_has_output = True
             if _is_dict(delta) and self._self_capture_content:
                 idx = chunk_data.get("index", 0)
                 if idx not in self._self_all_block_indices:
@@ -421,6 +437,8 @@ class _BedrockInvokeModelStreamMixin:
         if "completion" in chunk_data and isinstance(
             chunk_data["completion"], str
         ):
+            if chunk_data["completion"]:
+                self._self_has_output = True
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["completion"])
             if "stop_reason" in chunk_data:
@@ -428,6 +446,8 @@ class _BedrockInvokeModelStreamMixin:
         elif "outputText" in chunk_data and isinstance(
             chunk_data["outputText"], str
         ):
+            if chunk_data["outputText"]:
+                self._self_has_output = True
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["outputText"])
             if "completionReason" in chunk_data:
@@ -435,6 +455,8 @@ class _BedrockInvokeModelStreamMixin:
         elif "generation" in chunk_data and isinstance(
             chunk_data["generation"], str
         ):
+            if chunk_data["generation"]:
+                self._self_has_output = True
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["generation"])
             if "stop_reason" in chunk_data:
@@ -446,12 +468,11 @@ class _BedrockInvokeModelStreamMixin:
         ):
             out = chunk_data["outputs"][0]
             if _is_dict(out):
-                if (
-                    self._self_capture_content
-                    and "text" in out
-                    and isinstance(out["text"], str)
-                ):
-                    self._self_accumulated_text.append(out["text"])
+                if "text" in out and isinstance(out["text"], str):
+                    if out["text"]:
+                        self._self_has_output = True
+                    if self._self_capture_content:
+                        self._self_accumulated_text.append(out["text"])
                 if "stop_reason" in out and isinstance(
                     out["stop_reason"], str
                 ):
@@ -461,6 +482,8 @@ class _BedrockInvokeModelStreamMixin:
             and isinstance(chunk_data["text"], str)
             and msg_type is None
         ):
+            if chunk_data["text"]:
+                self._self_has_output = True
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["text"])
             if chunk_data.get("is_finished"):
@@ -468,9 +491,14 @@ class _BedrockInvokeModelStreamMixin:
 
     def _on_stream_end(self) -> None:
         provider_finish_reason = map_finish_reason(self._self_stop_reason)
-        finish_reason = provider_finish_reason or (
-            "interrupted" if not self._self_exhausted else None
-        )
+        if provider_finish_reason:
+            finish_reason: str | None = provider_finish_reason
+        elif not self._self_exhausted:
+            finish_reason = "interrupted"
+        elif self._self_has_output:
+            finish_reason = "error"
+        else:
+            finish_reason = None
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
