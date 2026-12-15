@@ -9,7 +9,6 @@ from __future__ import annotations
 import inspect
 import json
 from collections import UserList
-from collections.abc import Sequence
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +20,6 @@ from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
 from qwen_agent.tools.base import BaseTool, register_tool
 
 from opentelemetry import trace
-from opentelemetry.context import Context
 from opentelemetry.instrumentation.genai.qwen_agent import (
     QwenAgentInstrumentor,
 )
@@ -32,11 +30,9 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
@@ -44,9 +40,9 @@ from opentelemetry.semconv.attributes import (
     error_attributes as ErrorAttributes,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
-from opentelemetry.trace import Link, SpanKind, StatusCode, TraceState
+from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.types import Attributes, AttributeValue
+from opentelemetry.util.types import AttributeValue
 
 # The tool-call cassette was recorded through the DashScope raw API
 # (``use_raw_api``); older qwen-agent versions without it emulate function
@@ -79,41 +75,6 @@ class _StubLLM:
 
 def _spans_named(span_exporter, name):
     return [s for s in span_exporter.get_finished_spans() if s.name == name]
-
-
-class _CapturingSampler(Sampler):
-    def __init__(
-        self, captured: list[tuple[str, dict[str, AttributeValue]]]
-    ) -> None:
-        self._captured = captured
-
-    def should_sample(
-        self,
-        parent_context: Context | None,
-        trace_id: int,
-        name: str,
-        kind: SpanKind | None = None,
-        attributes: Attributes = None,
-        links: Sequence[Link] | None = None,
-        trace_state: TraceState | None = None,
-    ) -> SamplingResult:
-        self._captured.append((name, dict(attributes or {})))
-        return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
-
-    def get_description(self) -> str:
-        return "_CapturingSampler"
-
-
-def _make_sampling_tracer_provider() -> tuple[
-    list[tuple[str, dict[str, AttributeValue]]],
-    InMemorySpanExporter,
-    TracerProvider,
-]:
-    captured: list[tuple[str, dict[str, AttributeValue]]] = []
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider(sampler=_CapturingSampler(captured))
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return captured, exporter, provider
 
 
 def _collect_metric_attributes(
@@ -320,54 +281,54 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
 @pytest.mark.parametrize("nested_under_named_agent", [False, True])
 def test_unnamed_agent_run_with_tool_call_omits_agent_name(
     nested_under_named_agent: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     metric_reader: InMemoryMetricReader,
 ) -> None:
     """An unnamed Assistant omits gen_ai.agent.name on spans, metrics, and nested tools."""
     qwen_scope = "opentelemetry.instrumentation.genai.qwen_agent"
-    captured_spans, exporter, provider = _make_sampling_tracer_provider()
     handler = TelemetryHandler(
-        tracer_provider=provider, meter_provider=meter_provider
+        tracer_provider=sampling_tracer_provider,
+        meter_provider=meter_provider,
     )
     tool_name = _register_weather_tool(nested_handler=handler)
-    try:
-        with instrument(
-            QwenAgentInstrumentor(),
-            tracer_provider=provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="NO_CONTENT",
-        ):
-            bot = Assistant(
-                llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
-                function_list=[tool_name],
+    with instrument(
+        QwenAgentInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        bot = Assistant(
+            llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+            function_list=[tool_name],
+        )
+        assert bot.name is None
+        outer_ctx = (
+            handler.invoke_local_agent(
+                agent_name="outer", _attach_to_context=False
             )
-            assert bot.name is None
-            outer_ctx = (
-                handler.invoke_local_agent(
-                    agent_name="outer", _attach_to_context=False
+            if nested_under_named_agent
+            else nullcontext()
+        )
+        with outer_ctx:
+            list(
+                bot.run(
+                    [
+                        {
+                            "role": "user",
+                            "content": (
+                                "What is the weather in Beijing right now?"
+                            ),
+                        }
+                    ]
                 )
-                if nested_under_named_agent
-                else nullcontext()
             )
-            with outer_ctx:
-                list(
-                    bot.run(
-                        [
-                            {
-                                "role": "user",
-                                "content": (
-                                    "What is the weather in Beijing right now?"
-                                ),
-                            }
-                        ]
-                    )
-                )
-    finally:
-        provider.shutdown()
 
-    outer_spans = _spans_named(exporter, "invoke_agent outer")
+    outer_spans = _spans_named(span_exporter, "invoke_agent outer")
     if nested_under_named_agent:
         assert len(outer_spans) == 1
         outer_span = outer_spans[0]
@@ -380,10 +341,10 @@ def test_unnamed_agent_run_with_tool_call_omits_agent_name(
         expected_parent_id = None
 
     expected_span_count = 7 if nested_under_named_agent else 6
-    assert len(exporter.get_finished_spans()) == expected_span_count
-    assert _spans_named(exporter, "invoke_agent Assistant") == []
+    assert len(span_exporter.get_finished_spans()) == expected_span_count
+    assert _spans_named(span_exporter, "invoke_agent Assistant") == []
     # Assistant also runs its internal Memory sub-agent (also unnamed).
-    agent_spans = _spans_named(exporter, "invoke_agent")
+    agent_spans = _spans_named(span_exporter, "invoke_agent")
     assert len(agent_spans) == 2
     for span in agent_spans:
         assert GenAIAttributes.GEN_AI_AGENT_NAME not in (span.attributes or {})
@@ -396,7 +357,7 @@ def test_unnamed_agent_run_with_tool_call_omits_agent_name(
     assert len(assistant_spans) == 1
     agent_span = assistant_spans[0]
 
-    tool_spans = _spans_named(exporter, f"execute_tool {tool_name}")
+    tool_spans = _spans_named(span_exporter, f"execute_tool {tool_name}")
     assert len(tool_spans) == 2
     for tool_span in tool_spans:
         tool_attrs = dict(tool_span.attributes or {})
@@ -404,7 +365,9 @@ def test_unnamed_agent_run_with_tool_call_omits_agent_name(
         assert tool_span.context.trace_id == agent_span.context.trace_id
         assert tool_span.parent is not None
 
-    nested_tool_spans = _spans_named(exporter, "execute_tool nested_lookup")
+    nested_tool_spans = _spans_named(
+        span_exporter, "execute_tool nested_lookup"
+    )
     assert len(nested_tool_spans) == 2
     tool_span_ids = {span.context.span_id for span in tool_spans}
     for nested_span in nested_tool_spans:
@@ -415,12 +378,12 @@ def test_unnamed_agent_run_with_tool_call_omits_agent_name(
         assert nested_span.parent is not None
         assert nested_span.parent.span_id in tool_span_ids
 
-    sampled_names = [name for name, _ in captured_spans]
+    sampled_names = [name for name, _ in sampled_spans]
     assert len(sampled_names) == expected_span_count
     assert sampled_names.count("invoke_agent") == 2
     assert sampled_names.count(f"execute_tool {tool_name}") == 2
     assert sampled_names.count("execute_tool nested_lookup") == 2
-    for name, start_attrs in captured_spans:
+    for name, start_attrs in sampled_spans:
         if name == "invoke_agent outer":
             assert start_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "outer"
             assert isinstance(

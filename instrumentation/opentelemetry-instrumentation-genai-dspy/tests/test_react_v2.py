@@ -210,22 +210,20 @@ def test_react_v2_sync_execution(
 
 
 def test_react_v2_sync_omits_enclosing_agent_name(
-    sampling_tracer_provider: tuple[
-        list[tuple[str, dict[str, AttributeValue]]],
-        InMemorySpanExporter,
-        TracerProvider,
-    ],
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     metric_reader: InMemoryMetricReader,
 ) -> None:
-    captured_spans, span_exporter, provider = sampling_tracer_provider
     handler = TelemetryHandler(
-        tracer_provider=provider, meter_provider=meter_provider
+        tracer_provider=sampling_tracer_provider,
+        meter_provider=meter_provider,
     )
     with instrument(
         DSPyInstrumentor(),
-        tracer_provider=provider,
+        tracer_provider=sampling_tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
@@ -239,7 +237,7 @@ def test_react_v2_sync_omits_enclosing_agent_name(
             assert res.answer == "4"
 
     assert_react_omits_outer_agent_name(
-        captured_spans, span_exporter, metric_reader, tool_name="add"
+        sampled_spans, span_exporter, metric_reader, tool_name="add"
     )
 
 
@@ -249,22 +247,20 @@ def test_react_v2_sync_omits_enclosing_agent_name(
 )
 @pytest.mark.anyio
 async def test_react_v2_async_omits_enclosing_agent_name(
-    sampling_tracer_provider: tuple[
-        list[tuple[str, dict[str, AttributeValue]]],
-        InMemorySpanExporter,
-        TracerProvider,
-    ],
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     metric_reader: InMemoryMetricReader,
 ) -> None:
-    captured_spans, span_exporter, provider = sampling_tracer_provider
     handler = TelemetryHandler(
-        tracer_provider=provider, meter_provider=meter_provider
+        tracer_provider=sampling_tracer_provider,
+        meter_provider=meter_provider,
     )
     with instrument(
         DSPyInstrumentor(),
-        tracer_provider=provider,
+        tracer_provider=sampling_tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
@@ -278,7 +274,7 @@ async def test_react_v2_async_omits_enclosing_agent_name(
             assert res.answer == "4"
 
     assert_react_omits_outer_agent_name(
-        captured_spans, span_exporter, metric_reader, tool_name="add"
+        sampled_spans, span_exporter, metric_reader, tool_name="add"
     )
 
 

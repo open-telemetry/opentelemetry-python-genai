@@ -27,18 +27,16 @@ from opentelemetry.instrumentation.genai.openai_agents.processor import (
 )
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.sdk.trace.sampling import Decision, SamplingResult
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
-from opentelemetry.trace import Link, SpanKind, StatusCode
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.types import Attributes, AttributeValue
+from opentelemetry.util.types import AttributeValue
 
 
 def _registered_processors() -> tuple:
@@ -1043,35 +1041,6 @@ async def test_spans_are_current_only_inside_their_work(
     assert current["tool"] == [tool_span.context.span_id]
 
 
-def _make_sampling_tracer_provider() -> tuple[
-    list[tuple[str, dict[str, AttributeValue]]],
-    InMemorySpanExporter,
-    TracerProvider,
-]:
-    captured_spans: list[tuple[str, dict[str, AttributeValue]]] = []
-
-    class _CapturingSampler:
-        def should_sample(
-            self,
-            parent_context: Context | None,
-            trace_id: int,
-            name: str,
-            kind: SpanKind | None = None,
-            attributes: Attributes = None,
-            links: Sequence[Link] | None = None,
-        ) -> SamplingResult:
-            captured_spans.append((name, dict(attributes or {})))
-            return SamplingResult(Decision.RECORD_AND_SAMPLE, attributes)
-
-        def get_description(self) -> str:
-            return "_CapturingSampler"
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider(sampler=_CapturingSampler())
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return captured_spans, exporter, provider
-
-
 @pytest.mark.parametrize(
     ("sdk_agent_name", "ambient_mode", "expected_agent_name"),
     [
@@ -1085,15 +1054,17 @@ def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
     sdk_agent_name: str,
     ambient_mode: str,
     expected_agent_name: str | None,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: Any,
     meter_provider: Any,
 ) -> None:
-    captured_spans, exporter, provider = _make_sampling_tracer_provider()
-    other_handler = TelemetryHandler(tracer_provider=provider)
+    other_handler = TelemetryHandler(tracer_provider=sampling_tracer_provider)
 
     with instrument(
         OpenAIAgentsInstrumentor(),
-        tracer_provider=provider,
+        tracer_provider=sampling_tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
@@ -1115,10 +1086,10 @@ def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
                     with agents.function_span(name="get_weather"):
                         pass
 
-    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
     tool_span = next(
         s
-        for s in exporter.get_finished_spans()
+        for s in span_exporter.get_finished_spans()
         if s.name == "execute_tool get_weather"
     )
     assert tool_span.attributes is not None
@@ -1137,14 +1108,15 @@ def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
 @pytest.mark.parametrize("via_intermediate", [False, True])
 def test_function_span_under_agent_sets_agent_name_at_span_start(
     via_intermediate: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: Any,
     meter_provider: Any,
 ) -> None:
-    captured_spans, exporter, provider = _make_sampling_tracer_provider()
-
     with instrument(
         OpenAIAgentsInstrumentor(),
-        tracer_provider=provider,
+        tracer_provider=sampling_tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
@@ -1170,13 +1142,13 @@ def test_function_span_under_agent_sets_agent_name_at_span_start(
                 with agents.function_span(name="get_weather"):
                     pass
 
-    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
     assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
     assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
 
     tool_span = next(
         s
-        for s in exporter.get_finished_spans()
+        for s in span_exporter.get_finished_spans()
         if s.name == "execute_tool get_weather"
     )
     assert tool_span.attributes is not None
@@ -1189,14 +1161,15 @@ def test_function_span_under_agent_sets_agent_name_at_span_start(
 @pytest.mark.parametrize("nested_under_named_agent", [False, True])
 def test_function_span_under_unnamed_agent_omits_agent_name(
     nested_under_named_agent: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
     logger_provider: Any,
     meter_provider: Any,
 ) -> None:
-    captured_spans, exporter, provider = _make_sampling_tracer_provider()
-
     with instrument(
         OpenAIAgentsInstrumentor(),
-        tracer_provider=provider,
+        tracer_provider=sampling_tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
@@ -1210,12 +1183,12 @@ def test_function_span_under_unnamed_agent_omits_agent_name(
         ):
             pass
 
-    tool_start_attrs = dict(captured_spans)["execute_tool get_weather"]
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
     assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
 
     tool_span = next(
         s
-        for s in exporter.get_finished_spans()
+        for s in span_exporter.get_finished_spans()
         if s.name == "execute_tool get_weather"
     )
     assert tool_span.attributes is not None

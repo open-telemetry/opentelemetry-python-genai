@@ -46,13 +46,13 @@ import os
 import shutil
 import sys
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from opentelemetry.context import attach, detach, get_current
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
@@ -67,17 +67,24 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.sdk.trace.sampling import (
+    ALWAYS_ON,
+    Sampler,
+    SamplingResult,
+)
 from opentelemetry.test_util_genai._setup_weaver import (
     advice_data_glob,
     policies_dir,
     semconv_registry,
     weaver_config_file,
 )
+from opentelemetry.trace import Link, SpanKind, TraceState
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import ContentCapturingMode
+from opentelemetry.util.types import Attributes, AttributeValue
 
 
 @pytest.fixture(autouse=True)
@@ -131,6 +138,57 @@ def tracer_provider(
     avoids cross-test leaks.
     """
     provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    yield provider
+    provider.shutdown()
+
+
+class _CapturingSampler(Sampler):
+    def __init__(
+        self, captured: list[tuple[str, dict[str, AttributeValue]]]
+    ) -> None:
+        self._captured = captured
+
+    def should_sample(
+        self,
+        parent_context: Context | None,
+        trace_id: int,
+        name: str,
+        kind: SpanKind | None = None,
+        attributes: Attributes = None,
+        links: Sequence[Link] | None = None,
+        trace_state: TraceState | None = None,
+    ) -> SamplingResult:
+        self._captured.append((name, dict(attributes or {})))
+        return ALWAYS_ON.should_sample(
+            parent_context,
+            trace_id,
+            name,
+            kind,
+            attributes,
+            links,
+            trace_state,
+        )
+
+    def get_description(self) -> str:
+        return "_CapturingSampler"
+
+
+@pytest.fixture
+def sampled_spans() -> Iterator[list[tuple[str, dict[str, AttributeValue]]]]:
+    """Function-scoped list of ``(span_name, start_attributes)`` recorded at sampling time."""
+    captured: list[tuple[str, dict[str, AttributeValue]]] = []
+    yield captured
+    captured.clear()
+
+
+@pytest.fixture
+def sampling_tracer_provider(
+    span_exporter: InMemorySpanExporter,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+) -> Iterator[TracerProvider]:
+    """``TracerProvider`` wired to ``span_exporter`` that captures sampling-time attributes in ``sampled_spans``."""
+    provider = TracerProvider(sampler=_CapturingSampler(sampled_spans))
     provider.add_span_processor(SimpleSpanProcessor(span_exporter))
     yield provider
     provider.shutdown()
