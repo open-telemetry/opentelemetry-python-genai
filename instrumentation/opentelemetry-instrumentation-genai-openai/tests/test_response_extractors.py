@@ -2095,18 +2095,6 @@ def test_apply_request_attributes_captures_tool_definitions(loaded_module):
     assert not_captured.tool_definitions is None
 
 
-def test_apply_request_attributes_records_auto_service_tier(loaded_module):
-    params = loaded_module.extract_params(
-        model="gpt-4.1", input="hi", service_tier="auto"
-    )
-
-    invocation = _make_request_invocation()
-    loaded_module.apply_request_attributes(
-        invocation, params, capture_content=False
-    )
-    assert invocation.request_service_tier == "auto"
-
-
 @pytest.mark.parametrize("capture_content", [True, False])
 def test_apply_request_attributes_marks_compacted_input(
     loaded_module, capture_content

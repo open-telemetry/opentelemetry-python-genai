@@ -68,6 +68,8 @@ from .test_utils import (
     EXPECTED_TOOL_DEFINITIONS,
     EXPECTED_TOOL_LOOP_INPUT_MESSAGES,
     GEN_AI_CONVERSATION_COMPACTED,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
@@ -272,6 +274,28 @@ async def test_async_responses_create_basic(
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GEN_AI_CONVERSATION_COMPACTED not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_create_records_auto_service_tier(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(
+        "test_async_responses_create_auto_service_tier.yaml"
+    ):
+        await async_openai_client.responses.create(
+            model=DEFAULT_MODEL,
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=USER_ONLY_PROMPT[0]["content"],
+            service_tier="auto",
+            stream=False,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 @pytest.mark.asyncio()

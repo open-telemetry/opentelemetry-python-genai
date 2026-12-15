@@ -42,6 +42,7 @@ from .test_utils import (
     DEFAULT_MODEL,
     EXPECTED_TOOL_DEFINITIONS,
     GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     MULTIMODAL_EXPECTED_INPUT_MESSAGES,
     MULTIMODAL_PROMPT,
     REASONING_MODEL,
@@ -525,6 +526,22 @@ def test_chat_completion_extra_params(
     assert (
         spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_CHOICE_COUNT] == 2
     )
+
+
+def test_chat_completion_records_auto_service_tier(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_chat_completion_auto_service_tier.yaml"):
+        openai_client.chat.completions.create(
+            messages=USER_ONLY_PROMPT,
+            model=DEFAULT_MODEL,
+            stream=False,
+            extra_body={"service_tier": "auto"},
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 def test_chat_completion_n_1_is_not_reported(

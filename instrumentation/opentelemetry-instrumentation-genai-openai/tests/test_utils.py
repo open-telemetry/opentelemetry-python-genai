@@ -1038,34 +1038,3 @@ def test_chat_invocation_records_max_tokens(
     assert (
         span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == expected
     )
-
-
-@pytest.mark.parametrize(
-    "request_kwargs",
-    [
-        {"service_tier": "auto"},
-        {"extra_body": {"service_tier": "auto"}},
-    ],
-)
-def test_chat_invocation_records_auto_request_service_tier(
-    tracer_provider,
-    meter_provider,
-    logger_provider,
-    span_exporter,
-    request_kwargs,
-):
-    handler = TelemetryHandler(
-        tracer_provider=tracer_provider,
-        meter_provider=meter_provider,
-        logger_provider=logger_provider,
-    )
-    invocation = create_chat_invocation(
-        handler,
-        {"model": DEFAULT_MODEL, **request_kwargs},
-        SimpleNamespace(),
-        capture_content=False,
-    )
-    invocation.stop()
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
