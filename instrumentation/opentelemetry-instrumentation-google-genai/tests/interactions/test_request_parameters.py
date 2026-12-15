@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from sys import float_info
 from typing import Any
+from unittest.mock import MagicMock
 
 try:
     import httpx
@@ -29,6 +30,7 @@ from opentelemetry.instrumentation.google_genai.interactions import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -70,6 +72,7 @@ class _SDK:
     response: Any = field(default_factory=create_mock_interaction)
     error: Exception | None = None
     stream_error: Exception | None = None
+    leading_events: list[Any] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -94,6 +97,7 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> _SDK:
         )
 
     def events() -> Iterator[Any]:
+        yield from state.leading_events
         yield create_mock_completed_event(state.response)
         if state.stream_error is not None:
             raise state.stream_error
@@ -826,3 +830,118 @@ async def test_absent_or_invalid_previous_interaction_id_is_not_recorded(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
     assert "gen_ai.request.previous_response.id" not in span.attributes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("shape", ["kwargs", "request-dict", "request-model"])
+@pytest.mark.asyncio
+async def test_service_tier(
+    instrumented: None,
+    sdk: _SDK,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    streaming: bool,
+    shape: str,
+) -> None:
+    sdk.response.service_tier = "standard"
+    params = _request(
+        {
+            "model": "gemini-2.5-flash",
+            "input": "hello",
+            "service_tier": "flex",
+            "stream": streaming,
+        },
+        shape,
+    )
+    client = Client(api_key="test-key", vertexai=False)
+    result = (
+        await client.aio.interactions.create(**params)
+        if asynchronous
+        else client.interactions.create(**params)
+    )
+    if streaming:
+        if asynchronous:
+            _ = [chunk async for chunk in result]
+        else:
+            _ = list(result)
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
+    assert _metric_service_tiers(
+        metric_reader, "gen_ai.client.inference.operation.input_tokens"
+    ) == {"standard"}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_service_tier_is_not_recorded_when_absent(
+    instrumented: None,
+    sdk: _SDK,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    sdk.response.service_tier = None
+    params = {"model": "gemini-2.5-flash", "input": "hello"}
+    client = Client(api_key="test-key", vertexai=False)
+    if asynchronous:
+        await client.aio.interactions.create(**params)
+    else:
+        client.interactions.create(**params)
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert "gen_ai.request.service_tier" not in span.attributes
+    assert "gen_ai.response.service_tier" not in span.attributes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_stream_records_service_tier_from_created_event(
+    instrumented: None,
+    sdk: _SDK,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+) -> None:
+    created = MagicMock()
+    created.event_type = "interaction.created"
+    created.interaction.service_tier = "priority"
+    sdk.leading_events = [created]
+    sdk.response.service_tier = "priority"
+    params = {"model": "gemini-2.5-flash", "input": "hello", "stream": True}
+    client = Client(api_key="test-key", vertexai=False)
+    if asynchronous:
+        result = await client.aio.interactions.create(**params)
+        _ = [chunk async for chunk in result]
+    else:
+        _ = list(client.interactions.create(**params))
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert span.attributes["gen_ai.response.service_tier"] == "priority"
+    for name in (
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
+    ):
+        assert _metric_service_tiers(metric_reader, name) == {"priority"}
+
+
+def _metric_service_tiers(
+    metric_reader: InMemoryMetricReader, name: str
+) -> set[object]:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    points = [
+        point
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == name
+        for point in metric.data.data_points
+    ]
+    assert points
+    return {
+        (point.attributes or {}).get("gen_ai.response.service_tier")
+        for point in points
+    }

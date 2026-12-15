@@ -340,6 +340,10 @@ def _apply_request_attributes(
     invocation.frequency_penalty = config.frequency_penalty
     invocation.presence_penalty = config.presence_penalty
     invocation.seed = config.seed
+    # Not present on GenerateContentConfig in older supported SDK versions.
+    service_tier = getattr(config, "service_tier", None)
+    if service_tier is not None:
+        invocation.request_service_tier = service_tier.value
     if config.response_mime_type == "text/plain":
         invocation.output_type = "text"
     elif config.response_mime_type == "application/json":
@@ -364,6 +368,7 @@ def _apply_request_attributes(
             f"{GCP_GENAI_OPERATION_CONFIG}.presence_penalty",
             f"{GCP_GENAI_OPERATION_CONFIG}.seed",
             f"{GCP_GENAI_OPERATION_CONFIG}.response_mime_type",
+            f"{GCP_GENAI_OPERATION_CONFIG}.service_tier",
         },
     )
     invocation.attributes.update(
@@ -465,6 +470,13 @@ def _apply_response_attributes(
         )
         invocation.output_tokens = candidates_tokens + thinking_tokens
     if response.usage_metadata is not None:
+        # service_tier is reported by the Gemini API (missing in older
+        # supported SDK versions), traffic_type by Vertex AI.
+        service_tier = getattr(response.usage_metadata, "service_tier", None)
+        if service_tier is None:
+            service_tier = response.usage_metadata.traffic_type
+        if service_tier is not None:
+            invocation.response_service_tier = service_tier.value
         invocation.set_input_tokens(
             _modality_tokens(response, "usage_metadata.prompt_tokens_details")
         )

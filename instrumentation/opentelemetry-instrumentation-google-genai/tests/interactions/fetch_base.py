@@ -487,6 +487,15 @@ class TestCase(CommonTestCaseBase):
             span.attributes["gen_ai.response.finish_reasons"], ("stop",)
         )
 
+    def test_response_service_tier_recorded(self) -> None:
+        self.configure_valid_fetch()
+        self._interaction.service_tier = "flex"
+        self.run_fetch("abc-123")
+        span = self.otel.get_span_named(_SPAN_NAME)
+        self.assertEqual(
+            span.attributes["gen_ai.response.service_tier"], "flex"
+        )
+
     def test_failed_status_is_not_a_fetch_error(self) -> None:
         self.configure_valid_fetch(status="failed")
         self.run_fetch("abc-123")
