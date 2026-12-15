@@ -1190,6 +1190,9 @@ async def test_async_invoke_model_stream_sync_close(
     assert mock_stream.closed
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert spans[0].attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
 
 
 @pytest.mark.asyncio

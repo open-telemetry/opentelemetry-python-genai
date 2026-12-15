@@ -408,3 +408,23 @@ def test_unpublished_prompt_context_is_discarded_on_delete(invocation_manager):
     invocation_manager.delete_invocation_state(prompt_id)
 
     assert invocation_manager.consume_prompt_context(parent_id) is None
+
+
+def test_is_invocation_ended_tracks_deferred_cleanup(
+    invocation_manager, mock_invocation
+):
+    parent_id = uuid.uuid4()
+    child_id = uuid.uuid4()
+    assert invocation_manager.is_invocation_ended(parent_id) is True
+
+    invocation_manager.add_invocation_state(parent_id, None, mock_invocation)
+    invocation_manager.add_invocation_state(child_id, parent_id, None)
+    assert invocation_manager.is_invocation_ended(parent_id) is False
+
+    invocation_manager.delete_invocation_state(parent_id)
+    assert invocation_manager.get_invocation(parent_id) is mock_invocation
+    assert invocation_manager.is_invocation_ended(parent_id) is True
+
+    invocation_manager.delete_invocation_state(child_id)
+    assert invocation_manager.get_invocation(parent_id) is None
+    assert invocation_manager.is_invocation_ended(parent_id) is True

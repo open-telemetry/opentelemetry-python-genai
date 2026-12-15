@@ -285,6 +285,10 @@ def test_converse_stream_close_before_consumption(
     span = spans[0]
     assert span.name == "chat amazon.nova-micro-v1:0"
     assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
+    assert "gen_ai.output.messages" not in span.attributes
 
 
 @pytest.mark.vcr

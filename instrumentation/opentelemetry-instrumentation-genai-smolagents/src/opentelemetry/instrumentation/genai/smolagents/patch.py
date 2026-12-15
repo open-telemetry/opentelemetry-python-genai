@@ -340,6 +340,12 @@ class _ModelStreamWrapper(SyncStreamWrapper["ChatMessageStreamDelta"]):
         if self._self_saw_token_usage:
             invocation.input_tokens = self._self_input_tokens
             invocation.output_tokens = self._self_output_tokens
+        if (
+            error is None
+            and not self._self_exhausted
+            and not invocation.finish_reasons
+        ):
+            invocation.finish_reasons = ["interrupted"]
         if self._self_capture_content:
             output = self._output_message()
             if output is not None:
@@ -448,6 +454,8 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
                     self._self_final_output,
                     capture_content=self._self_capture_content,
                 )
+            elif not self._self_exhausted:
+                self._self_agent_invocation.finish_reasons = ["interrupted"]
         finally:
             _finish(self._self_agent_invocation)
 

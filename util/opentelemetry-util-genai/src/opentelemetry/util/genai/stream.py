@@ -144,9 +144,13 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     _self_reader: _Reader | None = None
     _self_close_requested: bool = False
     _self_finalized: bool
+    # True once iteration terminates via StopIteration / StopAsyncIteration,
+    # distinguishing natural stream exhaustion from an early caller close.
+    _self_exhausted: bool
 
     def _init_telemetry(self, invocation: _StreamInvocation | None) -> None:
         self._self_finalized = False
+        self._self_exhausted = False
         self._self_invocation = invocation
         # Chunk timing is defined for inference only, while gen_ai.request.stream
         # is defined for inference, fetch_response, and client invoke_agent spans.
@@ -196,6 +200,7 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     def _finalize_failure(self, error: BaseException) -> None:
         if self._self_finalized:
             return
+        self._self_close_pending = False
         self._self_finalized = True
         self._on_stream_error(error)
 
@@ -356,6 +361,7 @@ class SyncStreamWrapper(
                 with self._reading():
                     chunk = read()
             except StopIteration:
+                self._self_exhausted = True
                 self._finalize_success()
                 raise
             except BaseException as error:
@@ -580,6 +586,7 @@ class AsyncStreamWrapper(
                 with self._reading():
                     chunk = await read()
             except StopAsyncIteration:
+                self._self_exhausted = True
                 self._finalize_success()
                 raise
             except BaseException as error:

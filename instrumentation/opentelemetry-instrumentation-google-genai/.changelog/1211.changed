@@ -1,0 +1,1 @@
+Report `"interrupted"` in `gen_ai.response.finish_reasons` for caller-closed `generate_content` and `interactions` streams without an error and for `cancelled` interactions, and report `"error"` when a streamed `interactions.get` ends before a final status arrives.

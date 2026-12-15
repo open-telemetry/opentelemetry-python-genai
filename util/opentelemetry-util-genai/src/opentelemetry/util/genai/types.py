@@ -409,7 +409,13 @@ MessagePart = Union[
 
 
 FinishReason = Literal[
-    "content_filter", "error", "length", "stop", "tool_call", "compaction"
+    "content_filter",
+    "error",
+    "interrupted",
+    "length",
+    "stop",
+    "tool_call",
+    "compaction",
 ]
 
 
