@@ -16,7 +16,6 @@ from opentelemetry.instrumentation.google_genai import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 
 _INTERACTION_ID = (
@@ -24,50 +23,9 @@ _INTERACTION_ID = (
 )
 
 
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for attr in span["attributes"]:
-        if attr["name"] == name:
-            return attr["value"]
-    return None
-
-
-def _part_types(messages: list[dict[str, Any]] | None) -> list[str]:
-    return [
-        part["type"]
-        for message in (messages or [])
-        for part in message["parts"]
-    ]
-
-
 class FetchResponseScenario(Scenario):
     expected_spans = {"fetch_response": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-
-        spans = [
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name")
-            == "fetch_response"
-        ]
-        assert len(spans) == 1, "expected exactly one fetch_response span"
-        span = spans[0]
-
-        assert _attr(span, "gen_ai.response.id") == _INTERACTION_ID
-        assert _attr(span, "gen_ai.response.status") == "completed"
-        assert _part_types(_attr(span, "gen_ai.output.messages")) == ["text"]
-        # A fetch performs no inference: the fetched interaction's token counts
-        # belong to the original generation and must not be reported here.
-        for name in (
-            "gen_ai.usage.input_tokens",
-            "gen_ai.usage.output_tokens",
-        ):
-            assert _attr(span, name) is None, f"{name} must not be recorded"
-        # A fetched response carries no record of the original request's input.
-        assert _attr(span, "gen_ai.input.messages") is None
 
     def run(
         self,

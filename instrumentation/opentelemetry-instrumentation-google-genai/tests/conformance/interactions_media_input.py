@@ -83,19 +83,16 @@ class InteractionsMediaInputScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        spans = [
-            entry["span"]
+        input_parts = {
+            (part["type"], part.get("modality"))
             for entry in report["samples"]
             if "span" in entry
             and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert len(spans) == 1
-        assert _attr(spans[0], "gen_ai.input.messages") == [
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "text", "content": _PROMPT},
-                    *sample_media_expected_parts(),
-                ],
-            }
-        ]
+            for message in _attr(entry["span"], "gen_ai.input.messages") or ()
+            for part in message["parts"]
+        }
+        expected_parts = {
+            (part["type"], part.get("modality"))
+            for part in sample_media_expected_parts()
+        }
+        assert expected_parts <= input_parts

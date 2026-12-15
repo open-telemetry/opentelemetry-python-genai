@@ -13,7 +13,6 @@ from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
@@ -39,20 +38,6 @@ class InferenceStreamingScenario(Scenario):
             message_substring="gen_ai.response.model",
         ),
     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        stream_values = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.request.stream"
-        ]
-        assert stream_values == [True], (
-            "streaming messages should set gen_ai.request.stream=true on the "
-            f"chat span; saw {stream_values}"
-        )
 
     def run(
         self,

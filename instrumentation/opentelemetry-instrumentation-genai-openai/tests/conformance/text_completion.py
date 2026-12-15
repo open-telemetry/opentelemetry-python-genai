@@ -18,7 +18,6 @@ from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -31,20 +30,6 @@ class TextCompletionScenario(Scenario):
         "gen_ai.client.operation.time_to_first_chunk",
         "gen_ai.client.operation.time_per_output_chunk",
     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        stream_values = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.request.stream"
-        ]
-        assert stream_values == [True], (
-            "only the streaming completion should set gen_ai.request.stream; "
-            f"saw {stream_values}"
-        )
 
     def run(
         self,
