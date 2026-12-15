@@ -18,6 +18,12 @@ exclude_samples = [
 sample_names = ["gen_ai.agent.invocation.root"]
 exclude = ["missing_attribute"]
 
+# Added in open-telemetry/semantic-conventions-genai#718 after the pinned
+# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #718.
+[[live-check.finding_filters]]
+sample_names = ["gen_ai.request.service_tier", "gen_ai.response.service_tier"]
+exclude = ["missing_attribute"]
+
 # Added in open-telemetry/semantic-conventions-genai#578 after the pinned
 # SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #578.
 [[live-check.finding_filters]]

@@ -251,10 +251,8 @@ def create_chat_invocation(
         extra_body = get_value(kwargs.get("extra_body"))
         if isinstance(extra_body, Mapping):
             service_tier = get_value(extra_body.get("service_tier"))
-    if service_tier is not None and service_tier != "auto":
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            service_tier
-        )
+    if isinstance(service_tier, str):
+        invocation.request_service_tier = service_tier
 
     if capture_content:  # optimization
         invocation.input_messages = _prepare_input_messages(

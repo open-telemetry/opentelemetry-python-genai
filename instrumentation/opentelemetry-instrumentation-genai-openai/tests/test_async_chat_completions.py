@@ -21,9 +21,6 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
-from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.util.genai.utils import is_experimental_mode
@@ -32,6 +29,7 @@ from .test_utils import (
     CACHEABLE_MESSAGES,
     DEFAULT_MODEL,
     EXPECTED_TOOL_DEFINITIONS,
+    GEN_AI_REQUEST_SERVICE_TIER,
     MULTIMODAL_EXPECTED_INPUT_MESSAGES,
     MULTIMODAL_PROMPT,
     REASONING_MODEL,
@@ -360,12 +358,7 @@ async def test_async_chat_completion_extra_params(
         spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.5
     )
     assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
-    request_service_tier_attr_key = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
-    )
-    assert spans[0].attributes[request_service_tier_attr_key] == "default"
+    assert spans[0].attributes[GEN_AI_REQUEST_SERVICE_TIER] == "default"
 
     output_type_attr_key = (
         GenAIAttributes.GEN_AI_OUTPUT_TYPE

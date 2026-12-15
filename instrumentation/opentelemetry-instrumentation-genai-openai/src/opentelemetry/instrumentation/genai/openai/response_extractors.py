@@ -237,11 +237,7 @@ def extract_params(
         ),
         conversation_id=_extract_conversation_id(conversation),
         max_output_tokens=_get_int(max_output_tokens),
-        service_tier=(
-            service_tier
-            if isinstance(service_tier, str) and service_tier != "auto"
-            else None
-        ),
+        service_tier=service_tier if isinstance(service_tier, str) else None,
         temperature=_get_float(temperature),
         output_type=(
             _extract_output_type_from_value(text)
@@ -879,10 +875,7 @@ def apply_request_attributes(
     invocation.top_p = params.top_p
     invocation.max_tokens = params.max_output_tokens
 
-    if params.service_tier is not None:
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            params.service_tier
-        )
+    invocation.request_service_tier = params.service_tier
 
     if params.output_type is not None:
         invocation.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] = (
@@ -993,10 +986,7 @@ def set_invocation_response_attributes(
         invocation.response_model_name = response.model
     invocation.response_id = response.id
 
-    if response.service_tier is not None:
-        invocation.attributes[
-            OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        ] = response.service_tier
+    invocation.response_service_tier = response.service_tier
 
     tokens = extract_usage_tokens(response.usage)
     invocation.input_tokens = tokens.input_tokens
@@ -1043,11 +1033,7 @@ def set_fetch_response_attributes(
 
     # `service_tier` is absent from the Response model on some supported SDK
     # versions, so keep this attribute access guarded.
-    service_tier = getattr(response, "service_tier", None)
-    if service_tier is not None:
-        invocation.attributes[
-            OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        ] = service_tier
+    invocation.response_service_tier = getattr(response, "service_tier", None)
 
     if capture_content:
         invocation.system_instruction = get_system_instruction(
