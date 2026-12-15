@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import sys
 import threading
 import timeit
 from abc import ABCMeta, abstractmethod
@@ -14,17 +13,10 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
-    Hashable,
     Iterable,
     Iterator,
 )
-from contextlib import (
-    AbstractContextManager,
-    contextmanager,
-    nullcontext,
-    suppress,
-)
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import wraps
 from types import TracebackType
 from typing import (
@@ -76,13 +68,6 @@ _logger = logging.getLogger(__name__)
 
 class _StreamInvocation(Protocol):
     def activate(self) -> AbstractContextManager[None]: ...
-
-
-def _mark_streamed(invocation: _StreamInvocation | None) -> None:
-    # Chunk timing is defined for inference only; other invocation types can
-    # be passed to the wrappers for context scoping without emitting it.
-    if isinstance(invocation, InferenceInvocation):
-        invocation._request_stream = True
 
 
 class _StreamingInvocation(_StreamInvocation, Protocol):
@@ -137,66 +122,55 @@ def _activation(
     return nullcontext()
 
 
-def _async_reader() -> Hashable:
+_Reader = asyncio.Task[object] | int
+
+
+def _async_reader() -> _Reader:
     try:
         task = asyncio.current_task()
     except RuntimeError:
         task = None
-    if task is not None:
-        return task
-
-    # Trio is optional and may be imported after instrumentation starts.
-    trio = sys.modules.get("trio.lowlevel")
-    if trio is not None:
-        with suppress(RuntimeError):
-            return trio.current_task()
-    return threading.get_ident()
-
-
-@dataclass(slots=True)
-class _StreamRead:
-    close_requested: bool = False
+    return task if task is not None else threading.get_ident()
 
 
 class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
+    _reader: staticmethod[[], _Reader] = staticmethod(threading.get_ident)
+    _self_reader: _Reader | None = None
+    _self_close_requested: bool = False
     _self_finalized: bool
-    _self_get_reader: Callable[[], Hashable]
-    _self_readers: dict[Hashable, _StreamRead]
+
+    def _init_telemetry(self, invocation: _StreamInvocation | None) -> None:
+        self._self_finalized = False
+        self._self_invocation = invocation
+        # Chunk timing is defined for inference only; other invocation types can
+        # be passed to the wrappers for context scoping without emitting it.
+        if isinstance(invocation, InferenceInvocation):
+            invocation._request_stream = True
 
     @contextmanager
-    def _reading(self) -> Iterator[_StreamRead]:
-        reader = self._self_get_reader()
-        active = self._self_readers.get(reader)
-        if active is not None:
-            yield active
-            return
-        read = _StreamRead()
-        self._self_readers[reader] = read
+    def _reading(self) -> Iterator[None]:
+        self._self_reader = self._reader()
         try:
-            yield read
+            yield
         finally:
-            del self._self_readers[reader]
+            self._self_reader = None
 
     def _finalize_success(self) -> None:
         if self._self_finalized:
             return
         # SDK cleanup can close the response inside a read before raising.
-        # A close from another task or thread still ends the stream immediately.
-        read = self._self_readers.get(self._self_get_reader())
-        if read is not None:
-            read.close_requested = True
+        # A close from another asyncio task or thread ends the stream immediately.
+        reader = self._self_reader
+        if reader is not None and reader == self._reader():
+            self._self_close_requested = True
             return
         self._self_finalized = True
         self._on_stream_end()
 
-    def _finish_chunk(
-        self,
-        chunk: ChunkT,
-        read: _StreamRead,
-        invocation: _StreamInvocation | None,
-    ) -> ChunkT:
+    def _finish_chunk(self, chunk: ChunkT) -> ChunkT:
+        invocation = self._self_invocation
         if isinstance(invocation, InferenceInvocation):
             chunk_at = timeit.default_timer()
             self._process_chunk(chunk)
@@ -204,7 +178,7 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
             invocation._on_stream_chunk(chunk_at)
         else:
             self._process_chunk(chunk)
-        if read.close_requested:
+        if self._self_close_requested:
             self._finalize_success()
         return chunk
 
@@ -274,11 +248,7 @@ class SyncStreamWrapper(
         invocation: _StreamInvocation | None = None,
     ):
         super().__init__(stream)
-        self._self_finalized = False
-        self._self_get_reader = threading.get_ident
-        self._self_readers = {}
-        self._self_invocation = invocation
-        _mark_streamed(invocation)
+        self._init_telemetry(invocation)
         self._bind_stream(stream)
 
     # The SDK stream, held loosely typed: subclasses re-expose it through a
@@ -365,7 +335,7 @@ class SyncStreamWrapper(
     def _advance(self, read: Callable[[], ChunkT]) -> ChunkT:
         with self._execution_context():
             try:
-                with self._reading() as active_read:
+                with self._reading():
                     chunk = read()
             except StopIteration:
                 self._finalize_success()
@@ -373,9 +343,7 @@ class SyncStreamWrapper(
             except BaseException as error:
                 self._finalize_failure(error)
                 raise
-            return self._finish_chunk(
-                chunk, active_read, self._self_invocation
-            )
+            return self._finish_chunk(chunk)
 
 
 class AsyncStreamWrapper(
@@ -400,17 +368,15 @@ class AsyncStreamWrapper(
     are owned by this base class.
     """
 
+    _reader = staticmethod(_async_reader)
+
     def __init__(
         self,
         stream: _AsyncStream[ChunkT],
         invocation: _StreamInvocation | None = None,
     ):
         super().__init__(stream)
-        self._self_finalized = False
-        self._self_get_reader = _async_reader
-        self._self_readers = {}
-        self._self_invocation = invocation
-        _mark_streamed(invocation)
+        self._init_telemetry(invocation)
         self._bind_stream(stream)
 
     # See ``SyncStreamWrapper._self_stream``.
@@ -581,7 +547,7 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                with self._reading() as active_read:
+                with self._reading():
                     chunk = await read()
             except StopAsyncIteration:
                 self._finalize_success()
@@ -590,9 +556,7 @@ class AsyncStreamWrapper(
                 self._finalize_failure(error)
                 raise
 
-            return self._finish_chunk(
-                chunk, active_read, self._self_invocation
-            )
+            return self._finish_chunk(chunk)
 
 
 class SyncToolStreamWrapper(SyncStreamWrapper[ChunkT]):

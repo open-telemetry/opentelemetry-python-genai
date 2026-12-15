@@ -10,12 +10,11 @@ import timeit
 from collections.abc import AsyncGenerator, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar, copy_context
+from contextvars import ContextVar
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-import trio
 
 from opentelemetry.context import attach, detach
 from opentelemetry.sdk.metrics import MeterProvider
@@ -181,18 +180,12 @@ def test_sync_stream_wrapper_fails_base_exception_stream_errors():
     assert wrapper._self_failures == [error]
 
 
-@pytest.mark.parametrize("copied_context", [False, True])
-def test_close_during_nested_stream_read_preserves_error(
-    copied_context: bool,
-) -> None:
+def test_close_during_nested_stream_read_preserves_error() -> None:
     error = ConnectionError("disconnected")
 
     class ClosingStream(_FakeSyncStream):
         def __next__(self) -> str:
-            if copied_context:
-                copy_context().run(outer.close)
-            else:
-                outer.close()
+            outer.close()
             raise error
 
     stream = ClosingStream()
@@ -220,10 +213,10 @@ def test_sync_stream_wrapper_close_stops_once():
     assert not wrapper._self_failures
 
 
-def test_explicit_close_in_worker_with_copied_read_context() -> None:
+def test_explicit_close_from_another_thread_ends_stream() -> None:
     class Stream(_FakeSyncStream):
         def __next__(self) -> str:
-            worker.submit(copy_context().run, wrapper.close).result()
+            worker.submit(wrapper.close).result()
             assert wrapper._self_stop_count == 1
             return "chunk"
 
@@ -579,145 +572,20 @@ def test_async_stream_wrapper_close_stops_once():
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    ("after_read", "context_mode"),
-    [
-        (False, "caller"),
-        (False, "copied"),
-        (False, "shared"),
-        (True, "copied"),
-    ],
-)
-def test_explicit_close_from_another_task_ends_stream(
-    after_read: bool,
-    context_mode: str,
-) -> None:
-    async def exercise() -> None:
-        started = asyncio.Event()
-        resume = asyncio.Event()
-        read_context = copy_context()
-
-        class PendingStream(_FakeAsyncStream):
-            async def __anext__(self) -> str:
-                started.set()
-                await resume.wait()
-                return "chunk"
-
-        stream = PendingStream()
-        wrapper = _TestAsyncStreamWrapper(stream)
-        pending = asyncio.create_task(anext(wrapper), context=read_context)
-        await started.wait()
-        close_context = {
-            "caller": None,
-            "copied": read_context.copy(),
-            "shared": read_context,
-        }[context_mode]
-        if after_read:
-            resume.set()
-            assert await pending == "chunk"
-        await asyncio.create_task(wrapper.close(), context=close_context)
-
-        assert stream.close_count == 1
-        assert wrapper._self_stop_count == 1
-        resume.set()
-        assert await pending == "chunk"
-        assert wrapper._self_stop_count == 1
-        assert wrapper._self_failures == []
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("other_task", [False, True], ids=["sdk", "caller"])
-def test_trio_close_during_failed_read(other_task: bool) -> None:
-    error = ConnectionError("disconnected")
-
+@pytest.mark.asyncio
+async def test_explicit_close_from_another_task_ends_stream() -> None:
     class Stream(_FakeAsyncStream):
         async def __anext__(self) -> str:
-            if other_task:
-                async with trio.open_nursery() as nursery:
-                    nursery.start_soon(wrapper.close)
-            else:
-                await wrapper.close()
-            assert wrapper._self_finalized is other_task
-            raise error
-
-    async def exercise() -> None:
-        with pytest.raises(ConnectionError) as raised:
-            await anext(wrapper)
-        assert raised.value is error
+            await asyncio.create_task(wrapper.close())
+            assert wrapper._self_stop_count == 1
+            return "chunk"
 
     stream = Stream()
     wrapper = _TestAsyncStreamWrapper(stream)
-    trio.run(exercise)
-    assert stream.close_count == 1
-    assert wrapper._self_stop_count == (1 if other_task else 0)
-    assert wrapper._self_failures == ([] if other_task else [error])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("first_to_finish", [0, 1], ids=["fifo", "lifo"])
-async def test_overlapping_reads_in_shared_context_preserve_errors(
-    first_to_finish: int,
-) -> None:
-    class ClosingStream(_FakeAsyncStream):
-        def __init__(self) -> None:
-            super().__init__()
-            self.started = asyncio.Event()
-            self.resume = asyncio.Event()
-            self.error = ConnectionError("disconnected")
-            self.wrapper = _TestAsyncStreamWrapper(self)
-
-        async def __anext__(self) -> str:
-            self.started.set()
-            await self.resume.wait()
-            await self.wrapper.close()
-            raise self.error
-
-    context = copy_context()
-    streams = [ClosingStream(), ClosingStream()]
-    tasks: list[asyncio.Task[str]] = []
-    for stream in streams:
-        tasks.append(
-            asyncio.create_task(anext(stream.wrapper), context=context)
-        )
-        await stream.started.wait()
-
-    for index in (first_to_finish, 1 - first_to_finish):
-        stream = streams[index]
-        stream.resume.set()
-        with pytest.raises(ConnectionError) as raised:
-            await tasks[index]
-        assert raised.value is stream.error
-        assert stream.close_count == 1
-        assert stream.wrapper._self_stop_count == 0
-        assert stream.wrapper._self_failures == [stream.error]
-
-
-@pytest.mark.asyncio
-async def test_overlapping_reads_on_one_stream_preserve_error() -> None:
-    started = asyncio.Event()
-    resume = asyncio.Event()
-    error = ConnectionError("disconnected")
-
-    class Stream(_FakeAsyncStream):
-        async def __anext__(self) -> str:
-            if started.is_set():
-                return "chunk"
-            started.set()
-            await resume.wait()
-            await wrapper.close()
-            raise error
-
-    wrapper = _TestAsyncStreamWrapper(Stream())
-    pending = asyncio.create_task(anext(wrapper))
-    await started.wait()
     assert await anext(wrapper) == "chunk"
-    resume.set()
-    with pytest.raises(ConnectionError) as raised:
-        await pending
-    assert raised.value is error
-    assert wrapper._self_stop_count == 0
-    assert wrapper._self_failures == [error]
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
+    assert not wrapper._self_failures
 
 
 def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
