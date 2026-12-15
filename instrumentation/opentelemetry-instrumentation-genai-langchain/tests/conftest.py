@@ -53,7 +53,7 @@ _DURATION_METRICS = {
     "execute_tool": "gen_ai.execute_tool.duration",
     "invoke_agent": "gen_ai.invoke_agent.duration",
     "invoke_workflow": "gen_ai.invoke_agent.duration",
-    "retrieval": gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+    "retrieval": "gen_ai.retrieval.duration",
     "chat": gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
 }
 

@@ -25,7 +25,6 @@ from pydantic import Field
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 
 # ---------------------------------------------------------------------------
@@ -251,9 +250,7 @@ def test_retrieval_duration_metric_emitted(
 
     all_metrics = resource_metrics[0].scope_metrics[0].metrics
     duration_metrics = [
-        m
-        for m in all_metrics
-        if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        m for m in all_metrics if m.name == "gen_ai.retrieval.duration"
     ]
     assert len(duration_metrics) == 1
 
@@ -263,10 +260,7 @@ def test_retrieval_duration_metric_emitted(
 
     metric_attrs = dp[0].attributes
     assert metric_attrs[gen_ai_attributes.GEN_AI_OPERATION_NAME] == "retrieval"
-    assert (
-        metric_attrs[gen_ai_attributes.GEN_AI_PROVIDER_NAME]
-        == "FakeVectorStore"
-    )
+    assert gen_ai_attributes.GEN_AI_PROVIDER_NAME not in metric_attrs
 
     # Exemplar links back to the span
     assert len(dp[0].exemplars) == 1
@@ -291,9 +285,7 @@ def test_retrieval_error_duration_metric_emitted(
 
     all_metrics = resource_metrics[0].scope_metrics[0].metrics
     duration_metrics = [
-        m
-        for m in all_metrics
-        if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        m for m in all_metrics if m.name == "gen_ai.retrieval.duration"
     ]
     assert len(duration_metrics) == 1
 

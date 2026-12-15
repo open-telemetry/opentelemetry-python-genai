@@ -19,7 +19,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class RetrieveScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
 
     def run(
         self,
