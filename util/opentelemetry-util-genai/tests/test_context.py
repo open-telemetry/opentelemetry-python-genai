@@ -2539,9 +2539,8 @@ class TestRetrievalContext(BaseContextTest):
             )
             ctx_data.metric_attributes.update(
                 {
-                    GenAI.GEN_AI_PROVIDER_NAME: "inner-provider",
-                    GenAI.GEN_AI_REQUEST_MODEL: "inner-model",
-                    server_attributes.SERVER_PORT: 9200,
+                    GenAI.GEN_AI_OPERATION_NAME: "overwritten",
+                    "custom.metric": "inner-val",
                 }
             )
             root_inv._enrich_from_context(ctx_data)
@@ -2569,18 +2568,19 @@ class TestRetrievalContext(BaseContextTest):
         self.assertEqual(span.attributes.get("custom.retrieval"), "val")
 
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.retrieval.duration"][0]
         self.assertEqual(
-            duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
-            "outer-provider",
+            duration_point.attributes.get(GenAI.GEN_AI_OPERATION_NAME),
+            GenAI.GenAiOperationNameValues.RETRIEVAL.value,
         )
         self.assertEqual(
-            duration_point.attributes.get(GenAI.GEN_AI_REQUEST_MODEL),
-            "outer-model",
+            duration_point.attributes.get("custom.metric"),
+            "inner-val",
         )
-        self.assertEqual(
-            duration_point.attributes.get(server_attributes.SERVER_PORT),
-            9200,
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertNotIn(GenAI.GEN_AI_REQUEST_MODEL, duration_point.attributes)
+        self.assertNotIn(
+            server_attributes.SERVER_PORT, duration_point.attributes
         )
 
 
