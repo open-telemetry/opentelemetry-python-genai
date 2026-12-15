@@ -44,17 +44,31 @@ async def test_mcp_list_tools_failure_does_not_fail_the_call(
         generate_content, "McpClientSession", _FakeMcpClientSession
     )
     session = _FakeMcpClientSession()
-    response = GenerateContentResponse(candidates=[])
+    response = GenerateContentResponse()
     method_name = "generate_content_stream" if stream else "generate_content"
+    inner_method = (
+        generate_content._ASYNC_STREAM_MODEL_CALL_METHOD
+        if stream
+        else generate_content._ASYNC_MODEL_CALL_METHOD
+    )
 
     async def _stream():
         yield response
 
-    @wraps(getattr(AsyncModels, method_name))
-    async def call(*args: object, **kwargs: object) -> object:
-        return _stream() if stream else response
+    if stream and not generate_content._ASYNC_STREAM_INNER_IS_COROUTINE:
 
-    monkeypatch.setattr(AsyncModels, method_name, call)
+        @wraps(getattr(AsyncModels, inner_method))
+        def call_gen(*args: object, **kwargs: object) -> object:
+            return _stream()
+
+        monkeypatch.setattr(AsyncModels, inner_method, call_gen)
+    else:
+
+        @wraps(getattr(AsyncModels, inner_method))
+        async def call(*args: object, **kwargs: object) -> object:
+            return _stream() if stream else response
+
+        monkeypatch.setattr(AsyncModels, inner_method, call)
     with instrument(
         GoogleGenAiSdkInstrumentor(),
         tracer_provider=tracer_provider,

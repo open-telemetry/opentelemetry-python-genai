@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import json
 from collections.abc import AsyncIterator, Iterator
 from contextlib import nullcontext
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from google import genai
@@ -15,6 +18,9 @@ from google.genai import types
 from opentelemetry import context
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
+)
+from opentelemetry.instrumentation.google_genai.generate_content import (
+    _ACTIVE_OUTER_CALL,
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
@@ -35,47 +41,58 @@ if int(genai.__version__.split(".")[0]) >= 3:
 else:
     import httpx as ghttpx
 
+_CONFORMANCE_CASSETTES_DIR = Path(__file__).resolve().parents[1] / "cassettes"
+
 
 def _gemini_payload(
     parts: list[dict[str, object]],
     *,
     model: str,
-    input_tokens: int,
-    output_tokens: int,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
     response_id: str,
+    finish_reason: str | None = "STOP",
 ) -> dict[str, object]:
-    return {
-        "candidates": [
-            {
-                "content": {"role": "model", "parts": parts},
-                "finishReason": "STOP",
-                "index": 0,
-            }
-        ],
-        "usageMetadata": {
-            "promptTokenCount": input_tokens,
-            "candidatesTokenCount": output_tokens,
-            "totalTokenCount": input_tokens + output_tokens,
-        },
+    candidate: dict[str, object] = {
+        "content": {"role": "model", "parts": parts},
+        "index": 0,
+    }
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    payload: dict[str, object] = {
+        "candidates": [candidate],
         "modelVersion": model,
         "responseId": response_id,
     }
+    if input_tokens is not None and output_tokens is not None:
+        payload["usageMetadata"] = {
+            "promptTokenCount": input_tokens,
+            "candidatesTokenCount": output_tokens,
+            "totalTokenCount": input_tokens + output_tokens,
+        }
+    return payload
+
+
+def _sse_response(frames: list[dict[str, object]]) -> ghttpx.Response:
+    sse = b"".join(
+        f"data: {json.dumps(frame)}\r\n\r\n".encode() for frame in frames
+    )
+    return ghttpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=sse,
+    )
 
 
 def _http_response(
     request: ghttpx.Request, payload: dict[str, object]
 ) -> ghttpx.Response:
     if "streamGenerateContent" in request.url.path:
-        sse = f"data: {json.dumps(payload)}\r\n\r\n".encode()
-        return ghttpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=sse,
-        )
+        return _sse_response([payload])
     return ghttpx.Response(200, json=payload)
 
 
-def _build_afc_client() -> genai.Client:
+def _build_afc_client(*, split_stream_turns: bool = False) -> genai.Client:
     def handler(request: ghttpx.Request) -> ghttpx.Response:
         body = json.loads(request.content)
         if "gemini-2.5-flash" in request.url.path:
@@ -94,23 +111,61 @@ def _build_afc_client() -> genai.Client:
             for item in body.get("contents", [])
             for part in item.get("parts", [])
         )
+        is_stream = "streamGenerateContent" in request.url.path
         if not has_fn_response:
+            fn_part: dict[str, object] = {
+                "functionCall": {
+                    "name": "ask_expert",
+                    "args": {"question": "meaning of life?"},
+                }
+            }
+            if split_stream_turns and is_stream:
+                return _sse_response(
+                    [
+                        _gemini_payload(
+                            [fn_part],
+                            model="gemini-2.5-pro",
+                            response_id="outer-turn-1",
+                            finish_reason=None,
+                        ),
+                        _gemini_payload(
+                            [],
+                            model="gemini-2.5-pro",
+                            input_tokens=10,
+                            output_tokens=5,
+                            response_id="outer-turn-1",
+                            finish_reason="STOP",
+                        ),
+                    ]
+                )
             return _http_response(
                 request,
                 _gemini_payload(
-                    [
-                        {
-                            "functionCall": {
-                                "name": "ask_expert",
-                                "args": {"question": "meaning of life?"},
-                            }
-                        }
-                    ],
+                    [fn_part],
                     model="gemini-2.5-pro",
                     input_tokens=10,
                     output_tokens=5,
                     response_id="outer-turn-1",
                 ),
+            )
+        if split_stream_turns and is_stream:
+            return _sse_response(
+                [
+                    _gemini_payload(
+                        [{"text": "The expert "}],
+                        model="gemini-2.5-pro",
+                        response_id="outer-turn-2",
+                        finish_reason=None,
+                    ),
+                    _gemini_payload(
+                        [{"text": "says 42."}],
+                        model="gemini-2.5-pro",
+                        input_tokens=30,
+                        output_tokens=8,
+                        response_id="outer-turn-2",
+                        finish_reason="STOP",
+                    ),
+                ]
             )
         return _http_response(
             request,
@@ -150,8 +205,23 @@ def _collect_token_metrics(
                         str(attrs[gen_ai_attributes.GEN_AI_REQUEST_MODEL]),
                         str(attrs[gen_ai_attributes.GEN_AI_TOKEN_TYPE]),
                     )
-                    results[key] = (point.count, point.sum)
+                    prev_count, prev_sum = results.get(key, (0, 0.0))
+                    results[key] = (
+                        prev_count + point.count,
+                        prev_sum + point.sum,
+                    )
     return results
+
+
+def _span_with_response_id(
+    spans: list[ReadableSpan], response_id: str
+) -> ReadableSpan:
+    return next(
+        s
+        for s in spans
+        if (s.attributes or {}).get(gen_ai_attributes.GEN_AI_RESPONSE_ID)
+        == response_id
+    )
 
 
 @pytest.mark.asyncio
@@ -165,7 +235,8 @@ def _collect_token_metrics(
     ids=["sync", "async-coro-tool", "async-sync-tool"],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
-async def test_afc_ends_each_inference_span_before_tool_and_records_nested_inference(
+@pytest.mark.parametrize("has_parent", [False, True], ids=["root", "caller"])
+async def test_afc_emits_one_inference_span_per_turn_and_records_nested_inference(
     tracer_provider: TracerProvider,
     meter_provider: MeterProvider,
     logger_provider: LoggerProvider,
@@ -175,6 +246,7 @@ async def test_afc_ends_each_inference_span_before_tool_and_records_nested_infer
     is_async: bool,
     async_tool: bool,
     stream: bool,
+    has_parent: bool,
 ) -> None:
     tracer = tracer_provider.get_tracer(__name__)
     client = _build_afc_client()
@@ -216,7 +288,9 @@ async def test_afc_ends_each_inference_span_before_tool_and_records_nested_infer
             logger_provider=logger_provider,
             content_capture=content_capture.name,
         ),
-        tracer.start_as_current_span("caller") as caller,
+        tracer.start_as_current_span("caller")
+        if has_parent
+        else nullcontext() as caller,
     ):
         before = context.get_current()
         prompt = "What is the meaning of life?"
@@ -247,27 +321,36 @@ async def test_afc_ends_each_inference_span_before_tool_and_records_nested_infer
         assert context.get_current() is before
 
     assert config.tools == [tool_fn]
-    assert finished_before_tool == [["generate_content gemini-2.5-pro"]]
+    if not stream:
+        assert finished_before_tool == [["generate_content gemini-2.5-pro"]]
 
     spans: list[ReadableSpan] = list(span_exporter.get_finished_spans())
-    assert [s.name for s in spans] == [
-        "generate_content gemini-2.5-pro",
-        "generate_content gemini-2.5-flash",
-        "execute_tool ask_expert",
-        "generate_content gemini-2.5-pro",
-        "caller",
-    ]
-    turn1, nested, tool_span, turn2, _caller_span = spans
+    expected_count = 5 if has_parent else 4
+    assert len(spans) == expected_count
+    turn1 = _span_with_response_id(spans, "outer-turn-1")
+    nested = _span_with_response_id(spans, "nested-resp")
+    turn2 = _span_with_response_id(spans, "outer-turn-2")
+    tool_span = next(s for s in spans if s.name == "execute_tool ask_expert")
 
-    caller_ctx = caller.get_span_context()
-    assert turn1.parent == caller_ctx
-    assert tool_span.parent == caller_ctx
-    assert turn2.parent == caller_ctx
+    if has_parent:
+        assert caller is not None
+        caller_ctx = caller.get_span_context()
+        assert turn1.parent == caller_ctx
+        assert tool_span.parent == caller_ctx
+        assert turn2.parent == caller_ctx
+    else:
+        assert turn1.parent is None
+        trace_ids = {
+            s.context.trace_id for s in (turn1, tool_span, nested, turn2)
+        }
+        assert len(trace_ids) == 1
     assert nested.parent == tool_span.context
 
     assert turn1.end_time is not None and tool_span.start_time is not None
     assert tool_span.end_time is not None and turn2.start_time is not None
-    assert turn1.end_time <= tool_span.start_time
+    if not stream:
+        assert turn1.end_time <= tool_span.start_time
+    assert turn1.end_time <= turn2.start_time
     assert tool_span.end_time <= turn2.start_time
 
     assert turn1.attributes is not None
@@ -354,6 +437,608 @@ async def test_afc_ends_each_inference_span_before_tool_and_records_nested_infer
         ("gemini-2.5-flash", "input"): (1, 100),
         ("gemini-2.5-flash", "output"): (1, 50),
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_afc_stream_keeps_chunks_after_function_call(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    is_async: bool,
+) -> None:
+    client = _build_afc_client(split_stream_turns=True)
+
+    def ask_expert(question: str) -> str:
+        """Ask a nested model."""
+        nested = client.models.generate_content(
+            model="gemini-2.5-flash", contents=question
+        )
+        return nested.text or ""
+
+    ask_expert.__annotations__ = {"question": str, "return": str}
+    config = types.GenerateContentConfig(tools=[ask_expert])
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        if is_async:
+            async_stream = await client.aio.models.generate_content_stream(
+                model="gemini-2.5-pro",
+                contents="What is the meaning of life?",
+                config=config,
+            )
+            async with async_stream:
+                chunks = [chunk async for chunk in async_stream]
+        else:
+            sync_stream = client.models.generate_content_stream(
+                model="gemini-2.5-pro",
+                contents="What is the meaning of life?",
+                config=config,
+            )
+            with sync_stream:
+                chunks = list(sync_stream)
+
+    assert "".join(chunk.text or "" for chunk in chunks) == (
+        "The expert says 42."
+    )
+    spans = list(span_exporter.get_finished_spans())
+    turn1 = _span_with_response_id(spans, "outer-turn-1")
+    turn2 = _span_with_response_id(spans, "outer-turn-2")
+    assert turn1.status.status_code == StatusCode.UNSET
+    assert turn2.status.status_code == StatusCode.UNSET
+    assert turn1.attributes is not None
+    assert turn2.attributes is not None
+
+    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    assert turn1.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("stop",)
+
+    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 30
+    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
+    assert turn2.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("stop",)
+    assert _collect_token_metrics(metric_reader) == {
+        ("gemini-2.5-pro", "input"): (2, 40),
+        ("gemini-2.5-pro", "output"): (2, 13),
+        ("gemini-2.5-flash", "input"): (1, 100),
+        ("gemini-2.5-flash", "output"): (1, 50),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_afc_stream_failure_after_function_call_frame_fails_turn_span(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    is_async: bool,
+) -> None:
+    first_frame = _gemini_payload(
+        [
+            {
+                "functionCall": {
+                    "name": "ask_expert",
+                    "args": {"question": "meaning of life?"},
+                }
+            }
+        ],
+        model="gemini-2.5-pro",
+        input_tokens=10,
+        output_tokens=5,
+        response_id="outer-turn-1",
+        finish_reason="STOP",
+    )
+    first_sse = f"data: {json.dumps(first_frame)}\r\n\r\n".encode()
+
+    def handler(_request: ghttpx.Request) -> ghttpx.Response:
+        return ghttpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FailingByteStream(first_sse),
+        )
+
+    transport = ghttpx.MockTransport(handler)
+    client = genai.Client(
+        api_key="test-key",
+        vertexai=False,
+        http_options=types.HttpOptions(
+            client_args={"transport": transport},
+            async_client_args={"transport": transport},
+        ),
+    )
+
+    def ask_expert(question: str) -> str:
+        """Return answer."""
+        return f"42 ({question})"
+
+    ask_expert.__annotations__ = {"question": str, "return": str}
+    config = types.GenerateContentConfig(tools=[ask_expert])
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
+        before = context.get_current()
+        with pytest.raises(ConnectionError, match="mid-stream disconnect"):
+            if is_async:
+                async_stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-pro",
+                    contents="Meaning of life?",
+                    config=config,
+                )
+                async with async_stream:
+                    _ = [chunk async for chunk in async_stream]
+            else:
+                sync_stream = client.models.generate_content_stream(
+                    model="gemini-2.5-pro",
+                    contents="Meaning of life?",
+                    config=config,
+                )
+                with sync_stream:
+                    list(sync_stream)
+        assert context.get_current() is before
+
+    spans = list(span_exporter.get_finished_spans())
+    assert [s.name for s in spans] == [
+        "execute_tool ask_expert",
+        "generate_content gemini-2.5-pro",
+    ]
+    tool_span, turn1 = spans
+    assert tool_span.status.status_code == StatusCode.UNSET
+    assert turn1.status.status_code == StatusCode.ERROR
+    assert (turn1.attributes or {})[ERROR_TYPE] == "ConnectionError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_afc_stream_created_under_span_a_and_read_under_span_b_parents_all_turns_to_a(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    is_async: bool,
+) -> None:
+    tracer = tracer_provider.get_tracer(__name__)
+    client = _build_afc_client()
+
+    def ask_expert(question: str) -> str:
+        """Ask a nested model."""
+        nested = client.models.generate_content(
+            model="gemini-2.5-flash", contents=question
+        )
+        return nested.text or ""
+
+    ask_expert.__annotations__ = {"question": str, "return": str}
+    config = types.GenerateContentConfig(tools=[ask_expert])
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
+        if is_async:
+            with tracer.start_as_current_span("span_a") as span_a:
+                async_stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-pro",
+                    contents="What is the meaning of life?",
+                    config=config,
+                )
+            with tracer.start_as_current_span("span_b"):
+                async with async_stream:
+                    _ = [chunk async for chunk in async_stream]
+        else:
+            with tracer.start_as_current_span("span_a") as span_a:
+                sync_stream = client.models.generate_content_stream(
+                    model="gemini-2.5-pro",
+                    contents="What is the meaning of life?",
+                    config=config,
+                )
+            with tracer.start_as_current_span("span_b"):
+                with sync_stream:
+                    list(sync_stream)
+
+    spans = list(span_exporter.get_finished_spans())
+    turn1 = _span_with_response_id(spans, "outer-turn-1")
+    nested = _span_with_response_id(spans, "nested-resp")
+    turn2 = _span_with_response_id(spans, "outer-turn-2")
+    tool_span = next(s for s in spans if s.name == "execute_tool ask_expert")
+
+    span_a_ctx = span_a.get_span_context()
+    assert turn1.parent == span_a_ctx
+    assert tool_span.parent == span_a_ctx
+    assert turn2.parent == span_a_ctx
+    assert nested.parent == tool_span.context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+async def test_non_finite_top_k_extraction_failure_ends_span_with_error(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    transport = ghttpx.MockTransport(
+        lambda _req: pytest.fail("HTTP request must not be issued")
+    )
+    client = genai.Client(
+        api_key="test-key",
+        vertexai=False,
+        http_options=types.HttpOptions(
+            client_args={"transport": transport},
+            async_client_args={"transport": transport},
+        ),
+    )
+    bad_config = types.GenerateContentConfig.model_construct(
+        top_k=float("inf")
+    )
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
+        before = context.get_current()
+        with pytest.raises(OverflowError):
+            if is_async and stream:
+                async_stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="Hello",
+                    config=bad_config,
+                )
+                async with async_stream:
+                    _ = [chunk async for chunk in async_stream]
+            elif is_async:
+                await client.aio.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="Hello",
+                    config=bad_config,
+                )
+            elif stream:
+                sync_stream = client.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="Hello",
+                    config=bad_config,
+                )
+                with sync_stream:
+                    list(sync_stream)
+            else:
+                client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="Hello",
+                    config=bad_config,
+                )
+        assert context.get_current() is before
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert (span.attributes or {})[ERROR_TYPE] == "OverflowError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_async", "failure_kind"),
+    [
+        (False, "sync_error"),
+        (True, "sync_error"),
+        (True, "async_cancel"),
+    ],
+    ids=["sync-error", "async-sync-error", "async-cancelled"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+async def test_afc_tool_exception_and_cancellation_restore_context_and_fail_tool_span(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    is_async: bool,
+    failure_kind: str,
+    stream: bool,
+) -> None:
+    client = _build_afc_client()
+
+    def failing_sync_tool(question: str) -> str:
+        """Raise inside sync tool."""
+        raise RuntimeError(f"tool failed: {question}")
+
+    async def cancelled_async_tool(question: str) -> str:
+        """Cancel inside async tool."""
+        raise asyncio.CancelledError(f"tool cancelled: {question}")
+
+    failing_sync_tool.__name__ = "ask_expert"
+    failing_sync_tool.__annotations__ = {"question": str, "return": str}
+    cancelled_async_tool.__name__ = "ask_expert"
+    cancelled_async_tool.__annotations__ = {"question": str, "return": str}
+
+    tool_fn: Any = (
+        cancelled_async_tool
+        if failure_kind == "async_cancel"
+        else failing_sync_tool
+    )
+    expected_exc: type[BaseException] = (
+        asyncio.CancelledError
+        if failure_kind == "async_cancel"
+        else RuntimeError
+    )
+    config = types.GenerateContentConfig(tools=[tool_fn])
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
+        before = context.get_current()
+        if failure_kind == "async_cancel":
+            with pytest.raises(asyncio.CancelledError):
+                if stream:
+                    async_stream = (
+                        await client.aio.models.generate_content_stream(
+                            model="gemini-2.5-pro",
+                            contents="Meaning of life?",
+                            config=config,
+                        )
+                    )
+                    async with async_stream:
+                        _ = [chunk async for chunk in async_stream]
+                else:
+                    await client.aio.models.generate_content(
+                        model="gemini-2.5-pro",
+                        contents="Meaning of life?",
+                        config=config,
+                    )
+        elif is_async and stream:
+            async_stream = await client.aio.models.generate_content_stream(
+                model="gemini-2.5-pro",
+                contents="Meaning of life?",
+                config=config,
+            )
+            async with async_stream:
+                text = "".join(
+                    [chunk.text or "" async for chunk in async_stream]
+                )
+            assert text == "The expert says 42."
+        elif is_async:
+            resp = await client.aio.models.generate_content(
+                model="gemini-2.5-pro",
+                contents="Meaning of life?",
+                config=config,
+            )
+            assert resp.text == "The expert says 42."
+        elif stream:
+            sync_stream = client.models.generate_content_stream(
+                model="gemini-2.5-pro",
+                contents="Meaning of life?",
+                config=config,
+            )
+            with sync_stream:
+                text = "".join(chunk.text or "" for chunk in sync_stream)
+            assert text == "The expert says 42."
+        else:
+            resp = client.models.generate_content(
+                model="gemini-2.5-pro",
+                contents="Meaning of life?",
+                config=config,
+            )
+            assert resp.text == "The expert says 42."
+        assert context.get_current() is before
+        assert _ACTIVE_OUTER_CALL.get() is None
+
+    spans = list(span_exporter.get_finished_spans())
+    turn1 = _span_with_response_id(spans, "outer-turn-1")
+    tool_span = next(s for s in spans if s.name == "execute_tool ask_expert")
+
+    assert tool_span.status.status_code == StatusCode.ERROR
+    assert expected_exc.__name__ in str(
+        (tool_span.attributes or {})[ERROR_TYPE]
+    )
+    if failure_kind == "async_cancel":
+        assert len(spans) == 2
+        if stream:
+            assert turn1.status.status_code == StatusCode.ERROR
+            assert "CancelledError" in str(
+                (turn1.attributes or {})[ERROR_TYPE]
+            )
+        else:
+            assert turn1.status.status_code == StatusCode.UNSET
+    else:
+        assert len(spans) == 3
+        turn2 = _span_with_response_id(spans, "outer-turn-2")
+        assert turn1.status.status_code == StatusCode.UNSET
+        assert turn2.status.status_code == StatusCode.UNSET
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("exit_mode", ["break", "caller_error"])
+async def test_partially_consumed_stream_abandoned_ends_with_other_error(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    is_async: bool,
+    exit_mode: str,
+) -> None:
+    frame = _gemini_payload(
+        [{"text": "chunk"}],
+        model="gemini-2.5-flash",
+        input_tokens=4,
+        output_tokens=2,
+        response_id="abandoned-1",
+    )
+    transport = ghttpx.MockTransport(
+        lambda _req: _sse_response([frame, frame])
+    )
+    client = genai.Client(
+        api_key="test-key",
+        vertexai=False,
+        http_options=types.HttpOptions(
+            client_args={"transport": transport},
+            async_client_args={"transport": transport},
+        ),
+    )
+
+    async def _consume_and_abandon_async() -> None:
+        stream = await client.aio.models.generate_content_stream(
+            model="gemini-2.5-flash", contents="Hello"
+        )
+        async for _chunk in stream:
+            if exit_mode == "caller_error":
+                raise RuntimeError("boom during bare async iteration")
+            break
+
+    def _consume_and_abandon_sync() -> None:
+        stream = client.models.generate_content_stream(
+            model="gemini-2.5-flash", contents="Hello"
+        )
+        for _chunk in stream:
+            if exit_mode == "caller_error":
+                raise RuntimeError("boom during bare sync iteration")
+            break
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
+        before = context.get_current()
+        with (
+            pytest.raises(RuntimeError, match="boom during bare")
+            if exit_mode == "caller_error"
+            else nullcontext()
+        ):
+            if is_async:
+                await _consume_and_abandon_async()
+            else:
+                _consume_and_abandon_sync()
+        gc.collect()
+        assert context.get_current() is before
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "abandoned stream"
+    assert (span.attributes or {})[ERROR_TYPE] == "_OTHER"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_async", "stream", "cassette_name"),
+    [
+        (False, True, "tool_calling_streaming_conformance.yaml"),
+        (True, False, "tool_calling_conformance.yaml"),
+        (True, True, "tool_calling_streaming_conformance.yaml"),
+    ],
+    ids=["sync-stream", "async-nonstream", "async-stream"],
+)
+async def test_cassette_backed_afc_async_and_streaming(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+    logger_provider: LoggerProvider,
+    span_exporter: InMemorySpanExporter,
+    vcr: Any,
+    is_async: bool,
+    stream: bool,
+    cassette_name: str,
+) -> None:
+    def get_weather(location: str) -> str:
+        """Get weather for location"""
+        return "sunny"
+
+    get_weather.__annotations__ = {"location": str, "return": str}
+    cassette_path = str(_CONFORMANCE_CASSETTES_DIR / cassette_name)
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        with vcr.use_cassette(cassette_path):
+            client = genai.Client(
+                api_key="test_google_genai_api_key",
+                vertexai=False,
+            )
+            if is_async and stream:
+                async_stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="What is the weather in Boston?",
+                    config={"tools": [get_weather]},
+                )
+                async with async_stream:
+                    text = "".join(
+                        [chunk.text or "" async for chunk in async_stream]
+                    )
+            elif is_async:
+                resp = await client.aio.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="What is the weather in Boston?",
+                    config={"tools": [get_weather]},
+                )
+                text = resp.text or ""
+            else:
+                sync_stream = client.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="What is the weather in Boston?",
+                    config={"tools": [get_weather]},
+                )
+                with sync_stream:
+                    text = "".join(chunk.text or "" for chunk in sync_stream)
+
+    assert text == "The weather in Boston is sunny."
+    spans = list(span_exporter.get_finished_spans())
+    turn1 = _span_with_response_id(spans, "SDDyari6N5-o5NoPoc-H2AU")
+    turn2 = _span_with_response_id(spans, "STDyaoPFMfzMytMP4p6H6AU")
+    tool_span = next(s for s in spans if s.name == "execute_tool get_weather")
+    assert len(spans) == 3
+
+    assert len({s.context.trace_id for s in (turn1, tool_span, turn2)}) == 1
+    assert turn1.status.status_code == StatusCode.UNSET
+    assert tool_span.status.status_code == StatusCode.UNSET
+    assert turn2.status.status_code == StatusCode.UNSET
+    assert turn1.attributes is not None
+    assert turn2.attributes is not None
+    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 44
+    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 73
+    assert turn1.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("stop",)
+    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 74
+    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
+    assert turn2.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("stop",)
+    if stream:
+        assert (
+            turn1.attributes[gen_ai_attributes.GEN_AI_REQUEST_STREAM] is True
+        )
+        assert (
+            turn2.attributes[gen_ai_attributes.GEN_AI_REQUEST_STREAM] is True
+        )
 
 
 def test_afc_reusing_config_across_calls_does_not_double_wrap_tools(
@@ -560,6 +1245,15 @@ def test_afc_tool_cross_provider_inference_is_not_suppressed_or_merged(
     ]
     turn1, openai_span, tool_span, turn2 = spans
     assert openai_span.parent == tool_span.context
+    assert (
+        len(
+            {
+                s.context.trace_id
+                for s in (turn1, openai_span, tool_span, turn2)
+            }
+        )
+        == 1
+    )
     for gemini_span in (turn1, turn2):
         attrs = gemini_span.attributes or {}
         assert "openai.response.service_tier" not in attrs
@@ -748,12 +1442,9 @@ async def test_afc_provider_error_on_second_turn_fails_only_second_turn_span(
         assert context.get_current() is before
 
     spans = list(span_exporter.get_finished_spans())
-    assert [s.name for s in spans] == [
-        "generate_content gemini-2.5-pro",
-        "execute_tool ask_expert",
-        "generate_content gemini-2.5-pro",
-    ]
-    turn1, tool_span, turn2 = spans
+    turn1 = _span_with_response_id(spans, "outer-turn-1")
+    tool_span = next(s for s in spans if s.name == "execute_tool ask_expert")
+    turn2 = next(s for s in spans if s is not turn1 and s is not tool_span)
     assert turn1.status.status_code == StatusCode.UNSET
     assert tool_span.status.status_code == StatusCode.UNSET
     assert turn2.status.status_code == StatusCode.ERROR

@@ -1,1 +1,1 @@
-End each `generate_content` inference span before running tools during automatic function calling.
+Emit one `generate_content` inference span per model call during automatic function calling instead of wrapping the whole loop.
