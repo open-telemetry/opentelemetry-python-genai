@@ -538,18 +538,30 @@ def test_run_rejected_before_it_starts_reports_no_token_usage(
     assert attr(rejected, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
 
 
-class _ModelWithoutTokenUsage(FakeCodeModel):
+class _ModelWithTokenUsageOnlyOnTheFirstCall(NeverFinishingCodeModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
     def generate(self, messages: list[Any], **kwargs: Any) -> ChatMessage:
         message = super().generate(messages, **kwargs)
-        message.token_usage = None
+        self.calls += 1
+        if self.calls > 1:
+            message.token_usage = None
         return message
 
 
-def test_run_with_a_step_without_token_counts_reports_no_token_usage(
-    instrument_with_content, span_exporter
+@pytest.mark.parametrize("stream", [False, True])
+def test_run_with_a_later_step_without_token_counts_reports_no_token_usage(
+    instrument_with_content, span_exporter, stream: bool
 ) -> None:
-    agent = CodeAgent(tools=[], model=_ModelWithoutTokenUsage(), max_steps=3)
-    agent.run("Test question")
+    agent = CodeAgent(
+        tools=[], model=_ModelWithTokenUsageOnlyOnTheFirstCall(), max_steps=2
+    )
+    if stream:
+        list(agent.run("Test question", stream=True))
+    else:
+        agent.run("Test question")
 
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
