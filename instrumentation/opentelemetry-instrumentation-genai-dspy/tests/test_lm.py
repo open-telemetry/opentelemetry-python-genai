@@ -1432,29 +1432,6 @@ def test_extract_multimodal_and_generic_parts() -> None:
     assert extracted_av.parts[0].content is None
     assert extracted_av.parts[1].content is None
 
-    av_dict_msg = _extract_single_message(
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "audio",
-                    "data": "aGVsbG8=",
-                    "media_type": "audio/wav",
-                },
-                {
-                    "type": "video",
-                    "data": "aGVsbG8=",
-                    "media_type": "video/mp4",
-                },
-            ],
-        }
-    )
-    assert av_dict_msg is not None
-    assert av_dict_msg.parts == [
-        BlobPart(mime_type="audio/wav", modality="audio"),
-        BlobPart(mime_type="video/mp4", modality="video"),
-    ]
-
     # 4. GenericPart fallback for other parts (refusal, citation, custom dict, invalid b64)
     if hasattr(dspy, "lm15"):
         refusal_msg = dspy.lm15.Message(

@@ -132,7 +132,29 @@ class LMScenario(Scenario):
             content_capture="SPAN_ONLY",
         ):
             lm = FakeLM(responses=["Paris"])
-            lm("What is the capital of France?")
+            lm(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "What is the capital of France?",
+                            },
+                            {
+                                "type": "audio",
+                                "data": "aGVsbG8=",
+                                "media_type": "audio/wav",
+                            },
+                            {
+                                "type": "video",
+                                "data": "aGVsbG8=",
+                                "media_type": "video/mp4",
+                            },
+                        ],
+                    }
+                ]
+            )
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
@@ -160,6 +182,36 @@ class LMScenario(Scenario):
         }
         for name, expected in expected_usage.items():
             assert _attr(span, name) == expected, name
+
+        input_messages = _attr(span, "gen_ai.input.messages")
+        assert input_messages == [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "type": "text",
+                        "content": "What is the capital of France?",
+                    },
+                    {
+                        "type": "blob",
+                        "modality": "audio",
+                        "mime_type": "audio/wav",
+                    },
+                    {
+                        "type": "blob",
+                        "modality": "video",
+                        "mime_type": "video/mp4",
+                    },
+                ],
+            }
+        ]
+        blob_parts = [
+            part
+            for part in input_messages[0]["parts"]
+            if part["type"] == "blob"
+        ]
+        assert len(blob_parts) == 2
+        assert all("content" not in part for part in blob_parts)
 
 
 class LMResponsesScenario(Scenario):
