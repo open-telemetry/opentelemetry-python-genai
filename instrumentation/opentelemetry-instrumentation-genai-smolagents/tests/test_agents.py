@@ -710,6 +710,28 @@ def test_run_reports_token_usage_without_content_capture(
     assert attr(agent_span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
 
 
+@pytest.mark.parametrize("drain", [True, False])
+def test_finished_streaming_run_does_not_keep_its_steps_alive(
+    instrument_no_content, drain: bool
+) -> None:
+    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=3)
+    stream = agent.run("Test question", stream=True)
+    for chunk in stream:
+        if not drain and isinstance(chunk, ActionStep):
+            break
+    del chunk
+    stream.close()
+    step_ref = weakref.ref(
+        next(s for s in agent.memory.steps if isinstance(s, ActionStep))
+    )
+
+    # The caller still holds the finished stream.
+    agent.memory.reset()
+    gc.collect()
+
+    assert step_ref() is None
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_run_that_exhausts_max_steps_is_not_reported_as_a_plain_stop(
     instrument_with_content, span_exporter, stream: bool
@@ -1142,6 +1164,11 @@ def test_managed_agent_run_is_recorded(
         attr(managed_span, GenAI.GEN_AI_AGENT_DESCRIPTION) == "Runs searches."
     )
     assert attr(manager_span, GenAI.GEN_AI_AGENT_DESCRIPTION) is None
+    # Each run reports only the token usage of its own steps.
+    assert attr(manager_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 10
+    assert attr(manager_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 6
+    assert attr(managed_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 4
+    assert attr(managed_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 2
     # Managed agents are exposed to the manager model as tools.
     definitions = parse_messages(manager_span, GenAI.GEN_AI_TOOL_DEFINITIONS)
     assert [definition["name"] for definition in definitions] == [
