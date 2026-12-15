@@ -789,14 +789,13 @@ class ChatAudioOutputScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        output_parts: set[tuple[str, str | None]] = set()
         for span in _chat_spans(report):
-            output_parts |= _message_part_type_and_modality(
+            output_parts = _message_part_type_and_modality(
                 _attr(span, "gen_ai.output.messages")
             )
-        assert ("blob", "audio") in output_parts, (
-            f"expected ('blob', 'audio') on output messages, saw {output_parts}"
-        )
+            assert ("blob", "audio") in output_parts, (
+                f"expected ('blob', 'audio') on output messages, saw {output_parts}"
+            )
 
 
 class ChatOpenAIResponsesScenario(Scenario):
