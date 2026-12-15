@@ -8,6 +8,7 @@ import gc
 import inspect
 import timeit
 from collections.abc import AsyncGenerator, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
@@ -182,6 +183,27 @@ def test_sync_stream_wrapper_fails_base_exception_stream_errors():
     assert wrapper._self_failures == [error]
 
 
+def test_close_during_nested_stream_read_preserves_error() -> None:
+    error = ConnectionError("disconnected")
+
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            outer.close()
+            raise error
+
+    stream = ClosingStream()
+    inner = _TestSyncStreamWrapper(stream)
+    outer = _TestSyncStreamWrapper(inner)
+    with pytest.raises(ConnectionError) as raised:
+        next(outer)
+
+    assert raised.value is error
+    assert stream.close_count == 1
+    for wrapper in (inner, outer):
+        assert wrapper._self_stop_count == 0
+        assert wrapper._self_failures == [error]
+
+
 def test_sync_stream_wrapper_close_stops_once():
     stream = _FakeSyncStream(chunks=["chunk"])
     wrapper = _TestSyncStreamWrapper(stream)
@@ -192,6 +214,40 @@ def test_sync_stream_wrapper_close_stops_once():
     assert stream.close_count == 2
     assert wrapper._self_stop_count == 1
     assert not wrapper._self_failures
+
+
+def test_explicit_close_from_another_thread_ends_stream() -> None:
+    class Stream(_FakeSyncStream):
+        def __next__(self) -> str:
+            worker.submit(wrapper.close).result()
+            assert wrapper._self_stop_count == 1
+            return "chunk"
+
+    stream = Stream()
+    wrapper = _TestSyncStreamWrapper(stream)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        assert next(wrapper) == "chunk"
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
+    assert not wrapper._self_failures
+
+
+def test_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestSyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    wrapper = Wrapper(ClosingStream())
+    assert next(wrapper) == "last chunk"
+    assert wrapper._self_stop_count == 1
+    wrapper.close()
+    assert wrapper._self_stop_count == 1
 
 
 def test_sync_stream_wrapper_close_fails_with_close_error():
@@ -516,6 +572,43 @@ def test_async_stream_wrapper_close_stops_once():
         assert wrapper._self_stop_count == 1
         assert not wrapper._self_failures
 
+    asyncio.run(exercise())
+
+
+@pytest.mark.asyncio
+async def test_explicit_close_from_another_task_ends_stream() -> None:
+    class Stream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            await asyncio.create_task(wrapper.close())
+            assert wrapper._self_stop_count == 1
+            return "chunk"
+
+    stream = Stream()
+    wrapper = _TestAsyncStreamWrapper(stream)
+    assert await anext(wrapper) == "chunk"
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
+    assert not wrapper._self_failures
+
+
+def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            await wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestAsyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    async def exercise() -> None:
+        assert await anext(wrapper) == "last chunk"
+        assert wrapper._self_stop_count == 1
+        await wrapper.close()
+        assert wrapper._self_stop_count == 1
+
+    wrapper = Wrapper(ClosingStream())
     asyncio.run(exercise())
 
 
