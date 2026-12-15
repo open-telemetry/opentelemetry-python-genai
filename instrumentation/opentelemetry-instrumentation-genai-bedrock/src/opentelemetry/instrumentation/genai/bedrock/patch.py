@@ -38,6 +38,7 @@ from .extractors import (
     extract_invoke_inline_agent_request,
     extract_invoke_model_request,
     extract_invoke_model_response,
+    extract_invoke_model_service_tier,
     extract_retrieve_and_generate_model,
     extract_retrieve_and_generate_request,
     extract_retrieve_and_generate_response,
@@ -266,6 +267,7 @@ def _handle_invoke_model(
             )
 
     if is_stream:
+        extract_invoke_model_service_tier(response, invocation)
         if "body" in response:
             response["body"] = BedrockInvokeModelStreamWrapper(
                 response["body"],
@@ -374,6 +376,7 @@ async def _handle_async_invoke_model(
             )
 
     if is_stream:
+        extract_invoke_model_service_tier(response, invocation)
         if "body" in response:
             response["body"] = AsyncBedrockInvokeModelStreamWrapper(
                 response["body"],
