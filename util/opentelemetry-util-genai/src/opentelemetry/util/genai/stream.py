@@ -7,16 +7,7 @@ import inspect
 import logging
 import timeit
 from abc import ABCMeta, abstractmethod
-from collections.abc import (
-    AsyncGenerator,
-    AsyncIterable,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Generator,
-    Iterable,
-    Iterator,
-)
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from functools import wraps
 from types import TracebackType
@@ -263,17 +254,16 @@ class SyncStreamWrapper(
             return False
 
     def _finalize_on_close(self, wrapped: WrappedT) -> WrappedT:
-        """Proxy ``wrapped`` so closing it finalizes this wrapper."""
-        return finalize_on_close(
-            wrapped,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        """Proxy ``wrapped`` so closing it closes this wrapper."""
+        return cast(WrappedT, _CloseHookProxy(wrapped, self._close_with))
 
     def close(self) -> None:
+        self._close_with(self._self_stream.close)
+
+    def _close_with(self, close: Callable[[], object]) -> None:
         with self._execution_context():
             try:
-                self._self_stream.close()
+                close()
             except BaseException as error:
                 self._finalize_failure(error)
                 raise
@@ -458,9 +448,12 @@ class AsyncStreamWrapper(
 
     def _sync_close(self) -> Any:
         """Close a stream exposing a synchronous ``close`` and finalize telemetry."""
+        return self._sync_close_with(self._self_stream.close)
+
+    def _sync_close_with(self, close: Callable[[], Any]) -> Any:
         with self._execution_context():
             try:
-                res = self._self_stream.close()
+                res = close()
             except BaseException as error:
                 self._finalize_failure(error)
                 _logger.debug(
@@ -474,11 +467,12 @@ class AsyncStreamWrapper(
             return res
 
     def _finalize_on_aclose(self, wrapped: WrappedT) -> WrappedT:
-        """Proxy ``wrapped`` so async-closing it finalizes this wrapper."""
-        return finalize_on_aclose(
-            wrapped,
-            self._finalize_success,
-            execution_context=self._execution_context,
+        """Proxy ``wrapped`` so closing it closes this wrapper."""
+        return cast(
+            WrappedT,
+            _AcloseHookProxy(
+                wrapped, self._sync_close_with, self._await_close
+            ),
         )
 
     if TYPE_CHECKING:
@@ -647,6 +641,35 @@ class AsyncToolStreamWrapper(AsyncStreamWrapper[ChunkT]):
 _ExecutionContextFactory = Callable[[], AbstractContextManager[None]]
 
 
+class _CloseHookProxy(_ObjectProxy):
+    """Routes ``close`` on ``wrapped`` through a stream wrapper's close path."""
+
+    def __init__(
+        self,
+        wrapped: object,
+        close_with: Callable[[Callable[[], Any]], Any],
+    ) -> None:
+        super().__init__(wrapped)
+        self._self_close_with = close_with
+
+    def close(self) -> Any:
+        return self._self_close_with(self.__wrapped__.close)
+
+
+class _AcloseHookProxy(_CloseHookProxy):
+    def __init__(
+        self,
+        wrapped: object,
+        close_with: Callable[[Callable[[], Any]], Any],
+        await_close: Callable[[Awaitable[Any]], Awaitable[Any]],
+    ) -> None:
+        super().__init__(wrapped, close_with)
+        self._self_await_close = await_close
+
+    async def aclose(self) -> Any:
+        return await self._self_await_close(self.__wrapped__.aclose())
+
+
 class _CloseFinalizingProxy(_ObjectProxy):
     def __init__(
         self,
@@ -697,6 +720,10 @@ def finalize_on_close(
     same way the stream wrapper scopes its own ``close``; a stream wrapper
     passes its ``_execution_context`` so this cleanup path finalizes in the
     same context as the others.
+
+    .. deprecated:: 1.4b0
+        Use ``SyncStreamWrapper._finalize_on_close`` instead, which also
+        records errors raised by ``close``.
     """
     return cast(
         WrappedT, _CloseFinalizingProxy(wrapped, finalize, execution_context)
@@ -708,130 +735,15 @@ def finalize_on_aclose(
     finalize: Callable[[], None],
     execution_context: _ExecutionContextFactory | None = None,
 ) -> WrappedT:
-    """Async counterpart of ``finalize_on_close``, hooking ``aclose``."""
+    """Async counterpart of ``finalize_on_close``, hooking ``aclose``.
+
+    .. deprecated:: 1.4b0
+        Use ``AsyncStreamWrapper._finalize_on_aclose`` instead, which also
+        records errors raised by ``close`` / ``aclose``.
+    """
     return cast(
         WrappedT, _AcloseFinalizingProxy(wrapped, finalize, execution_context)
     )
-
-
-class RawBodyState:
-    """Exhaustion and failure state for a tracked HTTP response byte stream.
-
-    Returned by :func:`track_raw_body` so a raw-response close hook can
-    distinguish a caller-interrupted stream from one that drained to EOF or
-    failed mid-read.
-    """
-
-    __slots__ = ("exhausted", "failed")
-    exhausted: bool
-    failed: bool
-
-    def __init__(self, *, exhausted: bool = False) -> None:
-        self.exhausted = exhausted
-        self.failed = False
-
-
-class _BaseTrackingByteStream(_ObjectProxy):
-    """Transparent proxy base for tracking HTTP byte-stream EOF and errors."""
-
-    def __init__(self, stream: object, state: RawBodyState) -> None:
-        super().__init__(stream)
-        self._self_state = state
-
-
-class _SyncTrackingByteStream(_BaseTrackingByteStream):
-    def __iter__(self) -> Iterator[bytes]:
-        try:
-            iterator = iter(self.__wrapped__)
-        except BaseException:
-            self._self_state.failed = True
-            raise
-
-        def _drive() -> Iterator[bytes]:
-            try:
-                while True:
-                    try:
-                        chunk = next(iterator)
-                    except StopIteration:
-                        self._self_state.exhausted = True
-                        return
-                    except BaseException:
-                        self._self_state.failed = True
-                        raise
-                    yield chunk
-            finally:
-                if isinstance(iterator, Generator):
-                    iterator.close()
-
-        return _drive()
-
-
-class _AsyncTrackingByteStream(_BaseTrackingByteStream):
-    # wrapt.ObjectProxy defines __iter__ unconditionally; hide it on async-only
-    # streams so isinstance(..., Iterable) and iter() match the wrapped stream.
-    if not TYPE_CHECKING:
-        __iter__ = None
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        try:
-            iterator = aiter(self.__wrapped__)
-        except BaseException:
-            self._self_state.failed = True
-            raise
-
-        async def _drive() -> AsyncIterator[bytes]:
-            try:
-                while True:
-                    try:
-                        chunk = await anext(iterator)
-                    except StopAsyncIteration:
-                        self._self_state.exhausted = True
-                        return
-                    except BaseException:
-                        self._self_state.failed = True
-                        raise
-                    yield chunk
-            finally:
-                if isinstance(iterator, AsyncGenerator):
-                    await iterator.aclose()
-
-        return _drive()
-
-
-class _DualTrackingByteStream(
-    _SyncTrackingByteStream, _AsyncTrackingByteStream
-):
-    pass
-
-
-def track_raw_body(http_response: object) -> RawBodyState:
-    """Track whether an HTTP response's byte stream reaches EOF or fails.
-
-    Wraps ``http_response.stream`` in place when present and not already
-    consumed (for example on ``httpx`` / ``httpx2`` responses, where
-    ``is_stream_consumed`` flips when iteration starts rather than at EOF).
-    """
-    state = RawBodyState(
-        exhausted=bool(getattr(http_response, "is_stream_consumed", False))
-    )
-    stream: object = getattr(http_response, "stream", None)
-    if state.exhausted or stream is None:
-        return state
-    has_sync = callable(getattr(stream, "__iter__", None))
-    has_async = callable(getattr(stream, "__aiter__", None))
-    if has_sync and has_async:
-        proxy: _BaseTrackingByteStream = _DualTrackingByteStream(stream, state)
-    elif has_sync:
-        proxy = _SyncTrackingByteStream(stream, state)
-    elif has_async:
-        proxy = _AsyncTrackingByteStream(stream, state)
-    else:
-        return state
-    try:
-        setattr(http_response, "stream", proxy)
-    except (AttributeError, TypeError):
-        pass
-    return state
 
 
 class SyncStreamManagerWrapper(
@@ -998,11 +910,9 @@ __all__ = [
     "AsyncStreamManagerWrapper",
     "AsyncStreamWrapper",
     "AsyncToolStreamWrapper",
-    "RawBodyState",
     "SyncStreamManagerWrapper",
     "SyncStreamWrapper",
     "SyncToolStreamWrapper",
     "finalize_on_aclose",
     "finalize_on_close",
-    "track_raw_body",
 ]
