@@ -11,3 +11,9 @@ exclude_samples = [
   "telemetry.sdk.name",
   "telemetry.sdk.version",
 ]
+
+# Added in open-telemetry/semantic-conventions-genai#689 after the pinned
+# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #689.
+[[live-check.finding_filters]]
+sample_names = ["gen_ai.agent.invocation.root"]
+exclude = ["missing_attribute"]
