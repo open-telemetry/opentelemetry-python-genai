@@ -180,6 +180,11 @@ def _extract_prompt_context(
     return _PromptContext(name=name, variables=effective_variables)
 
 
+def _service_tier(source: Mapping[str, object] | None) -> str | None:
+    tier = source.get("service_tier") if source else None
+    return tier if isinstance(tier, str) else None
+
+
 def _conversation_id(metadata: dict[str, Any] | None) -> str | None:
     """Return the conversation id from a run's own metadata."""
     if not metadata:
@@ -534,6 +539,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         seed = None
         temperature = None
         max_tokens = None
+        request_service_tier = None
 
         if params is not None:
             request_choice_count = params.get("n")
@@ -550,6 +556,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                 )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
             seed = params.get("seed")
+            request_service_tier = _service_tier(params)
             temperature = params.get("temperature")
             max_tokens = (
                 params.get("max_completion_tokens")
@@ -598,6 +605,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation.presence_penalty = presence_penalty
         llm_invocation.stop_sequences = stop_sequences
         llm_invocation.seed = seed
+        llm_invocation.request_service_tier = request_service_tier
         llm_invocation.temperature = temperature
         llm_invocation.max_tokens = max_tokens
         if params is not None:
@@ -652,6 +660,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         served_model: str | None = None
         generation_model: str | None = None
         generation_response_id: str | None = None
+        response_service_tier = _service_tier(response.llm_output)
         for generation in getattr(response, "generations", []):
             for chat_generation in generation:
                 message = chat_generation.message
@@ -681,6 +690,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     finish_reason = generation_info.get(
                         "finish_reason"
                     ) or generation_info.get("done_reason")
+                if response_service_tier is None:
+                    response_service_tier = _service_tier(
+                        generation_info
+                    ) or _service_tier(message.response_metadata)
 
                 if chat_generation.message:
                     # Responses API (RAPI) may include the served model in the
@@ -844,6 +857,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             llm_invocation.response_model_name = response_model
         if response_id is not None:
             llm_invocation.response_id = response_id
+        llm_invocation.response_service_tier = response_service_tier
 
         llm_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)

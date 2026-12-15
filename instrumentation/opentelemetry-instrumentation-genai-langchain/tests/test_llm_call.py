@@ -1652,7 +1652,10 @@ def assert_duration_metric(metric, parent_span):
 
 
 def assert_duration_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    # Older langchain-openai doesn't surface the response service tier.
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1716,7 +1719,9 @@ def assert_token_usage_metric(metric, parent_span):
 
 
 def assert_token_usage_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1992,7 +1997,7 @@ def test_chat_openai_reasoning_token_details(
 )
 @pytest.mark.vcr()
 def test_chat_openai_flex_tier_token_details(
-    span_exporter, start_instrumentation, chat_openai_reasoning
+    span_exporter, metric_reader, start_instrumentation, chat_openai_reasoning
 ):
     # OpenAI only caches prompts of at least 1024 tokens.
     llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
@@ -2027,6 +2032,17 @@ def test_chat_openai_flex_tier_token_details(
         )
         == 512
     )
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
+
+    metrics = metric_reader.get_metrics_data().resource_metrics[0]
+    (duration,) = [
+        metric
+        for metric in metrics.scope_metrics[0].metrics
+        if metric.name == "gen_ai.client.inference.duration"
+    ]
+    (point,) = duration.data.data_points
+    assert point.attributes["gen_ai.response.service_tier"] == "flex"
 
 
 @pytest.mark.vcr()
