@@ -33,6 +33,21 @@ _REALTIME_EVENTS: tuple[dict[str, Any], ...] = (
             "type": "realtime",
             "id": "sess_conformance",
             "model": "gpt-realtime-2025-08-28",
+            "instructions": "You are a concise voice assistant.",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "description": "Get the current weather for a city",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                        },
+                        "required": ["city"],
+                    },
+                }
+            ],
         },
     },
     {
@@ -48,10 +63,26 @@ _REALTIME_EVENTS: tuple[dict[str, Any], ...] = (
         "item_id": "item_1",
     },
     {
+        "type": "conversation.item.added",
+        "event_id": "evt_item_user_1",
+        "item": {
+            "id": "item_1",
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_audio",
+                    "audio": "AAAA",
+                    "transcript": None,
+                }
+            ],
+        },
+    },
+    {
         "type": "response.created",
-        "event_id": "evt_response_created",
+        "event_id": "evt_response_created_1",
         "response": {
-            "id": "resp_conformance",
+            "id": "resp_conformance_1",
             "object": "realtime.response",
             "status": "in_progress",
             "conversation_id": "conv_conformance",
@@ -59,16 +90,49 @@ _REALTIME_EVENTS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "type": "conversation.item.input_audio_transcription.completed",
+        "event_id": "evt_transcript_1",
+        "item_id": "item_1",
+        "content_index": 0,
+        "transcript": "What is the weather in Seattle?",
+        "usage": {
+            "type": "tokens",
+            "total_tokens": 8,
+            "input_tokens": 3,
+            "output_tokens": 5,
+        },
+    },
+    {
         "type": "response.done",
-        "event_id": "evt_response_done",
+        "event_id": "evt_response_done_1",
         "response": {
-            "id": "resp_conformance",
+            "id": "resp_conformance_1",
             "object": "realtime.response",
             "status": "completed",
             "conversation_id": "conv_conformance",
             "output_modalities": ["audio"],
             "max_output_tokens": 1024,
-            "output": [],
+            "output": [
+                {
+                    "id": "item_assistant_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_audio",
+                            "audio": "BBBB",
+                            "transcript": "Let me check Seattle weather.",
+                        }
+                    ],
+                },
+                {
+                    "id": "item_fn_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Seattle"}',
+                },
+            ],
             "usage": {
                 "total_tokens": 90,
                 "input_tokens": 50,
@@ -85,6 +149,65 @@ _REALTIME_EVENTS: tuple[dict[str, Any], ...] = (
                 "output_token_details": {
                     "text_tokens": 10,
                     "audio_tokens": 30,
+                },
+            },
+        },
+    },
+    {
+        "type": "conversation.item.added",
+        "event_id": "evt_tool_output_1",
+        "item": {
+            "id": "item_tool_1",
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": '{"temp_f": 55, "conditions": "rain"}',
+        },
+    },
+    {
+        "type": "response.created",
+        "event_id": "evt_response_created_2",
+        "response": {
+            "id": "resp_conformance_2",
+            "object": "realtime.response",
+            "status": "in_progress",
+            "conversation_id": "conv_conformance",
+            "output": [],
+        },
+    },
+    {
+        "type": "response.done",
+        "event_id": "evt_response_done_2",
+        "response": {
+            "id": "resp_conformance_2",
+            "object": "realtime.response",
+            "status": "completed",
+            "conversation_id": "conv_conformance",
+            "output_modalities": ["text"],
+            "max_output_tokens": 1024,
+            "output": [
+                {
+                    "id": "item_assistant_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "It is 55 degrees and raining in Seattle.",
+                        }
+                    ],
+                }
+            ],
+            "usage": {
+                "total_tokens": 60,
+                "input_tokens": 40,
+                "output_tokens": 20,
+                "input_token_details": {
+                    "text_tokens": 40,
+                    "audio_tokens": 0,
+                },
+                "output_token_details": {
+                    "text_tokens": 20,
+                    "audio_tokens": 0,
                 },
             },
         },
@@ -118,7 +241,7 @@ class RealtimeScenario(Scenario):
     and realtime session lifecycle events with no metrics.
     """
 
-    expected_spans = {"user_speech": 1, "realtime_inference": 1}
+    expected_spans = {"user_speech": 1, "realtime_inference": 2}
     expected_metrics = ()
     # Realtime spans, events, and session id were added in
     # open-telemetry/semantic-conventions-genai#394 after the pinned registry.
@@ -180,3 +303,40 @@ class RealtimeScenario(Scenario):
         ]
         assert "gen_ai.client.realtime_session.started" in event_names
         assert "gen_ai.client.realtime_session.ended" in event_names
+
+        inf_spans = [
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and _attr(entry["span"], "gen_ai.operation.name")
+            == "realtime_inference"
+        ]
+        assert len(inf_spans) == 2
+
+        input_part_types: set[str] = set()
+        output_part_types: set[str] = set()
+        for span in inf_spans:
+            assert _attr(span, "gen_ai.system_instructions")
+            assert _attr(span, "gen_ai.tool.definitions")
+            for message in _attr(span, "gen_ai.input.messages") or []:
+                for part in message["parts"]:
+                    input_part_types.add(part["type"])
+            for message in _attr(span, "gen_ai.output.messages") or []:
+                for part in message["parts"]:
+                    output_part_types.add(part["type"])
+
+        assert {"transcription", "tool_call_response"} <= input_part_types, (
+            f"expected transcription and tool_call_response in inputs, saw {input_part_types}"
+        )
+        assert {"transcription", "tool_call", "text"} <= output_part_types, (
+            f"expected transcription, tool_call, and text in outputs, saw {output_part_types}"
+        )
+        assert "blob" not in input_part_types
+        assert "blob" not in output_part_types
+
+
+def _attr(span: dict[str, Any], name: str) -> Any:
+    for attribute in span["attributes"]:
+        if attribute["name"] == name:
+            return attribute["value"]
+    return None

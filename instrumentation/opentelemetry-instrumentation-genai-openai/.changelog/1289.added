@@ -1,0 +1,1 @@
+Add opt-in content capture (instructions, tool definitions, text, speech transcripts, images, and tool calls/results) for OpenAI Realtime API ``realtime_inference`` spans.
