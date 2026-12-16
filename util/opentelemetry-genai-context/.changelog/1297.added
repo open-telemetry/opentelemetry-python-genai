@@ -1,0 +1,1 @@
+Add `opentelemetry-genai-context` with OpenTelemetry `Context` keys and helpers for GenAI agent/runner/conversation propagation, async generator scoping, and client leaf-operation suppression.
