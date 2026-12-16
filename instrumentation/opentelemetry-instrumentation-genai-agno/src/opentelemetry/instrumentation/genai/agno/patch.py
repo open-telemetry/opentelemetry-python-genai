@@ -63,6 +63,7 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     extract_session_id,
     format_content,
     format_retrieval_document,
+    is_agno_team,
     is_message_like,
     is_message_sequence,
     is_workflow_execution_input,
@@ -700,9 +701,25 @@ def _build_single_input_message(
     return None
 
 
+def _builds_user_message(input_val: object) -> bool:
+    """Whether Agno builds the user message itself, adding the run's media.
+
+    Agno sends a ``Message``, a dict or any other object as given, so the
+    run's ``images``/``audio``/``videos``/``files`` never reach the model.
+    """
+    if input_val is None or isinstance(input_val, str):
+        return True
+    if is_message_sequence(input_val) or isinstance(
+        input_val, (bytes, bytearray)
+    ):
+        return False
+    return isinstance(input_val, Sequence)
+
+
 def _build_user_input_messages(
     input_val: object,
     *,
+    attach_to_last_user_message: bool,
     images: Sequence[Image] | None = None,
     audio: Sequence[Audio] | None = None,
     videos: Sequence[Video] | None = None,
@@ -711,13 +728,17 @@ def _build_user_input_messages(
     if is_message_sequence(input_val):
         input_seq = cast("Sequence[object]", input_val)
         messages: list[InputMessage] = []
+        # A Team sends the run's media with the last user message of a list;
+        # an Agent sends the list as given.
         extra_idx = -1
-        for idx in reversed(range(len(input_seq))):
-            if _get_property_value(input_seq[idx], "role") == Role.USER.value:
-                extra_idx = idx
-                break
-        if extra_idx == -1 and len(input_seq) > 0:
-            extra_idx = len(input_seq) - 1
+        if attach_to_last_user_message:
+            for idx in reversed(range(len(input_seq))):
+                if (
+                    _get_property_value(input_seq[idx], "role")
+                    == Role.USER.value
+                ):
+                    extra_idx = idx
+                    break
 
         for idx, item in enumerate(input_seq):
             is_extra_target = idx == extra_idx
@@ -737,6 +758,8 @@ def _build_user_input_messages(
                 messages.append(msg)
         return messages
 
+    if not _builds_user_message(input_val):
+        images, audio, videos, files = None, None, None, None
     single_msg = _build_single_input_message(
         input_val,
         extra_images=images,
@@ -760,6 +783,7 @@ def _set_invocation_input(
     bound = bind_arguments(wrapped, args, kwargs)
     messages = _build_user_input_messages(
         bound.get("input"),
+        attach_to_last_user_message=is_agno_team(instance),
         images=cast("Sequence[Image] | None", bound.get("images")),
         audio=cast("Sequence[Audio] | None", bound.get("audio")),
         videos=cast("Sequence[Video] | None", bound.get("videos")),
@@ -779,6 +803,17 @@ def _build_workflow_input_messages(
 ) -> list[InputMessage]:
     text = _extract_input_content(input_val) if input_val is not None else ""
     parts: list[MessagePart] = [TextPart(content=text)] if text else []
+    # The workflow hands a Message input to its steps as given, with its own
+    # media, alongside the run's media.
+    if is_message_like(input_val):
+        images = _combine_media(
+            _get_property_value(input_val, "images"), images
+        )
+        audio = _combine_media(_get_property_value(input_val, "audio"), audio)
+        videos = _combine_media(
+            _get_property_value(input_val, "videos"), videos
+        )
+        files = _combine_media(_get_property_value(input_val, "files"), files)
     parts.extend(
         extract_media_parts(
             images=images,

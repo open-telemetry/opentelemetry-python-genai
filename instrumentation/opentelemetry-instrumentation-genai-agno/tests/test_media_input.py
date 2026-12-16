@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from agno.agent import Agent
@@ -450,35 +451,157 @@ def test_agent_message_sequence_preserves_roles_and_attachments(
     )
 
 
-def test_agent_message_sequence_with_top_level_media(
+@pytest.mark.parametrize(
+    "agent_input",
+    [
+        pytest.param(
+            [
+                {"role": "system", "content": "System instruction"},
+                Message(role="user", content="User prompt"),
+            ],
+            id="message-list",
+        ),
+        pytest.param(
+            Message(role="user", content="User prompt"), id="message"
+        ),
+        pytest.param({"role": "user", "content": "User prompt"}, id="dict"),
+    ],
+)
+def test_agent_message_input_ignores_top_level_media(
+    instrument_agno_content_capture,
+    span_exporter,
+    agent_input: Any,
+) -> None:
+    """An Agent sends ready-made messages as-is, without top-level media."""
+    agent = Agent(name="top-media-agent", model=MockModel(id="mock-model"))
+    sent_urls: list[str] = []
+    _run_agent(
+        agent,
+        sent_image_urls=sent_urls,
+        input=agent_input,
+        images=[Image(url="https://example.com/top.png")],
+    )
+
+    assert not sent_urls
+    messages = span_exporter.get_finished_spans()[0].attributes.get(
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert messages is not None
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["parts"] == (
+        {"type": "text", "content": "User prompt"},
+    )
+
+
+def test_agent_mixed_list_is_one_user_message(
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Top-level media arguments are attached when input is a message sequence."""
-    agent = Agent(name="top-media-agent", model=MockModel(id="mock-model"))
-    top_img = Image(url="https://example.com/top.png")
-
+    """A list whose first item is not a message becomes one user message."""
+    agent = Agent(name="mixed-list-agent", model=MockModel(id="mock-model"))
     _run_agent(
         agent,
-        input=[
-            {"role": "system", "content": "System instruction"},
-            Message(role="user", content="User prompt"),
-        ],
-        images=[top_img],
+        input=["intro", Message(role="assistant", content="answer")],
     )
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    messages = spans[0].attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES)
-    assert messages is not None and len(messages) == 2
-    assert messages[0]["role"] == "system"
-    assert messages[1]["role"] == "user"
-    assert messages[1]["parts"] == (
-        {"type": "text", "content": "User prompt"},
+    messages = span_exporter.get_finished_spans()[0].attributes.get(
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert messages is not None and len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert [part["type"] for part in messages[0]["parts"]] == ["text"]
+
+
+def test_team_message_list_attaches_top_level_media_to_last_user_message(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """A Team sends top-level media with the last user message of a list."""
+    team = Team(
+        name="list-media-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    sent_urls: list[str] = []
+    _run_agent(
+        team,
+        sent_image_urls=sent_urls,
+        input=[
+            Message(role="user", content="First"),
+            Message(role="assistant", content="Reply"),
+            Message(role="user", content="Second"),
+        ],
+        images=[Image(url="https://example.com/top.png")],
+    )
+
+    assert sent_urls == ["https://example.com/top.png"]
+    messages = span_exporter.get_finished_spans()[0].attributes.get(
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert messages is not None
+    assert [message["parts"] for message in messages] == [
+        ({"type": "text", "content": "First"},),
+        ({"type": "text", "content": "Reply"},),
+        (
+            {"type": "text", "content": "Second"},
+            {
+                "type": "uri",
+                "modality": "image",
+                "uri": "https://example.com/top.png",
+            },
+        ),
+    ]
+
+
+def test_team_message_list_without_user_message_drops_top_level_media(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """A Team list without a user message has nowhere to send top-level media."""
+    team = Team(
+        name="no-user-media-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+    _run_agent(
+        team,
+        input=[{"role": "system", "content": "System instruction"}],
+        images=[Image(url="https://example.com/top.png")],
+    )
+
+    messages = span_exporter.get_finished_spans()[0].attributes.get(
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert messages is not None
+    assert all(
+        part["type"] == "text"
+        for message in messages
+        for part in message["parts"]
+    )
+
+
+def test_agent_message_dict_file_infers_mime_type_from_filename(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """A file mapping with only content and a filename gets its MIME type."""
+    agent = Agent(name="pdf-dict-agent", model=MockModel(id="mock-model"))
+    _run_agent(
+        agent,
+        input={
+            "role": "user",
+            "content": "Read",
+            "files": [{"content": b"%PDF-1.4", "filename": "report.pdf"}],
+        },
+    )
+
+    assert _input_parts(span_exporter) == (
+        {"type": "text", "content": "Read"},
         {
-            "type": "uri",
-            "modality": "image",
-            "uri": "https://example.com/top.png",
+            "type": "blob",
+            "modality": "document",
+            "mime_type": "application/pdf",
+            "content": b"%PDF-1.4",
         },
     )
 
@@ -831,3 +954,230 @@ def test_workflow_message_input_with_attachments(
             "uri": "https://example.com/wf_attach.png",
         },
     )
+
+
+def _workflow_input_messages(span_exporter: Any) -> Any:
+    spans = [
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
+        == "invoke_workflow"
+    ]
+    assert len(spans) == 1
+    return spans[0], spans[0].attributes.get(
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+
+
+async def _wait_for_background_tasks() -> None:
+    current = asyncio.current_task()
+    pending = [t for t in asyncio.all_tasks() if t is not current]
+    if pending:
+        await asyncio.wait_for(
+            asyncio.gather(*pending, return_exceptions=True), timeout=5.0
+        )
+
+
+def _mock_db_for_background_stream(workflow: Any) -> None:
+    # Newer Agno versions need a database for background streaming.
+    if getattr(workflow, "db", None) is None:
+        workflow.db = MagicMock()
+        if hasattr(workflow, "_has_async_db"):
+            workflow._has_async_db = MagicMock(return_value=False)
+        if hasattr(workflow, "read_or_create_session"):
+            session = MagicMock()
+            session.metadata = {}
+            workflow.read_or_create_session = MagicMock(return_value=session)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "background"])
+def test_workflow_message_input_combines_message_and_run_media(
+    instrument_agno_content_capture,
+    span_exporter,
+    mode: str,
+) -> None:
+    """Media inside a Message input is recorded with the run's own media."""
+    pytest.importorskip("fastapi")
+    from agno.workflow.workflow import Workflow
+
+    def step(step_input: Any) -> str:
+        return "done"
+
+    async def async_step(step_input: Any) -> str:
+        return "done"
+
+    # Agno 2.x cannot run an async step from Workflow.run.
+    workflow = Workflow(
+        name="msg-media-workflow",
+        steps=[step if mode == "sync" else async_step],
+        telemetry=False,
+    )
+    kwargs: dict[str, Any] = {
+        "input": Message(
+            role="user",
+            content="Inspect",
+            images=[Image(url="https://example.com/msg.png")],
+            files=[File(content=b"%PDF-1.4", mime_type="application/pdf")],
+        ),
+        "images": [Image(url="https://example.com/run.png")],
+    }
+    if mode == "sync":
+        workflow.run(**kwargs)
+    elif mode == "async":
+        asyncio.run(workflow.arun(**kwargs))
+    else:
+
+        async def _run_bg() -> None:
+            await workflow.arun(background=True, **kwargs)
+            await _wait_for_background_tasks()
+
+        asyncio.run(_run_bg())
+
+    _, messages = _workflow_input_messages(span_exporter)
+    assert messages is not None and len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert messages[0]["parts"] == (
+        {"type": "text", "content": "Inspect"},
+        {
+            "type": "uri",
+            "modality": "image",
+            "uri": "https://example.com/msg.png",
+        },
+        {
+            "type": "uri",
+            "modality": "image",
+            "uri": "https://example.com/run.png",
+        },
+        {
+            "type": "blob",
+            "modality": "document",
+            "mime_type": "application/pdf",
+            "content": b"%PDF-1.4",
+        },
+    )
+
+
+_WORKFLOW_MEDIA_PARTS = (
+    {"type": "text", "content": "Workflow describe"},
+    {
+        "type": "uri",
+        "modality": "image",
+        "uri": "https://example.com/wf.png",
+    },
+)
+
+
+def _run_workflow_media(mode: str) -> None:
+    """Run a media workflow through one public run path, stream or failure."""
+    from agno.workflow.workflow import Workflow
+
+    failing = mode.endswith("error")
+
+    def sync_step(step_input: Any):
+        yield "chunk 1"
+        yield "chunk 2"
+
+    async def async_step(step_input: Any):
+        yield "chunk 1"
+        yield "chunk 2"
+
+    # A custom executor's exception fails the run; a step list's is caught.
+    def failing_executor(execution_input: Any):
+        yield "chunk 1"
+        raise RuntimeError("workflow step failed")
+
+    async def afailing_executor(execution_input: Any):
+        yield "chunk 1"
+        raise RuntimeError("workflow step failed")
+
+    if mode.startswith("stream"):
+        steps: Any = failing_executor if failing else [sync_step]
+    else:
+        steps = afailing_executor if failing else [async_step]
+    workflow = Workflow(name="media-path-workflow", steps=steps)
+    kwargs: dict[str, Any] = {
+        "input": "Workflow describe",
+        "images": [Image(url="https://example.com/wf.png")],
+        "stream": True,
+    }
+
+    if mode.startswith("stream"):
+        stream = workflow.run(**kwargs)
+        if mode == "stream_close":
+            for _ in stream:
+                break
+            stream.close()
+        else:
+            for _ in stream:
+                pass
+        return
+
+    async def _run() -> None:
+        if mode.startswith("background"):
+            _mock_db_for_background_stream(workflow)
+            kwargs.update(background=True, websocket=AsyncMock())
+        result = workflow.arun(**kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        if hasattr(result, "__aiter__"):
+            async for _ in result:
+                if mode == "astream_close":
+                    break
+            if mode == "astream_close":
+                await result.aclose()
+        await _wait_for_background_tasks()
+
+    asyncio.run(_run())
+
+
+_WORKFLOW_PATHS = [
+    "stream",
+    "astream",
+    "background_stream",
+    "stream_error",
+    "astream_error",
+    "background_error",
+    "stream_close",
+    "astream_close",
+]
+
+
+@pytest.mark.parametrize("mode", _WORKFLOW_PATHS)
+def test_workflow_media_input_across_run_paths(
+    instrument_agno_content_capture,
+    span_exporter,
+    mode: str,
+) -> None:
+    """Workflow media input is recorded on streams, failures and early closes."""
+    pytest.importorskip("fastapi")
+    try:
+        _run_workflow_media(mode)
+    except RuntimeError as error:
+        assert mode.endswith("error"), error
+
+    span, messages = _workflow_input_messages(span_exporter)
+    assert messages is not None and len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert messages[0]["parts"] == _WORKFLOW_MEDIA_PARTS
+    if mode.endswith("error"):
+        assert span.status.status_code == StatusCode.ERROR
+        assert (
+            span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+        )
+
+
+@pytest.mark.parametrize("mode", _WORKFLOW_PATHS)
+def test_workflow_media_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    mode: str,
+) -> None:
+    """No workflow input is recorded on any run path without content capture."""
+    pytest.importorskip("fastapi")
+    try:
+        _run_workflow_media(mode)
+    except RuntimeError as error:
+        assert mode.endswith("error"), error
+
+    _, messages = _workflow_input_messages(span_exporter)
+    assert messages is None

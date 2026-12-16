@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from agno.media import File
     from agno.media.reference import MediaReference
     from agno.models.message import Message
+    from agno.team import Team
     from agno.workflow.types import WorkflowExecutionInput
 
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
@@ -121,9 +122,8 @@ def _resolve_media_mime_type(
             return guessed
     filename = _get_property_value(media, "filename")
     if filename and (
-        isinstance(media, file_cls)
+        isinstance(media, (file_cls, Mapping))
         or _get_property_value(media, "type") == "file"
-        or (isinstance(media, Mapping) and "id" in media)
     ):
         guessed, _ = mimetypes.guess_type(str(filename))
         if guessed:
@@ -258,6 +258,13 @@ def is_agno_message(val: object) -> TypeGuard[Message]:
     return isinstance(val, Message)
 
 
+def is_agno_team(val: object) -> TypeGuard[Team]:
+    """Return True if val is an Agno Team instance."""
+    from agno.team import Team  # pylint: disable=import-outside-toplevel
+
+    return isinstance(val, Team)
+
+
 def is_workflow_execution_input(
     val: object,
 ) -> TypeGuard[WorkflowExecutionInput]:
@@ -281,15 +288,16 @@ def is_message_like(val: object) -> bool:
 
 
 def is_message_sequence(val: object) -> bool:
-    """Return True if val is a non-empty sequence containing message-like objects."""
-    if (
-        isinstance(val, Sequence)
-        and not isinstance(val, (str, bytes, bytearray, Mapping))
-        and len(cast("Sequence[object]", val)) > 0
+    """Return True if Agno treats val as a list of messages.
+
+    Like Agno, only the first item decides; a list starting with anything else
+    becomes a single user message.
+    """
+    if isinstance(val, Sequence) and not isinstance(
+        val, (str, bytes, bytearray, Mapping)
     ):
-        return any(
-            is_message_like(item) for item in cast("Sequence[object]", val)
-        )
+        items = cast("Sequence[object]", val)
+        return len(items) > 0 and is_message_like(items[0])
     return False
 
 
