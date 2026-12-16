@@ -22,6 +22,7 @@ from .utils import (
     _openai_response_format_to_output_type,
     _tool_response_to_data,
     get_property_value,
+    get_request_service_tier,
     get_served_model,
     get_server_address_and_port,
 )
@@ -237,7 +238,9 @@ def extract_params(
         ),
         conversation_id=_extract_conversation_id(conversation),
         max_output_tokens=_get_int(max_output_tokens),
-        service_tier=service_tier if isinstance(service_tier, str) else None,
+        service_tier=get_request_service_tier(
+            service_tier, _kwargs.get("extra_body")
+        ),
         temperature=_get_float(temperature),
         output_type=(
             _extract_output_type_from_value(text)

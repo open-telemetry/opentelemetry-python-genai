@@ -404,18 +404,39 @@ def test_responses_create_basic(
     assert GEN_AI_CONVERSATION_COMPACTED not in span.attributes
 
 
+@pytest.mark.parametrize(
+    "variant, tier_kwargs",
+    [
+        ("kwarg", {"service_tier": "auto"}),
+        ("extra_body", {"extra_body": {"service_tier": "auto"}}),
+        (
+            "extra_body_overrides_kwarg",
+            {
+                "service_tier": "default",
+                "extra_body": {"service_tier": "auto"},
+            },
+        ),
+    ],
+)
 def test_responses_create_records_auto_service_tier(
-    span_exporter, openai_client, instrument_no_content, vcr
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    variant,
+    tier_kwargs,
 ):
     _skip_if_not_latest()
 
-    with vcr.use_cassette("test_responses_create_auto_service_tier.yaml"):
+    with vcr.use_cassette(
+        f"test_responses_create_auto_service_tier_{variant}.yaml"
+    ):
         openai_client.responses.create(
             model=DEFAULT_MODEL,
             instructions=SYSTEM_INSTRUCTIONS,
             input=USER_ONLY_PROMPT[0]["content"],
-            service_tier="auto",
             stream=False,
+            **tier_kwargs,
         )
 
     (span,) = span_exporter.get_finished_spans()

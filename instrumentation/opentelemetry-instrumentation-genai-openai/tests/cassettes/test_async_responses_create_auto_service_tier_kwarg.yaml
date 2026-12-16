@@ -2,84 +2,88 @@ interactions:
 - request:
     body: |-
       {
-        "input": "Say this is a test",
-        "instructions": "You are a helpful assistant.",
         "model": "gpt-4o-mini",
+        "stream": false,
         "service_tier": "auto",
-        "stream": false
+        "input": "Say this is a test",
+        "instructions": "You are a helpful assistant."
       }
     headers:
-      Accept:
+      accept:
       - application/json
-      Accept-Encoding:
+      accept-encoding:
       - gzip, deflate
-      Connection:
-      - keep-alive
-      Content-Length:
-      - '113'
-      Content-Type:
-      - application/json
-      Host:
-      - api.openai.com
-      User-Agent:
-      - AsyncOpenAI/Python 2.38.0
-      X-Stainless-Arch:
-      - arm64
-      X-Stainless-Async:
-      - async:asyncio
-      X-Stainless-Lang:
-      - python
-      X-Stainless-OS:
-      - MacOS
-      X-Stainless-Package-Version:
-      - 2.38.0
-      X-Stainless-Runtime:
-      - CPython
-      X-Stainless-Runtime-Version:
-      - 3.12.12
       authorization:
       - Bearer test_openai_api_key
+      connection:
+      - keep-alive
+      content-length:
+      - '135'
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+      user-agent:
+      - AsyncOpenAI/Python 3.65.0
+      x-stainless-arch:
+      - x64
+      x-stainless-async:
+      - async:asyncio
+      x-stainless-lang:
+      - python
+      x-stainless-os:
+      - Linux
+      x-stainless-package-version:
+      - 3.65.0
       x-stainless-read-timeout:
       - '600'
       x-stainless-retry-count:
       - '0'
+      x-stainless-runtime:
+      - CPython
+      x-stainless-runtime-version:
+      - 3.12.13
     method: POST
     uri: https://api.openai.com/v1/responses
   response:
     body:
       string: |-
         {
-          "id": "resp_05890f55f13534c6006a1639de7c70819fab7c558b18e920aa",
-          "object": "response",
-          "created_at": 1779841502,
-          "status": "completed",
+          "access_programs": null,
           "background": false,
           "billing": {
             "payer": "developer"
           },
-          "completed_at": 1779841503,
+          "completed_at": 1797382955,
+          "created_at": 1797382955,
           "error": null,
           "frequency_penalty": 0.0,
+          "id": "resp_0b0c6278d009029d006b21e32ade8087d09a9755acaae691e9",
+          "image": {
+            "context_compression": "disabled"
+          },
           "incomplete_details": null,
+          "input_transformations": [],
           "instructions": "You are a helpful assistant.",
           "max_output_tokens": null,
           "max_tool_calls": null,
           "model": "gpt-4o-mini-2024-07-18",
           "moderation": null,
+          "object": "response",
           "output": [
             {
-              "id": "msg_05890f55f13534c6006a1639deff08819f96bb4ef9e8f0f013",
-              "type": "message",
-              "status": "completed",
               "content": [
                 {
-                  "type": "output_text",
                   "annotations": [],
                   "logprobs": [],
-                  "text": "This is a test."
+                  "text": "This is a test.",
+                  "type": "output_text"
                 }
               ],
-              "role": "assistant"
+              "id": "msg_0b0c6278d009029d006b21e32b60b887d0b61f1d1fb90896f5",
+              "role": "assistant",
+              "status": "completed",
+              "type": "message"
             }
           ],
           "parallel_tool_calls": true,
@@ -94,6 +98,7 @@ interactions:
           },
           "safety_identifier": null,
           "service_tier": "default",
+          "status": "completed",
           "store": true,
           "temperature": 1.0,
           "text": {
@@ -103,6 +108,24 @@ interactions:
             "verbosity": "medium"
           },
           "tool_choice": "auto",
+          "tool_usage": {
+            "image_gen": {
+              "input_tokens": 0,
+              "input_tokens_details": {
+                "image_tokens": 0,
+                "text_tokens": 0
+              },
+              "output_tokens": 0,
+              "output_tokens_details": {
+                "image_tokens": 0,
+                "text_tokens": 0
+              },
+              "total_tokens": 0
+            },
+            "web_search": {
+              "num_requests": 0
+            }
+          },
           "tools": [],
           "top_logprobs": 0,
           "top_p": 1.0,
@@ -110,6 +133,11 @@ interactions:
           "usage": {
             "input_tokens": 22,
             "input_tokens_details": {
+              "cache_write_tokens": 0,
+              "cache_write_tokens_details": {
+                "ttl_12h_tokens": 0,
+                "ttl_30m_tokens": 0
+              },
               "cached_tokens": 0
             },
             "output_tokens": 6,
@@ -122,51 +150,53 @@ interactions:
           "metadata": {}
         }
     headers:
-      Access-Control-Expose-Headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
-      CF-Cache-Status:
-      - DYNAMIC
-      CF-Ray:
-      - a020e14d78f544ce-EWR
-      Connection:
-      - keep-alive
-      Content-Type:
-      - application/json
-      Date:
-      - Wed, 27 May 2026 00:25:03 GMT
-      Server:
-      - cloudflare
-      Strict-Transport-Security:
-      - max-age=31536000; includeSubDomains; preload
-      Transfer-Encoding:
-      - chunked
-      X-Content-Type-Options:
-      - nosniff
+      - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
+      cf-cache-status:
+      - DYNAMIC
+      cf-ray:
+      - a6a9c36a4b242672-SEA
+      connection:
+      - keep-alive
       content-length:
-      - '1618'
+      - '2228'
+      content-type:
+      - application/json
+      date:
+      - Wed, 16 Dec 2026 01:02:35 GMT
       openai-organization: test_openai_org_id
       openai-processing-ms:
-      - '933'
+      - '745'
       openai-project: test_openai_project_id
       openai-version:
       - '2020-10-01'
+      server:
+      - cloudflare
       set-cookie: test_set_cookie
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      x-content-type-options:
+      - nosniff
       x-ratelimit-limit-requests:
-      - '10000'
+      - '5000'
       x-ratelimit-limit-tokens:
-      - '200000'
+      - '2000000'
       x-ratelimit-remaining-requests:
-      - '9983'
+      - '4999'
       x-ratelimit-remaining-tokens:
-      - '199959'
+      - '2000000'
       x-ratelimit-reset-requests:
-      - 2m20.003s
-      x-ratelimit-reset-tokens:
       - 12ms
+      x-ratelimit-reset-tokens:
+      - 0s
       x-request-id:
-      - req_66dee4e168764462845708a0c8f0906a
+      - req_5e904cc1bfd84f1194de4a2997f9e5ad
     status:
       code: 200
       message: OK

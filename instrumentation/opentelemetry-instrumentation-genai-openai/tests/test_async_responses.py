@@ -277,20 +277,39 @@ async def test_async_responses_create_basic(
 
 
 @pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "variant, tier_kwargs",
+    [
+        ("kwarg", {"service_tier": "auto"}),
+        ("extra_body", {"extra_body": {"service_tier": "auto"}}),
+        (
+            "extra_body_overrides_kwarg",
+            {
+                "service_tier": "default",
+                "extra_body": {"service_tier": "auto"},
+            },
+        ),
+    ],
+)
 async def test_async_responses_create_records_auto_service_tier(
-    span_exporter, async_openai_client, instrument_no_content, vcr
+    span_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+    variant,
+    tier_kwargs,
 ):
     _skip_if_not_latest()
 
     with vcr.use_cassette(
-        "test_async_responses_create_auto_service_tier.yaml"
+        f"test_async_responses_create_auto_service_tier_{variant}.yaml"
     ):
         await async_openai_client.responses.create(
             model=DEFAULT_MODEL,
             instructions=SYSTEM_INSTRUCTIONS,
             input=USER_ONLY_PROMPT[0]["content"],
-            service_tier="auto",
             stream=False,
+            **tier_kwargs,
         )
 
     (span,) = span_exporter.get_finished_spans()
