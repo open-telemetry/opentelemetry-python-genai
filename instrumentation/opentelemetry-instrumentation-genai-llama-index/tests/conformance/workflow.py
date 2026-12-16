@@ -17,7 +17,7 @@ from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
 from opentelemetry.instrumentation.genai.llama_index import (
     LlamaIndexInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
@@ -31,7 +31,6 @@ class WorkflowScenario(Scenario):
         "execute_tool": 1,
     }
     expected_metrics = (
-        "gen_ai.invoke_workflow.duration",
         "gen_ai.invoke_agent.duration",
         "gen_ai.execute_tool.duration",
     )

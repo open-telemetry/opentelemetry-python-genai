@@ -7,8 +7,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context, get_value
+from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -21,7 +22,6 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
 )
 from opentelemetry.util.genai.completion_hook import (
-    CompletionHook,
     _NoOpCompletionHook,
 )
 from opentelemetry.util.genai.utils import ContentCapturingMode
@@ -59,7 +59,6 @@ class EmbeddingInvocation(GenAIInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         provider: str,
         *,
         request_model: str | None = None,
@@ -92,7 +91,7 @@ class EmbeddingInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            completion_hook,
+            _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {request_model}"
             if request_model
@@ -172,6 +171,9 @@ class EmbeddingInvocation(GenAIInvocation):
         """
         self._merge_context_data(self._data, data)
 
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.embeddings_duration
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
@@ -249,7 +251,6 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         provider: str,
         *,
         request_model: str | None = None,
@@ -263,7 +264,6 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
             tracer,
             instruments,
             logger,
-            _NoOpCompletionHook(),
             provider,
             request_model=request_model,
             server_address=server_address,

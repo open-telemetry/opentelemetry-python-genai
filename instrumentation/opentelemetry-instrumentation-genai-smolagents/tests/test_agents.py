@@ -377,6 +377,24 @@ def test_streaming_run_is_current_only_while_read(
     )
 
 
+def test_run_is_current_only_during_the_run(
+    instrument_with_content, span_exporter, tracer_provider
+) -> None:
+    tracer = tracer_provider.get_tracer("test")
+    agent = CodeAgent(tools=[], model=_SpanningCodeModel(tracer), max_steps=3)
+    agent.run("Test question")
+    assert get_current_span() is INVALID_SPAN
+
+    spans = span_exporter.get_finished_spans()
+    (agent_span,) = spans_by_operation(spans, "invoke_agent")
+    model_work = [span for span in spans if span.name == "model work"]
+    assert model_work
+    assert all(
+        span.parent.span_id == agent_span.context.span_id
+        for span in model_work
+    )
+
+
 def test_streaming_run_stays_a_generator(
     instrument_with_content, span_exporter
 ) -> None:
@@ -438,8 +456,10 @@ def test_agent_run_metrics(
     metrics = metrics_by_name(metric_reader)
     duration = metrics["gen_ai.invoke_agent.duration"]
     assert {
+        GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
         GenAI.GEN_AI_AGENT_NAME: "CodeAgent",
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
+        "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
     # A run reports no token counts of its own: each model call records its
     # own, and totalling the steps here would count them a second time.
@@ -449,6 +469,7 @@ def test_agent_run_metrics(
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+    assert attr(agent_span, "gen_ai.agent.invocation.root") is True
 
 
 @pytest.mark.parametrize("stream", [False, True])

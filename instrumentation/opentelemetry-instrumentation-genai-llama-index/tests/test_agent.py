@@ -37,6 +37,7 @@ from llama_index.core.tools import (
 from llama_index.core.workflow.errors import WorkflowRuntimeError
 from openai import RateLimitError
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.llama_index._handler import (
     LlamaIndexSpanHandler,
     _agent_input,
@@ -805,41 +806,6 @@ async def test_agent_recovers_from_tool_error(
 
 
 @pytest.mark.asyncio
-async def test_unknown_tool_output_marks_tool_span_as_error(
-    span_exporter, instrument_llama_index
-) -> None:
-    def response_generator(messages, **kwargs):
-        if any(message.role.value == "tool" for message in messages):
-            return ChatMessage(role="assistant", content="done")
-        return ChatMessage(
-            role="assistant",
-            blocks=[
-                ToolCallBlock(
-                    tool_call_id="unknown-tool-call",
-                    tool_name="nonexistent",
-                    tool_kwargs={},
-                )
-            ],
-        )
-
-    agent = FunctionAgent(
-        name="unknown-tool-agent",
-        llm=MockFunctionCallingLLM(
-            is_chat_model=True,
-            response_generator=response_generator,
-        ),
-        streaming=False,
-    )
-
-    result = await agent.run(user_msg="Call a tool")
-    assert result.response.content == "done"
-
-    tool_span = _spans_named(span_exporter, "execute_tool nonexistent")[0]
-    assert tool_span.status.status_code == StatusCode.ERROR
-    assert tool_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
-
-
-@pytest.mark.asyncio
 async def test_agent_workflow_emits_span_hierarchy(
     span_exporter, instrument_llama_index
 ) -> None:
@@ -875,9 +841,7 @@ async def test_agent_workflow_emits_span_hierarchy(
     result = await workflow.run(user_msg="Call echo")
     assert result.response.content == "done"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     workflow_attrs = dict(workflow_span.attributes or {})
     assert workflow_span.kind == SpanKind.INTERNAL
     assert workflow_span.parent is None
@@ -885,9 +849,7 @@ async def test_agent_workflow_emits_span_hierarchy(
         workflow_attrs[GenAIAttributes.GEN_AI_OPERATION_NAME]
         == "invoke_workflow"
     )
-    assert (
-        workflow_attrs[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == "AgentWorkflow"
-    )
+    assert GenAIAttributes.GEN_AI_AGENT_NAME not in workflow_attrs
 
     agent_spans = _spans_named(span_exporter, "invoke_agent workflow-agent")
     assert len(agent_spans) == 1
@@ -929,9 +891,7 @@ async def test_agent_workflow_streaming_member_span_hierarchy(
     result = await workflow.run(user_msg="Answer by streaming")
     assert result.response.content == "streamed answer"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent streaming-workflow-agent"
     )[0]
@@ -971,9 +931,7 @@ async def test_agent_workflow_streaming_member_error_finalization(
             await workflow.run(user_msg="Answer by streaming")
 
     assert exc_info.value is error
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent streaming-react-workflow-agent"
     )[0]
@@ -1114,7 +1072,7 @@ async def test_agent_workflow_uses_configured_workflow_name(
     workflow_span = _spans_named(
         span_exporter, "invoke_workflow customer-support-workflow"
     )[0]
-    assert workflow_span.attributes[GenAIAttributes.GEN_AI_WORKFLOW_NAME] == (
+    assert workflow_span.attributes[GenAIAttributes.GEN_AI_AGENT_NAME] == (
         "customer-support-workflow"
     )
 
@@ -1222,9 +1180,7 @@ async def test_agent_workflow_captures_content(
 
     await workflow.run(user_msg="Run the workflow")
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(span_exporter, "invoke_agent content-agent")[0]
     workflow_attrs = dict(workflow_span.attributes or {})
     agent_attrs = dict(agent_span.attributes or {})
@@ -1274,15 +1230,85 @@ async def test_agent_workflow_error_marks_workflow_and_agent_spans(
         await workflow.run(user_msg="Fail")
     assert caught.value is error
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     agent_span = _spans_named(
         span_exporter, "invoke_agent failing-workflow-agent"
     )[0]
     for span in (workflow_span, agent_span):
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+
+
+def test_nested_tool_spans_keep_parent_and_do_not_leak(
+    span_exporter, tracer_provider, instrument_llama_index
+) -> None:
+    inner = FunctionTool.from_defaults(lambda value: value, name="inner")
+    outer = FunctionTool.from_defaults(
+        lambda value: inner(value=value).raw_output, name="outer"
+    )
+
+    with tracer_provider.get_tracer("test").start_as_current_span(
+        "caller"
+    ) as caller:
+        assert outer(value=1).raw_output == 1
+        assert trace.get_current_span() is caller
+
+    caller_span = _spans_named(span_exporter, "caller")[0]
+    outer_span = _spans_named(span_exporter, "execute_tool outer")[0]
+    inner_span = _spans_named(span_exporter, "execute_tool inner")[0]
+    assert outer_span.parent is not None
+    assert outer_span.parent.span_id == caller_span.context.span_id
+    assert inner_span.parent is not None
+    assert inner_span.parent.span_id == outer_span.context.span_id
+
+
+@pytest.mark.asyncio
+async def test_agent_workflow_spans_are_current_only_inside_their_work(
+    span_exporter, instrument_llama_index
+) -> None:
+    current: dict[str, list[int]] = {"llm": [], "tool": []}
+
+    # Older llama-index versions run sync tools in an executor that drops
+    # contextvars.
+    async def echo(value: str) -> str:
+        current["tool"].append(
+            trace.get_current_span().get_span_context().span_id
+        )
+        return value
+
+    generate = _tool_then_answer("echo", "hello")
+
+    def response_generator(messages, **kwargs):
+        current["llm"].append(
+            trace.get_current_span().get_span_context().span_id
+        )
+        return generate(messages, **kwargs)
+
+    worker = FunctionAgent(
+        name="worker",
+        description="Answers using a tool.",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True, response_generator=response_generator
+        ),
+        tools=[FunctionTool.from_defaults(async_fn=echo, name="echo")],
+        streaming=False,
+    )
+    workflow = AgentWorkflow(agents=[worker], root_agent="worker")
+
+    handler = workflow.run(user_msg="Start")
+    assert not trace.get_current_span().get_span_context().is_valid
+    await handler
+    assert not trace.get_current_span().get_span_context().is_valid
+
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
+    agent_span = _spans_named(span_exporter, "invoke_agent worker")[0]
+    tool_span = _spans_named(span_exporter, "execute_tool echo")[0]
+    assert agent_span.parent is not None
+    assert agent_span.parent.span_id == workflow_span.context.span_id
+    assert tool_span.parent is not None
+    assert tool_span.parent.span_id == agent_span.context.span_id
+    assert current["llm"] == [agent_span.context.span_id] * 2
+    assert current["tool"] == [tool_span.context.span_id]
 
 
 @pytest.mark.asyncio
@@ -1336,9 +1362,7 @@ async def test_agent_workflow_instruments_function_and_react_members(
     result = await workflow.run(user_msg="Complete the request")
     assert result.response.content == "complete"
 
-    workflow_span = _spans_named(
-        span_exporter, "invoke_workflow AgentWorkflow"
-    )[0]
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
     function_span = _spans_named(
         span_exporter, "invoke_agent function-member"
     )[0]
@@ -1609,15 +1633,124 @@ async def test_agent_workflow_handoff_turn_contains_its_sibling_tools(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_exception",
+    [None, RuntimeError("boom")],
+    ids=["non_exception_error", "preserved_exception"],
+)
+async def test_agent_workflow_handoff_sibling_tool_result_error(
+    tool_exception: BaseException | None,
+    span_exporter,
+    log_exporter,
+    instrument_llama_index,
+) -> None:
+    """Only real exceptions on a sibling ToolOutput(is_error=True) fail a handing-off agent."""
+
+    def handoff_and_fetch(messages, **kwargs):
+        return ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="handoff-second",
+                    tool_name="handoff",
+                    tool_kwargs={"to_agent": "second", "reason": "next"},
+                ),
+                ToolCallBlock(
+                    tool_call_id="fetch-1",
+                    tool_name="fetch",
+                    tool_kwargs={"city": "Paris"},
+                ),
+            ],
+        )
+
+    async def amake_error_output(raw: Any) -> ToolOutput:
+        return ToolOutput(
+            content="service unavailable",
+            tool_name="fetch",
+            raw_input={"city": "Paris"},
+            raw_output=raw,
+            is_error=True,
+            exception=tool_exception,
+        )
+
+    fetch_tool = FunctionTool.from_defaults(
+        lambda city: {"error": f"unavailable:{city}"},
+        name="fetch",
+        description="Fetches data.",
+        async_callback=amake_error_output,
+    )
+    first = FunctionAgent(
+        name="first",
+        description="Hands off alongside a failing tool.",
+        can_handoff_to=["second"],
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True, response_generator=handoff_and_fetch
+        ),
+        tools=[fetch_tool],
+        streaming=False,
+    )
+    second = FunctionAgent(
+        name="second",
+        description="Answers.",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda messages, **kwargs: ChatMessage(
+                role="assistant", content="done"
+            ),
+        ),
+        streaming=False,
+    )
+    workflow = AgentWorkflow(agents=[first, second], root_agent="first")
+
+    result = await workflow.run(user_msg="Start")
+    assert result.response.content == "done"
+
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
+    first_span = _spans_named(span_exporter, "invoke_agent first")[0]
+    second_span = _spans_named(span_exporter, "invoke_agent second")[0]
+    fetch_span = _spans_named(span_exporter, "execute_tool fetch")[0]
+
+    assert fetch_span.parent is not None
+    assert fetch_span.parent.span_id == first_span.context.span_id
+    assert fetch_span.status.status_code == StatusCode.ERROR
+    tool_exception_logs = [
+        log
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name == "gen_ai.execute_tool.exception"
+    ]
+    if tool_exception is None:
+        assert fetch_span.status.description is None
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE]
+            == ErrorAttributes.ErrorTypeValues.OTHER.value
+        )
+        assert first_span.status.status_code == StatusCode.UNSET
+        assert ErrorAttributes.ERROR_TYPE not in (first_span.attributes or {})
+        assert tool_exception_logs == []
+    else:
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert first_span.status.status_code == StatusCode.ERROR
+        assert (
+            first_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert len(tool_exception_logs) == 1
+    assert second_span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in (second_span.attributes or {})
+    assert workflow_span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in (workflow_span.attributes or {})
+
+
+@pytest.mark.asyncio
 async def test_agent_workflow_does_not_log_context_detach_failures(
     span_exporter, instrument_llama_index
 ) -> None:
     """Member-agent spans outlive the task that opened them.
 
-    ``TelemetryHandler`` attaches the span to the context that was current when
-    the invocation started, and that attachment can only be undone from the same
-    context. Finishing from a later step's task would make
-    ``opentelemetry.context.detach`` raise, which it logs with a traceback.
+    Finishing one from a later step's task must not try to detach a context
+    attached in another task, which ``opentelemetry.context.detach`` logs with a
+    traceback.
     """
 
     class _DetachFailures(logging.Handler):

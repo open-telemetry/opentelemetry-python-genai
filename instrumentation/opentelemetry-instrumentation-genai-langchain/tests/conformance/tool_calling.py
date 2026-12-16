@@ -16,15 +16,18 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.tools import StructuredTool, ToolException
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
+    assert_tool_result_error,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -72,7 +75,7 @@ def _execute_weather_tool(arguments: str) -> str:
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 2, "execute_tool": 2}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
@@ -141,3 +144,47 @@ class ToolCallingScenario(Scenario):
                         )
 
                     llm_with_tools.invoke(messages)
+
+
+class ToolResultErrorScenario(Scenario):
+    """LangChain ``StructuredTool(handle_tool_error=True)`` returning error ``ToolMessage``."""
+
+    expected_spans = {"execute_tool": 1}
+    expected_metrics = ("gen_ai.execute_tool.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        def _get_forecast(location: str) -> str:
+            """Get the weather forecast for a location."""
+            raise ToolException(f"Forecast is not available for {location}")
+
+        get_forecast = StructuredTool.from_function(
+            _get_forecast, name="get_forecast", handle_tool_error=True
+        )
+        with instrument(
+            LangChainInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            get_forecast.invoke(
+                {
+                    "type": "tool_call",
+                    "name": "get_forecast",
+                    "id": "call_forecast",
+                    "args": {"location": "Seattle"},
+                }
+            )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_tool_result_error(
+            report, expected_result="Forecast is not available for Seattle"
+        )

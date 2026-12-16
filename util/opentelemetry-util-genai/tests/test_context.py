@@ -13,8 +13,8 @@ from opentelemetry.context import (
     get_value,
     set_value,
 )
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -346,8 +346,8 @@ class TestInferenceContext(BaseContextTest):
 
             # Check metrics - exactly 1 operation duration point for the deduplicated invocation
             metrics = self._harvest_metrics()
-            self.assertIn("gen_ai.client.operation.duration", metrics)
-            duration_points = metrics["gen_ai.client.operation.duration"]
+            self.assertIn("gen_ai.client.inference.duration", metrics)
+            duration_points = metrics["gen_ai.client.inference.duration"]
             self.assertEqual(len(duration_points), 1)
             duration_point = duration_points[0]
             self.assertEqual(
@@ -471,7 +471,7 @@ class TestInferenceContext(BaseContextTest):
         self.assertNotEqual(root_span.status.status_code, StatusCode.ERROR)
 
         metrics = self._harvest_metrics()
-        duration_points = metrics.get("gen_ai.client.operation.duration", [])
+        duration_points = metrics.get("gen_ai.client.inference.duration", [])
         self.assertEqual(len(duration_points), 1)
         self.assertNotIn(
             error_attributes.ERROR_TYPE, duration_points[0].attributes
@@ -528,7 +528,7 @@ class TestInferenceContext(BaseContextTest):
                     raise ValueError("network reset")
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         point = duration_points[0]
 
@@ -762,7 +762,7 @@ class TestInferenceContext(BaseContextTest):
             )
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         point = duration_points[0]
         # Root metric attribute takes precedence over inner metric attribute
@@ -1189,7 +1189,7 @@ class TestInferenceContext(BaseContextTest):
 
         # Metrics preserve outer typed fields
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.client.inference.duration"][0]
         self.assertEqual(
             duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
             "outer-provider",
@@ -2177,7 +2177,7 @@ class TestEmbeddingContext(BaseContextTest):
         self.assertEqual(span.attributes.get("custom.embed"), "val")
 
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.client.embeddings.duration"][0]
         self.assertEqual(
             duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
             "outer-provider",
@@ -2539,9 +2539,8 @@ class TestRetrievalContext(BaseContextTest):
             )
             ctx_data.metric_attributes.update(
                 {
-                    GenAI.GEN_AI_PROVIDER_NAME: "inner-provider",
-                    GenAI.GEN_AI_REQUEST_MODEL: "inner-model",
-                    server_attributes.SERVER_PORT: 9200,
+                    GenAI.GEN_AI_OPERATION_NAME: "overwritten",
+                    "custom.metric": "inner-val",
                 }
             )
             root_inv._enrich_from_context(ctx_data)
@@ -2569,18 +2568,19 @@ class TestRetrievalContext(BaseContextTest):
         self.assertEqual(span.attributes.get("custom.retrieval"), "val")
 
         metrics = self._harvest_metrics()
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        duration_point = metrics["gen_ai.retrieval.duration"][0]
         self.assertEqual(
-            duration_point.attributes.get(GenAI.GEN_AI_PROVIDER_NAME),
-            "outer-provider",
+            duration_point.attributes.get(GenAI.GEN_AI_OPERATION_NAME),
+            GenAI.GenAiOperationNameValues.RETRIEVAL.value,
         )
         self.assertEqual(
-            duration_point.attributes.get(GenAI.GEN_AI_REQUEST_MODEL),
-            "outer-model",
+            duration_point.attributes.get("custom.metric"),
+            "inner-val",
         )
-        self.assertEqual(
-            duration_point.attributes.get(server_attributes.SERVER_PORT),
-            9200,
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertNotIn(GenAI.GEN_AI_REQUEST_MODEL, duration_point.attributes)
+        self.assertNotIn(
+            server_attributes.SERVER_PORT, duration_point.attributes
         )
 
 

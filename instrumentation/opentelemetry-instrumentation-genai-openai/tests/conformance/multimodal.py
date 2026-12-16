@@ -10,7 +10,7 @@ from typing import Any
 from openai import OpenAI
 
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -27,7 +27,7 @@ _REAL_PNG_B64 = (
 class ChatCompletionsMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 
@@ -81,7 +81,7 @@ class ChatCompletionsMultimodalScenario(Scenario):
 class ResponsesMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

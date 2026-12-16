@@ -15,7 +15,10 @@ application:
   LangGraph ``StateGraph`` — capturing the overall input and output of the run.
 * **Agent spans** for agent invocations nested inside a workflow, including the
   agent name, id, description, and conversation/session id when available.
-* **Tool spans** for tool calls made during a run.
+* **Tool spans** for tool calls made during a run, recording
+  ``gen_ai.conversation.id`` from runnable metadata (``thread_id``,
+  ``session_id``, or ``conversation_id``) when provided and otherwise
+  inheriting it from the enclosing workflow or agent context.
 * **Retrieval spans** for retriever invocations, capturing the query and retrieved
   document IDs and relevance scores when available.
 
@@ -133,6 +136,19 @@ Configuration
 By default, prompts and completions are not captured. To capture message content, set the
 environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``.
+
+Alternatively, content capture can be configured programmatically by passing a
+``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
+The supplied mode takes precedence over the environment variable. Omit it or
+pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
+
+.. code-block:: python
+
+    from opentelemetry.util.genai.types import ContentCapturingMode
+
+    LangChainInstrumentor().instrument(
+        content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
+    )
 
 Prompts and completions can instead be uploaded to external storage via a completion hook: set
 ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` with

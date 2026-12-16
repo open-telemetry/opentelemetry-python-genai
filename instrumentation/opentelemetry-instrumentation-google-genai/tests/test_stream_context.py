@@ -22,7 +22,7 @@ from opentelemetry.instrumentation.google_genai.interactions import (
     AsyncInteractionsResource,
     InteractionsResource,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -47,7 +47,7 @@ pytestmark = [
                 "generate_content", id="models.generate_content_stream"
             ),
             pytest.param(
-                "interactions.create",
+                "chat",
                 id="interactions.create-model",
                 marks=REQUIRES_INTERACTIONS,
             ),

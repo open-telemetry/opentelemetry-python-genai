@@ -8,6 +8,7 @@ import gc
 import inspect
 import timeit
 from collections.abc import AsyncGenerator, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
@@ -23,6 +24,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.trace import get_current_span, set_span_in_context
 from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai._inference_invocation import (
@@ -30,7 +34,6 @@ from opentelemetry.util.genai._inference_invocation import (
 )
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._tool_invocation import ToolInvocation
-from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.stream import (
     AbandonedStreamError,
@@ -180,6 +183,27 @@ def test_sync_stream_wrapper_fails_base_exception_stream_errors():
     assert wrapper._self_failures == [error]
 
 
+def test_close_during_nested_stream_read_preserves_error() -> None:
+    error = ConnectionError("disconnected")
+
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            outer.close()
+            raise error
+
+    stream = ClosingStream()
+    inner = _TestSyncStreamWrapper(stream)
+    outer = _TestSyncStreamWrapper(inner)
+    with pytest.raises(ConnectionError) as raised:
+        next(outer)
+
+    assert raised.value is error
+    assert stream.close_count == 1
+    for wrapper in (inner, outer):
+        assert wrapper._self_stop_count == 0
+        assert wrapper._self_failures == [error]
+
+
 def test_sync_stream_wrapper_close_stops_once():
     stream = _FakeSyncStream(chunks=["chunk"])
     wrapper = _TestSyncStreamWrapper(stream)
@@ -190,6 +214,40 @@ def test_sync_stream_wrapper_close_stops_once():
     assert stream.close_count == 2
     assert wrapper._self_stop_count == 1
     assert not wrapper._self_failures
+
+
+def test_explicit_close_from_another_thread_ends_stream() -> None:
+    class Stream(_FakeSyncStream):
+        def __next__(self) -> str:
+            worker.submit(wrapper.close).result()
+            assert wrapper._self_stop_count == 1
+            return "chunk"
+
+    stream = Stream()
+    wrapper = _TestSyncStreamWrapper(stream)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        assert next(wrapper) == "chunk"
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
+    assert not wrapper._self_failures
+
+
+def test_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeSyncStream):
+        def __next__(self) -> str:
+            wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestSyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    wrapper = Wrapper(ClosingStream())
+    assert next(wrapper) == "last chunk"
+    assert wrapper._self_stop_count == 1
+    wrapper.close()
+    assert wrapper._self_stop_count == 1
 
 
 def test_sync_stream_wrapper_close_fails_with_close_error():
@@ -228,6 +286,44 @@ def test_sync_stream_wrapper_exit_closes_and_propagates_user_errors():
     assert stream.close_count == 1
     assert wrapper._self_stop_count == 0
     assert wrapper._self_failures == [error]
+
+
+class _FakeSyncContextStream(_FakeSyncStream):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
+def test_sync_stream_wrapper_exit_propagates_close_error_like_wrapped_stream():
+    close_error = RuntimeError("close failure")
+    wrapper = _TestSyncStreamWrapper(
+        _FakeSyncContextStream(chunks=["chunk"], close_error=close_error)
+    )
+    user_error = ValueError("user failure")
+
+    with pytest.raises(RuntimeError, match="close failure") as raised:
+        with wrapper:
+            raise user_error
+
+    assert raised.value.__context__ is user_error
+    assert wrapper._self_failures == [user_error]
+
+
+def test_sync_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
+    stream = _FakeSyncStream(
+        chunks=["chunk"], close_error=RuntimeError("close failure")
+    )
+    wrapper = _TestSyncStreamWrapper(stream)
+    user_error = ValueError("user failure")
+
+    with pytest.raises(ValueError, match="user failure"):
+        with wrapper:
+            raise user_error
+
+    assert stream.close_count == 1
+    assert wrapper._self_failures == [user_error]
 
 
 def test_sync_stream_wrapper_getattr_passthrough():
@@ -479,6 +575,43 @@ def test_async_stream_wrapper_close_stops_once():
     asyncio.run(exercise())
 
 
+@pytest.mark.asyncio
+async def test_explicit_close_from_another_task_ends_stream() -> None:
+    class Stream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            await asyncio.create_task(wrapper.close())
+            assert wrapper._self_stop_count == 1
+            return "chunk"
+
+    stream = Stream()
+    wrapper = _TestAsyncStreamWrapper(stream)
+    assert await anext(wrapper) == "chunk"
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
+    assert not wrapper._self_failures
+
+
+def test_async_close_inside_read_finishes_after_processing_chunk() -> None:
+    class ClosingStream(_FakeAsyncStream):
+        async def __anext__(self) -> str:
+            await wrapper.close()
+            return "last chunk"
+
+    class Wrapper(_TestAsyncStreamWrapper):
+        def _on_stream_end(self) -> None:
+            assert self._self_processed == ["last chunk"]
+            super()._on_stream_end()
+
+    async def exercise() -> None:
+        assert await anext(wrapper) == "last chunk"
+        assert wrapper._self_stop_count == 1
+        await wrapper.close()
+        assert wrapper._self_stop_count == 1
+
+    wrapper = Wrapper(ClosingStream())
+    asyncio.run(exercise())
+
+
 def test_async_stream_wrapper_close_fails_with_close_error():
     async def exercise():
         error = RuntimeError("close failure")
@@ -522,6 +655,50 @@ def test_async_stream_wrapper_exit_closes_and_propagates_user_errors():
         assert stream.close_count == 1
         assert wrapper._self_stop_count == 0
         assert wrapper._self_failures == [error]
+
+    asyncio.run(exercise())
+
+
+class _FakeAsyncContextStream(_FakeAsyncStream):
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
+
+
+def test_async_stream_wrapper_exit_propagates_close_error_like_wrapped_stream():
+    async def exercise():
+        close_error = RuntimeError("close failure")
+        wrapper = _TestAsyncStreamWrapper(
+            _FakeAsyncContextStream(chunks=["chunk"], close_error=close_error)
+        )
+        user_error = ValueError("user failure")
+
+        with pytest.raises(RuntimeError, match="close failure") as raised:
+            async with wrapper:
+                raise user_error
+
+        assert raised.value.__context__ is user_error
+        assert wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+def test_async_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
+    async def exercise():
+        stream = _FakeAsyncStream(
+            chunks=["chunk"], close_error=RuntimeError("close failure")
+        )
+        wrapper = _TestAsyncStreamWrapper(stream)
+        user_error = ValueError("user failure")
+
+        with pytest.raises(ValueError, match="user failure"):
+            async with wrapper:
+                raise user_error
+
+        assert stream.close_count == 1
+        assert wrapper._self_failures == [user_error]
 
     asyncio.run(exercise())
 
@@ -907,6 +1084,79 @@ def test_async_wrapper_records_no_chunk_metrics_when_subclass_holds_invocation(
         assert not _metric_names(reader) & _CHUNK_METRICS
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("name", "factory", "expected_stream"),
+    [
+        (
+            "remote_agent",
+            _NON_INFERENCE_INVOCATIONS["remote_agent"],
+            True,
+        ),
+        (
+            "fetch_response",
+            _NON_INFERENCE_INVOCATIONS["fetch_response"],
+            True,
+        ),
+        (
+            "local_agent",
+            _NON_INFERENCE_INVOCATIONS["local_agent"],
+            False,
+        ),
+        (
+            "workflow",
+            _NON_INFERENCE_INVOCATIONS["workflow"],
+            False,
+        ),
+        (
+            "tool",
+            lambda handler: handler.tool("get_weather", tool_type="function"),
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_stream_wrapper_request_stream_attribute_by_operation(
+    name: str,
+    factory,
+    expected_stream: bool,
+    asynchronous: bool,
+):
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reader = InMemoryMetricReader()
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    invocation = factory(handler)
+
+    if asynchronous:
+
+        async def exercise():
+            wrapper = _TimingAsyncWrapper(
+                _FakeAsyncStream(chunks=["a", "b"]), invocation=invocation
+            )
+            assert [chunk async for chunk in wrapper] == ["a", "b"]
+
+        asyncio.run(exercise())
+    else:
+        wrapper = _TimingSyncWrapper(
+            _FakeSyncStream(chunks=["a", "b"]), invocation=invocation
+        )
+        assert list(wrapper) == ["a", "b"]
+
+    invocation.stop()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes is not None
+    if expected_stream:
+        assert span.attributes[GenAI.GEN_AI_REQUEST_STREAM] is True, name
+        assert isinstance(span.attributes[GenAI.GEN_AI_REQUEST_STREAM], bool)
+    else:
+        assert GenAI.GEN_AI_REQUEST_STREAM not in span.attributes, name
+    assert not _metric_names(reader) & _CHUNK_METRICS
 
 
 def test_sync_wrapper_records_chunk_metrics_for_inference_invocation():
@@ -1356,6 +1606,21 @@ def test_sync_manager_wrapper_forwards_caller_error_to_stream_wrapper():
     assert stream_wrapper._self_failures == [error]
 
 
+def test_sync_manager_wrapper_does_not_close_stream_after_manager_exit():
+    stream = _FakeSyncContextStream(close_error=RuntimeError("close failure"))
+    wrapper = _TestSyncManagerWrapper(
+        _FakeSyncManager(stream), _FakeInvocation
+    )
+    error = ValueError("caller failure")
+
+    with pytest.raises(ValueError, match="caller failure"):
+        with wrapper as stream_wrapper:
+            raise error
+
+    assert stream.close_count == 0
+    assert stream_wrapper._self_failures == [error]
+
+
 def test_sync_manager_wrapper_stops_stream_when_manager_suppresses():
     manager = _FakeSyncManager(_FakeSyncStream(), suppressed=True)
     wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
@@ -1369,7 +1634,8 @@ def test_sync_manager_wrapper_stops_stream_when_manager_suppresses():
 
 def test_sync_manager_wrapper_finalizes_stream_when_exit_raises():
     manager_error = RuntimeError("manager failure")
-    manager = _FakeSyncManager(_FakeSyncStream(), exit_error=manager_error)
+    stream = _FakeSyncStream()
+    manager = _FakeSyncManager(stream, exit_error=manager_error)
     wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
 
     stream_wrapper = wrapper.__enter__()
@@ -1377,6 +1643,7 @@ def test_sync_manager_wrapper_finalizes_stream_when_exit_raises():
         wrapper.__exit__(None, None, None)
 
     assert stream_wrapper._self_failures == [manager_error]
+    assert stream.close_count == 0
 
 
 def test_sync_manager_wrapper_finalizes_stream_when_exit_is_cancelled():
@@ -1473,6 +1740,26 @@ def test_async_manager_wrapper_forwards_caller_error_to_stream_wrapper():
     asyncio.run(exercise())
 
 
+def test_async_manager_wrapper_does_not_close_stream_after_manager_exit():
+    async def exercise():
+        stream = _FakeAsyncContextStream(
+            close_error=RuntimeError("close failure")
+        )
+        wrapper = _TestAsyncManagerWrapper(
+            _FakeAsyncManager(stream), _FakeInvocation
+        )
+        error = ValueError("caller failure")
+
+        with pytest.raises(ValueError, match="caller failure"):
+            async with wrapper as stream_wrapper:
+                raise error
+
+        assert stream.close_count == 0
+        assert stream_wrapper._self_failures == [error]
+
+    asyncio.run(exercise())
+
+
 def test_async_manager_wrapper_stops_stream_when_manager_suppresses():
     async def exercise():
         manager = _FakeAsyncManager(_FakeAsyncStream(), suppressed=True)
@@ -1490,9 +1777,8 @@ def test_async_manager_wrapper_stops_stream_when_manager_suppresses():
 def test_async_manager_wrapper_finalizes_stream_when_exit_raises():
     async def exercise():
         manager_error = RuntimeError("manager failure")
-        manager = _FakeAsyncManager(
-            _FakeAsyncStream(), exit_error=manager_error
-        )
+        stream = _FakeAsyncStream()
+        manager = _FakeAsyncManager(stream, exit_error=manager_error)
         wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
 
         stream_wrapper = await wrapper.__aenter__()
@@ -1500,6 +1786,7 @@ def test_async_manager_wrapper_finalizes_stream_when_exit_raises():
             await wrapper.__aexit__(None, None, None)
 
         assert stream_wrapper._self_failures == [manager_error]
+        assert stream.close_count == 0
 
     asyncio.run(exercise())
 
@@ -1811,7 +2098,6 @@ def _started_tool_invocation():
         tracer=tracer_provider.get_tracer(__name__),
         instruments=_Instruments(MeterProvider().get_meter(__name__)),
         logger=MagicMock(),
-        completion_hook=MagicMock(spec=CompletionHook),
         name="streaming_tool",
         content_capturing_mode=ContentCapturingMode.SPAN_ONLY,
     )
@@ -2289,7 +2575,6 @@ def _suspended_tool_invocation():
         tracer=tracer_provider.get_tracer(__name__),
         instruments=_Instruments(MeterProvider().get_meter(__name__)),
         logger=MagicMock(),
-        completion_hook=MagicMock(spec=CompletionHook),
         name="abandoned_tool",
     )
     invocation.suspend()
@@ -2297,9 +2582,15 @@ def _suspended_tool_invocation():
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls", [_TestSyncStreamWrapper, SyncToolStreamWrapper]
+    "wrapper_cls, expected_error_type",
+    [
+        (_TestSyncStreamWrapper, "_OTHER"),
+        (SyncToolStreamWrapper, "GeneratorExit"),
+    ],
 )
-def test_abandoned_sync_stream_finalizes_inside_execution_context(wrapper_cls):
+def test_abandoned_sync_stream_finalizes_without_leaking_context(
+    wrapper_cls, expected_error_type
+):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
 
@@ -2316,15 +2607,24 @@ def test_abandoned_sync_stream_finalizes_inside_execution_context(wrapper_cls):
     del wrapper
     gc.collect()
 
-    assert spans_at_finalize == [invocation.span]
+    assert len(spans_at_finalize) == 1
+    assert spans_at_finalize[0] is not invocation.span
     assert get_current_span() is not invocation.span
+    span = invocation.span
+    assert span.end_time is not None
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes["error.type"] == expected_error_type
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls", [_TestAsyncStreamWrapper, AsyncToolStreamWrapper]
+    "wrapper_cls, expected_error_type",
+    [
+        (_TestAsyncStreamWrapper, "_OTHER"),
+        (AsyncToolStreamWrapper, "GeneratorExit"),
+    ],
 )
-def test_abandoned_async_stream_finalizes_inside_execution_context(
-    wrapper_cls,
+def test_abandoned_async_stream_finalizes_without_leaking_context(
+    wrapper_cls, expected_error_type
 ):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
@@ -2347,8 +2647,13 @@ def test_abandoned_async_stream_finalizes_inside_execution_context(
     asyncio.run(exercise())
     gc.collect()
 
-    assert spans_at_finalize == [invocation.span]
+    assert len(spans_at_finalize) == 1
+    assert spans_at_finalize[0] is not invocation.span
     assert get_current_span() is not invocation.span
+    span = invocation.span
+    assert span.end_time is not None
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes["error.type"] == expected_error_type
 
 
 def test_default_execution_context_leaves_suppressed_inference_invocation_alone():
@@ -2388,7 +2693,6 @@ def _parent_and_attached_invocation():
         tracer=tracer_provider.get_tracer(__name__),
         instruments=_Instruments(MeterProvider().get_meter(__name__)),
         logger=MagicMock(),
-        completion_hook=MagicMock(spec=CompletionHook),
         name="attached_tool",
     )
     assert get_current_span() is invocation.span
@@ -2483,7 +2787,6 @@ def test_tool_stream_wrapper_records_no_chunk_timing_metrics():
             MeterProvider(metric_readers=[reader]).get_meter(__name__)
         ),
         logger=MagicMock(),
-        completion_hook=MagicMock(spec=CompletionHook),
         name="metrics_tool",
     )
     assert list(SyncToolStreamWrapper(iter(["a", "b"]), invocation)) == [
@@ -2508,7 +2811,6 @@ def test_tool_stream_wrapper_activates_unattached_tool_invocation():
         tracer=tracer_provider.get_tracer(__name__),
         instruments=_Instruments(MeterProvider().get_meter(__name__)),
         logger=MagicMock(),
-        completion_hook=MagicMock(spec=CompletionHook),
         name="detached_tool",
         _attach_to_context=False,
     )
@@ -2544,3 +2846,183 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.stream requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+def test_sync_stream_wrapper_finalize_on_close_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        def close(self):
+            seen.append(active.get())
+            super().close()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            pass
+
+    class Wrapper(SyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_close(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    wrapper.response.close()
+    wrapper.close()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_finalize_on_aclose_binds_lifecycle_and_context():
+    active = ContextVar("active", default=False)
+    seen: list[bool] = []
+    ends: list[bool] = []
+
+    class Closable(_FakeClosable):
+        async def aclose(self):
+            seen.append(active.get())
+            await super().aclose()
+
+    class Stream:
+        def __init__(self, response):
+            self.response = response
+
+        async def __aiter__(self):
+            if False:
+                yield 0
+
+        async def aclose(self):
+            pass
+
+    class Wrapper(AsyncStreamWrapper[int]):
+        @contextmanager
+        def _execution_context(self) -> Iterator[None]:
+            token = active.set(True)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            ends.append(active.get())
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected error: {error}")
+
+        @property
+        def response(self):
+            return self._finalize_on_aclose(self._self_stream.response)
+
+    closable = Closable()
+    wrapper = Wrapper(Stream(closable))
+    assert wrapper.response.attribute == "passthrough"
+
+    await wrapper.response.aclose()
+    await wrapper.aclose()
+
+    assert closable.close_count == 1
+    assert seen == [True]
+    assert ends == [True]
+    assert not active.get()
+
+
+class _ResponseStream:
+    def __init__(self, response):
+        self.response = response
+
+    def __iter__(self):
+        return iter(())
+
+    async def __aiter__(self):
+        if False:
+            yield 0
+
+    def close(self):
+        pass
+
+
+def test_sync_stream_wrapper_finalize_on_close_records_close_error():
+    errors: list[BaseException] = []
+    close_error = RuntimeError("close failed")
+
+    class Wrapper(SyncStreamWrapper[int]):
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            raise AssertionError("unexpected success")
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            errors.append(error)
+
+    wrapper = Wrapper(_ResponseStream(_FakeClosable(close_error)))
+    response = wrapper._finalize_on_close(wrapper._self_stream.response)
+
+    with pytest.raises(RuntimeError) as raised:
+        response.close()
+
+    assert raised.value is close_error
+    assert errors == [close_error]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "close_error", [RuntimeError("close failed"), asyncio.CancelledError()]
+)
+async def test_async_stream_wrapper_finalize_on_aclose_records_close_error(
+    close_error: BaseException,
+):
+    errors: list[BaseException] = []
+
+    class Wrapper(AsyncStreamWrapper[int]):
+        def _process_chunk(self, chunk: int) -> None:
+            pass
+
+        def _on_stream_end(self) -> None:
+            raise AssertionError("unexpected success")
+
+        def _on_stream_error(self, error: BaseException) -> None:
+            errors.append(error)
+
+    wrapper = Wrapper(_ResponseStream(_FakeClosable(close_error)))
+    response = wrapper._finalize_on_aclose(wrapper._self_stream.response)
+
+    with pytest.raises(type(close_error)) as raised:
+        await response.aclose()
+
+    assert raised.value is close_error
+    assert errors == [close_error]

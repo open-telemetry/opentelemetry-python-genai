@@ -12,7 +12,7 @@ from unittest import mock
 from anthropic import Anthropic
 
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -24,7 +24,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

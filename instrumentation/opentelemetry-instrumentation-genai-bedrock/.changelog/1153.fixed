@@ -1,0 +1,1 @@
+Record `gen_ai.request.temperature` and `gen_ai.request.top_p` from Converse requests as doubles, as the semantic conventions define, also when the value is a whole number such as `1`.

@@ -53,9 +53,11 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     "google": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
     "gemini": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
     "google-generativeai": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
-    "mistral": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
-    "mistral-ai": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
-    "mistralai": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
+    # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
+    "mistral": "mistral",
+    "mistral-ai": "mistral",
+    "mistral_ai": "mistral",
+    "mistralai": "mistral",
     "perplexity": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,
     "perplexity-ai": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,
     "x-ai": GenAIAttributes.GenAiProviderNameValues.X_AI.value,
@@ -433,6 +435,7 @@ def create_inference_invocation(
         request_model=str(model) if model is not None else None,
         server_address=address,
         server_port=port,
+        _attach_to_context=False,
     )
     if is_prompt:
         if prompt_id := get_value(kwargs.get("prompt_id")):

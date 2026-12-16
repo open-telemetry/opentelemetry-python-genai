@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from types import TracebackType
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
@@ -17,8 +16,6 @@ from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
-    finalize_on_aclose,
-    finalize_on_close,
 )
 from opentelemetry.util.genai.types import Error
 
@@ -126,8 +123,6 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_invocation: _ResponseInvocation
     _self_capture_content: bool
     _self_response_telemetry_finalized: bool
-    # provided by the stream wrapper base class the mixin is combined with
-    _execution_context: Callable[[], AbstractContextManager[None]]
 
     def __init__(
         self,
@@ -137,9 +132,6 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
-        # The stream returns to the caller undrained: leave the caller's
-        # context as it was and make the span current only while reading.
-        invocation.suspend()
 
     def _stop(
         self, result: ParsedResponse[TextFormatT] | Response | None
@@ -209,19 +201,6 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
             pass
         return self
 
-    @property
-    def response(self):
-        response = _get_stream_response(self.stream)
-        if response is None:
-            return None
-        # A close through the HTTP response is stream cleanup too: run it and
-        # the finalizer in the same context as the wrapper's own close.
-        return finalize_on_close(
-            response,
-            lambda: self._stop(None),
-            execution_context=self._execution_context,
-        )
-
     def process_event(self, event: ResponseStreamEvent[TextFormatT]) -> None:
         # raw-response stream can be parsed into a caller-defined event type.
         event_type = getattr(event, "type", None)
@@ -287,6 +266,15 @@ class ResponseStreamWrapper(
     @stream.setter
     def stream(self, stream: ResponseStream[TextFormatT]) -> None:
         self._set_stream(stream)
+
+    @property
+    def response(self):
+        response = _get_stream_response(self.stream)
+        if response is None:
+            return None
+        # A close through the HTTP response is stream cleanup too: run it and
+        # the finalizer in the same context as the wrapper's own close.
+        return self._finalize_on_close(response)
 
 
 class _FetchResponseStreamMixin(Generic[TextFormatT]):
@@ -361,9 +349,10 @@ class ResponseStreamManagerWrapper(
             invocation, self._self_capture_content
         )
         try:
-            return cast(
-                "ResponseStream[TextFormatT]", self.__wrapped__.__enter__()
-            )
+            with invocation.activate():
+                return cast(
+                    "ResponseStream[TextFormatT]", self.__wrapped__.__enter__()
+                )
         finally:
             responses_stream_context.reset(stream_context_reset)
 
@@ -441,12 +430,8 @@ class AsyncResponseStreamWrapper(
         response = _get_stream_response(self.stream)
         if response is None:
             return None
-        # See _ResponseStreamMixin.response.
-        return finalize_on_aclose(
-            response,
-            lambda: self._stop(None),
-            execution_context=self._execution_context,
-        )
+        # See ResponseStreamWrapper.response.
+        return self._finalize_on_aclose(response)
 
 
 class AsyncFetchResponseStreamWrapper(
@@ -484,10 +469,11 @@ class AsyncResponseStreamManagerWrapper(
             invocation, self._self_capture_content
         )
         try:
-            return cast(
-                "AsyncResponseStream[TextFormatT]",
-                await self.__wrapped__.__aenter__(),
-            )
+            with invocation.activate():
+                return cast(
+                    "AsyncResponseStream[TextFormatT]",
+                    await self.__wrapped__.__aenter__(),
+                )
         finally:
             responses_stream_context.reset(stream_context_reset)
 

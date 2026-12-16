@@ -75,8 +75,12 @@ from opentelemetry.util.genai.handler import (
 
 from .patch import (
     async_chat_completions_create_v_new,
+    async_chat_completions_stream,
+    async_completions_create,
     async_embeddings_create,
     chat_completions_create_v_new,
+    chat_completions_stream,
+    completions_create,
     embeddings_create,
 )
 from .patch_responses import (
@@ -104,6 +108,18 @@ def _is_parse_supported():
         return False
 
 
+def _is_stream_supported() -> bool:
+    """Check if the stream() helper is available on the Completions class."""
+    try:
+        from openai.resources.chat.completions import (  # pylint: disable=import-outside-toplevel
+            Completions,
+        )
+
+        return hasattr(Completions, "stream")
+    except ImportError:
+        return False
+
+
 def _is_responses_parse_supported() -> bool:
     """Check if parse() is available on the Responses class."""
     try:
@@ -121,15 +137,17 @@ class OpenAIInstrumentor(BaseInstrumentor):
     # instance, so these defaults live on the class instead of in __init__.
     _parse_supported: bool = False
     _responses_parse_supported: bool = False
+    _wrappers: dict[Callable[..., Any], Callable[..., Any]] = {}
 
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
 
-    def _active(self, wrapper: Callable[..., Any]) -> Callable[..., Any]:
-        """Pass calls through after uninstrument().
+    def _active(self, key: Callable[..., Any]) -> Callable[..., Any]:
+        """Look up the current wrapper for ``key`` at call time.
 
-        The SDK caches ``with_raw_response`` per client together with the
-        wrapped method, so the wrapper can outlive ``uninstrument()``.
+        The SDK caches ``with_raw_response`` and ``with_streaming_response``
+        per client together with the wrapped method, so a patched method can
+        outlive ``uninstrument()`` and see a later ``instrument()``.
         """
 
         def wrapped_if_active(
@@ -138,7 +156,8 @@ class OpenAIInstrumentor(BaseInstrumentor):
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            if not self._is_instrumented_by_opentelemetry:
+            wrapper = self._wrappers.get(key)
+            if wrapper is None:
                 return wrapped(*args, **kwargs)
             return wrapper(wrapped, instance, args, kwargs)
 
@@ -159,31 +178,66 @@ class OpenAIInstrumentor(BaseInstrumentor):
             or load_completion_hook(),
             instrumentation_scope_name=__package__,
             instrumentation_scope_version=__version__,
+            content_capturing_mode=kwargs.get("content_capturing_mode"),
+        )
+        self._wrappers = {
+            factory: factory(handler)
+            for factory in (
+                chat_completions_create_v_new,
+                async_chat_completions_create_v_new,
+                completions_create,
+                async_completions_create,
+                embeddings_create,
+                async_embeddings_create,
+                responses_create,
+                async_responses_create,
+                responses_stream,
+                async_responses_stream,
+                responses_retrieve,
+                async_responses_retrieve,
+            )
+        }
+        # The chat stream() wrappers take no handler.
+        self._wrappers[chat_completions_stream] = chat_completions_stream
+        self._wrappers[async_chat_completions_stream] = (
+            async_chat_completions_stream
         )
 
         wrap_function_wrapper(
             "openai.resources.chat.completions",
             "Completions.create",
-            self._active(chat_completions_create_v_new(handler)),
+            self._active(chat_completions_create_v_new),
         )
 
         wrap_function_wrapper(
             "openai.resources.chat.completions",
             "AsyncCompletions.create",
-            self._active(async_chat_completions_create_v_new(handler)),
+            self._active(async_chat_completions_create_v_new),
+        )
+
+        wrap_function_wrapper(
+            "openai.resources.completions",
+            "Completions.create",
+            self._active(completions_create),
+        )
+
+        wrap_function_wrapper(
+            "openai.resources.completions",
+            "AsyncCompletions.create",
+            self._active(async_completions_create),
         )
 
         # Add instrumentation for the embeddings API
         wrap_function_wrapper(
             "openai.resources.embeddings",
             "Embeddings.create",
-            self._active(embeddings_create(handler)),
+            self._active(embeddings_create),
         )
 
         wrap_function_wrapper(
             "openai.resources.embeddings",
             "AsyncEmbeddings.create",
-            self._active(async_embeddings_create(handler)),
+            self._active(async_embeddings_create),
         )
 
         # parse() wraps create() internally in the OpenAI SDK and returns a
@@ -195,13 +249,28 @@ class OpenAIInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "openai.resources.chat.completions",
                 "Completions.parse",
-                self._active(chat_completions_create_v_new(handler)),
+                self._active(chat_completions_create_v_new),
             )
 
             wrap_function_wrapper(
                 "openai.resources.chat.completions",
                 "AsyncCompletions.parse",
-                self._active(async_chat_completions_create_v_new(handler)),
+                self._active(async_chat_completions_create_v_new),
+            )
+
+        # stream() enters by calling the instrumented create(), which owns
+        # the span; these only forward caller exceptions to it.
+        self._stream_supported = _is_stream_supported()
+        if self._stream_supported:
+            wrap_function_wrapper(
+                "openai.resources.chat.completions",
+                "Completions.stream",
+                self._active(chat_completions_stream),
+            )
+            wrap_function_wrapper(
+                "openai.resources.chat.completions",
+                "AsyncCompletions.stream",
+                self._active(async_chat_completions_stream),
             )
 
         responses_module = _get_responses_module()
@@ -209,22 +278,22 @@ class OpenAIInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "Responses.create",
-                self._active(responses_create(handler)),
+                self._active(responses_create),
             )
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "Responses.stream",
-                self._active(responses_stream(handler)),
+                self._active(responses_stream),
             )
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "AsyncResponses.create",
-                self._active(async_responses_create(handler)),
+                self._active(async_responses_create),
             )
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "AsyncResponses.stream",
-                self._active(async_responses_stream(handler)),
+                self._active(async_responses_stream),
             )
 
             # retrieve() fetches a stored response by id. No inference happens
@@ -233,12 +302,12 @@ class OpenAIInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "Responses.retrieve",
-                self._active(responses_retrieve(handler)),
+                self._active(responses_retrieve),
             )
             wrap_function_wrapper(
                 "openai.resources.responses.responses",
                 "AsyncResponses.retrieve",
-                self._active(async_responses_retrieve(handler)),
+                self._active(async_responses_retrieve),
             )
 
             # parse() does not go through the instrumented create().
@@ -247,24 +316,33 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 wrap_function_wrapper(
                     "openai.resources.responses.responses",
                     "Responses.parse",
-                    self._active(responses_create(handler)),
+                    self._active(responses_create),
                 )
                 wrap_function_wrapper(
                     "openai.resources.responses.responses",
                     "AsyncResponses.parse",
-                    self._active(async_responses_create(handler)),
+                    self._active(async_responses_create),
                 )
 
     def _uninstrument(self, **kwargs):
+        self._wrappers = {}
+
         import openai  # pylint: disable=import-outside-toplevel
 
         unwrap(openai.resources.chat.completions.Completions, "create")
         unwrap(openai.resources.chat.completions.AsyncCompletions, "create")
+        unwrap(openai.resources.completions.Completions, "create")
+        unwrap(openai.resources.completions.AsyncCompletions, "create")
         unwrap(openai.resources.embeddings.Embeddings, "create")
         unwrap(openai.resources.embeddings.AsyncEmbeddings, "create")
         if self._parse_supported:
             unwrap(openai.resources.chat.completions.Completions, "parse")
             unwrap(openai.resources.chat.completions.AsyncCompletions, "parse")
+        if self._stream_supported:
+            unwrap(openai.resources.chat.completions.Completions, "stream")
+            unwrap(
+                openai.resources.chat.completions.AsyncCompletions, "stream"
+            )
         responses_module = _get_responses_module()
         if responses_module is not None:
             unwrap(responses_module.Responses, "create")

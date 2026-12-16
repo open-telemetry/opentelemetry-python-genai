@@ -21,7 +21,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -45,7 +45,7 @@ _ANTHROPIC_FILE_ID = "file_01Y2U724wHRo2D9zsfYpvQhK"
 class OpenAIMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
@@ -114,7 +114,7 @@ class OpenAIMultimodalScenario(Scenario):
 class AnthropicMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
@@ -182,7 +182,7 @@ class AnthropicMultimodalScenario(Scenario):
 class OpenAIStandardBlockMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
@@ -247,7 +247,7 @@ class OpenAIStandardBlockMultimodalScenario(Scenario):
 class OpenAIResponsesInputImageScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.
@@ -316,7 +316,7 @@ class OpenAIResponsesInputImageScenario(Scenario):
 class AnthropicFileRefMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     # langchain can't populate server.address on chat spans.

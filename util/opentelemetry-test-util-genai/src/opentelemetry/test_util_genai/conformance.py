@@ -22,7 +22,8 @@ Each ``tests/conformance/<op>.py`` defines a :class:`Scenario` subclass with:
 - ``expected_spans`` — maps each ``gen_ai.operation.name`` to the exact number
   of spans the report must carry it on, with no undeclared operations present.
 - ``expected_metrics`` — metric names that must appear in
-  ``statistics.seen_registry_metrics``.
+  ``statistics.seen_registry_metrics`` or
+  ``statistics.seen_non_registry_metrics``.
 - ``expected_violations`` — :class:`ExpectedViolation` entries for known
   gaps. ``run_conformance`` fails on undeclared violations and on declared
   entries weaver no longer reports.
@@ -45,8 +46,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -127,6 +128,50 @@ class Scenario(ABC):
         )
 
 
+def assert_span_only_streaming(
+    report: LiveCheckReport,
+    operation: str,
+    *,
+    expected_metrics: Sequence[str] = ("gen_ai.client.operation.duration",),
+) -> None:
+    """Assert ``gen_ai.request.stream=true`` is recorded on the span only.
+
+    Checks that a single ``gen_ai.request.stream`` span attribute is present
+    with boolean ``True``, that each metric in ``expected_metrics`` has data
+    points without ``gen_ai.request.stream``, and that inference-only
+    chunk-timing metrics are not emitted.
+    """
+    stream_values = [
+        attr["value"]
+        for entry in report["samples"]
+        if "span" in entry
+        for attr in entry["span"]["attributes"]
+        if attr["name"] == "gen_ai.request.stream"
+    ]
+    assert stream_values == [True] and type(stream_values[0]) is bool, (
+        f"{operation} should set gen_ai.request.stream=true on the span; "
+        f"saw {stream_values!r}"
+    )
+    metric_entries = [
+        entry["metric"] for entry in report["samples"] if "metric" in entry
+    ]
+    metric_names = {metric["name"] for metric in metric_entries}
+    for metric_name in expected_metrics:
+        matching_metrics = [
+            metric
+            for metric in metric_entries
+            if metric["name"] == metric_name
+        ]
+        assert matching_metrics, f"expected {metric_name}"
+        for metric in matching_metrics:
+            assert metric["data_points"]
+            for point in metric["data_points"]:
+                attr_names = {attr["name"] for attr in point["attributes"]}
+                assert "gen_ai.request.stream" not in attr_names
+    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+
+
 def _build_providers(
     endpoint: str,
 ) -> tuple[
@@ -139,7 +184,7 @@ def _build_providers(
     # OTLP/gRPC exporters are only installed in the *-conformance tox envs
     # (see dev-requirements-conformance.txt). Import lazily so this module
     # stays importable in regular test envs that exclude conformance tests.
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+    from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
         OTLPLogExporter,
     )
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -186,8 +231,18 @@ def _build_providers(
 
 def _seen_metric_names(report: LiveCheckReport) -> set[str]:
     """Names of metrics weaver observed at least one data point for."""
-    seen = report["statistics"]["seen_registry_metrics"]
-    return {name for name, count in seen.items() if count}
+    stats = report["statistics"]
+    seen = {
+        name
+        for name, count in stats.get("seen_registry_metrics", {}).items()
+        if count
+    }
+    seen.update(
+        name
+        for name, count in stats.get("seen_non_registry_metrics", {}).items()
+        if count
+    )
+    return seen
 
 
 def _seen_span_operations(report: LiveCheckReport) -> dict[str, int]:
@@ -377,7 +432,7 @@ def _dump_report(scenario: Scenario, report: LiveCheckReport) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         json.dumps(
-            report._report,
+            report.to_dict(),
             indent=2,
             sort_keys=True,
             default=lambda o: repr(o) if isinstance(o, bytes) else str(o),
@@ -424,7 +479,9 @@ def run_conformance(
         )
         _dump_report(scenario, report)
 
-        _check_violations(scenario, report)
+        _check_violations(
+            scenario, report, stdout=weaver.stdout, stderr=weaver.stderr
+        )
         scenario.validate(report)
         return report
     finally:
@@ -433,7 +490,13 @@ def run_conformance(
         logger_provider.shutdown()
 
 
-def _check_violations(scenario: Scenario, report: LiveCheckReport) -> None:
+def _check_violations(
+    scenario: Scenario,
+    report: LiveCheckReport,
+    *,
+    stdout: str = "",
+    stderr: str = "",
+) -> None:
     """Reconcile weaver violations against ``scenario.expected_violations``."""
     violations = report.violations
     expected = scenario.expected_violations
@@ -447,6 +510,8 @@ def _check_violations(scenario: Scenario, report: LiveCheckReport) -> None:
             "scenario.expected_violations):\n"
             + "\n".join(f"- {v}" for v in unexpected),
             report,
+            stdout=stdout,
+            stderr=stderr,
         )
 
     unmet = [
@@ -458,3 +523,44 @@ def _check_violations(scenario: Scenario, report: LiveCheckReport) -> None:
             "report — likely fixed upstream. Remove these entries:\n"
             + "\n".join(f"- {ev}" for ev in unmet)
         )
+
+
+def assert_tool_result_error(
+    report: LiveCheckReport, *, expected_result: str
+) -> None:
+    """Assert that a tool-result error emitted ``error.type="_OTHER"`` with no exception event."""
+    tool_spans = [
+        entry["span"]
+        for entry in report["samples"]
+        if "span" in entry
+        and any(
+            attr["name"] == "gen_ai.operation.name"
+            and attr["value"] == "execute_tool"
+            for attr in entry["span"]["attributes"]
+        )
+    ]
+    assert len(tool_spans) == 1
+    tool_attrs = {
+        attr["name"]: attr["value"] for attr in tool_spans[0]["attributes"]
+    }
+    assert tool_attrs["error.type"] == "_OTHER"
+    assert tool_attrs["gen_ai.tool.call.result"] == expected_result
+
+    metrics = {
+        entry["metric"]["name"]: entry["metric"]
+        for entry in report["samples"]
+        if "metric" in entry
+    }
+    (point,) = metrics["gen_ai.execute_tool.duration"]["data_points"]
+    metric_attrs = {
+        attr["name"]: attr["value"] for attr in point["attributes"]
+    }
+    assert metric_attrs["error.type"] == "_OTHER"
+
+    exception_logs = [
+        entry["log"]
+        for entry in report["samples"]
+        if "log" in entry
+        and entry["log"].get("event_name") == "gen_ai.execute_tool.exception"
+    ]
+    assert exception_logs == []

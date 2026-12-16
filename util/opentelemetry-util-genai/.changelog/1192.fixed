@@ -1,0 +1,1 @@
+Record stream read errors when the provider closes its response while raising the error.

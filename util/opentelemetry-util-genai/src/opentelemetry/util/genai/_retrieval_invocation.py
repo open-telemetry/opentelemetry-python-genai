@@ -7,8 +7,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context, get_value
+from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -21,7 +22,9 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
 )
-from opentelemetry.util.genai.completion_hook import CompletionHook
+from opentelemetry.util.genai.completion_hook import (
+    _NoOpCompletionHook,
+)
 from opentelemetry.util.genai.types import RetrievalDocument
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,
@@ -78,7 +81,6 @@ class RetrievalInvocation(GenAIInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         *,
         data_source_id: str | None = None,
         provider: str | None = None,
@@ -114,7 +116,7 @@ class RetrievalInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            completion_hook,
+            _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {data_source_id}"
             if data_source_id
@@ -218,17 +220,14 @@ class RetrievalInvocation(GenAIInvocation):
             self._data.retrieval_query_text = retrieval_query_text
             self._data.retrieval_documents = retrieval_documents
 
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.retrieval_duration
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
-        # data_source_id intentionally excluded — high cardinality
-        optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
-            (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
-            (GenAI.GEN_AI_REQUEST_MODEL, self._data.request_model),
-            (server_attributes.SERVER_ADDRESS, self._data.server_address),
-            (server_attributes.SERVER_PORT, self._data.server_port),
-        )
+        # gen_ai.retrieval.duration carries only gen_ai.operation.name and
+        # error.type (via metric_attributes) per semconv #644.
         attrs: dict[str, AttributeValue] = {
             GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
-            **{k: v for k, v in optional_attrs if v is not None},
         }
         attrs.update(self.metric_attributes)
         return attrs
@@ -255,6 +254,28 @@ class RetrievalInvocation(GenAIInvocation):
             or not self._should_capture_content_on_span
         ):
             return {}
+        documents: list[AttributeValue] | None = None
+        if self._data.retrieval_documents is not None:
+            documents = []
+            for document in self._data.retrieval_documents:
+                if isinstance(document, RetrievalDocument):
+                    if (
+                        document.score is not None
+                        and object_to_any_value(document.score) is None
+                    ):
+                        documents.append(
+                            {
+                                key: document[key]
+                                for key in document
+                                if key != "score"
+                            }
+                        )
+                    else:
+                        documents.append(document)
+                else:
+                    converted = object_to_any_value(document)
+                    if converted is not None:
+                        documents.append(converted)
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (
                 GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT,
@@ -262,9 +283,7 @@ class RetrievalInvocation(GenAIInvocation):
             ),
             (
                 GenAI.GEN_AI_RETRIEVAL_DOCUMENTS,
-                object_to_any_value(list(self._data.retrieval_documents))
-                if self._data.retrieval_documents is not None
-                else None,
+                documents,
             ),
         )
         return {k: v for k, v in optional_attrs if v is not None}
@@ -298,7 +317,6 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         *,
         data_source_id: str | None = None,
         provider: str | None = None,
@@ -314,15 +332,14 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
             self._capture_content_to_context,
             _upload_completion,
             effective_content_mode,
-            effective_completion_hook,
+            _,
         ) = _resolve_suppressed_content_and_hook(
-            ctx_data, content_capturing_mode, completion_hook
+            ctx_data, content_capturing_mode, None
         )
         super().__init__(
             tracer,
             instruments,
             logger,
-            effective_completion_hook,
             data_source_id=data_source_id,
             provider=provider,
             request_model=request_model,

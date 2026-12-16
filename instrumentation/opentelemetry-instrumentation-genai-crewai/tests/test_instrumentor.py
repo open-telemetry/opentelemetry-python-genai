@@ -4,7 +4,7 @@
 """Tests for the CrewAI instrumentor lifecycle."""
 
 from opentelemetry.instrumentation.genai.crewai import CrewAIInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 

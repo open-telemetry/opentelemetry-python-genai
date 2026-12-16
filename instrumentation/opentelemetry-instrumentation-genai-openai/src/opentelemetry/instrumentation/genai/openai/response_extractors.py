@@ -18,6 +18,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from ._raw_response import RawResponseLike
 from .utils import (
     _content_to_parts,
+    _get_float,
     _openai_response_format_to_output_type,
     _tool_response_to_data,
     get_property_value,
@@ -156,12 +157,6 @@ def _get_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
-
-
-def _get_float(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
 
 
 def _extract_output_type_from_value(text_config: object) -> str | None:

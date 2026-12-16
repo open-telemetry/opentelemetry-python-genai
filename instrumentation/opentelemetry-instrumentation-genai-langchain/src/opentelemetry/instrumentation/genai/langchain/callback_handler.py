@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGenerationChunk,
     GenerationChunk,
@@ -25,6 +25,7 @@ from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _PromptContext,
 )
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
+    LANGGRAPH_IDENTIFIER,
     OperationName,
     classify_chain_run,
     resolve_agent_name,
@@ -34,6 +35,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _message_name,
     _normalize_role,
     extract_token_details,
+    extract_token_usage,
     is_stream_end_marker,
     make_input_message,
     make_last_output_message,
@@ -44,6 +46,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     response_fields_from_generation,
     to_input_messages,
 )
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     InferenceInvocation,
@@ -53,6 +56,7 @@ from opentelemetry.util.genai.invocation import (
     WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import (
+    Error,
     InputMessage,
     OutputMessage,
     RetrievalDocument,
@@ -62,6 +66,7 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
 )
+from opentelemetry.util.types import AnyValue
 
 SUPPORTED_RAPI_RESPONSE_HEADERS = ("x-ms-served-model",)
 
@@ -319,6 +324,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         if operation == OperationName.INVOKE_WORKFLOW:
             workflow_name = kwargs.get("name") or serialized.get("name")
+            # LangGraph names graphs compiled without a `name` "LangGraph".
+            if workflow_name == LANGGRAPH_IDENTIFIER:
+                workflow_name = None
             workflow_name_override = (
                 metadata.get("workflow_name") if metadata else None
             )
@@ -797,6 +805,30 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         )
 
                         llm_invocation.output_tokens = output_tokens
+                    elif (
+                        llm_invocation.input_tokens is None
+                        and llm_invocation.output_tokens is None
+                    ):
+                        llm_output = response.llm_output or {}
+                        for usage in (
+                            llm_output.get("token_usage"),
+                            llm_output.get("usage"),
+                            generation_info.get("usage_metadata")
+                            if generation_info is not None
+                            else None,
+                        ):
+                            if not isinstance(usage, Mapping):
+                                continue
+                            input_tokens, output_tokens = extract_token_usage(
+                                cast(Mapping[str, AnyValue], usage)
+                            )
+                            if (
+                                input_tokens is not None
+                                or output_tokens is not None
+                            ):
+                                llm_invocation.input_tokens = input_tokens
+                                llm_invocation.output_tokens = output_tokens
+                                break
 
         llm_invocation.output_messages = output_messages
         if finish_reasons:
@@ -869,6 +901,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             agent_name=agent_name,
             context=parent_context,
             _attach_to_context=False,
+            conversation_id=_conversation_id(metadata),
         )
         tool_invocation.tool_description = description
         if tool_invocation.should_capture_content:
@@ -900,7 +933,14 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             tool_invocation.tool_result = object_to_any_value(
                 getattr(output, "content", output)
             )
-        tool_invocation.stop()
+        if isinstance(output, ToolMessage) and output.status == "error":
+            # ToolMessage carries no structured error code; keep message=None
+            # so tool result content is not leaked when content capture is off.
+            tool_invocation.fail(
+                Error(type=ErrorTypeValues.OTHER.value, message=None)
+            )
+        else:
+            tool_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_error(

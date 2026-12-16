@@ -48,6 +48,11 @@ _REAL_PNG_BYTES = base64.b64decode(_REAL_PNG_B64)
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 REASONING_MODEL = "gpt-5.1"
+# Chat models such as DEFAULT_MODEL are not served on /v1/completions.
+COMPLETION_MODEL = "gpt-3.5-turbo-instruct"
+TEXT_COMPLETION_OPERATION_NAME = (
+    GenAIAttributes.GenAiOperationNameValues.TEXT_COMPLETION.value
+)
 FETCH_RESPONSE_OPERATION_NAME = "fetch_response"
 # TODO: use the semconv constant once released in
 # opentelemetry-semantic-conventions. Added to the GenAI semantic conventions
@@ -73,6 +78,7 @@ CACHEABLE_MESSAGES = [
     {"role": "user", "content": "Reply with OK only."},
 ]
 USER_ONLY_PROMPT = [{"role": "user", "content": "Say this is a test"}]
+COMPLETION_PROMPT = USER_ONLY_PROMPT[0]["content"]
 COMPACTED_INPUT = [
     *USER_ONLY_PROMPT,
     {
@@ -485,6 +491,7 @@ def assert_fetch_response_attributes(
     response_model: str | None = None,
     response_status: str | None = None,
     finish_reasons: tuple | None = None,
+    request_stream: bool | None = None,
     stream_cursor: str | None = None,
     response_service_tier: str | None = None,
     server_address: str = "api.openai.com",
@@ -492,8 +499,8 @@ def assert_fetch_response_attributes(
     """Assert a ``gen_ai.fetch_response.client`` span matches the semconv.
 
     Fetching a stored response performs no inference, so the span must carry
-    neither request-side attributes nor any token usage from the fetched
-    response — those counts belong to the original generation.
+    neither inference-only request attributes nor any token usage from the
+    fetched response — those counts belong to the original generation.
     """
     # The response id is high cardinality, so it stays out of the span name.
     assert span.name == FETCH_RESPONSE_OPERATION_NAME
@@ -517,7 +524,17 @@ def assert_fetch_response_attributes(
     assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
     assert GenAIAttributes.GEN_AI_REQUEST_MODEL not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+
+    if request_stream is None:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM]
+            is request_stream
+        )
+        assert isinstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
 
     _assert_optional_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, response_model
@@ -793,6 +810,14 @@ def format_simple_expected_output_message(
     ]
 
 
+def format_text_output_messages(*texts: str):
+    # Finish reasons are reported in gen_ai.response.finish_reasons only.
+    return [
+        {"role": "assistant", "parts": [{"type": "text", "content": text}]}
+        for text in texts
+    ]
+
+
 def _get_usage_details(usage):
     return getattr(usage, "input_tokens_details", None) or getattr(
         usage, "prompt_tokens_details", None
@@ -915,6 +940,52 @@ def assert_embedding_attributes(
             span.attributes["gen_ai.embeddings.dimension.count"]
             == expected_dimensions
         )
+
+
+class ErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return next(self._inner)
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class AsyncErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return await self._inner.__anext__()
+
+    async def close(self):
+        return await self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 def test_prepare_input_messages_reduces_tool_content_to_data():

@@ -5,11 +5,6 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
-    InMemoryLogRecordExporter,
-    SimpleLogRecordProcessor,
-)
 from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import (
@@ -22,14 +17,6 @@ _UTIL_SCOPE = "opentelemetry.util.genai.handler"
 
 
 class TelemetryHandlerScopeTest(TestBase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.log_exporter = InMemoryLogRecordExporter()
-        self.logger_provider = LoggerProvider()
-        self.logger_provider.add_log_record_processor(
-            SimpleLogRecordProcessor(self.log_exporter)
-        )
-
     def _emit(self, handler: TelemetryHandler) -> None:
         with handler.inference("prov", request_model="model"):
             pass
@@ -70,9 +57,7 @@ class TelemetryHandlerScopeTest(TestBase):
         self.assertEqual(scopes[0].version, "4.2b0")
         self.assertEqual(scopes[0].schema_url, _SCHEMA_URL)
 
-        log_scope = self.log_exporter.get_finished_logs()[
-            0
-        ].instrumentation_scope
+        log_scope = self.get_finished_logs()[0].instrumentation_scope
         self.assertEqual(
             log_scope.name, "opentelemetry.instrumentation.genai.example"
         )

@@ -8,6 +8,7 @@ on:
         - opentelemetry-instrumentation-genai-agno
         - opentelemetry-instrumentation-genai-anthropic
         - opentelemetry-instrumentation-genai-bedrock
+        - opentelemetry-instrumentation-genai-claude-agent-sdk
         - opentelemetry-instrumentation-genai-dspy
         - opentelemetry-instrumentation-google-genai
         - opentelemetry-instrumentation-genai-langchain
@@ -27,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  UV_FROZEN: "true"
+  UV_LOCKED: "true"
 
 run-name: "Prepare backport patch: ${{ inputs.package }}"
 
@@ -44,6 +45,5 @@ jobs:
       - uses: $/.github/actions/bump-package
         with:
           package: ${{ inputs.package }}
-          operation: bump-patch
           otelbot-client-id: ${{ vars.OTELBOT_CLIENT_ID }}
           otelbot-private-key: ${{ secrets.OTELBOT_PRIVATE_KEY }}

@@ -78,7 +78,9 @@ stay open until then. Do **not** call `invocation.stop()` when the SDK returns t
 span would close before any chunks arrive. The invocation's span must also not stay current in
 the caller's context while the stream is unconsumed: create the invocation with
 `_attach_to_context=False`, run the SDK call inside `with invocation.activate():`, and let the
-stream wrapper make it current while a chunk is being read.
+stream wrapper make it current while a chunk is being read. `activate()` lets `StopIteration` and
+`StopAsyncIteration` through without finishing the invocation; code that raises them inside the
+block must stop it itself.
 
 Instrument streams by subclassing `SyncStreamWrapper` / `AsyncStreamWrapper` from
 `opentelemetry.util.genai.stream` (the public, supported helpers; requires the `[wrapt]` extra:
@@ -112,7 +114,11 @@ class MyStreamWrapper(SyncStreamWrapper[Chunk]):
 
 The hooks are called internally by the wrapper lifecycle.
 Instance state must use the wrapt-proxy `_self_`-prefixed attribute convention (e.g.
-`self._self_invocation`) so it isn't forwarded to the wrapped stream. Don't reimplement iteration,
+`self._self_invocation`) so it isn't forwarded to the wrapped stream. Methods on the wrapper or any
+proxy returned to the user must be `_`-prefixed so they don't show up on the user's object or shadow
+SDK attributes; instrumentations may call them.
+
+Don't reimplement iteration,
 finalization, or error handling in instrumentations — extend the wrapper instead, and if a hook
 isn't enough, add the capability here rather than working around it.
 

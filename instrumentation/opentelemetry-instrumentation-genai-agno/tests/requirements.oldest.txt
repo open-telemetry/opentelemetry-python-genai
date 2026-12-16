@@ -15,14 +15,14 @@
 # Oldest test-only dependency pins.
 #
 # The package's own declared deps (agno via the instruments extra, opentelemetry-api,
-# opentelemetry-instrumentation, opentelemetry-semantic-conventions, opentelemetry-util-genai)
+# opentelemetry-instrumentation, opentelemetry-semantic-conventions)
 # are resolved to their pyproject.toml floors by UV_RESOLUTION=lowest-direct on the oldest tox
 # factor, so they are NOT pinned here — pyproject.toml is the single source of truth. The
 # OpenTelemetry SDK and test utilities come transitively from opentelemetry-test-util-genai, which
 # every oldest env installs. Pin here only test-only deps that nothing else already provides.
 # agno workflow dependencies
 fastapi >= 0.100.0
-openai >= 1.0.0
+google-genai >= 1.52.0
+openai >= 1.68.0
 
-# Drop this once opentelemetry-util-genai 1.4b0 is published.
 -e util/opentelemetry-util-genai[wrapt]
