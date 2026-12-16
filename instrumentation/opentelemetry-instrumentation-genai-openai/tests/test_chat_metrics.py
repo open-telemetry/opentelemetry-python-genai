@@ -298,8 +298,8 @@ _REASONING_STREAM_KWARGS = {
 def _assert_streaming_metrics_response_service_tier(metric_reader):
     metrics = _metrics_by_name(metric_reader)
     for name in (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK,
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK,
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
         "gen_ai.client.inference.duration",
     ):
         for point in metrics[name].data.data_points:
