@@ -380,9 +380,7 @@ def test_http_cache_hit_marks_span_and_suppresses_usage_and_metrics(
 
     by_name = _metrics_by_name(metric_reader)
     duration_points = list(
-        by_name[
-            "gen_ai.client.inference.duration"
-        ].data.data_points
+        by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 2
     token_points = list(
@@ -437,9 +435,7 @@ def test_http_cache_hit_with_disable_history(
 
     by_name = _metrics_by_name(metric_reader)
     duration_points = list(
-        by_name[
-            "gen_ai.client.inference.duration"
-        ].data.data_points
+        by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 1
     token_points = list(
@@ -503,9 +499,7 @@ def test_http_cache_hit_concurrent_mixed_async(
 
     by_name = _metrics_by_name(metric_reader)
     duration_points = list(
-        by_name[
-            "gen_ai.client.inference.duration"
-        ].data.data_points
+        by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 2
     token_points = list(
