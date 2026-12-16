@@ -65,7 +65,9 @@ OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE = (
 """
 .. envvar:: OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE
 
-The minimum serialized payload size in bytes required to upload an attribute. Payloads smaller
-than this threshold are skipped and no ``*_ref`` attribute is stamped (under ``NO_CONTENT``,
-skipped payloads are not recorded anywhere). Defaults to ``0`` (upload all non-empty attributes).
+The minimum payload size in bytes required to upload an attribute (serialized UTF-8 bytes) or an
+inline ``BlobPart`` (raw bytes). Payloads smaller than this threshold are skipped and no ``*_ref``
+attribute is stamped (under ``NO_CONTENT``, skipped attribute payloads are not recorded anywhere;
+skipped ``BlobPart`` entries remain inline in their message). Defaults to ``0`` (upload all
+non-empty payloads).
 """
