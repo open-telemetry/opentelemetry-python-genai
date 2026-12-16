@@ -97,7 +97,7 @@ def _request_params(call: _SdkCall) -> dict[str, Any]:
     """The request parameters, with a captured body replaced by its snapshot."""
     if call.body_capture is None:
         return call.params
-    return {**call.params, "body": call.body_capture.snapshot()}
+    return {**call.params, "body": call.body_capture._self_snapshot()}
 
 
 def _handle_converse(

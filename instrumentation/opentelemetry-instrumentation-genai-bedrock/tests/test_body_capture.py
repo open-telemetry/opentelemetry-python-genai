@@ -82,7 +82,7 @@ def test_records_the_pass_the_sdk_makes() -> None:
     assert capture is not None
 
     assert read_pass(capture) == DATA
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_records_a_seekable_body_when_seek_returns_none() -> None:
@@ -98,7 +98,7 @@ def test_records_a_seekable_body_when_seek_returns_none() -> None:
     assert determine_content_length(capture) == len(DATA)
     assert capture.tell() == 0
     assert capture.read() == DATA
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_snapshot_reads_nothing() -> None:
@@ -109,8 +109,8 @@ def test_snapshot_reads_nothing() -> None:
     read_pass(capture)
     calls_before = body.calls
 
-    assert capture.snapshot() == DATA
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
+    assert capture._self_snapshot() == DATA
     assert body.calls == calls_before
 
 
@@ -132,7 +132,7 @@ def test_capture_adds_no_calls_of_its_own() -> None:
     assert calls[-1] == "seek(0, 0)"
     # The capture calls tell() only when the test does, here never.
     assert "tell" not in calls
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_stops_after_the_first_complete_pass() -> None:
@@ -146,7 +146,7 @@ def test_stops_after_the_first_complete_pass() -> None:
         while capture.read(8):
             pass
 
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_records_a_pass_that_ends_at_the_measured_length() -> None:
@@ -162,7 +162,7 @@ def test_records_a_pass_that_ends_at_the_measured_length() -> None:
     capture.seek(0)
     assert capture.read(len(DATA)) == DATA
 
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_records_a_pass_read_in_parts() -> None:
@@ -175,7 +175,7 @@ def test_records_a_pass_read_in_parts() -> None:
         chunks.append(chunk)
 
     assert b"".join(chunks) == DATA
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_records_from_the_position_the_body_starts_at() -> None:
@@ -184,7 +184,7 @@ def test_records_from_the_position_the_body_starts_at() -> None:
     assert capture is not None
 
     assert read_pass(capture, start=4) == DATA
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_a_body_larger_than_the_limit_is_left_uncaptured() -> None:
@@ -192,7 +192,7 @@ def test_a_body_larger_than_the_limit_is_left_uncaptured() -> None:
     assert capture is not None
     read_pass(capture)
 
-    assert capture.snapshot() is None
+    assert capture._self_snapshot() is None
 
 
 def test_a_body_of_exactly_the_limit_is_kept() -> None:
@@ -200,7 +200,7 @@ def test_a_body_of_exactly_the_limit_is_kept() -> None:
     assert capture is not None
     read_pass(capture)
 
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_a_text_body_is_not_captured() -> None:
@@ -210,7 +210,7 @@ def test_a_text_body_is_not_captured() -> None:
     while capture.read(1024):
         pass
 
-    assert capture.snapshot() is None
+    assert capture._self_snapshot() is None
 
 
 def test_a_partial_pass_yields_nothing() -> None:
@@ -220,7 +220,7 @@ def test_a_partial_pass_yields_nothing() -> None:
     capture.seek(0)
     capture.read(8)
 
-    assert capture.snapshot() is None
+    assert capture._self_snapshot() is None
 
 
 def test_a_body_read_without_a_seek_is_recorded() -> None:
@@ -230,7 +230,7 @@ def test_a_body_read_without_a_seek_is_recorded() -> None:
     while capture.read(1024):
         pass
 
-    assert capture.snapshot() == DATA
+    assert capture._self_snapshot() == DATA
 
 
 def test_a_body_without_read_and_seek_is_not_wrapped() -> None:
@@ -278,4 +278,4 @@ def test_a_failing_read_is_raised_unchanged() -> None:
 
     with pytest.raises(OSError, match="body is not readable"):
         capture.read(len(DATA))
-    assert capture.snapshot() is None
+    assert capture._self_snapshot() is None
