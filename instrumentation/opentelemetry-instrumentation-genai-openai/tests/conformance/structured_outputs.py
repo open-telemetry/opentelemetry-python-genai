@@ -27,7 +27,7 @@ from ..test_utils import DEFAULT_MODEL, USER_ONLY_PROMPT
 class _StructuredOutputScenario(Scenario):
     expected_spans = {gen_ai_attributes.GenAiOperationNameValues.CHAT.value: 1}
     expected_metrics = (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
+        "gen_ai.client.inference.duration",
         gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
     )
     cassette: str
@@ -78,11 +78,6 @@ class ChatCompletionsStructuredOutputScenario(_StructuredOutputScenario):
         )
 
 
-# The SDK uses the model class name as the schema name in the recorded request.
-class _ParseCalendarEvent(CalendarEvent):
-    pass
-
-
 class ResponsesStructuredOutputScenario(_StructuredOutputScenario):
     cassette = "test_responses_parse_basic[content_mode0].yaml"
 
@@ -91,6 +86,6 @@ class ResponsesStructuredOutputScenario(_StructuredOutputScenario):
             model=DEFAULT_MODEL,
             instructions="You are a helpful assistant.",
             input=USER_ONLY_PROMPT[0]["content"],
-            text_format=_ParseCalendarEvent,
+            text_format=CalendarEvent,
             stream=False,
         )
