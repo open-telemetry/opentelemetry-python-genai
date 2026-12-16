@@ -28,12 +28,14 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from agno.agent import RunOutput
     from agno.knowledge.document.base import Document
     from agno.knowledge.embedder.base import Embedder
     from agno.knowledge.knowledge import Knowledge
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse, ToolExecution
+    from agno.team import TeamRunOutput
     from agno.tools.function import FunctionCall, FunctionExecutionResult
     from wrapt import BoundFunctionWrapper, FunctionWrapper
 
@@ -68,6 +70,9 @@ from opentelemetry.instrumentation.genai.agno.stream import (
     register_model_delegate_stream,
 )
 from opentelemetry.instrumentation.genai.agno.utils import (
+    UNOBSERVABLE_USAGE,
+    UnobservableUsage,
+    UsageBaseline,
     _get_property_value,
     extract_model_finish_reasons,
     extract_model_id,
@@ -81,10 +86,12 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     populate_provider_data,
     prepare_tool_definitions,
     record_model_token_usage,
+    record_token_usage,
     resolve_embedder_provider,
     resolve_model_provider,
     safe_float,
     safe_int,
+    usage_baseline,
 )
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
@@ -286,25 +293,25 @@ def patch_agent(handler: TelemetryHandler) -> None:
     _safe_wrap_function(
         _AGNO_TEAM_MODULE,
         f"{_TEAM_CLASS}.run",
-        _agent_run(handler),
+        _agent_run(handler, is_team=True),
         current_generation,
     )
     _safe_wrap_function(
         _AGNO_TEAM_MODULE,
         f"{_TEAM_CLASS}.arun",
-        _agent_arun(handler),
+        _agent_arun(handler, is_team=True),
         current_generation,
     )
     _safe_wrap_function(
         _AGNO_TEAM_MODULE,
         f"{_TEAM_CLASS}.continue_run",
-        _agent_run(handler, is_continue=True),
+        _agent_run(handler, is_continue=True, is_team=True),
         current_generation,
     )
     _safe_wrap_function(
         _AGNO_TEAM_MODULE,
         f"{_TEAM_CLASS}.acontinue_run",
-        _agent_arun(handler, is_continue=True),
+        _agent_arun(handler, is_continue=True, is_team=True),
         current_generation,
     )
     _safe_wrap_function(
@@ -988,6 +995,7 @@ def _set_invocation_output(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     result: object | None,
     capture_content: bool,
+    baseline: UsageBaseline | UnobservableUsage | None = None,
 ) -> None:
     if capture_content and result is not None:
         output_str = _extract_output_content(result)
@@ -1001,6 +1009,110 @@ def _set_invocation_output(
     session_id = getattr(result, "session_id", None)
     if session_id:
         invocation.conversation_id = str(session_id)
+    record_token_usage(
+        invocation,
+        getattr(result, "metrics", None),
+        getattr(result, "model_provider", None),
+        baseline=baseline,
+        messages=getattr(result, "messages", None),
+    )
+
+
+def _as_run_response(value: object) -> RunOutput | TeamRunOutput | None:
+    """Narrow a continuation argument to the agno result type it must be."""
+    from agno.agent import RunOutput as AgnoRunOutput
+    from agno.team import TeamRunOutput as AgnoTeamRunOutput
+
+    if isinstance(value, (AgnoRunOutput, AgnoTeamRunOutput)):
+        return value
+    return None
+
+
+def _continuation_resets_metrics(
+    response: RunOutput | TeamRunOutput,
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> bool:
+    """Whether agno starts this continuation with a fresh metrics object.
+
+    ``fork=True`` / ``regenerate=True`` and continuing a completed run clone
+    the run with empty metrics in agno 3.x, so there is nothing to subtract;
+    subtracting the paused run's counters would erase the fork's own usage.
+    """
+    if get_argument("fork", wrapped, args, kwargs) or get_argument(
+        "regenerate", wrapped, args, kwargs
+    ):
+        return True
+    if not hasattr(response, "forked_from_session_id"):
+        return False
+    status = getattr(response.status, "value", response.status)
+    return str(status).lower() == "completed" or bool(
+        response.forked_from_session_id
+    )
+
+
+def _continuation_usage_baseline(
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> UsageBaseline | UnobservableUsage | None:
+    """The usage a resumed run had already reported before this span.
+
+    ``continue_run(run_response=...)`` hands back the paused run, whose metrics
+    agno keeps accumulating into, so the continuation's result includes the
+    tokens the earlier span already recorded. Resuming by ``run_id`` alone
+    reads the run from agno's storage, which this instrumentation does not
+    touch, so there is no baseline to subtract and the result would be the
+    running total; the caller leaves usage unset rather than bill the paused
+    prompt twice.
+    """
+    run_response = get_argument("run_response", wrapped, args, kwargs)
+    if run_response is None:
+        return UNOBSERVABLE_USAGE
+    response = _as_run_response(run_response)
+    if response is None:
+        return None
+    if _continuation_resets_metrics(response, wrapped, args, kwargs):
+        return None
+    return usage_baseline(response.metrics, response=response)
+
+
+def _model_provider(
+    instance: Any,
+    run_response: RunOutput | TeamRunOutput | None = None,
+) -> str | None:
+    """The provider to normalize cached tokens with when no chunk names one.
+
+    A resumed stream on agno 2.x reports ``RunContinued`` and no later event
+    carries a provider, so the token accounting would fall back to counting
+    only the uncached part of the prompt.
+    """
+    provider = (
+        run_response.model_provider if run_response is not None else None
+    )
+    if provider:
+        return str(provider)
+    model = getattr(instance, "model", None)
+    get_provider = getattr(model, "get_provider", None)
+    if callable(get_provider):
+        return str(get_provider()) or None
+    provider = getattr(model, "provider", None)
+    return str(provider) if provider else None
+
+
+def _continuation_provider(
+    instance: Any,
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    is_continue: bool,
+) -> str | None:
+    """The provider to normalize a resumed stream with, when it names none."""
+    if not is_continue:
+        return None
+    run_response = get_argument("run_response", wrapped, args, kwargs)
+    return _model_provider(instance, _as_run_response(run_response))
 
 
 def _start_agent_invocation(
@@ -1078,6 +1190,7 @@ def _agent_run(
     handler: TelemetryHandler,
     *,
     is_continue: bool = False,
+    is_team: bool = False,
 ) -> Callable[..., Any]:
     capture_content = handler.should_capture_content()
 
@@ -1087,6 +1200,11 @@ def _agent_run(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        baseline = (
+            _continuation_usage_baseline(wrapped, args, kwargs)
+            if is_continue
+            else None
+        )
         invocation = _start_agent_invocation(
             handler,
             instance,
@@ -1103,9 +1221,16 @@ def _agent_run(
                     result,
                     invocation,
                     capture_content,
+                    baseline=baseline,
+                    provider_fallback=_continuation_provider(
+                        instance, wrapped, args, kwargs, is_continue
+                    ),
+                    is_team=is_team,
                 )
 
-            _set_invocation_output(invocation, result, capture_content)
+            _set_invocation_output(
+                invocation, result, capture_content, baseline
+            )
         invocation.stop()
         return result
 
@@ -1116,6 +1241,7 @@ def _agent_arun(
     handler: TelemetryHandler,
     *,
     is_continue: bool = False,
+    is_team: bool = False,
 ) -> Callable[..., Any]:
     capture_content = handler.should_capture_content()
 
@@ -1125,6 +1251,14 @@ def _agent_arun(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
+        baseline = (
+            _continuation_usage_baseline(wrapped, args, kwargs)
+            if is_continue
+            else None
+        )
+        provider_fallback = _continuation_provider(
+            instance, wrapped, args, kwargs, is_continue
+        )
         try:
             result = wrapped(*args, **kwargs)
         except BaseException as error:
@@ -1154,6 +1288,9 @@ def _agent_arun(
                 result,
                 invocation,
                 capture_content,
+                baseline=baseline,
+                provider_fallback=provider_fallback,
+                is_team=is_team,
             )
 
         if isinstance(result, Awaitable):
@@ -1177,9 +1314,12 @@ def _agent_arun(
                             response,
                             invocation,
                             capture_content,
+                            baseline=baseline,
+                            provider_fallback=provider_fallback,
+                            is_team=is_team,
                         )
                     _set_invocation_output(
-                        invocation, response, capture_content
+                        invocation, response, capture_content, baseline
                     )
                 invocation.stop()
                 return response
@@ -1195,7 +1335,7 @@ def _agent_arun(
             wrapped=wrapped,
             is_continue=is_continue,
         )
-        _set_invocation_output(invocation, result, capture_content)
+        _set_invocation_output(invocation, result, capture_content, baseline)
         invocation.stop()
         return result
 
