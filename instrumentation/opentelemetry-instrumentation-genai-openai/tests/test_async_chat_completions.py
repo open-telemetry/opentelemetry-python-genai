@@ -16,6 +16,7 @@ from openai import (
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
+from opentelemetry.instrumentation.genai.openai import patch
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -2040,10 +2041,17 @@ async def test_async_chat_completion_tools_generator_reaches_sdk(
 
 @pytest.mark.asyncio()
 async def test_async_chat_completion_generator_no_content_transparency(
-    span_exporter, instrument_no_content
+    span_exporter, instrument_no_content, monkeypatch
 ):
     """Async: when content capture is disabled, generator inputs must reach the SDK
     unmaterialized by instrumentation and recorded spans must not contain content attributes."""
+    extracted = []
+    monkeypatch.setattr(
+        patch, "_prepare_input_messages", lambda m: extracted.append(m) or []
+    )
+    monkeypatch.setattr(
+        patch, "_prepare_tool_definitions", lambda t: extracted.append(t)
+    )
     seen = {}
     test_tool = {
         "type": "function",
@@ -2087,6 +2095,7 @@ async def test_async_chat_completion_generator_no_content_transparency(
     assert len(spans) == 1
     assert "gen_ai.input.messages" not in spans[0].attributes
     assert "gen_ai.tool.definitions" not in spans[0].attributes
+    assert extracted == []
 
 
 _ASYNC_GENERATOR_TEST_COMPLETION = {

@@ -7,7 +7,8 @@ import array
 import base64
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from openai import AsyncStream, Stream
@@ -97,6 +98,31 @@ def _create_embedding_invocation(
     return invocation
 
 
+@contextmanager
+def _capture_chat_request(
+    kwargs: dict[str, Any],
+    invocation: InferenceInvocation,
+    capture_content: bool,
+) -> Iterator[None]:
+    """Record ``messages`` and ``tools`` on ``invocation`` as the SDK reads them."""
+    if not capture_content:
+        yield
+        return
+
+    messages_capture = IteratorCapture.from_property(kwargs, "messages")
+    tools_capture = IteratorCapture.from_property(kwargs, "tools")
+    try:
+        yield
+    finally:
+        # The SDK consumes request iterators even when it raises.
+        invocation.input_messages = (
+            messages_capture.extract(_prepare_input_messages) or []
+        )
+        invocation.tool_definitions = tools_capture.extract(
+            _prepare_tool_definitions
+        )
+
+
 def chat_completions_create_v_new(
     handler: TelemetryHandler,
 ):
@@ -104,25 +130,13 @@ def chat_completions_create_v_new(
     capture_content = handler.should_capture_content()
 
     def traced_method(wrapped, instance, args, kwargs):
-        messages_capture = IteratorCapture.from_property(
-            kwargs, "messages", capture_content
-        )
-        tools_capture = IteratorCapture.from_property(
-            kwargs, "tools", capture_content
-        )
         chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
         with chat_invocation.activate():
-            try:
+            with _capture_chat_request(
+                kwargs, chat_invocation, capture_content
+            ):
                 result = wrapped(*args, **kwargs)
-            finally:
-                # The SDK consumes request iterators even when it raises.
-                chat_invocation.input_messages = (
-                    messages_capture.extract(_prepare_input_messages) or []
-                )
-                chat_invocation.tool_definitions = tools_capture.extract(
-                    _prepare_tool_definitions
-                )
 
             if is_streaming(kwargs):
                 return wrap_stream_result(
@@ -146,25 +160,13 @@ def async_chat_completions_create_v_new(
     capture_content = handler.should_capture_content()
 
     async def traced_method(wrapped, instance, args, kwargs):
-        messages_capture = IteratorCapture.from_property(
-            kwargs, "messages", capture_content
-        )
-        tools_capture = IteratorCapture.from_property(
-            kwargs, "tools", capture_content
-        )
         chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
         with chat_invocation.activate():
-            try:
+            with _capture_chat_request(
+                kwargs, chat_invocation, capture_content
+            ):
                 result = await wrapped(*args, **kwargs)
-            finally:
-                # The SDK consumes request iterators even when it raises.
-                chat_invocation.input_messages = (
-                    messages_capture.extract(_prepare_input_messages) or []
-                )
-                chat_invocation.tool_definitions = tools_capture.extract(
-                    _prepare_tool_definitions
-                )
 
             if is_streaming(kwargs):
                 return wrap_stream_result(
