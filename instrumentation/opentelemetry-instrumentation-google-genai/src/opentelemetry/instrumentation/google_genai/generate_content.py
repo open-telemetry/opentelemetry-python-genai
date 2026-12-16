@@ -412,10 +412,17 @@ def _wrapped_config_with_tools(
             return GenerateContentConfig(), False
     if not config.tools:
         return config, False
-    config.tools = [
-        wrapped_tool(tool, telemetry_handler) for tool in config.tools
-    ]
-    return config, True
+    return (
+        config.model_copy(
+            update={
+                "tools": [
+                    wrapped_tool(tool, telemetry_handler)
+                    for tool in config.tools
+                ]
+            }
+        ),
+        True,
+    )
 
 
 def _get_extra_generate_content_attributes() -> dict[str, AttributeValue]:
