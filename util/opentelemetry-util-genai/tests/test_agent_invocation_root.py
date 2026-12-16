@@ -448,7 +448,7 @@ class TestAgentInvocationRoot(TestBase):
         metrics = self._metrics_by_name()
         self.assertNotIn(
             _ROOT_ATTR,
-            metrics["gen_ai.client.operation.duration"][0].attributes,
+            metrics["gen_ai.client.invoke_agent.duration"][0].attributes,
         )
         self.assertIs(
             metrics["gen_ai.invoke_agent.duration"][0].attributes[_ROOT_ATTR],

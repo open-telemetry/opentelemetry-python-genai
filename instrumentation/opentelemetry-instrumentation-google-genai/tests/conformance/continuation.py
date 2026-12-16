@@ -44,7 +44,7 @@ def _span_attributes(report: LiveCheckReport) -> dict[str, object]:
 class _ContinuationScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
     cassette: str

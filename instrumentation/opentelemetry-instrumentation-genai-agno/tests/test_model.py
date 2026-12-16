@@ -3166,7 +3166,7 @@ def test_model_injected_client_endpoint_overrides_adapter_base_url(
     for resource_metric in metrics_data.resource_metrics:
         for scope_metric in resource_metric.scope_metrics:
             for metric in scope_metric.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         duration_endpoints.add(
                             (
@@ -4432,7 +4432,7 @@ def test_model_stream_retry_refreshes_response_metadata(
     for resource_metric in metrics_data.resource_metrics:
         for scope_metric in resource_metric.scope_metrics:
             for metric in scope_metric.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         duration_models.add(
                             dp.attributes.get(
@@ -4544,7 +4544,7 @@ def test_gemini_provider_resolved_from_effective_client_settings(
         for rm in data.resource_metrics:
             for sm in rm.scope_metrics:
                 for m in sm.metrics:
-                    if m.name == "gen_ai.client.operation.duration":
+                    if m.name == "gen_ai.client.inference.duration":
                         for dp in m.data.data_points:
                             duration_p.add(
                                 dp.attributes.get(
@@ -4709,7 +4709,7 @@ def test_model_endpoint_omits_default_scheme_ports(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         addr = str(dp.attributes.get("server.address"))
                         observed_ports_by_addr.setdefault(addr, set()).add(
@@ -4905,7 +4905,7 @@ def test_model_stream_abandoned_after_caller_error_in_bare_iteration(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         err = dp.attributes.get(ERROR_TYPE)
                         duration_counts_by_error_type[err] = (
@@ -5592,7 +5592,7 @@ def test_model_endpoint_honors_client_params_base_url_during_lazy_init(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         key = (
                             dp.attributes.get("server.address"),
@@ -6422,7 +6422,7 @@ def test_model_endpoint_omitted_when_base_url_missing(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         observed_duration_points += dp.count
                         assert "server.address" not in dp.attributes
@@ -6798,7 +6798,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
     for rm in metric_reader.get_metrics_data().resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         metric_providers.add(
                             dp.attributes.get(

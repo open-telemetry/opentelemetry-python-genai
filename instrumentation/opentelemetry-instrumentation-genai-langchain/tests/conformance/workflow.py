@@ -33,7 +33,7 @@ class GraphState(TypedDict):
 class WorkflowScenario(Scenario):
     expected_spans = {"invoke_workflow": 1, "chat": 2}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
         "gen_ai.invoke_agent.duration",
     )

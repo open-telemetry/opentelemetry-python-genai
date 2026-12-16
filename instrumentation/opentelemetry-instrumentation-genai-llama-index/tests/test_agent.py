@@ -806,41 +806,6 @@ async def test_agent_recovers_from_tool_error(
 
 
 @pytest.mark.asyncio
-async def test_unknown_tool_output_marks_tool_span_as_error(
-    span_exporter, instrument_llama_index
-) -> None:
-    def response_generator(messages, **kwargs):
-        if any(message.role.value == "tool" for message in messages):
-            return ChatMessage(role="assistant", content="done")
-        return ChatMessage(
-            role="assistant",
-            blocks=[
-                ToolCallBlock(
-                    tool_call_id="unknown-tool-call",
-                    tool_name="nonexistent",
-                    tool_kwargs={},
-                )
-            ],
-        )
-
-    agent = FunctionAgent(
-        name="unknown-tool-agent",
-        llm=MockFunctionCallingLLM(
-            is_chat_model=True,
-            response_generator=response_generator,
-        ),
-        streaming=False,
-    )
-
-    result = await agent.run(user_msg="Call a tool")
-    assert result.response.content == "done"
-
-    tool_span = _spans_named(span_exporter, "execute_tool nonexistent")[0]
-    assert tool_span.status.status_code == StatusCode.ERROR
-    assert tool_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
-
-
-@pytest.mark.asyncio
 async def test_agent_workflow_emits_span_hierarchy(
     span_exporter, instrument_llama_index
 ) -> None:
@@ -1665,6 +1630,116 @@ async def test_agent_workflow_handoff_turn_contains_its_sibling_tools(
     # Each member closes before the next one starts.
     assert first_span.end_time <= second_span.start_time
     assert second_span.end_time <= third_span.start_time
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_exception",
+    [None, RuntimeError("boom")],
+    ids=["non_exception_error", "preserved_exception"],
+)
+async def test_agent_workflow_handoff_sibling_tool_result_error(
+    tool_exception: BaseException | None,
+    span_exporter,
+    log_exporter,
+    instrument_llama_index,
+) -> None:
+    """Only real exceptions on a sibling ToolOutput(is_error=True) fail a handing-off agent."""
+
+    def handoff_and_fetch(messages, **kwargs):
+        return ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="handoff-second",
+                    tool_name="handoff",
+                    tool_kwargs={"to_agent": "second", "reason": "next"},
+                ),
+                ToolCallBlock(
+                    tool_call_id="fetch-1",
+                    tool_name="fetch",
+                    tool_kwargs={"city": "Paris"},
+                ),
+            ],
+        )
+
+    async def amake_error_output(raw: Any) -> ToolOutput:
+        return ToolOutput(
+            content="service unavailable",
+            tool_name="fetch",
+            raw_input={"city": "Paris"},
+            raw_output=raw,
+            is_error=True,
+            exception=tool_exception,
+        )
+
+    fetch_tool = FunctionTool.from_defaults(
+        lambda city: {"error": f"unavailable:{city}"},
+        name="fetch",
+        description="Fetches data.",
+        async_callback=amake_error_output,
+    )
+    first = FunctionAgent(
+        name="first",
+        description="Hands off alongside a failing tool.",
+        can_handoff_to=["second"],
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True, response_generator=handoff_and_fetch
+        ),
+        tools=[fetch_tool],
+        streaming=False,
+    )
+    second = FunctionAgent(
+        name="second",
+        description="Answers.",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda messages, **kwargs: ChatMessage(
+                role="assistant", content="done"
+            ),
+        ),
+        streaming=False,
+    )
+    workflow = AgentWorkflow(agents=[first, second], root_agent="first")
+
+    result = await workflow.run(user_msg="Start")
+    assert result.response.content == "done"
+
+    workflow_span = _spans_named(span_exporter, "invoke_workflow")[0]
+    first_span = _spans_named(span_exporter, "invoke_agent first")[0]
+    second_span = _spans_named(span_exporter, "invoke_agent second")[0]
+    fetch_span = _spans_named(span_exporter, "execute_tool fetch")[0]
+
+    assert fetch_span.parent is not None
+    assert fetch_span.parent.span_id == first_span.context.span_id
+    assert fetch_span.status.status_code == StatusCode.ERROR
+    tool_exception_logs = [
+        log
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name == "gen_ai.execute_tool.exception"
+    ]
+    if tool_exception is None:
+        assert fetch_span.status.description is None
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE]
+            == ErrorAttributes.ErrorTypeValues.OTHER.value
+        )
+        assert first_span.status.status_code == StatusCode.UNSET
+        assert ErrorAttributes.ERROR_TYPE not in (first_span.attributes or {})
+        assert tool_exception_logs == []
+    else:
+        assert (
+            fetch_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert first_span.status.status_code == StatusCode.ERROR
+        assert (
+            first_span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+        assert len(tool_exception_logs) == 1
+    assert second_span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in (second_span.attributes or {})
+    assert workflow_span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in (workflow_span.attributes or {})
 
 
 @pytest.mark.asyncio

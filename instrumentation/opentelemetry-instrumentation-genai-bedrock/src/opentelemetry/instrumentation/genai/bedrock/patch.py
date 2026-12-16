@@ -377,8 +377,11 @@ def _start_invoke_agent(
 ) -> RemoteAgentInvocation:
     server_address, server_port = _server_address_and_port(instance)
 
+    # Bedrock InvokeAgent always returns an EventStream in response["completion"],
+    # regardless of streamingConfigurations.streamFinalResponse.
     invocation = handler.invoke_remote_agent(
         provider=GenAiProviderNameValues.AWS_BEDROCK.value,
+        request_stream=True,
         server_address=server_address,
         server_port=server_port,
         _attach_to_context=False,
@@ -498,10 +501,13 @@ def _start_invoke_inline_agent(
     raw_session_id = api_params.get("sessionId")
     conversation_id = str(raw_session_id) if raw_session_id else None
 
+    # Bedrock InvokeInlineAgent always returns an EventStream in response["completion"],
+    # regardless of streamingConfigurations.streamFinalResponse.
     invocation = handler.invoke_remote_agent(
         provider=GenAiProviderNameValues.AWS_BEDROCK.value,
         request_model=request_model,
         agent_name=agent_name,
+        request_stream=True,
         server_address=server_address,
         server_port=server_port,
         conversation_id=conversation_id,
