@@ -38,7 +38,6 @@ from google.genai.types import (
 from wrapt import wrap_function_wrapper
 
 from opentelemetry import context as context_api
-from opentelemetry import trace
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes,
 )
@@ -585,17 +584,8 @@ def _create_turn_invocation(
         operation_name="generate_content",
         server_address=server_address,
         error_type_resolver=resolve_error_type,
-        context=outer_state.trace_context,
         _attach_to_context=False,
     )
-    if not outer_state.has_parent_span:
-        span_context = invocation.span.get_span_context()
-        if span_context.is_valid:
-            outer_state.trace_context = trace.set_span_in_context(
-                trace.NonRecordingSpan(span_context),
-                outer_state.trace_context,
-            )
-            outer_state.has_parent_span = True
     outer_state.active_turn = invocation
     return invocation
 
@@ -648,8 +638,6 @@ class _OuterCallState:
     wrapped_config: GenerateContentConfig
     tool_definitions: list[ToolDefinition]
     extra_attributes: dict[str, AttributeValue]
-    trace_context: context_api.Context
-    has_parent_span: bool
     started_model_call: bool = False
     active_turn: InferenceInvocation | None = None
     # Keeps the turn stream alive so it isn't collected (and ended as
@@ -692,11 +680,9 @@ class _OuterCallState:
     @contextmanager
     def enter_tool_execution(self) -> Iterator[None]:
         token = _ACTIVE_OUTER_CALL.set(None)
-        ctx_token = context_api.attach(self.trace_context)
         try:
             yield
         finally:
-            context_api.detach(ctx_token)
             _ACTIVE_OUTER_CALL.reset(token)
 
 
@@ -744,17 +730,11 @@ def _prepare_outer_call_state(
     config: GenerateContentConfigOrDict | None,
     extra_attributes: dict[str, AttributeValue],
 ) -> tuple[_OuterCallState, GenerateContentConfig, bool]:
-    caller_context = context_api.get_current()
-    has_parent_span = (
-        trace.get_current_span(caller_context).get_span_context().is_valid
-    )
     outer_state = _OuterCallState(
         instance=instance,
         wrapped_config=GenerateContentConfig(),
         tool_definitions=[],
         extra_attributes=extra_attributes,
-        trace_context=caller_context,
-        has_parent_span=has_parent_span,
     )
     wrapped_config, has_wrapped_tools = _wrapped_config_with_tools(
         telemetry_handler,

@@ -338,12 +338,16 @@ async def test_afc_emits_one_inference_span_per_turn_and_records_nested_inferenc
         assert turn1.parent == caller_ctx
         assert tool_span.parent == caller_ctx
         assert turn2.parent == caller_ctx
+        assert {
+            s.context.trace_id for s in (turn1, tool_span, nested, turn2)
+        } == {caller_ctx.trace_id}
     else:
         assert turn1.parent is None
-        trace_ids = {
-            s.context.trace_id for s in (turn1, tool_span, nested, turn2)
-        }
-        assert len(trace_ids) == 1
+        assert tool_span.parent is None
+        assert turn2.parent is None
+        assert (
+            len({s.context.trace_id for s in (turn1, tool_span, turn2)}) == 3
+        )
     assert nested.parent == tool_span.context
 
     assert turn1.end_time is not None and tool_span.start_time is not None
@@ -601,69 +605,6 @@ async def test_afc_stream_failure_after_function_call_frame_fails_turn_span(
     assert tool_span.status.status_code == StatusCode.UNSET
     assert turn1.status.status_code == StatusCode.ERROR
     assert (turn1.attributes or {})[ERROR_TYPE] == "ConnectionError"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-async def test_afc_stream_created_under_span_a_and_read_under_span_b_parents_all_turns_to_a(
-    tracer_provider: TracerProvider,
-    meter_provider: MeterProvider,
-    logger_provider: LoggerProvider,
-    span_exporter: InMemorySpanExporter,
-    is_async: bool,
-) -> None:
-    tracer = tracer_provider.get_tracer(__name__)
-    client = _build_afc_client()
-
-    def ask_expert(question: str) -> str:
-        """Ask a nested model."""
-        nested = client.models.generate_content(
-            model="gemini-2.5-flash", contents=question
-        )
-        return nested.text or ""
-
-    ask_expert.__annotations__ = {"question": str, "return": str}
-    config = types.GenerateContentConfig(tools=[ask_expert])
-
-    with instrument(
-        GoogleGenAiSdkInstrumentor(),
-        tracer_provider=tracer_provider,
-        meter_provider=meter_provider,
-        logger_provider=logger_provider,
-        content_capture="NO_CONTENT",
-    ):
-        if is_async:
-            with tracer.start_as_current_span("span_a") as span_a:
-                async_stream = await client.aio.models.generate_content_stream(
-                    model="gemini-2.5-pro",
-                    contents="What is the meaning of life?",
-                    config=config,
-                )
-            with tracer.start_as_current_span("span_b"):
-                async with async_stream:
-                    _ = [chunk async for chunk in async_stream]
-        else:
-            with tracer.start_as_current_span("span_a") as span_a:
-                sync_stream = client.models.generate_content_stream(
-                    model="gemini-2.5-pro",
-                    contents="What is the meaning of life?",
-                    config=config,
-                )
-            with tracer.start_as_current_span("span_b"):
-                with sync_stream:
-                    list(sync_stream)
-
-    spans = list(span_exporter.get_finished_spans())
-    turn1 = _span_with_response_id(spans, "outer-turn-1")
-    nested = _span_with_response_id(spans, "nested-resp")
-    turn2 = _span_with_response_id(spans, "outer-turn-2")
-    tool_span = next(s for s in spans if s.name == "execute_tool ask_expert")
-
-    span_a_ctx = span_a.get_span_context()
-    assert turn1.parent == span_a_ctx
-    assert tool_span.parent == span_a_ctx
-    assert turn2.parent == span_a_ctx
-    assert nested.parent == tool_span.context
 
 
 @pytest.mark.asyncio
@@ -1016,7 +957,10 @@ async def test_cassette_backed_afc_async_and_streaming(
     tool_span = next(s for s in spans if s.name == "execute_tool get_weather")
     assert len(spans) == 3
 
-    assert len({s.context.trace_id for s in (turn1, tool_span, turn2)}) == 1
+    assert turn1.parent is None
+    assert tool_span.parent is None
+    assert turn2.parent is None
+    assert len({s.context.trace_id for s in (turn1, tool_span, turn2)}) == 3
     assert turn1.status.status_code == StatusCode.UNSET
     assert tool_span.status.status_code == StatusCode.UNSET
     assert turn2.status.status_code == StatusCode.UNSET
@@ -1244,16 +1188,11 @@ def test_afc_tool_cross_provider_inference_is_not_suppressed_or_merged(
         "generate_content gemini-2.5-pro",
     ]
     turn1, openai_span, tool_span, turn2 = spans
+    assert turn1.parent is None
+    assert tool_span.parent is None
+    assert turn2.parent is None
     assert openai_span.parent == tool_span.context
-    assert (
-        len(
-            {
-                s.context.trace_id
-                for s in (turn1, openai_span, tool_span, turn2)
-            }
-        )
-        == 1
-    )
+    assert openai_span.context.trace_id == tool_span.context.trace_id
     for gemini_span in (turn1, turn2):
         attrs = gemini_span.attributes or {}
         assert "openai.response.service_tier" not in attrs
