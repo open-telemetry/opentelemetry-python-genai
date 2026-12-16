@@ -26,6 +26,16 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.util.genai.types import (
+    FunctionToolDefinition,
+    GenericToolDefinition,
+    InputMessage,
+    OutputMessage,
+    TextPart,
+    ToolCallRequestPart,
+    ToolCallResponsePart,
+    TranscriptionPart,
+)
 
 try:
     from agents.realtime import (
@@ -36,14 +46,24 @@ try:
         RealtimeModelListener,
         RealtimeRunner,
     )
+    from agents.realtime.items import (
+        InputAudio,
+        InputImage,
+        InputText,
+        UserMessageItem,
+    )
     from agents.realtime.model_events import (
+        RealtimeModelAudioEvent,
         RealtimeModelAudioInterruptedEvent,
         RealtimeModelConnectionStatusEvent,
         RealtimeModelErrorEvent,
         RealtimeModelEvent,
         RealtimeModelExceptionEvent,
+        RealtimeModelInputAudioTranscriptionCompletedEvent,
+        RealtimeModelItemUpdatedEvent,
         RealtimeModelRawServerEvent,
         RealtimeModelToolCallEvent,
+        RealtimeModelTranscriptDeltaEvent,
         RealtimeModelTurnEndedEvent,
         RealtimeModelTurnStartedEvent,
     )
@@ -52,6 +72,15 @@ try:
     _HAS_REALTIME = True
 except ImportError:
     _HAS_REALTIME = False
+
+try:
+    from agents.realtime.model_events import (
+        RealtimeModelOutputTextDeltaEvent,
+    )
+
+    _HAS_OUTPUT_TEXT_DELTA_EVENT = True
+except ImportError:
+    _HAS_OUTPUT_TEXT_DELTA_EVENT = False
 
 try:
     from agents.realtime.model_events import (
@@ -558,8 +587,10 @@ def test_realtime_manual_enter_and_close_idempotent(
 
 @requires_realtime
 @pytest.mark.parametrize("async_tool_calls", [True, False])
-def test_realtime_function_tool_execution_without_content_capture(
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+def test_realtime_function_tool_execution_content_capture(
     async_tool_calls,
+    content_capture,
     tracer_provider,
     meter_provider,
     logger_provider,
@@ -608,6 +639,7 @@ def test_realtime_function_tool_execution_without_content_capture(
                                     "type": "function_call",
                                     "call_id": "call_weather_1",
                                     "name": "get_weather",
+                                    "arguments": '{"city": "Barcelona"}',
                                 }
                             ],
                         },
@@ -634,7 +666,8 @@ def test_realtime_function_tool_execution_without_content_capture(
         assert set(by_op) == {"realtime_inference", "execute_tool"}
 
         inf_span = by_op["realtime_inference"]
-        assert inf_span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        inf_attrs = dict(inf_span.attributes or {})
+        assert inf_attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
             "tool_call",
         )
 
@@ -652,9 +685,33 @@ def test_realtime_function_tool_execution_without_content_capture(
             == "Look up the weather for a city."
         )
         assert tool_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_agent"
-        # PR 1 does not capture tool arguments or results even when SPAN_ONLY.
-        assert GenAI.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_attrs
-        assert GenAI.GEN_AI_TOOL_CALL_RESULT not in tool_attrs
+        if content_capture == "SPAN_ONLY":
+            assert tool_attrs[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS] == {
+                "city": "Barcelona"
+            }
+            assert (
+                tool_attrs[GenAI.GEN_AI_TOOL_CALL_RESULT]
+                == "Sunny in Barcelona"
+            )
+            assert inf_attrs[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {
+                            "type": "tool_call",
+                            "id": "call_weather_1",
+                            "name": "get_weather",
+                            "arguments": {"city": "Barcelona"},
+                        },
+                    ),
+                },
+            )
+        else:
+            assert GenAI.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_attrs
+            assert GenAI.GEN_AI_TOOL_CALL_RESULT not in tool_attrs
+            assert GenAI.GEN_AI_OUTPUT_MESSAGES not in inf_attrs
+            assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in inf_attrs
+            assert GenAI.GEN_AI_TOOL_DEFINITIONS not in inf_attrs
 
         assert "gen_ai.execute_tool.duration" in _collect_metric_names(
             metric_reader
@@ -665,7 +722,7 @@ def test_realtime_function_tool_execution_without_content_capture(
         tracer_provider=tracer_provider,
         meter_provider=meter_provider,
         logger_provider=logger_provider,
-        content_capture="SPAN_ONLY",
+        content_capture=content_capture,
     ):
         asyncio.run(_run())
 
@@ -1370,3 +1427,1051 @@ def test_missing_realtime_module_does_not_break_instrument_or_uninstrument(
             logger_provider=logger_provider,
         ) as inst:
             assert inst._realtime_state is None
+
+
+class _RecordingCompletionHook:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def on_completion(
+        self,
+        *,
+        inputs: Any,
+        outputs: Any,
+        system_instruction: Any,
+        tool_definitions: Any = None,
+        span: Any = None,
+        log_record: Any = None,
+    ) -> None:
+        self.calls.append(
+            {
+                "inputs": list(inputs),
+                "outputs": list(outputs),
+                "system_instruction": list(system_instruction),
+                "tool_definitions": (
+                    list(tool_definitions)
+                    if tool_definitions is not None
+                    else None
+                ),
+                "span": span,
+                "log_record": log_record,
+            }
+        )
+
+
+@requires_realtime
+@pytest.mark.parametrize(
+    "content_capture,use_hook",
+    [
+        ("NO_CONTENT", False),
+        ("SPAN_ONLY", False),
+        ("EVENT_ONLY", False),
+        ("EVENT_ONLY", True),
+        ("SPAN_AND_EVENT", False),
+    ],
+)
+def test_realtime_inference_content_capture_modes_and_multiturn(
+    content_capture,
+    use_hook,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    hook = _RecordingCompletionHook() if use_hook else None
+
+    async def _run() -> None:
+        model = FakeRealtimeModel(
+            emit_on_connect=[
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.created",
+                        "session": {
+                            "id": "sess_content_1",
+                            "model": "gpt-realtime",
+                            "instructions": "Initial prompt.",
+                        },
+                    }
+                )
+            ]
+        )
+        agent = RealtimeAgent(name="voice_agent", instructions="Fallback.")
+        runner = RealtimeRunner(agent, model=model)
+        async with await runner.run():
+            # Update session instructions and tool definitions (function + generic).
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.updated",
+                        "session": {
+                            "id": "sess_content_1",
+                            "instructions": "Be concise and call tools.",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "get_weather",
+                                    "description": "Lookup city weather.",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "city": {"type": "string"}
+                                        },
+                                    },
+                                },
+                                {
+                                    "type": "mcp",
+                                    "server_label": "docs_mcp",
+                                },
+                            ],
+                        },
+                    }
+                )
+            )
+            # Turn 1: user text + raw audio bytes with inline transcript, plus
+            # late transcription (both raw and typed -> deduplicated by item_id).
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.created",
+                        "item": {
+                            "id": "item_u1",
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "Hi there."},
+                                {
+                                    "type": "input_audio",
+                                    "audio": "UklGRg==",
+                                    "transcript": "Inline clip.",
+                                },
+                            ],
+                        },
+                    }
+                )
+            )
+            # Duplicate raw + typed transcription for item_u1 must be ignored.
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "item_u1",
+                        "transcript": "Inline clip.",
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelInputAudioTranscriptionCompletedEvent(
+                    item_id="item_u1",
+                    transcript="Inline clip.",
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnStartedEvent(response_id="resp_c1")
+            )
+            # Async transcription arriving mid-turn (raw + typed -> deduped).
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "item_u2",
+                        "transcript": "What is the weather in Barcelona?",
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelInputAudioTranscriptionCompletedEvent(
+                    item_id="item_u2",
+                    transcript="What is the weather in Barcelona?",
+                )
+            )
+            # Raw PCM output audio event must never be captured inline.
+            await model.emit(
+                RealtimeModelAudioEvent(
+                    data=b"\x01\x02\x03\x04",
+                    response_id="resp_c1",
+                    item_id="item_a1",
+                    content_index=0,
+                )
+            )
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "response.done",
+                        "response": {
+                            "id": "resp_c1",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [
+                                        {
+                                            "type": "output_audio",
+                                            "audio": "AAAA",
+                                            "transcript": "Checking weather.",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "type": "function_call",
+                                    "call_id": "call_1",
+                                    "name": "get_weather",
+                                    "arguments": '{"city": "Barcelona"}',
+                                },
+                            ],
+                        },
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnEndedEvent(response_id="resp_c1")
+            )
+
+            # Turn 2: tool output only (isolated from Turn 1 inputs);
+            # JSON-encoded string output parses into a structured dict.
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.added",
+                        "item": {
+                            "id": "item_fco_1",
+                            "type": "function_call_output",
+                            "call_id": "call_1",
+                            "output": '{"condition": "sunny", "temp_c": 24}',
+                        },
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnStartedEvent(response_id="resp_c2")
+            )
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "response.done",
+                        "response": {
+                            "id": "resp_c2",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [
+                                        {
+                                            "type": "output_text",
+                                            "text": "It is sunny and 24C.",
+                                        },
+                                        {
+                                            "type": "output_audio",
+                                            "audio": "BBBB",
+                                            "transcript": "Sunny and 24C!",
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnEndedEvent(response_id="resp_c2")
+            )
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 2
+        turn1_attrs = dict(spans[0].attributes or {})
+        turn2_attrs = dict(spans[1].attributes or {})
+
+        content_keys = (
+            GenAI.GEN_AI_INPUT_MESSAGES,
+            GenAI.GEN_AI_OUTPUT_MESSAGES,
+            GenAI.GEN_AI_SYSTEM_INSTRUCTIONS,
+            GenAI.GEN_AI_TOOL_DEFINITIONS,
+        )
+
+        if content_capture in ("SPAN_ONLY", "SPAN_AND_EVENT"):
+            expected_instructions = (
+                {"type": "text", "content": "Be concise and call tools."},
+            )
+            expected_tools = (
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "description": "Lookup city weather.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+                {
+                    "type": "mcp",
+                    "name": "docs_mcp",
+                },
+            )
+            assert (
+                turn1_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS]
+                == expected_instructions
+            )
+            assert turn1_attrs[GenAI.GEN_AI_TOOL_DEFINITIONS] == expected_tools
+            assert turn1_attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"type": "text", "content": "Hi there."},
+                        {"type": "transcription", "content": "Inline clip."},
+                    ),
+                },
+                {
+                    "role": "user",
+                    "parts": (
+                        {
+                            "type": "transcription",
+                            "content": "What is the weather in Barcelona?",
+                        },
+                    ),
+                },
+            )
+            assert turn1_attrs[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {
+                            "type": "transcription",
+                            "content": "Checking weather.",
+                        },
+                        {
+                            "type": "tool_call",
+                            "id": "call_1",
+                            "name": "get_weather",
+                            "arguments": {"city": "Barcelona"},
+                        },
+                    ),
+                },
+            )
+
+            assert (
+                turn2_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS]
+                == expected_instructions
+            )
+            assert turn2_attrs[GenAI.GEN_AI_TOOL_DEFINITIONS] == expected_tools
+            assert turn2_attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+                {
+                    "role": "tool",
+                    "parts": (
+                        {
+                            "type": "tool_call_response",
+                            "id": "call_1",
+                            "response": {"condition": "sunny", "temp_c": 24},
+                        },
+                    ),
+                },
+            )
+            assert turn2_attrs[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {"type": "text", "content": "It is sunny and 24C."},
+                        {
+                            "type": "transcription",
+                            "content": "Sunny and 24C!",
+                        },
+                    ),
+                },
+            )
+            # Verify no BlobPart or raw audio bytes anywhere.
+            for attrs in (turn1_attrs, turn2_attrs):
+                for key in (
+                    GenAI.GEN_AI_INPUT_MESSAGES,
+                    GenAI.GEN_AI_OUTPUT_MESSAGES,
+                ):
+                    for msg in attrs[key]:
+                        for part in msg["parts"]:
+                            assert part["type"] != "blob"
+                            assert "audio" not in part
+        else:
+            for attrs in (turn1_attrs, turn2_attrs):
+                for key in content_keys:
+                    assert key not in attrs
+
+        if hook is not None:
+            assert len(hook.calls) == 2
+            call1, call2 = hook.calls
+            assert call1["system_instruction"] == [
+                TextPart(content="Be concise and call tools.")
+            ]
+            assert call1["tool_definitions"] == [
+                FunctionToolDefinition(
+                    name="get_weather",
+                    description="Lookup city weather.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+                GenericToolDefinition(name="docs_mcp", type="mcp"),
+            ]
+            assert call1["inputs"] == [
+                InputMessage(
+                    role="user",
+                    parts=[
+                        TextPart(content="Hi there."),
+                        TranscriptionPart(content="Inline clip."),
+                    ],
+                ),
+                InputMessage(
+                    role="user",
+                    parts=[
+                        TranscriptionPart(
+                            content="What is the weather in Barcelona?"
+                        )
+                    ],
+                ),
+            ]
+            assert call1["outputs"] == [
+                OutputMessage(
+                    role="assistant",
+                    parts=[
+                        TranscriptionPart(content="Checking weather."),
+                        ToolCallRequestPart(
+                            id="call_1",
+                            name="get_weather",
+                            arguments={"city": "Barcelona"},
+                        ),
+                    ],
+                )
+            ]
+            assert call2["inputs"] == [
+                InputMessage(
+                    role="tool",
+                    parts=[
+                        ToolCallResponsePart(
+                            id="call_1",
+                            response={"condition": "sunny", "temp_c": 24},
+                        )
+                    ],
+                )
+            ]
+            assert call2["outputs"] == [
+                OutputMessage(
+                    role="assistant",
+                    parts=[
+                        TextPart(content="It is sunny and 24C."),
+                        TranscriptionPart(content="Sunny and 24C!"),
+                    ],
+                )
+            ]
+
+    inst_kwargs: dict[str, Any] = {
+        "tracer_provider": tracer_provider,
+        "meter_provider": meter_provider,
+        "logger_provider": logger_provider,
+        "content_capture": content_capture,
+    }
+    if hook is not None:
+        inst_kwargs["completion_hook"] = hook
+    with instrument(OpenAIAgentsInstrumentor(), **inst_kwargs):
+        asyncio.run(_run())
+
+
+@requires_realtime
+def test_realtime_custom_model_fallback_content_and_agent_fallbacks(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    @function_tool
+    def lookup_order(order_id: str) -> str:
+        """Look up an order status."""
+        return f"Order {order_id} shipped"
+
+    async def _run() -> None:
+        model = FakeRealtimeModel(
+            model_name="custom-rt-1",
+            emit_on_connect=[
+                RealtimeModelConnectionStatusEvent(status="connected")
+            ],
+        )
+        agent = RealtimeAgent(
+            name="support_agent",
+            instructions="Help with orders.",
+            tools=[lookup_order],
+        )
+        runner = RealtimeRunner(
+            agent,
+            model=model,
+            config={"async_tool_calls": False},
+        )
+        async with await runner.run():
+            # Typed user item (no raw conversation.item.created).
+            await model.emit(
+                RealtimeModelItemUpdatedEvent(
+                    item=UserMessageItem(
+                        item_id="item_typed_u1",
+                        content=[
+                            InputText(text="Check order 42."),
+                            InputAudio(audio="AAAA", transcript=None),
+                        ],
+                    )
+                )
+            )
+            # Duplicate item_updated for same item_id must be ignored.
+            await model.emit(
+                RealtimeModelItemUpdatedEvent(
+                    item=UserMessageItem(
+                        item_id="item_typed_u1",
+                        content=[InputText(text="Check order 42.")],
+                    )
+                )
+            )
+            # Typed transcription attaches to item_typed_u1 and dedupes.
+            await model.emit(
+                RealtimeModelInputAudioTranscriptionCompletedEvent(
+                    item_id="item_typed_u1",
+                    transcript="Order forty two please.",
+                )
+            )
+            await model.emit(
+                RealtimeModelInputAudioTranscriptionCompletedEvent(
+                    item_id="item_typed_u1",
+                    transcript="Order forty two please.",
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnStartedEvent(response_id="resp_custom_1")
+            )
+            if _HAS_OUTPUT_TEXT_DELTA_EVENT:
+                await model.emit(
+                    RealtimeModelOutputTextDeltaEvent(
+                        item_id="item_out_1",
+                        delta="Checking ",
+                        response_id="resp_custom_1",
+                    )
+                )
+                await model.emit(
+                    RealtimeModelOutputTextDeltaEvent(
+                        item_id="item_out_1",
+                        delta="order 42.",
+                        response_id="resp_custom_1",
+                    )
+                )
+            await model.emit(
+                RealtimeModelTranscriptDeltaEvent(
+                    item_id="item_out_1",
+                    delta="Let me ",
+                    response_id="resp_custom_1",
+                )
+            )
+            await model.emit(
+                RealtimeModelTranscriptDeltaEvent(
+                    item_id="item_out_1",
+                    delta="check that.",
+                    response_id="resp_custom_1",
+                )
+            )
+            await model.emit(
+                RealtimeModelToolCallEvent(
+                    name="lookup_order",
+                    call_id="call_ord_1",
+                    arguments='{"order_id": "42"}',
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnEndedEvent(response_id="resp_custom_1")
+            )
+
+        spans = span_exporter.get_finished_spans()
+        by_op = {s.attributes[GenAI.GEN_AI_OPERATION_NAME]: s for s in spans}
+        inf_attrs = dict(by_op["realtime_inference"].attributes or {})
+        tool_attrs = dict(by_op["execute_tool"].attributes or {})
+
+        assert inf_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"type": "text", "content": "Help with orders."},
+        )
+        assert inf_attrs[GenAI.GEN_AI_TOOL_DEFINITIONS] == (
+            {
+                "type": "function",
+                "name": "lookup_order",
+                "description": "Look up an order status.",
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "order_id": {"title": "Order Id", "type": "string"}
+                    },
+                    "required": ("order_id",),
+                    "title": "lookup_order_args",
+                    "type": "object",
+                },
+            },
+        )
+        assert inf_attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+            {
+                "role": "user",
+                "parts": (
+                    {"type": "text", "content": "Check order 42."},
+                    {
+                        "type": "transcription",
+                        "content": "Order forty two please.",
+                    },
+                ),
+            },
+        )
+        expected_out_parts: list[dict[str, Any]] = []
+        if _HAS_OUTPUT_TEXT_DELTA_EVENT:
+            expected_out_parts.append(
+                {"type": "text", "content": "Checking order 42."}
+            )
+        expected_out_parts.extend(
+            [
+                {"type": "transcription", "content": "Let me check that."},
+                {
+                    "type": "tool_call",
+                    "id": "call_ord_1",
+                    "name": "lookup_order",
+                    "arguments": {"order_id": "42"},
+                },
+            ]
+        )
+        assert inf_attrs[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+            {
+                "role": "assistant",
+                "parts": tuple(expected_out_parts),
+            },
+        )
+        assert tool_attrs[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS] == {
+            "order_id": "42"
+        }
+        assert tool_attrs[GenAI.GEN_AI_TOOL_CALL_RESULT] == "Order 42 shipped"
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        asyncio.run(_run())
+
+
+@requires_realtime
+def test_realtime_callable_instructions_not_invoked_and_pending_buffer_bounded(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    instr_calls = 0
+
+    async def _dynamic_instructions(_ctx: Any, _agent: Any) -> str:
+        nonlocal instr_calls
+        instr_calls += 1
+        return "Dynamic prompt"
+
+    async def _run() -> None:
+        model = FakeRealtimeModel()
+        agent = RealtimeAgent(
+            name="dynamic_agent",
+            instructions=_dynamic_instructions,
+        )
+        runner = RealtimeRunner(agent, model=model)
+        async with await runner.run():
+            # Reset count after RealtimeSession's own connect/init call so we
+            # assert instrumentation never invokes the callable on turn start.
+            calls_after_connect = instr_calls
+            for idx in range(70):
+                await model.emit(
+                    RealtimeModelRawServerEvent(
+                        data={
+                            "type": "conversation.item.created",
+                            "item": {
+                                "id": f"item_u_{idx}",
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": f"msg-{idx}",
+                                    }
+                                ],
+                            },
+                        }
+                    )
+                )
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_b"))
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_b"))
+            assert instr_calls == calls_after_connect
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        attrs = dict(spans[0].attributes or {})
+        assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in attrs
+        assert GenAI.GEN_AI_TOOL_DEFINITIONS not in attrs
+        in_msgs = attrs[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert len(in_msgs) == 64
+        assert in_msgs[0] == {
+            "role": "user",
+            "parts": ({"type": "text", "content": "msg-6"},),
+        }
+        assert in_msgs[-1] == {
+            "role": "user",
+            "parts": ({"type": "text", "content": "msg-69"},),
+        }
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        asyncio.run(_run())
+
+
+@requires_realtime
+def test_realtime_no_content_skips_session_buffering(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    async def _run(inst: OpenAIAgentsInstrumentor) -> None:
+        model = FakeRealtimeModel(
+            emit_on_connect=[
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.created",
+                        "session": {
+                            "id": "sess_nobuf",
+                            "instructions": "Secret instructions.",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "secret_tool",
+                                    "description": "Secret.",
+                                }
+                            ],
+                        },
+                    }
+                )
+            ]
+        )
+        agent = RealtimeAgent(name="nobuf_agent", instructions="Secret.")
+        runner = RealtimeRunner(agent, model=model)
+        async with await runner.run() as session:
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.created",
+                        "item": {
+                            "id": "item_secret",
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "Secret input"}
+                            ],
+                        },
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelInputAudioTranscriptionCompletedEvent(
+                    item_id="item_secret_audio",
+                    transcript="Secret speech",
+                )
+            )
+            assert inst._realtime_state is not None
+            tracker = inst._realtime_state.trackers[session]
+            assert tracker._session_instructions is None
+            assert tracker._session_tool_definitions is None
+            assert tracker._pending_inputs is None
+            assert tracker._seen_input_item_ids is None
+            assert tracker._transcribed_item_ids is None
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_nb"))
+            await model.emit(
+                RealtimeModelTranscriptDeltaEvent(
+                    item_id="item_a",
+                    delta="Secret reply",
+                    response_id="r_nb",
+                )
+            )
+            active_turn = tracker.active_responses["r_nb"]
+            assert active_turn.input_messages is None
+            assert active_turn.output_text_deltas is None
+            assert active_turn.output_transcript_deltas is None
+            assert active_turn.output_tool_calls is None
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_nb"))
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        attrs = dict(spans[0].attributes or {})
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+        assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in attrs
+        assert GenAI.GEN_AI_TOOL_DEFINITIONS not in attrs
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ) as inst:
+        asyncio.run(_run(inst))
+
+
+@requires_realtime
+def test_realtime_session_updated_clears_and_preserves_instructions_and_tools(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    @function_tool
+    def agent_fallback_tool(query: str) -> str:
+        """Fallback agent tool."""
+        return query
+
+    async def _run() -> None:
+        model = FakeRealtimeModel(
+            emit_on_connect=[
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.created",
+                        "session": {
+                            "id": "sess_upd_1",
+                            "instructions": "Initial server prompt.",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "server_search",
+                                    "description": "Search docs.",
+                                },
+                                {
+                                    "type": "mcp",
+                                    "server_label": "docs_mcp",
+                                },
+                            ],
+                        },
+                    }
+                )
+            ]
+        )
+        agent = RealtimeAgent(
+            name="cfg_agent",
+            instructions="Agent fallback prompt.",
+            tools=[agent_fallback_tool],
+        )
+        runner = RealtimeRunner(agent, model=model)
+        async with await runner.run():
+            # Turn 1: initial instructions + tools from session.created.
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_1"))
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_1"))
+
+            # Partial session.updated omitting instructions & tools preserves them.
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.updated",
+                        "session": {
+                            "id": "sess_upd_1",
+                            "voice": "alloy",
+                        },
+                    }
+                )
+            )
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_2"))
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_2"))
+
+            # Explicit empty instructions="" and tools=[] clears prior values
+            # without falling back to agent defaults.
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.updated",
+                        "session": {
+                            "id": "sess_upd_1",
+                            "instructions": "",
+                            "tools": [],
+                        },
+                    }
+                )
+            )
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_3"))
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_3"))
+
+            # Subsequent session.updated restores new instructions & tools.
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "session.updated",
+                        "session": {
+                            "id": "sess_upd_1",
+                            "instructions": "Updated prompt.",
+                            "tools": [
+                                {
+                                    "type": "mcp",
+                                    "server_label": "kb_mcp",
+                                }
+                            ],
+                        },
+                    }
+                )
+            )
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="r_4"))
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_4"))
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 4
+        by_resp = {s.attributes[GenAI.GEN_AI_RESPONSE_ID]: s for s in spans}
+
+        initial_instructions = (
+            {"type": "text", "content": "Initial server prompt."},
+        )
+        initial_tools = (
+            {
+                "type": "function",
+                "name": "server_search",
+                "description": "Search docs.",
+            },
+            {"type": "mcp", "name": "docs_mcp"},
+        )
+        for resp_id in ("r_1", "r_2"):
+            attrs = dict(by_resp[resp_id].attributes or {})
+            assert (
+                attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == initial_instructions
+            )
+            assert attrs[GenAI.GEN_AI_TOOL_DEFINITIONS] == initial_tools
+
+        cleared_attrs = dict(by_resp["r_3"].attributes or {})
+        assert GenAI.GEN_AI_SYSTEM_INSTRUCTIONS not in cleared_attrs
+        assert GenAI.GEN_AI_TOOL_DEFINITIONS not in cleared_attrs
+
+        updated_attrs = dict(by_resp["r_4"].attributes or {})
+        assert updated_attrs[GenAI.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"type": "text", "content": "Updated prompt."},
+        )
+        assert updated_attrs[GenAI.GEN_AI_TOOL_DEFINITIONS] == (
+            {"type": "mcp", "name": "kb_mcp"},
+        )
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        asyncio.run(_run())
+
+
+@requires_realtime
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+def test_realtime_input_image_raw_and_typed(
+    content_capture,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+):
+    png_b64 = "iVBORw0KGgo="
+    png_bytes = b"\x89PNG\r\n\x1a\n"
+    data_url = f"data:image/png;base64,{png_b64}"
+
+    async def _run() -> None:
+        model = FakeRealtimeModel()
+        agent = RealtimeAgent(name="vision_agent", instructions="Describe.")
+        runner = RealtimeRunner(agent, model=model)
+        async with await runner.run():
+            await model.emit(
+                RealtimeModelRawServerEvent(
+                    data={
+                        "type": "conversation.item.created",
+                        "item": {
+                            "id": "item_raw_img",
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": "https://example.com/raw.png",
+                                },
+                                {
+                                    "type": "input_image",
+                                    "image_url": data_url,
+                                },
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,!!!invalid!!!",
+                                },
+                            ],
+                        },
+                    }
+                )
+            )
+            await model.emit(
+                RealtimeModelItemUpdatedEvent(
+                    item=UserMessageItem(
+                        item_id="item_typed_img",
+                        content=[
+                            InputImage(
+                                image_url="https://example.com/typed.jpg"
+                            ),
+                            InputImage(image_url=data_url),
+                        ],
+                    )
+                )
+            )
+            await model.emit(
+                RealtimeModelTurnStartedEvent(response_id="r_img")
+            )
+            await model.emit(RealtimeModelTurnEndedEvent(response_id="r_img"))
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        attrs = dict(spans[0].attributes or {})
+        if content_capture == "SPAN_ONLY":
+            assert attrs[GenAI.GEN_AI_INPUT_MESSAGES] == (
+                {
+                    "role": "user",
+                    "parts": (
+                        {
+                            "type": "uri",
+                            "modality": "image",
+                            "uri": "https://example.com/raw.png",
+                        },
+                        {
+                            "type": "blob",
+                            "mime_type": "image/png",
+                            "modality": "image",
+                            "content": png_bytes,
+                        },
+                    ),
+                },
+                {
+                    "role": "user",
+                    "parts": (
+                        {
+                            "type": "uri",
+                            "modality": "image",
+                            "uri": "https://example.com/typed.jpg",
+                        },
+                        {
+                            "type": "blob",
+                            "mime_type": "image/png",
+                            "modality": "image",
+                            "content": png_bytes,
+                        },
+                    ),
+                },
+            )
+        else:
+            assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=content_capture,
+    ):
+        asyncio.run(_run())

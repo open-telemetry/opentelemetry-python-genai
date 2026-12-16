@@ -28,10 +28,30 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     UserSpeechInvocation,
 )
-from opentelemetry.util.genai.types import Error, Modality
+from opentelemetry.util.genai.types import (
+    Error,
+    FunctionToolDefinition,
+    GenericToolDefinition,
+    InputMessage,
+    MessagePart,
+    Modality,
+    OutputMessage,
+    Role,
+    SystemInstructionPart,
+    TextPart,
+    ToolCallRequestPart,
+    ToolCallResponsePart,
+    ToolDefinition,
+    TranscriptionPart,
+)
+from opentelemetry.util.genai.utils import (
+    image_from_url,
+    object_to_any_value,
+    tool_arguments_to_any_value,
+)
 
 if TYPE_CHECKING:
-    from agents.realtime.events import RealtimeToolStart
+    from agents.realtime.events import RealtimeToolEnd, RealtimeToolStart
     from agents.realtime.model import (
         RealtimeModel,
     )
@@ -63,6 +83,8 @@ _DEFAULT_PORTS: dict[str, int] = {
 }
 
 _DEFAULT_OPENAI_REALTIME_HOST = "api.openai.com"
+_MAX_PENDING_INPUTS = 64
+_MAX_SEEN_IDS = 256
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -208,6 +230,134 @@ def _resolve_request_model(
     return None
 
 
+def _remember_id(seen: dict[str, None], item_id: str) -> None:
+    seen[item_id] = None
+    if len(seen) > _MAX_SEEN_IDS:
+        del seen[next(iter(seen))]
+
+
+def _extract_tool_definitions_from_raw(
+    raw_tools: object,
+) -> list[ToolDefinition] | None:
+    items = _as_sequence(raw_tools)
+    if items is None:
+        return None
+    definitions: list[ToolDefinition] = []
+    for raw_tool in items:
+        tool_map = _as_mapping(raw_tool)
+        if tool_map is None:
+            continue
+        tool_type = _non_empty_str(tool_map.get("type"))
+        if tool_type is None:
+            continue
+        if tool_type == "function":
+            name = _non_empty_str(tool_map.get("name"))
+            if name is None:
+                continue
+            definitions.append(
+                FunctionToolDefinition(
+                    name=name,
+                    description=_non_empty_str(tool_map.get("description")),
+                    parameters=tool_map.get("parameters"),
+                )
+            )
+        else:
+            name = _non_empty_str(tool_map.get("name")) or _non_empty_str(
+                tool_map.get("server_label")
+            )
+            if name is None:
+                continue
+            definitions.append(
+                GenericToolDefinition(name=name, type=tool_type)
+            )
+    return definitions or None
+
+
+def _extract_agent_tool_definitions(
+    session: RealtimeSession,
+) -> list[ToolDefinition] | None:
+    definitions: list[ToolDefinition] = []
+    for tool in session._current_agent.tools:
+        if isinstance(tool, FunctionTool) and tool.name:
+            definitions.append(
+                FunctionToolDefinition(
+                    name=tool.name,
+                    description=tool.description or None,
+                    parameters=tool.params_json_schema,
+                )
+            )
+    return definitions or None
+
+
+def _extract_raw_output_messages(
+    output: object,
+) -> list[OutputMessage] | None:
+    items = _as_sequence(output)
+    if items is None:
+        return None
+    messages: list[OutputMessage] = []
+    for raw_item in items:
+        item = _as_mapping(raw_item)
+        if item is None:
+            continue
+        item_type = _non_empty_str(item.get("type"))
+        if item_type == "message":
+            role = _non_empty_str(item.get("role")) or Role.ASSISTANT.value
+            content = _as_sequence(item.get("content"))
+            if content is None:
+                continue
+            parts: list[MessagePart] = []
+            for raw_block in content:
+                block = _as_mapping(raw_block)
+                if block is None:
+                    continue
+                block_type = _non_empty_str(block.get("type"))
+                if block_type in ("output_text", "text"):
+                    text = _non_empty_str(block.get("text"))
+                    if text is not None:
+                        parts.append(TextPart(content=text))
+                elif block_type in ("output_audio", "audio"):
+                    transcript = _non_empty_str(block.get("transcript"))
+                    if transcript is not None:
+                        parts.append(TranscriptionPart(content=transcript))
+            if parts:
+                if messages and messages[-1].role == role:
+                    messages[-1].parts.extend(parts)
+                else:
+                    messages.append(OutputMessage(role=role, parts=parts))
+        elif item_type == "function_call":
+            name = _non_empty_str(item.get("name"))
+            if name is None:
+                continue
+            call_id = _non_empty_str(item.get("call_id")) or _non_empty_str(
+                item.get("id")
+            )
+            raw_args = item.get("arguments")
+            arguments = (
+                tool_arguments_to_any_value(raw_args)
+                if raw_args not in (None, "")
+                else None
+            )
+            part = ToolCallRequestPart(
+                id=call_id,
+                name=name,
+                arguments=arguments,
+            )
+            if messages and messages[-1].role == Role.ASSISTANT.value:
+                messages[-1].parts.append(part)
+            else:
+                messages.append(
+                    OutputMessage(role=Role.ASSISTANT.value, parts=[part])
+                )
+    return messages or None
+
+
+@dataclass
+class _PendingInput:
+    item_id: str | None
+    message: InputMessage
+
+
 @dataclass
 class _PendingResponseCreateMeta:
     conversation_id: str | None = None
@@ -226,16 +376,24 @@ class _PendingResponseDoneMeta:
     finish_reason: str | None = None
     error: Error | None = None
     raw_usage: Mapping[str, Any] | None = None
+    output_messages: list[OutputMessage] | None = None
 
 
 @dataclass
 class _ActiveTurn:
     invocation: RealtimeInferenceInvocation
     interrupted: bool = False
+    input_messages: list[InputMessage] | None = None
+    input_by_item_id: dict[str, InputMessage] | None = None
+    output_text_deltas: list[str] | None = None
+    output_transcript_deltas: list[str] | None = None
+    output_tool_calls: list[ToolCallRequestPart] | None = None
 
 
 def _build_done_meta(
     response: Mapping[str, Any],
+    *,
+    capture_content: bool,
 ) -> _PendingResponseDoneMeta:
     status = _non_empty_str(response.get("status"))
     status_details = _as_mapping(response.get("status_details"))
@@ -283,6 +441,11 @@ def _build_done_meta(
         finish_reason=finish_reason,
         error=error,
         raw_usage=_as_mapping(response.get("usage")),
+        output_messages=(
+            _extract_raw_output_messages(response.get("output"))
+            if capture_content
+            else None
+        ),
     )
 
 
@@ -501,6 +664,14 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         self.active_tools: dict[str, ToolInvocation] = {}
         self._fallback_tools: list[ToolInvocation] = []
 
+        self._session_instructions: list[SystemInstructionPart] | None = None
+        self._session_instructions_set: bool = False
+        self._session_tool_definitions: list[ToolDefinition] | None = None
+        self._session_tools_set: bool = False
+        self._pending_inputs: list[_PendingInput] | None = None
+        self._seen_input_item_ids: dict[str, None] | None = None
+        self._transcribed_item_ids: dict[str, None] | None = None
+
         self.last_error: BaseException | Error | None = None
         self._exception_error: BaseException | None = None
         self.exit_error: BaseException | None = None
@@ -575,6 +746,226 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
             return next(reversed(self.active_responses.values()))
         return self.fallback_response
 
+    def _turn_for_response_id(
+        self, response_id: str | None
+    ) -> _ActiveTurn | None:
+        if response_id is not None and response_id in self.active_responses:
+            return self.active_responses[response_id]
+        return self._current_active_turn()
+
+    def _is_seen_input(self, item_id: str | None) -> bool:
+        return (
+            item_id is not None
+            and self._seen_input_item_ids is not None
+            and item_id in self._seen_input_item_ids
+        )
+
+    def _mark_seen_input(self, item_id: str) -> None:
+        if self._seen_input_item_ids is None:
+            self._seen_input_item_ids = {}
+        _remember_id(self._seen_input_item_ids, item_id)
+
+    def _is_transcribed(self, item_id: str | None) -> bool:
+        return (
+            item_id is not None
+            and self._transcribed_item_ids is not None
+            and item_id in self._transcribed_item_ids
+        )
+
+    def _mark_transcribed(self, item_id: str) -> None:
+        if self._transcribed_item_ids is None:
+            self._transcribed_item_ids = {}
+        _remember_id(self._transcribed_item_ids, item_id)
+
+    def _append_pending_input(self, entry: _PendingInput) -> None:
+        if self._pending_inputs is None:
+            self._pending_inputs = []
+        if len(self._pending_inputs) >= _MAX_PENDING_INPUTS:
+            del self._pending_inputs[0]
+        self._pending_inputs.append(entry)
+
+    def _resolve_system_instruction(
+        self,
+    ) -> list[SystemInstructionPart] | None:
+        if self._session_instructions_set:
+            return (
+                list(self._session_instructions)
+                if self._session_instructions is not None
+                else None
+            )
+        agent_instructions = self._session._current_agent.instructions
+        if isinstance(agent_instructions, str) and agent_instructions:
+            return [TextPart(content=agent_instructions)]
+        return None
+
+    def _resolve_tool_definitions(self) -> list[ToolDefinition] | None:
+        if self._session_tools_set:
+            return (
+                list(self._session_tool_definitions)
+                if self._session_tool_definitions is not None
+                else None
+            )
+        return _extract_agent_tool_definitions(self._session)
+
+    def _record_raw_conversation_item(self, item: Mapping[str, Any]) -> None:
+        item_id = _non_empty_str(item.get("id"))
+        if self._is_seen_input(item_id):
+            return
+        item_type = _non_empty_str(item.get("type"))
+        if item_type == "function_call_output":
+            call_id = _non_empty_str(item.get("call_id"))
+            raw_output = item.get("output")
+            msg = InputMessage(
+                role=Role.TOOL.value,
+                parts=[
+                    ToolCallResponsePart(
+                        id=call_id,
+                        response=(
+                            tool_arguments_to_any_value(raw_output)
+                            if raw_output is not None
+                            else None
+                        ),
+                    )
+                ],
+            )
+            self._append_pending_input(
+                _PendingInput(item_id=item_id, message=msg)
+            )
+            if item_id is not None:
+                self._mark_seen_input(item_id)
+            return
+
+        if item_type != "message":
+            return
+        if _non_empty_str(item.get("role")) != Role.USER.value:
+            return
+        content = _as_sequence(item.get("content"))
+        if content is None:
+            return
+        parts: list[MessagePart] = []
+        for raw_block in content:
+            block = _as_mapping(raw_block)
+            if block is None:
+                continue
+            block_type = _non_empty_str(block.get("type"))
+            if block_type in ("input_text", "text"):
+                text = _non_empty_str(block.get("text"))
+                if text is not None:
+                    parts.append(TextPart(content=text))
+            elif block_type == "input_audio":
+                transcript = _non_empty_str(block.get("transcript"))
+                if transcript is not None and not self._is_transcribed(
+                    item_id
+                ):
+                    parts.append(TranscriptionPart(content=transcript))
+                    if item_id is not None:
+                        self._mark_transcribed(item_id)
+            elif block_type == "input_image":
+                image_url = _non_empty_str(block.get("image_url"))
+                if image_url is not None:
+                    image_part = image_from_url(image_url)
+                    if image_part is not None:
+                        parts.append(image_part)
+        if not parts:
+            return
+        self._append_pending_input(
+            _PendingInput(
+                item_id=item_id,
+                message=InputMessage(role=Role.USER.value, parts=parts),
+            )
+        )
+        if item_id is not None:
+            self._mark_seen_input(item_id)
+
+    def _record_input_transcription(
+        self, item_id: str | None, transcript: str | None
+    ) -> None:
+        if transcript is None or not transcript:
+            return
+        if self._is_transcribed(item_id):
+            return
+        if item_id is not None:
+            self._mark_transcribed(item_id)
+
+        part = TranscriptionPart(content=transcript)
+        if item_id is not None and self._pending_inputs:
+            for pending in self._pending_inputs:
+                if pending.item_id == item_id:
+                    pending.message.parts.append(part)
+                    return
+
+        turn = self._current_active_turn()
+        if turn is not None:
+            if turn.invocation.should_capture_content:
+                if (
+                    item_id is not None
+                    and turn.input_by_item_id is not None
+                    and item_id in turn.input_by_item_id
+                ):
+                    turn.input_by_item_id[item_id].parts.append(part)
+                else:
+                    msg = InputMessage(role=Role.USER.value, parts=[part])
+                    if turn.input_messages is None:
+                        turn.input_messages = []
+                    turn.input_messages.append(msg)
+                    if item_id is not None:
+                        if turn.input_by_item_id is None:
+                            turn.input_by_item_id = {}
+                        turn.input_by_item_id[item_id] = msg
+            if item_id is not None:
+                self._mark_seen_input(item_id)
+            return
+
+        self._append_pending_input(
+            _PendingInput(
+                item_id=item_id,
+                message=InputMessage(role=Role.USER.value, parts=[part]),
+            )
+        )
+        if item_id is not None:
+            self._mark_seen_input(item_id)
+
+    def _finalize_turn_content(
+        self,
+        turn: _ActiveTurn,
+        done_meta: _PendingResponseDoneMeta | None,
+    ) -> None:
+        invocation = turn.invocation
+        if not invocation.should_capture_content:
+            return
+        if not invocation.system_instruction:
+            sys_instr = self._resolve_system_instruction()
+            if sys_instr is not None:
+                invocation.system_instruction = sys_instr
+        if invocation.tool_definitions is None:
+            tool_defs = self._resolve_tool_definitions()
+            if tool_defs is not None:
+                invocation.tool_definitions = tool_defs
+        if turn.input_messages:
+            invocation.input_messages = turn.input_messages
+        if done_meta is not None and done_meta.output_messages:
+            invocation.output_messages = done_meta.output_messages
+        else:
+            fallback_parts: list[MessagePart] = []
+            if turn.output_text_deltas:
+                fallback_parts.append(
+                    TextPart(content="".join(turn.output_text_deltas))
+                )
+            if turn.output_transcript_deltas:
+                fallback_parts.append(
+                    TranscriptionPart(
+                        content="".join(turn.output_transcript_deltas)
+                    )
+                )
+            if turn.output_tool_calls:
+                fallback_parts.extend(turn.output_tool_calls)
+            if fallback_parts:
+                invocation.output_messages = [
+                    OutputMessage(
+                        role=Role.ASSISTANT.value, parts=fallback_parts
+                    )
+                ]
+
     async def on_event(self, event: RealtimeModelEvent) -> None:
         if self.session_ended:
             return
@@ -597,11 +988,103 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         elif event.type == "turn_ended":
             response_id = _non_empty_str(getattr(event, "response_id", None))
             self._handle_turn_ended(response_id)
+        elif event.type == "input_audio_transcription_completed":
+            if self._handler.should_capture_content():
+                self._record_input_transcription(
+                    _non_empty_str(event.item_id),
+                    _non_empty_str(event.transcript),
+                )
+        elif event.type == "item_updated":
+            if (
+                self._handler.should_capture_content()
+                and event.item.type == "message"
+                and event.item.role == "user"
+            ):
+                item_id = _non_empty_str(event.item.item_id)
+                if not self._is_seen_input(item_id):
+                    parts: list[MessagePart] = []
+                    for content_part in event.item.content:
+                        if (
+                            content_part.type == "input_text"
+                            and content_part.text
+                        ):
+                            parts.append(TextPart(content=content_part.text))
+                        elif (
+                            content_part.type == "input_audio"
+                            and content_part.transcript
+                            and not self._is_transcribed(item_id)
+                        ):
+                            parts.append(
+                                TranscriptionPart(
+                                    content=content_part.transcript
+                                )
+                            )
+                            if item_id is not None:
+                                self._mark_transcribed(item_id)
+                        elif (
+                            content_part.type == "input_image"
+                            and content_part.image_url
+                        ):
+                            image_part = image_from_url(content_part.image_url)
+                            if image_part is not None:
+                                parts.append(image_part)
+                    if parts:
+                        self._append_pending_input(
+                            _PendingInput(
+                                item_id=item_id,
+                                message=InputMessage(
+                                    role=Role.USER.value, parts=parts
+                                ),
+                            )
+                        )
+                        if item_id is not None:
+                            self._mark_seen_input(item_id)
+        elif event.type == "transcript_delta":
+            if self._handler.should_capture_content() and event.delta:
+                turn = self._turn_for_response_id(
+                    _non_empty_str(event.response_id)
+                )
+                if turn is not None and turn.invocation.should_capture_content:
+                    if turn.output_transcript_deltas is None:
+                        turn.output_transcript_deltas = []
+                    turn.output_transcript_deltas.append(event.delta)
+        elif event.type == "function_call":
+            if self._handler.should_capture_content():
+                turn = self._current_active_turn()
+                if turn is not None and turn.invocation.should_capture_content:
+                    if turn.output_tool_calls is None:
+                        turn.output_tool_calls = []
+                    turn.output_tool_calls.append(
+                        ToolCallRequestPart(
+                            id=_non_empty_str(event.call_id)
+                            or _non_empty_str(event.id),
+                            name=event.name,
+                            arguments=(
+                                tool_arguments_to_any_value(event.arguments)
+                                if event.arguments
+                                else None
+                            ),
+                        )
+                    )
         elif event.type == "error":
             self.last_error = _error_from_model_error(event.error)
         elif event.type == "exception":
             self.last_error = event.exception
             self._exception_error = event.exception
+        elif event_type == "output_text_delta":
+            if self._handler.should_capture_content():
+                delta = _non_empty_str(getattr(event, "delta", None))
+                if delta is not None:
+                    turn = self._turn_for_response_id(
+                        _non_empty_str(getattr(event, "response_id", None))
+                    )
+                    if (
+                        turn is not None
+                        and turn.invocation.should_capture_content
+                    ):
+                        if turn.output_text_deltas is None:
+                            turn.output_text_deltas = []
+                        turn.output_text_deltas.append(delta)
         elif event_type == "usage":
             turn = self._current_active_turn()
             if turn is not None:
@@ -621,8 +1104,43 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
                     self.response_model = model
                     if self.request_model is None:
                         self.request_model = model
+                if self._handler.should_capture_content():
+                    if "instructions" in session_obj:
+                        instructions = _non_empty_str(
+                            session_obj.get("instructions")
+                        )
+                        self._session_instructions = (
+                            [TextPart(content=instructions)]
+                            if instructions is not None
+                            else None
+                        )
+                        self._session_instructions_set = True
+                    if "tools" in session_obj:
+                        self._session_tool_definitions = (
+                            _extract_tool_definitions_from_raw(
+                                session_obj.get("tools")
+                            )
+                        )
+                        self._session_tools_set = True
             if not self.session_started:
                 self._emit_started()
+        elif event_type in (
+            "conversation.item.created",
+            "conversation.item.added",
+        ):
+            if self._handler.should_capture_content():
+                item = _as_mapping(data.get("item"))
+                if item is not None:
+                    self._record_raw_conversation_item(item)
+        elif (
+            event_type
+            == "conversation.item.input_audio_transcription.completed"
+        ):
+            if self._handler.should_capture_content():
+                self._record_input_transcription(
+                    _non_empty_str(data.get("item_id")),
+                    _non_empty_str(data.get("transcript")),
+                )
         elif event_type == "input_audio_buffer.speech_started":
             self._ensure_started()
             if self.active_user_speech is not None:
@@ -657,7 +1175,10 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         elif event_type == "response.done":
             response = _as_mapping(data.get("response"))
             if response is not None:
-                done_meta = _build_done_meta(response)
+                done_meta = _build_done_meta(
+                    response,
+                    capture_content=self._handler.should_capture_content(),
+                )
                 response_id = _non_empty_str(response.get("id"))
                 if response_id is not None:
                     self._pending_done_meta[response_id] = done_meta
@@ -705,14 +1226,43 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         ):
             invocation.response_model_name = self.response_model
 
-        turn = _ActiveTurn(invocation=invocation)
+        pending_inputs: list[_PendingInput] | None = None
+        if self._pending_inputs:
+            pending_inputs = self._pending_inputs
+            self._pending_inputs = []
+
+        turn_inputs: list[InputMessage] | None = None
+        turn_input_by_id: dict[str, InputMessage] | None = None
+        if invocation.should_capture_content:
+            sys_instr = self._resolve_system_instruction()
+            if sys_instr is not None:
+                invocation.system_instruction = sys_instr
+            tool_defs = self._resolve_tool_definitions()
+            if tool_defs is not None:
+                invocation.tool_definitions = tool_defs
+            if pending_inputs is not None:
+                turn_inputs = []
+                for entry in pending_inputs:
+                    turn_inputs.append(entry.message)
+                    if entry.item_id is not None:
+                        if turn_input_by_id is None:
+                            turn_input_by_id = {}
+                        turn_input_by_id[entry.item_id] = entry.message
+
+        turn = _ActiveTurn(
+            invocation=invocation,
+            input_messages=turn_inputs,
+            input_by_item_id=turn_input_by_id,
+        )
         if effective_response_id is not None:
             existing = self.active_responses.pop(effective_response_id, None)
             if existing is not None:
+                self._finalize_turn_content(existing, None)
                 existing.invocation.stop()
             self.active_responses[effective_response_id] = turn
         else:
             if self.fallback_response is not None:
+                self._finalize_turn_content(self.fallback_response, None)
                 self.fallback_response.invocation.stop()
             self.fallback_response = turn
 
@@ -813,6 +1363,8 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         elif turn.interrupted:
             invocation.finish_reasons = ["interrupted"]
 
+        self._finalize_turn_content(turn, done_meta)
+
         if done_meta is not None and done_meta.status == "failed":
             invocation.fail(
                 done_meta.error
@@ -842,6 +1394,8 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
             invocation.tool_call_id = call_id
         if isinstance(event.tool, FunctionTool) and event.tool.description:
             invocation.tool_description = event.tool.description
+        if invocation.should_capture_content and event.arguments:
+            invocation.arguments = tool_arguments_to_any_value(event.arguments)
         if call_id is not None:
             existing = self.active_tools.pop(call_id, None)
             if existing is not None:
@@ -859,9 +1413,16 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
             return self._fallback_tools.pop()
         return None
 
-    def end_tool(self, *, call_id: str | None) -> None:
+    def end_tool(
+        self,
+        event: RealtimeToolEnd | None = None,
+        *,
+        call_id: str | None,
+    ) -> None:
         invocation = self._pop_tool(call_id=call_id)
         if invocation is not None:
+            if event is not None and invocation.should_capture_content:
+                invocation.tool_result = object_to_any_value(event.output)
             invocation.stop()
 
     def fail_tool(
@@ -896,6 +1457,7 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
             open_turns.append(self.fallback_response)
             self.fallback_response = None
         for turn in open_turns:
+            self._finalize_turn_content(turn, None)
             if turn_error is not None:
                 turn.invocation.fail(turn_error)
             else:
@@ -918,6 +1480,13 @@ class _RealtimeSessionTracker(_RealtimeModelListenerBase):
         self._pending_done_meta.clear()
         self._fallback_done_meta = None
         self._last_done_response_id = None
+        self._session_instructions = None
+        self._session_instructions_set = False
+        self._session_tool_definitions = None
+        self._session_tools_set = False
+        self._pending_inputs = None
+        self._seen_input_item_ids = None
+        self._transcribed_item_ids = None
 
         if self.connected and not self.session_started:
             self._emit_started()
@@ -1089,7 +1658,7 @@ def instrument_realtime(
         if isinstance(event, RealtimeToolStart):
             tracker.start_tool(event, call_id=_CURRENT_TOOL_CALL_ID.get())
         elif isinstance(event, RealtimeToolEnd):
-            tracker.end_tool(call_id=_CURRENT_TOOL_CALL_ID.get())
+            tracker.end_tool(event, call_id=_CURRENT_TOOL_CALL_ID.get())
 
     async def _wrap_put_event(
         wrapped: Callable[..., Any],
