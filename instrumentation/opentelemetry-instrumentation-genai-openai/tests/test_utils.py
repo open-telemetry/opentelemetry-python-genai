@@ -471,6 +471,29 @@ def assert_all_attributes(
     )
 
 
+def with_fetch_usage_details(response: dict[str, Any]) -> dict[str, Any]:
+    """Vary the recorded zero counts on replay, keeping the original totals."""
+    body = response["body"]
+    payload = json.loads(body["string"])
+    usage = payload["usage"]
+    usage["input_tokens_details"].update(cached_tokens=8, cache_write_tokens=2)
+    usage["output_tokens_details"]["reasoning_tokens"] = 3
+    body["string"] = json.dumps(payload).encode()
+    return response
+
+
+def assert_fetch_usage_details(
+    attributes, *, cache_read: int, cache_write: int, reasoning: int
+) -> None:
+    for key, expected in (
+        (GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read),
+        ("gen_ai.usage.cache_write.input_tokens", cache_write),
+        (GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, reasoning),
+    ):
+        assert type(attributes[key]) is int
+        assert attributes[key] == expected
+
+
 def assert_fetch_response_attributes(
     span: ReadableSpan,
     *,
