@@ -18,7 +18,8 @@ from collections.abc import (
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from types import TracebackType
+from typing import Any, Literal, cast
 
 from google.genai.models import AsyncModels, Models
 from google.genai.models import t as transformers
@@ -918,6 +919,7 @@ class _OuterStreamMixin:
 
     def _on_stream_end(self) -> None:
         active_stream = self._self_outer_state.active_stream
+        self._self_outer_state.active_stream = None
         if active_stream is not None:
             active_stream._flush_output_messages()
         active_turn = self._self_outer_state.active_turn
@@ -925,6 +927,7 @@ class _OuterStreamMixin:
             active_turn.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._self_outer_state.active_stream = None
         active_turn = self._self_outer_state.active_turn
         if active_turn is not None:
             active_turn.fail(error)
@@ -957,6 +960,40 @@ class _OuterGenerateContentStreamWrapper(
             outer_state, telemetry_handler, allow_list, model, contents
         )
 
+    def close(self) -> None:
+        active_stream = cast(
+            GenerateContentStreamWrapper | None,
+            self._self_outer_state.active_stream,
+        )
+        self._self_outer_state.active_stream = None
+        try:
+            if active_stream is not None:
+                active_stream.close()
+        finally:
+            super().close()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]:
+        if exc_val is not None:
+            active_stream = cast(
+                GenerateContentStreamWrapper | None,
+                self._self_outer_state.active_stream,
+            )
+            self._self_outer_state.active_stream = None
+            if active_stream is not None:
+                try:
+                    active_stream.__exit__(exc_type, exc_val, exc_tb)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    _logger.debug(
+                        "Failed to close active turn stream after caller error",
+                        exc_info=True,
+                    )
+        return super().__exit__(exc_type, exc_val, exc_tb)
+
 
 class _OuterAsyncGenerateContentStreamWrapper(
     _OuterStreamMixin,
@@ -975,6 +1012,39 @@ class _OuterAsyncGenerateContentStreamWrapper(
         self._init_outer_stream(
             outer_state, telemetry_handler, allow_list, model, contents
         )
+
+    async def aclose(self) -> None:
+        await self.__aexit__(None, None, None)
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]:
+        active_stream = cast(
+            AsyncGenerateContentStreamWrapper | None,
+            self._self_outer_state.active_stream,
+        )
+        self._self_outer_state.active_stream = None
+        close_error: BaseException | None = None
+        if active_stream is not None:
+            try:
+                await active_stream.__aexit__(exc_type, exc_val, exc_tb)
+            except BaseException as err:  # pylint: disable=broad-exception-caught
+                if exc_val is None:
+                    close_error = err
+                else:
+                    _logger.debug(
+                        "Failed to close active turn stream after caller error",
+                        exc_info=True,
+                    )
+        if close_error is not None:
+            await super().__aexit__(
+                type(close_error), close_error, close_error.__traceback__
+            )
+            raise close_error
+        return await super().__aexit__(exc_type, exc_val, exc_tb)
 
 
 def _create_instrumented_inner_generate_content(

@@ -90,18 +90,9 @@ class ToolCallingScenario(Scenario):
                         config={"tools": [get_weather]},
                     )
 
-
-class ToolCallingStreamingScenario(ToolCallingScenario):
-    cassette = "tool_calling_streaming_conformance.yaml"
-    stream = True
-    expected_metrics = (
-        *ToolCallingScenario.expected_metrics,
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
-    )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
+    def _get_turn_spans(
+        self, report: LiveCheckReport
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         inference_spans = [
             entry["span"]
             for entry in report["samples"]
@@ -113,11 +104,14 @@ class ToolCallingStreamingScenario(ToolCallingScenario):
         spans_by_id = {
             _attr(span, "gen_ai.response.id"): span for span in inference_spans
         }
-        turn1 = spans_by_id["SDDyari6N5-o5NoPoc-H2AU"]
-        turn2 = spans_by_id["STDyaoPFMfzMytMP4p6H6AU"]
+        return (
+            spans_by_id["SDDyari6N5-o5NoPoc-H2AU"],
+            spans_by_id["STDyaoPFMfzMytMP4p6H6AU"],
+        )
 
-        for span in (turn1, turn2):
-            assert _attr(span, "gen_ai.request.stream") is True
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        turn1, turn2 = self._get_turn_spans(report)
 
         turn1_outputs = _attr(turn1, "gen_ai.output.messages")
         assert any(
@@ -142,3 +136,18 @@ class ToolCallingStreamingScenario(ToolCallingScenario):
             for msg in turn2_outputs
             for part in msg.get("parts", [])
         )
+
+
+class ToolCallingStreamingScenario(ToolCallingScenario):
+    cassette = "tool_calling_streaming_conformance.yaml"
+    stream = True
+    expected_metrics = (
+        *ToolCallingScenario.expected_metrics,
+        "gen_ai.client.operation.time_to_first_chunk",
+        "gen_ai.client.operation.time_per_output_chunk",
+    )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        for span in self._get_turn_spans(report):
+            assert _attr(span, "gen_ai.request.stream") is True

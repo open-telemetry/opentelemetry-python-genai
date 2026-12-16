@@ -204,11 +204,7 @@ def test_sync_stream_context(
         if raised is not None:
             assert raised.value is error
         assert len(received) == (2 if ending == "drain" else 1)
-        if expected_operation != "generate_content" or ending in (
-            "drain",
-            "stream_error",
-        ):
-            assert cleanup_spans == [sdk_span]
+        assert cleanup_spans == [sdk_span]
         assert context.get_current() is before
         assert not sdk_span.is_recording()
 
@@ -346,11 +342,7 @@ async def test_async_stream_context(
         if raised is not None:
             assert raised.value is error
         assert len(received) == (2 if ending == "drain" else 1)
-        if expected_operation != "generate_content" or ending in (
-            "drain",
-            "stream_error",
-        ):
-            assert cleanup_spans == [sdk_span]
+        assert cleanup_spans == [sdk_span]
         assert context.get_current() is before
         assert not sdk_span.is_recording()
 
