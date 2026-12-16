@@ -12,7 +12,9 @@ Key Components
 - ``TelemetryHandler`` -- manages LLM invocation lifecycles (spans, metrics, events)
 - ``InferenceInvocation`` and message types (``TextPart``, ``ReasoningPart``, ``BlobPart``, etc.) -- structured data model for GenAI interactions
 - ``CompletionHook`` -- base class for handling and uploading content to external storage (built-in ``fsspec`` support)
-- Metrics -- ``gen_ai.client.operation.duration`` and ``gen_ai.client.token.usage`` histograms, plus
+- Metrics -- ``gen_ai.client.inference.duration``, ``gen_ai.client.embeddings.duration``,
+  ``gen_ai.client.invoke_agent.duration``, ``gen_ai.retrieval.duration``,
+  ``gen_ai.client.operation.duration``, and ``gen_ai.client.token.usage`` histograms, plus
   the streaming timing histograms ``gen_ai.client.operation.time_to_first_chunk`` and
   ``gen_ai.client.operation.time_per_output_chunk``, recorded for streamed inference calls
 
@@ -219,9 +221,10 @@ To suppress these events while keeping a ``LoggerProvider`` active, configure yo
 <https://github.com/open-telemetry/opentelemetry-python-genai/tree/main/examples/suppress-inference-event>`_).
 
 When content capture is enabled, ``BlobPart.content`` carries raw ``bytes`` inside structured
-``AnyValue`` message dictionaries on both spans and log events. To truncate large ``bytes`` (and
-``str``) values without corrupting the surrounding message structure, set
-``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
+``AnyValue`` message dictionaries on both spans and log events, or may be ``None`` (omitted when
+serialized) if an instrumentation observes an inline blob without capturing its payload bytes. To
+truncate large ``bytes`` (and ``str``) values without corrupting the surrounding message structure,
+set ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``SpanLimits(max_span_attribute_length=...)``, or
 ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``LogRecordLimits(max_log_record_attribute_length=...)``. Truncating ``bytes`` /

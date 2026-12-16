@@ -42,7 +42,7 @@ def _attr(span: dict[str, Any], name: str) -> Any:
 class InteractionsMediaInputScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

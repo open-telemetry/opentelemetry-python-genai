@@ -1,0 +1,1 @@
+Make `BlobPart.content` optional (`bytes | None = None`), omitting `content` when unset during serialization (readers of `part.content` may now receive `None` instead of `bytes`).

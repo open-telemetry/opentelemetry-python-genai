@@ -770,6 +770,10 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
                 lambda: handler.invoke_local_agent(),
                 "gen_ai.invoke_agent.exception",
             ),
+            "workflow": (
+                lambda: handler.workflow("workflow"),
+                "gen_ai.invoke_agent.exception",
+            ),
         }
         for name, (start, event_name) in operations.items():
             with self.subTest(operation=name):
@@ -800,13 +804,6 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
                 self.assertTrue(
                     stacktrace.endswith("RateLimitError: rate limit reached\n")
                 )
-
-    def test_failed_workflow_emits_no_exception_event(self):
-        with self.assertRaises(RateLimitError):
-            with self.telemetry_handler.workflow("workflow"):
-                _raise_rate_limit()
-
-        self.assertEqual(self._any_exception_events(), [])
 
     def test_no_exception_event_without_a_raised_exception(self):
         failures = {
