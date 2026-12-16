@@ -41,7 +41,7 @@ class _DummyRM:
 
 class RetrieveScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
@@ -71,7 +71,7 @@ class RetrieveScenario(Scenario):
 
 class ColBERTv2Scenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
 
     def run(
         self,
@@ -116,7 +116,7 @@ class ColBERTv2Scenario(Scenario):
 
 class EmbeddingsRetrievalScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",

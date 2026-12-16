@@ -68,6 +68,7 @@ class AgentData:
     request_previous_response_id: str | None = None
     request_seed: int | None = None
     request_stop_sequences: list[str] | None = None
+    request_stream: bool | None = None
     request_temperature: float | None = None
     request_top_p: float | None = None
     response_finish_reasons: list[str] | None = None
@@ -570,6 +571,9 @@ class RemoteAgentInvocation(AgentInvocation):
     ``gen_ai.provider.name`` is set at span creation and recorded on metrics
     only when ``provider`` is provided.
 
+    Records ``gen_ai.request.stream`` on the span when ``request_stream`` is
+    ``True`` (omitted for non-streaming requests and excluded from metrics).
+
     Reference:
         https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-invoke-agent.md
     """
@@ -588,6 +592,7 @@ class RemoteAgentInvocation(AgentInvocation):
         server_address: str | None = None,
         server_port: int | None = None,
         agent_name: str | None = None,
+        request_stream: bool | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
@@ -622,6 +627,7 @@ class RemoteAgentInvocation(AgentInvocation):
         self._data.provider_name = provider
         self._data.server_address = server_address
         self._data.server_port = server_port
+        self._data.request_stream = request_stream
 
     @property
     def provider(self) -> str | None:
@@ -661,6 +667,18 @@ class RemoteAgentInvocation(AgentInvocation):
     @previous_response_id.setter
     def previous_response_id(self, value: str | None) -> None:
         self._data.request_previous_response_id = value
+
+    @property
+    def request_stream(self) -> bool | None:
+        """Whether the remote agent request was made in streaming mode.
+
+        Recorded as ``gen_ai.request.stream`` on the span only when ``True``.
+        """
+        return self._data.request_stream
+
+    @request_stream.setter
+    def request_stream(self, value: bool | None) -> None:
+        self._data.request_stream = value
 
     @property
     def cache_write_input_tokens(self) -> int | None:
@@ -708,6 +726,10 @@ class RemoteAgentInvocation(AgentInvocation):
                 GenAI.GEN_AI_PROVIDER_NAME,
                 self._data.provider_name or self._provider,
             ),
+            (
+                GenAI.GEN_AI_REQUEST_STREAM,
+                True if self.request_stream else None,
+            ),
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
         )
@@ -737,6 +759,10 @@ class RemoteAgentInvocation(AgentInvocation):
                 self._data.provider_name or self._provider,
             ),
             (
+                GenAI.GEN_AI_AGENT_NAME,
+                self._data.agent_name or self._agent_name,
+            ),
+            (
                 GenAI.GEN_AI_REQUEST_MODEL,
                 self._data.request_model or self._request_model,
             ),
@@ -756,22 +782,13 @@ class RemoteAgentInvocation(AgentInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        # gen_ai.client.token.usage requires gen_ai.provider.name; suppress
-        # token metric samples when provider is unknown (semconv #707 only
-        # relaxed provider on the client invoke_agent span and duration metric).
-        if not self.provider:
-            return {}
-        counts: dict[str, int] = {}
-        if self._data.usage_input_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (
-                self._data.usage_input_tokens
-            )
-        if self._data.usage_output_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.OUTPUT.value] = (
-                self._data.usage_output_tokens
-            )
-        return counts
-
     def _record_metrics(self) -> None:
-        self._record_client_metrics()
+        duration_seconds = max(
+            timeit.default_timer() - self._monotonic_start_s,
+            0.0,
+        )
+        self._instruments.client_invoke_agent_duration.record(
+            duration_seconds,
+            attributes=self._get_metric_attributes(),
+            context=self._span_context,
+        )

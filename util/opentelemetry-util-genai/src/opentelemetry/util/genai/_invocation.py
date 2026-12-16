@@ -20,6 +20,7 @@ from opentelemetry.context import (
     set_value,
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -416,14 +417,18 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             timing for inference only.
         """
 
+    def _get_duration_histogram(self) -> Histogram:
+        """Return the duration histogram for this invocation."""
+        return self._instruments.operation_duration
+
     def _record_client_metrics(self) -> None:
-        """Record gen_ai.client.operation.duration and gen_ai.client.token.usage."""
+        """Record the operation's duration histogram and token usage metrics."""
         attributes = self._get_metric_attributes()
         duration_seconds = max(
             timeit.default_timer() - self._monotonic_start_s,
             0.0,
         )
-        self._instruments.operation_duration.record(
+        self._get_duration_histogram().record(
             duration_seconds,
             attributes=attributes,
             context=self._span_context,

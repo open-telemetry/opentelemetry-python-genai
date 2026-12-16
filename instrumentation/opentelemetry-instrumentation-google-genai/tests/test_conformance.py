@@ -28,9 +28,13 @@ from .conformance.continuation import (
     ContinuationStreamingScenario,
 )
 from .conformance.embedding import EmbeddingScenario
-from .conformance.fetch_response import FetchResponseScenario
+from .conformance.fetch_response import (
+    FetchResponseScenario,
+    FetchResponseStreamingScenario,
+)
 from .conformance.generate_content import GenerateContentScenario
 from .conformance.inference import InferenceScenario
+from .conformance.interactions_agent import InteractionsAgentStreamingScenario
 from .conformance.interactions_media_input import (
     InteractionsMediaInputScenario,
 )
@@ -51,6 +55,7 @@ from .conformance.tool_calling import (
     "scenario",
     [
         InferenceScenario(),
+        InteractionsAgentStreamingScenario(),
         InteractionsMediaInputScenario(),
         InteractionsToolCallingScenario(),
         EmbeddingScenario(),
@@ -58,6 +63,7 @@ from .conformance.tool_calling import (
         ToolCallingScenario(),
         ToolCallingStreamingScenario(),
         FetchResponseScenario(),
+        FetchResponseStreamingScenario(),
         GenerateContentServerToolCallingScenario(),
         InteractionsServerToolCallingScenario(),
         ContinuationScenario(),

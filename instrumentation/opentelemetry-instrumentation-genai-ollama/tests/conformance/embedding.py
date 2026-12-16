@@ -25,7 +25,7 @@ from ..conftest import EMBEDDING_MODEL, HOST
 class EmbeddingScenario(Scenario):
     expected_spans = {"embeddings": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.embeddings.duration",
         "gen_ai.client.token.usage",
     )
     # The dimension count is recorded only when the caller passes dimensions.
