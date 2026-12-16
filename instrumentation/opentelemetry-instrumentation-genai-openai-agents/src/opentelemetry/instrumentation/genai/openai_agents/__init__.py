@@ -71,6 +71,11 @@ from .environment_variables import (
 )
 from .package import _instruments
 from .processor import GenAIRunHooks, GenAITracingProcessor
+from .realtime import (
+    _RealtimePatchState,
+    instrument_realtime,
+    uninstrument_realtime,
+)
 
 __all__ = ["OpenAIAgentsInstrumentor"]
 
@@ -120,6 +125,7 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
     _processor: GenAITracingProcessor | None = None
     _previous_processors: tuple[Any, ...] | None = None
     _original_runner_methods: dict[str, Any] = {}
+    _realtime_state: _RealtimePatchState | None = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -172,6 +178,7 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
             wrap_function_wrapper(
                 "agents", f"Runner.{name}", self._wrap_runner
             )
+        self._realtime_state = instrument_realtime(handler, provider)
 
     def _wrap_runner(
         self,
@@ -203,8 +210,10 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         try:
             for name, method in self._original_runner_methods.items():
                 setattr(Runner, name, method)
+            uninstrument_realtime(self._realtime_state)
             self._processor.shutdown()
         finally:
             self._processor = None
             self._previous_processors = None
             self._original_runner_methods = {}
+            self._realtime_state = None

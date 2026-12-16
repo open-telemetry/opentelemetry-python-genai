@@ -18,6 +18,11 @@ into spans that mirror the structure of your agent run:
   agent name and token usage.
 * **Tool spans** for function tool calls, capturing the tool arguments and
   result.
+* **Realtime sessions** via ``RealtimeRunner`` / ``RealtimeSession``, emitting
+  ``gen_ai.client.realtime_session.started`` and
+  ``gen_ai.client.realtime_session.ended`` lifecycle events alongside
+  ``user_speech``, ``realtime_inference`` (with token usage), and
+  ``execute_tool`` spans.
 
 The spans nest to reflect the run, so a single ``Runner.run`` produces a
 workflow span with the agent and tool calls it triggered as children.
