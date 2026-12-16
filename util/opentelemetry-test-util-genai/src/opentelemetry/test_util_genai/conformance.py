@@ -168,8 +168,13 @@ def assert_span_only_streaming(
             for point in metric["data_points"]:
                 attr_names = {attr["name"] for attr in point["attributes"]}
                 assert "gen_ai.request.stream" not in attr_names
-    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+    for metric_name in (
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
+    ):
+        assert metric_name not in metric_names, (
+            f"{operation} should not emit {metric_name}"
+        )
 
 
 def _build_providers(

@@ -943,8 +943,8 @@ def test_async_wrapper_reports_each_chunk_arrival():
 
 
 _CHUNK_METRICS = {
-    "gen_ai.client.operation.time_to_first_chunk",
-    "gen_ai.client.operation.time_per_output_chunk",
+    "gen_ai.client.inference.time_to_first_chunk",
+    "gen_ai.client.inference.time_per_output_chunk",
 }
 
 _NON_INFERENCE_INVOCATIONS = {
