@@ -1,0 +1,1 @@
+Avoid mutating `GenerateContentConfig.tools` in place when wrapping callable tools, preventing duplicate `execute_tool` spans on reused configs and post-`uninstrument()` leaks.
