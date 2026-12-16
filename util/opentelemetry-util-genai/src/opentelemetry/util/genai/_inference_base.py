@@ -138,13 +138,33 @@ class _BaseInferenceInvocation(GenAIInvocation):
         self, attributes: dict[str, AttributeValue]
     ) -> None:
         """Record aggregate histograms and positive modality-aware usage counters."""
+        input_tokens = self.input_tokens
+        if input_tokens is None:
+            input_tokens = sum(
+                count or 0
+                for count in (
+                    self.text_input_tokens,
+                    self.image_input_tokens,
+                    self.audio_input_tokens,
+                )
+            )
+        output_tokens = self.output_tokens
+        if output_tokens is None:
+            output_tokens = sum(
+                count or 0
+                for count in (
+                    self.text_output_tokens,
+                    self.image_output_tokens,
+                    self.audio_output_tokens,
+                )
+            )
         self._instruments.inference_input_tokens.record(
-            0 if self.input_tokens is None else self.input_tokens,
+            input_tokens,
             attributes=attributes,
             context=self._span_context,
         )
         self._instruments.inference_output_tokens.record(
-            0 if self.output_tokens is None else self.output_tokens,
+            output_tokens,
             attributes=attributes,
             context=self._span_context,
         )

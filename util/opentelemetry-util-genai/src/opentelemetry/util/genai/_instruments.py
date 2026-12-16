@@ -152,7 +152,7 @@ class _Instruments:
         )
         self.time_to_first_chunk: Histogram = meter.create_histogram(
             name="gen_ai.client.inference.time_to_first_chunk",
-            description="Time to receive the first chunk, measured from when the client issues the generation request to when the first chunk is received in the response stream.",
+            description="Time from the start of a logical inference operation to the first chunk in its streaming response.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )
