@@ -1,0 +1,1 @@
+Emit `gen_ai.client.invoke_agent.duration` instead of `gen_ai.client.operation.duration` (and stop emitting `gen_ai.client.token.usage`) for remote `invoke_agent` and `invoke_inline_agent` calls.

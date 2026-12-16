@@ -45,8 +45,11 @@ _ANTHROPIC_FILE_ID = "file_01Y2U724wHRo2D9zsfYpvQhK"
 class OpenAIMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -114,8 +117,11 @@ class OpenAIMultimodalScenario(Scenario):
 class AnthropicMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -182,8 +188,11 @@ class AnthropicMultimodalScenario(Scenario):
 class OpenAIStandardBlockMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -247,8 +256,11 @@ class OpenAIStandardBlockMultimodalScenario(Scenario):
 class OpenAIResponsesInputImageScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -316,8 +328,11 @@ class OpenAIResponsesInputImageScenario(Scenario):
 class AnthropicFileRefMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (

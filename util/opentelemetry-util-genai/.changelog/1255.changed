@@ -1,0 +1,1 @@
+Replace the `gen_ai.client.token.usage` histogram with the `gen_ai.client.inference.usage.*` counters and the `gen_ai.client.{inference,embeddings}.operation.*_tokens` histograms, and rename the streaming timing metrics to `gen_ai.client.inference.time_to_first_chunk` and `gen_ai.client.inference.time_per_output_chunk`.

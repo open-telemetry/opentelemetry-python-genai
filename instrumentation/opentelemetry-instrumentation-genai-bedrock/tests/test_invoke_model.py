@@ -27,9 +27,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
@@ -1047,7 +1044,7 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )
@@ -1056,17 +1053,14 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_TOKEN_USAGE
+            if m.name == "gen_ai.client.embeddings.operation.input_tokens"
         ),
         None,
     )
     assert token_metric is not None
-    assert any(
-        p.attributes.get(GenAIAttributes.GEN_AI_TOKEN_TYPE)
-        == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        and p.sum == 7
-        for p in token_metric.data.data_points
-    )
+    (token_point,) = token_metric.data.data_points
+    assert token_point.count == 1
+    assert token_point.sum == 7
 
 
 def test_invoke_model_titan_v2_embeddings_with_dimensions(
