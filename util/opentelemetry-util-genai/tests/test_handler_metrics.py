@@ -174,7 +174,7 @@ class TelemetryHandlerMetricsTest(TestBase):
             )
         (point,) = metrics["gen_ai.client.inference.operation.input_tokens"]
         self.assertEqual(point.count, 1)
-        self.assertEqual(point.sum, 0)
+        self.assertEqual(point.sum, 20)
 
     def test_non_inference_operations_do_not_emit_token_metrics(self) -> None:
         handler = TelemetryHandler(
@@ -486,12 +486,14 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        points = (
-            metrics["gen_ai.client.inference.duration"]
-            + metrics["gen_ai.client.token.usage"]
-        )
-        self.assertEqual(len(points), 3)
-        for point in points:
+        for name in (
+            "gen_ai.client.inference.duration",
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+            "gen_ai.client.inference.usage.input_tokens",
+            "gen_ai.client.inference.usage.output_tokens",
+        ):
+            (point,) = metrics[name]
             self.assertEqual(
                 point.attributes["gen_ai.response.service_tier"], "default"
             )
@@ -554,8 +556,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
-        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        (ttfc,) = metrics["gen_ai.client.inference.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.inference.time_per_output_chunk"]
         for point in (ttfc, per_chunk):
             self.assertEqual(
                 point.attributes["gen_ai.response.service_tier"], "default"
@@ -580,8 +582,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
-        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        (ttfc,) = metrics["gen_ai.client.inference.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.inference.time_per_output_chunk"]
         for point in (ttfc, per_chunk):
             self.assertNotIn("gen_ai.response.service_tier", point.attributes)
         (duration,) = metrics["gen_ai.client.inference.duration"]
