@@ -17,9 +17,6 @@ from openai.types.chat import ChatCompletion
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
@@ -288,16 +285,7 @@ def _set_response_properties(
         chat_invocation.response_id = result.id
 
     if getattr(result, "service_tier", None):
-        chat_invocation.attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: result.service_tier
-            },
-        )
-        chat_invocation.metric_attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: result.service_tier
-            },
-        )
+        chat_invocation.response_service_tier = result.service_tier
 
     if getattr(result, "usage", None):
         set_chat_usage(invocation=chat_invocation, usage=result.usage)

@@ -15,9 +15,6 @@ from pydantic import BaseModel
 
 from opentelemetry.instrumentation.genai.openai import response_extractors
 from opentelemetry.instrumentation.genai.openai.utils import get_served_model
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -1709,9 +1706,8 @@ def test_set_invocation_response_attributes_populates_usage_and_metadata(
     assert invocation.cache_read_input_tokens == 3
     assert invocation.cache_write_input_tokens == 0
     assert invocation.thinking_tokens == 4
-    assert invocation.attributes == {
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: "scale",
-    }
+    assert invocation.response_service_tier == "scale"
+    assert invocation.attributes == {}
 
 
 def test_set_invocation_response_attributes_falls_back_to_cache_creation(
@@ -1919,10 +1915,7 @@ def test_set_fetch_response_attributes_tolerates_missing_service_tier():
 
     assert invocation.response_status == "completed"
     assert invocation.finish_reasons == ["stop"]
-    assert (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        not in invocation.attributes
-    )
+    assert invocation.response_service_tier is None
 
 
 def test_get_tool_definitions_from_response_maps_flat_responses_tools(
