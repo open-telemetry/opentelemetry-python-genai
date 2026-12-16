@@ -174,8 +174,10 @@ def _create_inference_invocation(
         operation_name=operation_name,
         _attach_to_context=False,
     )
-    invocation.temperature = get_value(kwargs.get("temperature"))
-    invocation.top_p = get_value(kwargs.get("p") or kwargs.get("top_p"))
+    invocation.temperature = _get_float(get_value(kwargs.get("temperature")))
+    invocation.top_p = _get_float(
+        get_value(kwargs.get("p") or kwargs.get("top_p"))
+    )
     max_tokens = get_value(kwargs.get("max_completion_tokens"))
     if max_tokens is None:
         max_tokens = get_value(kwargs.get("max_tokens"))
@@ -185,8 +187,12 @@ def _create_inference_invocation(
         if isinstance(extra_body, Mapping):
             max_tokens = get_value(extra_body.get("max_completion_tokens"))
     invocation.max_tokens = max_tokens
-    invocation.presence_penalty = get_value(kwargs.get("presence_penalty"))
-    invocation.frequency_penalty = get_value(kwargs.get("frequency_penalty"))
+    invocation.presence_penalty = _get_float(
+        get_value(kwargs.get("presence_penalty"))
+    )
+    invocation.frequency_penalty = _get_float(
+        get_value(kwargs.get("frequency_penalty"))
+    )
     invocation.seed = get_value(kwargs.get("seed"))
     if (stop_sequences := get_value(kwargs.get("stop"))) is not None:
         if isinstance(stop_sequences, str):
@@ -239,16 +245,9 @@ def create_chat_invocation(
                 _openai_response_format_to_output_type(response_format)
             )
 
-    # service_tier can be passed directly or in extra_body (in SDK 1.26.0 it's via extra_body)
-    service_tier = get_value(kwargs.get("service_tier"))
-    if service_tier is None:
-        extra_body = get_value(kwargs.get("extra_body"))
-        if isinstance(extra_body, Mapping):
-            service_tier = get_value(extra_body.get("service_tier"))
-    if service_tier is not None and service_tier != "auto":
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            service_tier
-        )
+    invocation.request_service_tier = get_request_service_tier(
+        kwargs.get("service_tier"), kwargs.get("extra_body")
+    )
 
     if capture_content:  # optimization
         invocation.input_messages = _prepare_input_messages(
@@ -343,10 +342,32 @@ def set_system_fingerprint(
     ] = system_fingerprint
 
 
+def _get_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
 def get_value(v: Any):
     if value_is_set(v):
         return v
     return None
+
+
+def get_request_service_tier(
+    service_tier: object, extra_body: object
+) -> str | None:
+    # The SDK merges extra_body over the request body, so it takes precedence.
+    extra_body = get_value(extra_body)
+    if isinstance(extra_body, Mapping):
+        extra_tier = get_value(extra_body.get("service_tier"))
+        if isinstance(extra_tier, str):
+            return extra_tier
+    service_tier = get_value(service_tier)
+    return service_tier if isinstance(service_tier, str) else None
 
 
 # OpenAI accepts "wav" and "mp3" for input_audio. "audio/mp3" is not a

@@ -40,8 +40,9 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.inference.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
         self.assertEqual(
@@ -98,8 +99,9 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.inference.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertIn("gen_ai.client.token.usage", metrics)
         token_points = metrics["gen_ai.client.token.usage"]
         points = duration_points + token_points
@@ -133,8 +135,9 @@ class TelemetryHandlerMetricsTest(TestBase):
 
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.inference.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
         self.assertEqual(
@@ -171,7 +174,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.fail(ValueError("boom"))
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         self.assertEqual(
             duration_points[0].attributes.get("error.type"),
@@ -194,7 +197,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.fail(ValueError("boom"))
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(
             duration_points[0].attributes.get("error.type"),
             "ValueError",
@@ -244,6 +247,122 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertAlmostEqual(chunk_point.sum, 0.25, places=6)
         self.assertEqual(
             chunk_point.attributes[GenAI.GEN_AI_RESPONSE_MODEL], "model-2025"
+        )
+
+    def test_inference_metrics_record_response_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.input_tokens = 5
+        invocation.output_tokens = 7
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        points = (
+            metrics["gen_ai.client.inference.duration"]
+            + metrics["gen_ai.client.token.usage"]
+        )
+        self.assertEqual(len(points), 3)
+        for point in points:
+            self.assertEqual(
+                point.attributes["gen_ai.response.service_tier"], "default"
+            )
+            self.assertNotIn("gen_ai.request.service_tier", point.attributes)
+
+    def test_inference_fail_records_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(span.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.service_tier"], "default"
+        )
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertEqual(point.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            point.attributes["gen_ai.response.service_tier"], "default"
+        )
+
+    def test_inference_fail_omits_unknown_response_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertNotIn("gen_ai.response.service_tier", span.attributes)
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+
+    def test_streaming_metrics_use_service_tier_known_at_first_chunk(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation.response_service_tier = "default"
+        invocation._on_stream_chunk(1000.1)
+        invocation.response_service_tier = "priority"
+        invocation._on_stream_chunk(1000.2)
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        for point in (ttfc, per_chunk):
+            self.assertEqual(
+                point.attributes["gen_ai.response.service_tier"], "default"
+            )
+        (duration,) = metrics["gen_ai.client.inference.duration"]
+        self.assertEqual(
+            duration.attributes["gen_ai.response.service_tier"], "priority"
+        )
+
+    def test_streaming_metrics_omit_service_tier_set_after_first_chunk(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation._on_stream_chunk(1000.1)
+        invocation.response_service_tier = "default"
+        invocation._on_stream_chunk(1000.2)
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        for point in (ttfc, per_chunk):
+            self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+        (duration,) = metrics["gen_ai.client.inference.duration"]
+        self.assertEqual(
+            duration.attributes["gen_ai.response.service_tier"], "default"
         )
 
     def test_streaming_records_ttfc_span_attribute(self) -> None:
@@ -468,8 +587,9 @@ class TelemetryHandlerMetricsTest(TestBase):
         metrics = self._harvest_metrics()
 
         # Duration should be recorded
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.embeddings.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_points = metrics["gen_ai.client.embeddings.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
         self.assertEqual(
@@ -517,8 +637,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
 
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.embeddings.duration", metrics)
+        duration_points = metrics["gen_ai.client.embeddings.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
@@ -552,8 +672,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
         metrics = self._harvest_metrics()
 
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.client.embeddings.duration", metrics)
+        duration_points = metrics["gen_ai.client.embeddings.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
@@ -584,7 +704,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         metrics = self._harvest_metrics()
 
         # Duration should be recorded
-        self.assertIn("gen_ai.client.operation.duration", metrics)
+        self.assertIn("gen_ai.client.embeddings.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
 
         # Token metrics should NOT be recorded when input_tokens is not set
         self.assertNotIn("gen_ai.client.token.usage", metrics)
@@ -698,21 +819,19 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.retrieval.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
         self.assertEqual(
-            duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
-            GenAI.GenAiOperationNameValues.RETRIEVAL.value,
-        )
-        self.assertEqual(
-            duration_point.attributes[GenAI.GEN_AI_PROVIDER_NAME], "pinecone"
-        )
-        self.assertEqual(
-            duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL],
-            "text-embedding-ada-002",
+            dict(duration_point.attributes),
+            {
+                GenAI.GEN_AI_OPERATION_NAME: (
+                    GenAI.GenAiOperationNameValues.RETRIEVAL.value
+                )
+            },
         )
         self.assertAlmostEqual(duration_point.sum, 1.5, places=3)
         self.assertNotIn("gen_ai.client.token.usage", metrics)
@@ -728,17 +847,15 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.retrieval.duration", metrics)
+        duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
         self.assertNotIn(
             GenAI.GEN_AI_DATA_SOURCE_ID, duration_point.attributes
         )
-        self.assertEqual(
-            duration_point.attributes[GenAI.GEN_AI_PROVIDER_NAME], "weaviate"
-        )
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
 
     def test_stop_retrieval_records_duration_with_additional_attributes(
         self,
@@ -757,15 +874,14 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.retrieval.duration", metrics)
+        duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
-        self.assertEqual(
-            duration_point.attributes["server.address"], "db.example.com"
-        )
-        self.assertEqual(duration_point.attributes["server.port"], 443)
+        self.assertNotIn("server.address", duration_point.attributes)
+        self.assertNotIn("server.port", duration_point.attributes)
+        self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
         self.assertEqual(
             duration_point.attributes["custom.retrieval.attr"], "val"
         )
@@ -786,8 +902,8 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             invocation.fail(error)
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        self.assertIn("gen_ai.retrieval.duration", metrics)
+        duration_points = metrics["gen_ai.retrieval.duration"]
         self.assertEqual(len(duration_points), 1)
         duration_point = duration_points[0]
 
@@ -820,7 +936,7 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             invocation.fail(Error(message="late", type=RuntimeError))
 
         metrics = self._harvest_metrics()
-        duration_points = metrics["gen_ai.client.operation.duration"]
+        duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), 1)
         self.assertAlmostEqual(duration_points[0].sum, 2.0, places=3)
         self.assertNotIn("error.type", duration_points[0].attributes)
@@ -839,3 +955,53 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
             7.0,
             places=3,
         )
+
+    def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with handler.fetch_response("openai", response_id="resp-1"):
+            pass
+        with handler.embedding(
+            "openai", request_model="text-embedding-3-small"
+        ):
+            pass
+        with handler.inference("openai", request_model="gpt-4o") as inference:
+            inference.record_stream_chunk()
+            inference.record_stream_chunk()
+        with handler.tool("get_weather"):
+            pass
+        with handler.retrieval(data_source_id="kb-1"):
+            pass
+
+        expected_bounds = (
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1,
+            2.5,
+            5,
+            10,
+            30,
+            60,
+        )
+        metrics = self._harvest_metrics()
+        for name in (
+            "gen_ai.client.operation.duration",
+            "gen_ai.client.inference.duration",
+            "gen_ai.client.embeddings.duration",
+            "gen_ai.client.operation.time_to_first_chunk",
+            "gen_ai.client.operation.time_per_output_chunk",
+            "gen_ai.execute_tool.duration",
+            "gen_ai.retrieval.duration",
+        ):
+            self.assertIn(name, metrics)
+            self.assertEqual(
+                tuple(metrics[name][0].explicit_bounds),
+                expected_bounds,
+                msg=f"Unexpected bucket boundaries for {name}",
+            )

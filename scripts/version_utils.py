@@ -7,10 +7,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tomllib
 from pathlib import Path
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 
 def find_package_dir(repo_root: Path, package_name: str) -> Path | None:
@@ -84,6 +88,70 @@ def parse_major_minor(version: str) -> tuple[int, int]:
     if not match:
         raise ValueError(f"Invalid version format: {version}")
     return int(match.group(1)), int(match.group(2))
+
+
+UTIL_GENAI = "opentelemetry-util-genai"
+
+
+def util_genai_specifier(util_version: str) -> str:
+    """Specifier that pins instrumentations to the util-genai minor they're developed against."""
+    major, minor = parse_major_minor(util_version)
+    return f">= {util_version}, <{major}.{minor + 1}"
+
+
+def _util_genai_deps(pyproject: dict) -> list[str]:
+    project = pyproject.get("project", {})
+    deps = list(project.get("dependencies", []))
+    for extra_deps in project.get("optional-dependencies", {}).values():
+        deps.extend(extra_deps)
+    return [
+        dep
+        for dep in deps
+        if canonicalize_name(Requirement(dep).name) == UTIL_GENAI
+    ]
+
+
+def _pin_requirement(dep: str, spec: str) -> str:
+    extras = sorted(Requirement(dep).extras)
+    extras_str = f"[{','.join(extras)}]" if extras else ""
+    # Keep the marker text as written: packaging re-renders it with double quotes.
+    marker = dep.partition(";")[2]
+    marker_str = f";{marker}" if marker else ""
+    return f"{UTIL_GENAI}{extras_str} {spec}{marker_str}"
+
+
+def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
+    """Rewrite the util-genai requirement in every instrumentation pyproject.toml.
+
+    Returns the modified files.
+    """
+    spec = util_genai_specifier(util_version)
+    modified: list[Path] = []
+    for pyproject_path in sorted(
+        repo_root.glob("instrumentation/*/pyproject.toml")
+    ):
+        content = pyproject_path.read_text(encoding="utf-8")
+        new_content = content
+        for dep in dict.fromkeys(_util_genai_deps(tomllib.loads(content))):
+            pinned = _pin_requirement(dep, spec)
+            quoted = [
+                (f"'{dep}'", f"'{pinned}'"),
+                # Basic strings may escape quotes in markers; JSON escaping matches TOML here.
+                (
+                    json.dumps(dep, ensure_ascii=False),
+                    json.dumps(pinned, ensure_ascii=False),
+                ),
+            ]
+            if not any(old in new_content for old, _ in quoted):
+                raise ValueError(
+                    f"{pyproject_path}: can't locate '{dep}' to rewrite"
+                )
+            for old, new in quoted:
+                new_content = new_content.replace(old, new)
+        if new_content != content:
+            pyproject_path.write_text(new_content, encoding="utf-8")
+            modified.append(pyproject_path)
+    return modified
 
 
 def bump_minor(version: str) -> str:
@@ -309,13 +377,11 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
                     file=sys.stderr,
                 )
 
-    # Lazy import: check_deps imports this module.
-    from check_deps import strip_released_local_installs
-
-    for path in strip_released_local_installs(repo_root):
-        print(
-            f"Removed local installs of released workspace deps from {path.relative_to(repo_root)}"
-        )
+    if not args.patch and args.package in (None, UTIL_GENAI):
+        for path in pin_util_genai(repo_root, next_version):
+            print(
+                f"Pinned {UTIL_GENAI} to {util_genai_specifier(next_version)} in {path.relative_to(repo_root)}"
+            )
 
     return 0
 

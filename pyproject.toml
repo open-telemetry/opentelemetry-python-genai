@@ -49,10 +49,6 @@ override-dependencies = [
   # breaks fresh resolves (`uv lock --upgrade`), so override it per Python version.
   "onnxruntime >= 1.24; python_version >= '3.14'",
   "onnxruntime < 1.24; python_version < '3.14'",
-  # weaviate-client caps grpcio<1.80, which has no cp315 wheels and conflicts
-  # with opentelemetry-exporter-otlp-proto-grpc>=1.46 on Python 3.15.
-  "grpcio >= 1.84.0, < 2; python_version >= '3.15'",
-  "grpcio < 1.80.0; python_version < '3.15'",
 ]
 
 # https://docs.astral.sh/uv/reference/settings/#sources
@@ -145,6 +141,7 @@ include = [
   "instrumentation/opentelemetry-instrumentation-genai-portkey",
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw",
+  "instrumentation/opentelemetry-instrumentation-genai-weaviate-client",
   "util/opentelemetry-util-genai",
 ]
 # We should also add type hints to the test suite - It helps on finding bugs.
@@ -176,6 +173,8 @@ exclude = [
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent/examples/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw/examples/**/*.py",
+  "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/tests/**/*.py",
+  "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/examples/**/*.py",
   "util/opentelemetry-util-genai/tests/**/*.py",
 ]
 

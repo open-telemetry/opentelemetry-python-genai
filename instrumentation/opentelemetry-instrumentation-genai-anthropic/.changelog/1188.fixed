@@ -1,0 +1,1 @@
+End the `messages.stream()` inference span once `text_stream`, `until_done()`, `get_final_message()` or `get_final_text()` has read the full response, so a later caller exception no longer marks it as failed.

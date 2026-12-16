@@ -15,9 +15,13 @@ try:
     import httpx2 as _http_lib
 except ImportError:
     import httpx as _http_lib
-from anthropic import Anthropic, AsyncAnthropic
+from anthropic import Anthropic, APIConnectionError, AsyncAnthropic
 
 from opentelemetry import trace
+
+# anthropic>=2.17 wraps stream read errors in APIConnectionError; >=2.18 does
+# the same for raw response body iteration.
+READ_ERRORS = (ConnectionError, APIConnectionError)
 
 MODEL = "claude-sonnet-4-20250514"
 MESSAGE_ID = "msg_1"

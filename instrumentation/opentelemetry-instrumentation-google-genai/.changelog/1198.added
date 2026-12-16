@@ -1,0 +1,1 @@
+Record `gen_ai.request.stream = true` on streaming `interactions.get` (`fetch_response`) and streaming `interactions.create(agent=...)` (`invoke_agent`) spans.

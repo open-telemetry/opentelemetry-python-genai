@@ -1,0 +1,1 @@
+Emit `gen_ai.conversation.id` on `execute_tool` spans when passed via `TelemetryHandler.tool(..., conversation_id=...)`, set on `ToolInvocation.conversation_id`, or inherited from ambient OpenTelemetry Context.
