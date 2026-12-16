@@ -331,24 +331,26 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             self.assertEqual(histogram.count, 1)
             self.assertEqual(histogram.sum, total)
 
-    def test_suppressed_fetch_propagates_zero_totals_only(self) -> None:
+    def test_suppressed_fetch_preserves_explicit_zero_usage(self) -> None:
         with self._fetch_response():
             inner = self._fetch_response()
             inner.input_tokens = 0
             inner.output_tokens = 0
             inner.cache_read_input_tokens = 0
+            inner.cache_write_input_tokens = 0
             inner.thinking_tokens = 0
             inner.stop()
 
         (span,) = self._get_finished_spans()
-        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 0)
-        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 0)
-        self.assertNotIn(
-            GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, span.attributes
-        )
-        self.assertNotIn(
-            GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, span.attributes
-        )
+        for key in (
+            GenAI.GEN_AI_USAGE_INPUT_TOKENS,
+            GenAI.GEN_AI_USAGE_OUTPUT_TOKENS,
+            GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+            "gen_ai.usage.cache_write.input_tokens",
+            GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+        ):
+            self.assertIs(type(span.attributes[key]), int)
+            self.assertEqual(span.attributes[key], 0)
 
     def test_stop_records_duration_without_token_usage(self) -> None:
         invocation = self._fetch_response()
@@ -356,8 +358,9 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         invocation.stop()
 
         (span,) = self._get_finished_spans()
-        self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
-        self.assertNotIn(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, span.attributes)
+        self.assertFalse(
+            any(k.startswith("gen_ai.usage.") for k in span.attributes)
+        )
         metrics = self._get_metrics()
         self.assertEqual(set(metrics), {"gen_ai.client.operation.duration"})
 
