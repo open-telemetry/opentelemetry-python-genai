@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from openai import AsyncOpenAI, OpenAI
@@ -117,10 +117,17 @@ class _FakeAsyncWebSocket:
 def _session_created(
     session_id: str = "sess_1",
     model: str | None = "gpt-realtime-2025-08-28",
+    *,
+    instructions: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     session: dict[str, Any] = {"type": "realtime", "id": session_id}
     if model is not None:
         session["model"] = model
+    if instructions is not None:
+        session["instructions"] = instructions
+    if tools is not None:
+        session["tools"] = tools
     return {
         "type": "session.created",
         "event_id": "evt_session_created",
@@ -131,16 +138,81 @@ def _session_created(
 def _session_updated(
     session_id: str | None = "sess_2",
     model: str | None = "gpt-realtime-1.5",
+    *,
+    instructions: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     session: dict[str, Any] = {"type": "realtime"}
     if session_id is not None:
         session["id"] = session_id
     if model is not None:
         session["model"] = model
+    if instructions is not None:
+        session["instructions"] = instructions
+    if tools is not None:
+        session["tools"] = tools
     return {
         "type": "session.updated",
         "event_id": "evt_session_updated",
         "session": session,
+    }
+
+
+def _user_item_event(
+    item_id: str,
+    content: list[dict[str, Any]],
+    *,
+    event_type: str = "conversation.item.added",
+) -> dict[str, Any]:
+    return {
+        "type": event_type,
+        "event_id": f"evt_{item_id}",
+        "item": {
+            "id": item_id,
+            "type": "message",
+            "role": "user",
+            "content": content,
+        },
+    }
+
+
+def _function_call_output_event(
+    item_id: str,
+    call_id: str,
+    output: str,
+    *,
+    event_type: str = "conversation.item.added",
+) -> dict[str, Any]:
+    return {
+        "type": event_type,
+        "event_id": f"evt_{item_id}",
+        "item": {
+            "id": item_id,
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output,
+        },
+    }
+
+
+def _input_transcription_completed(
+    item_id: str,
+    transcript: str,
+    *,
+    content_index: int = 0,
+) -> dict[str, Any]:
+    return {
+        "type": "conversation.item.input_audio_transcription.completed",
+        "event_id": f"evt_transcript_{item_id}",
+        "item_id": item_id,
+        "content_index": content_index,
+        "transcript": transcript,
+        "usage": {
+            "type": "tokens",
+            "total_tokens": 5,
+            "input_tokens": 2,
+            "output_tokens": 3,
+        },
     }
 
 
@@ -1347,33 +1419,656 @@ def test_parent_context_and_no_context_leak(
         assert child.parent.span_id == parent_span.context.span_id
 
 
+def _weather_tool() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    }
+
+
+def _rich_content_events() -> list[dict[str, Any]]:
+    return [
+        _session_created(
+            "sess_cap",
+            model="gpt-realtime-2025-08-28",
+            instructions="You are a concise voice assistant.",
+            tools=[
+                _weather_tool(),
+                {"type": "mcp", "server_label": "weather_mcp"},
+            ],
+        ),
+        _user_item_event(
+            "item_text_1",
+            [{"type": "input_text", "text": "Hi there"}],
+            event_type="conversation.item.created",
+        ),
+        _user_item_event(
+            "item_audio_pre",
+            [
+                {
+                    "type": "input_audio",
+                    "audio": "UklGRg==",
+                    "transcript": "Initial transcript",
+                }
+            ],
+            event_type="conversation.item.added",
+        ),
+        # Duplicate/updated transcription for item_audio_pre must deduplicate.
+        _input_transcription_completed(
+            "item_audio_pre", "Check Seattle weather"
+        ),
+        _user_item_event(
+            "item_audio_mid",
+            [{"type": "input_audio", "audio": "AAAA", "transcript": None}],
+        ),
+        _response_created("resp_turn_1"),
+        # Async server transcription arriving mid-turn before response.done.
+        _input_transcription_completed("item_audio_mid", "and New York too"),
+        # Duplicate mid-turn transcription for the same item_id must deduplicate.
+        _input_transcription_completed("item_audio_mid", "and New York too"),
+        _response_done(
+            "resp_turn_1",
+            output_modalities=["audio"],
+            output=[
+                {
+                    "id": "item_a1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_audio",
+                            "audio": "BBBB",
+                            "transcript": "Checking weather now.",
+                        }
+                    ],
+                },
+                {
+                    "id": "item_fc1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Seattle"}',
+                },
+            ],
+        ),
+        _function_call_output_event(
+            "item_tool_out",
+            "call_1",
+            '{"temp_f": 55, "conditions": "rain"}',
+        ),
+        _response_created("resp_turn_2"),
+        _response_done(
+            "resp_turn_2",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_a2",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "It is 55F and raining in Seattle.",
+                        }
+                    ],
+                }
+            ],
+        ),
+    ]
+
+
 @requires_realtime
-def test_content_capture_enabled_leaves_message_attributes_absent(
+def test_no_content_mode_omits_attributes_and_skips_buffering(
+    monkeypatch: pytest.MonkeyPatch,
+    span_exporter: Any,
+    instrument_no_content: Any,
+    openai_client: OpenAI,
+) -> None:
+    _patch_sync_ws(monkeypatch, _rich_content_events())
+
+    with openai_client.realtime.connect(model="gpt-realtime") as conn:
+        for _ in conn:
+            tracker = conn._self_tracker
+            assert tracker._pending_inputs is None
+            assert tracker._system_instructions is None
+            assert tracker._tool_definitions is None
+            assert tracker._active_input_items is None
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for inf_span in spans:
+        for content_attr in (
+            GenAIAttributes.GEN_AI_INPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS,
+            GenAIAttributes.GEN_AI_TOOL_DEFINITIONS,
+        ):
+            assert content_attr not in inf_span.attributes
+
+
+@requires_realtime
+@pytest.mark.parametrize("capture_mode", ["SPAN_ONLY", "SPAN_AND_EVENT"])
+def test_content_capture_span_modes(
+    capture_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    openai_client: OpenAI,
+) -> None:
+    _patch_sync_ws(monkeypatch, _rich_content_events())
+
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=capture_mode,
+    ):
+        with openai_client.realtime.connect(model="gpt-realtime") as conn:
+            for _ in conn:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    turn1, turn2 = spans
+
+    expected_sys = (
+        {"type": "text", "content": "You are a concise voice assistant."},
+    )
+    expected_tools = (
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ("city",),
+            },
+        },
+        {"type": "mcp", "name": "weather_mcp"},
+    )
+
+    assert (
+        turn1.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS]
+        == expected_sys
+    )
+    assert (
+        turn1.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+        == expected_tools
+    )
+    assert turn1.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "parts": ({"type": "text", "content": "Hi there"},),
+        },
+        {
+            "role": "user",
+            "parts": (
+                {"type": "transcription", "content": "Check Seattle weather"},
+            ),
+        },
+        {
+            "role": "user",
+            "parts": (
+                {"type": "transcription", "content": "and New York too"},
+            ),
+        },
+    )
+    assert turn1.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": (
+                {"type": "transcription", "content": "Checking weather now."},
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Seattle"},
+                },
+            ),
+        },
+    )
+    # No raw audio blobs captured inline.
+    for msg in (
+        *turn1.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+        *turn1.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+    ):
+        for part in msg["parts"]:
+            assert part["type"] != "blob"
+            assert "audio" not in part
+
+    assert (
+        turn2.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS]
+        == expected_sys
+    )
+    assert (
+        turn2.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+        == expected_tools
+    )
+    assert turn2.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_1",
+                    "response": {"temp_f": 55, "conditions": "rain"},
+                },
+            ),
+        },
+    )
+    assert turn2.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": (
+                {
+                    "type": "text",
+                    "content": "It is 55F and raining in Seattle.",
+                },
+            ),
+        },
+    )
+
+
+@requires_realtime
+def test_event_only_without_hook_omits_span_content(
+    monkeypatch: pytest.MonkeyPatch,
+    span_exporter: Any,
+    instrument_event_only: Any,
+    openai_client: OpenAI,
+) -> None:
+    _patch_sync_ws(monkeypatch, _rich_content_events())
+
+    with openai_client.realtime.connect(model="gpt-realtime") as conn:
+        for _ in conn:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for inf_span in spans:
+        for content_attr in (
+            GenAIAttributes.GEN_AI_INPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS,
+            GenAIAttributes.GEN_AI_TOOL_DEFINITIONS,
+        ):
+            assert content_attr not in inf_span.attributes
+
+
+@requires_realtime
+def test_event_only_with_completion_hook_receives_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+    openai_client: OpenAI,
+) -> None:
+    hook = MagicMock()
+    _patch_sync_ws(monkeypatch, _rich_content_events())
+
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="EVENT_ONLY",
+        completion_hook=hook,
+    ):
+        with openai_client.realtime.connect(model="gpt-realtime") as conn:
+            for _ in conn:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for inf_span in spans:
+        for content_attr in (
+            GenAIAttributes.GEN_AI_INPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS,
+            GenAIAttributes.GEN_AI_TOOL_DEFINITIONS,
+        ):
+            assert content_attr not in inf_span.attributes
+
+    assert hook.on_completion.call_count == 2
+    turn1_kwargs = hook.on_completion.call_args_list[0].kwargs
+    assert [p.content for p in turn1_kwargs["system_instruction"]] == [
+        "You are a concise voice assistant."
+    ]
+    assert [t.name for t in turn1_kwargs["tool_definitions"]] == [
+        "get_weather",
+        "weather_mcp",
+    ]
+    assert len(turn1_kwargs["inputs"]) == 3
+    assert len(turn1_kwargs["outputs"]) == 1
+    assert [p.type for p in turn1_kwargs["outputs"][0].parts] == [
+        "transcription",
+        "tool_call",
+    ]
+
+    turn2_kwargs = hook.on_completion.call_args_list[1].kwargs
+    assert len(turn2_kwargs["inputs"]) == 1
+    assert turn2_kwargs["inputs"][0].parts[0].type == "tool_call_response"
+    assert len(turn2_kwargs["outputs"]) == 1
+    assert turn2_kwargs["outputs"][0].parts[0].type == "text"
+
+
+@requires_realtime
+def test_multi_turn_session_updated_and_input_isolation(
     monkeypatch: pytest.MonkeyPatch,
     span_exporter: Any,
     instrument_with_content: Any,
     openai_client: OpenAI,
 ) -> None:
-    _patch_sync_ws(
-        monkeypatch,
-        [
-            _session_created("sess_cap"),
-            _response_created("resp_cap"),
-            _response_done("resp_cap", output_modalities=["audio"]),
-        ],
+    tool_v2 = {
+        "type": "function",
+        "name": "lookup_order",
+        "description": "Look up an order",
+        "parameters": {"type": "object", "properties": {}},
+    }
+    events = [
+        _session_created(
+            "sess_multi",
+            model="gpt-realtime",
+            instructions="Initial instructions.",
+            tools=[_weather_tool()],
+        ),
+        _user_item_event(
+            "item_t1",
+            [{"type": "input_text", "text": "Turn 1 prompt"}],
+        ),
+        _response_created("resp_t1"),
+        _response_done(
+            "resp_t1",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_a1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Turn 1 reply"}
+                    ],
+                }
+            ],
+        ),
+        _session_updated(
+            "sess_multi",
+            model="gpt-realtime-1.5",
+            instructions="Updated instructions.",
+            tools=[tool_v2],
+        ),
+        # Turn 2 has no new user input before response.done (also tests
+        # response.done without prior response.created).
+        _response_done(
+            "resp_t2",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_a2",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Turn 2 reply"}
+                    ],
+                }
+            ],
+        ),
+    ]
+    _patch_sync_ws(monkeypatch, events)
+
+    with openai_client.realtime.connect(model="gpt-realtime") as conn:
+        for _ in conn:
+            pass
+
+    turn1, turn2 = span_exporter.get_finished_spans()
+    assert turn1.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+        {"type": "text", "content": "Initial instructions."},
     )
+    assert (
+        turn1.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS][0]["name"]
+        == "get_weather"
+    )
+    assert turn1.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "parts": ({"type": "text", "content": "Turn 1 prompt"},),
+        },
+    )
+
+    # Turn 2 must have updated instructions/tools and NO leaked Turn 1 inputs.
+    assert turn2.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+        {"type": "text", "content": "Updated instructions."},
+    )
+    assert (
+        turn2.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS][0]["name"]
+        == "lookup_order"
+    )
+    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in turn2.attributes
+    assert turn2.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "Turn 2 reply"},),
+        },
+    )
+
+
+@requires_realtime
+@pytest.mark.asyncio
+async def test_async_realtime_content_capture_and_pending_buffer_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    span_exporter: Any,
+    instrument_with_content: Any,
+    async_openai_client: AsyncOpenAI,
+) -> None:
+    # Emit 70 user items before response.created to verify the 64-item cap.
+    events: list[dict[str, Any]] = [
+        _session_created(
+            "sess_async_cap",
+            model="gpt-realtime",
+            instructions="Async instructions.",
+        )
+    ]
+    for i in range(70):
+        events.append(
+            _user_item_event(
+                f"item_{i}",
+                [{"type": "input_text", "text": f"msg {i}"}],
+            )
+        )
+    events.extend(
+        [
+            _response_created("resp_async_cap"),
+            _response_done(
+                "resp_async_cap",
+                output_modalities=["text"],
+                output=[
+                    {
+                        "id": "item_a_async",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "done"}],
+                    }
+                ],
+            ),
+        ]
+    )
+    _patch_async_ws(monkeypatch, events)
+
+    async with async_openai_client.realtime.connect(
+        model="gpt-realtime"
+    ) as conn:
+        async for _ in conn:
+            pass
+
+    (inf_span,) = span_exporter.get_finished_spans()
+    inputs = inf_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert len(inputs) == 64
+    assert inputs[0]["parts"][0]["content"] == "msg 6"
+    assert inputs[-1]["parts"][0]["content"] == "msg 69"
+    assert inf_span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+        {"type": "text", "content": "Async instructions."},
+    )
+    assert inf_span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "done"},),
+        },
+    )
+
+
+@requires_realtime
+def test_input_image_content_parts(
+    monkeypatch: pytest.MonkeyPatch,
+    span_exporter: Any,
+    instrument_with_content: Any,
+    openai_client: OpenAI,
+) -> None:
+    events = [
+        _session_created("sess_img", model="gpt-realtime"),
+        _user_item_event(
+            "item_img",
+            [
+                {"type": "input_text", "text": "Describe these images"},
+                {
+                    "type": "input_image",
+                    "image_url": "https://example.com/photo.png",
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,!!!invalid!!!",
+                },
+            ],
+        ),
+        _response_created("resp_img"),
+        _response_done(
+            "resp_img",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_a_img",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Two images."}
+                    ],
+                }
+            ],
+        ),
+    ]
+    _patch_sync_ws(monkeypatch, events)
+
     with openai_client.realtime.connect(model="gpt-realtime") as conn:
         for _ in conn:
             pass
 
     (inf_span,) = span_exporter.get_finished_spans()
-    for content_attr in (
-        GenAIAttributes.GEN_AI_INPUT_MESSAGES,
-        GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
-        GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS,
-        "gen_ai.tool.definitions",
-    ):
-        assert content_attr not in inf_span.attributes
+    assert inf_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "parts": (
+                {"type": "text", "content": "Describe these images"},
+                {
+                    "type": "uri",
+                    "modality": "image",
+                    "uri": "https://example.com/photo.png",
+                },
+                {
+                    "type": "blob",
+                    "modality": "image",
+                    "mime_type": "image/png",
+                    "content": b"\x89PNG\r\n\x1a\n",
+                },
+            ),
+        },
+    )
+
+
+@requires_realtime
+def test_function_call_with_missing_or_empty_name_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+    span_exporter: Any,
+    instrument_with_content: Any,
+    openai_client: OpenAI,
+) -> None:
+    events = [
+        _session_created("sess_fn_skip", model="gpt-realtime"),
+        _response_created("resp_mixed"),
+        _response_done(
+            "resp_mixed",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_fn_missing",
+                    "type": "function_call",
+                    "call_id": "call_missing",
+                    "arguments": "{}",
+                },
+                {
+                    "id": "item_fn_empty",
+                    "type": "function_call",
+                    "call_id": "call_empty",
+                    "name": "",
+                    "arguments": "{}",
+                },
+                {
+                    "id": "item_fn_ok",
+                    "type": "function_call",
+                    "call_id": "call_ok",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Boston"}',
+                },
+            ],
+        ),
+        _response_created("resp_only_empty"),
+        _response_done(
+            "resp_only_empty",
+            output_modalities=["text"],
+            output=[
+                {
+                    "id": "item_fn_only_empty",
+                    "type": "function_call",
+                    "call_id": "call_only_empty",
+                    "name": "",
+                    "arguments": "{}",
+                },
+            ],
+        ),
+    ]
+    _patch_sync_ws(monkeypatch, events)
+
+    with openai_client.realtime.connect(model="gpt-realtime") as conn:
+        for _ in conn:
+            pass
+
+    mixed_span, empty_span = span_exporter.get_finished_spans()
+    assert mixed_span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": (
+                {
+                    "type": "tool_call",
+                    "id": "call_ok",
+                    "name": "get_weather",
+                    "arguments": {"city": "Boston"},
+                },
+            ),
+        },
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in empty_span.attributes
 
 
 @requires_realtime
