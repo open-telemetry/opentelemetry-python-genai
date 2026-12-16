@@ -128,7 +128,6 @@ def _run_agent(
     processor.on_span_end(agent_span)
 
 
-def test_trace_start_end_creates_and_stops_workflow() -> None:
 @pytest.mark.parametrize(
     ("trace_name", "expected_name"),
     [("Agent workflow", None), ("weather-triage", "weather-triage")],
