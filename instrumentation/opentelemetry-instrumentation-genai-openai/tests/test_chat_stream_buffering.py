@@ -12,6 +12,7 @@ from opentelemetry.instrumentation.genai.openai.chat_wrappers import (
     ChatStreamWrapper,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -58,9 +59,15 @@ _CHUNKS = [
 
 
 def _drain(tracer_provider, capture_content: bool) -> ChatStreamWrapper:
-    invocation = TelemetryHandler(tracer_provider=tracer_provider).inference(
-        "openai", request_model="gpt-4o"
+    capturing_mode = (
+        ContentCapturingMode.SPAN_ONLY
+        if capture_content
+        else ContentCapturingMode.NO_CONTENT
     )
+    invocation = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        content_capturing_mode=capturing_mode,
+    ).inference("openai", request_model="gpt-4o")
 
     def produce() -> Iterator[ChatCompletionChunk]:
         yield from _CHUNKS
@@ -87,7 +94,6 @@ def test_streamed_content_is_not_buffered_when_capture_is_off(
     assert "gen_ai.output.messages" not in span.attributes
 
 
-@pytest.mark.usefixtures("instrument_with_content")
 def test_streamed_content_is_still_buffered_when_capture_is_on(
     tracer_provider, span_exporter
 ) -> None:
