@@ -38,6 +38,7 @@ from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
 
 from opentelemetry.context import Context, attach, detach
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
@@ -54,6 +55,7 @@ _AnyInvocation: TypeAlias = (
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
+    Error,
     FunctionToolDefinition,
     GenericToolDefinition,
     InputMessage,
@@ -528,6 +530,19 @@ def _tool_arguments(
     return object_to_any_value(arguments)
 
 
+def _tool_call_result(tool_output: ToolOutput) -> AnyValue | None:
+    if tool_output.raw_output is not None:
+        return object_to_any_value(tool_output.raw_output)
+    # Unknown-tool and error ToolOutputs set raw_output=None and put the
+    # message in TextBlocks; successful None-returning FunctionTools set
+    # content="None", so only fall back on error outputs.
+    if tool_output.is_error and any(
+        isinstance(block, TextBlock) for block in tool_output.blocks
+    ):
+        return tool_output.content
+    return None
+
+
 class _LlamaIndexInvocation(BaseSpan):
     """Pair a LlamaIndex span ID with the GenAI invocation it controls."""
 
@@ -836,7 +851,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 or not workflow_name
                 or workflow_name == default_workflow_name
             ):
-                workflow_name = type(instance).__name__
+                workflow_name = None
             workflow_invocation = self._handler.workflow(
                 name=workflow_name, _attach_to_context=False
             )
@@ -1189,23 +1204,33 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                             tool_output,
                         )
                 if span._invocation.should_capture_content:
-                    span._invocation.tool_result = object_to_any_value(
-                        tool_output.raw_output
+                    span._invocation.tool_result = _tool_call_result(
+                        tool_output
                     )
                 if tool_output.is_error:
-                    # LlamaIndex reports failures such as unknown tools without an
-                    # exception, so provide one to record error telemetry:
+                    # LlamaIndex reports non-exception failures (such as unknown
+                    # tools or ToolOutput(is_error=True)) without an exception:
                     # https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/agent/workflow/base_agent.py
-                    error = (
+                    # Record error.type = "_OTHER" without synthesizing a fake
+                    # exception or leaking tool result content into status.
+                    exc = (
                         tool_output.exception
                         if isinstance(tool_output.exception, BaseException)
-                        else RuntimeError(tool_output.content)
+                        else None
+                    )
+                    error: Error | BaseException = (
+                        exc
+                        if exc is not None
+                        else Error(
+                            type=ErrorTypeValues.OTHER.value,
+                            message=None,
+                        )
                     )
                     span._invocation.fail(error)
                     self._finish_workflow_tool(
                         span,
                         handoff_succeeded=False,
-                        error=error,
+                        error=exc,
                     )
                     return span
         span._invocation.stop()

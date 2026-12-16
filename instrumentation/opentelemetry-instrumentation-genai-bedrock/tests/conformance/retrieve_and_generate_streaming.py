@@ -22,7 +22,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class RetrieveAndGenerateStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.inference.duration",)
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",

@@ -104,8 +104,8 @@ def main() -> None:
     try:
         # ``RunConfig.workflow_name`` is the agents library's own knob for
         # naming the workflow. The instrumentation reads it and emits the
-        # value as the ``gen_ai.workflow.name`` attribute on the workflow
-        # span — without it, the default "Agent workflow" is used.
+        # value as the ``gen_ai.agent.name`` attribute on the workflow
+        # span; left at the SDK default, the workflow span is unnamed.
         result = Runner.run_sync(
             triage_agent,
             "I'm visiting Barcelona this weekend. How should I pack?",

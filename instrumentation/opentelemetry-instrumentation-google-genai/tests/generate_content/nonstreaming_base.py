@@ -816,7 +816,7 @@ class NonStreamingTestCase(TestCase):
         self.generate_content(model="gemini-2.0-flash", contents="Some input")
         self.otel.assert_has_metrics_data_named("gen_ai.client.token.usage")
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.duration"
+            "gen_ai.client.inference.duration"
         )
 
     def test_output_token_metric_includes_reasoning_tokens(self):
