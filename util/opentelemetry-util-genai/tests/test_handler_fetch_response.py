@@ -259,11 +259,61 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
     # metrics — a fetch performs no inference, so no token usage
     # ------------------------------------------------------------------
 
+    def test_fetch_records_original_usage_only_on_span(self) -> None:
+        invocation = self._fetch_response()
+        invocation.input_tokens = 23
+        invocation.output_tokens = 6
+        invocation.cache_read_input_tokens = 8
+        invocation.cache_write_input_tokens = 2
+        invocation.thinking_tokens = 3
+        invocation.stop()
+
+        (span,) = self._get_finished_spans()
+        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 23)
+        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 6)
+        self.assertEqual(
+            span.attributes[GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS], 8
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.usage.cache_write.input_tokens"], 2
+        )
+        self.assertEqual(
+            span.attributes[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS], 3
+        )
+        metrics = self._get_metrics()
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        (point,) = metrics["gen_ai.client.operation.duration"].data.data_points
+        self.assertFalse(
+            any(k.startswith("gen_ai.usage.") for k in point.attributes)
+        )
+
+    def test_suppressed_fetch_propagates_zero_totals_only(self) -> None:
+        with self._fetch_response():
+            inner = self._fetch_response()
+            inner.input_tokens = 0
+            inner.output_tokens = 0
+            inner.cache_read_input_tokens = 0
+            inner.thinking_tokens = 0
+            inner.stop()
+
+        (span,) = self._get_finished_spans()
+        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 0)
+        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 0)
+        self.assertNotIn(
+            GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, span.attributes
+        )
+        self.assertNotIn(
+            GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, span.attributes
+        )
+
     def test_stop_records_duration_without_token_usage(self) -> None:
         invocation = self._fetch_response()
         invocation.response_model_name = "gpt-4o-mini-2024-07-18"
         invocation.stop()
 
+        (span,) = self._get_finished_spans()
+        self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
+        self.assertNotIn(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, span.attributes)
         metrics = self._get_metrics()
         self.assertNotIn("gen_ai.client.token.usage", metrics)
 
