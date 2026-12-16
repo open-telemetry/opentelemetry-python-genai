@@ -20,6 +20,7 @@ on:
         - opentelemetry-instrumentation-genai-qwen-agent
         - opentelemetry-instrumentation-genai-qwenpaw
         - opentelemetry-instrumentation-genai-smolagents
+        - opentelemetry-genai-context
         - opentelemetry-util-genai
         description: 'Package to patch-release from its package-release/<pkg>/v* branch'
         required: true
