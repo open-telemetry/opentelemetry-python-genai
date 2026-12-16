@@ -1,1 +1,0 @@
-Workflow spans for an `AgentWorkflow` without a configured `workflow_name` no longer record the class name as `gen_ai.agent.name`.
