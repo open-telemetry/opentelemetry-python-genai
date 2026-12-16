@@ -1,0 +1,1 @@
+Fix thread-safety race condition in `UploadCompletionHook` LRU cache under concurrent uploads.
