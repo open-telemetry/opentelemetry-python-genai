@@ -28,8 +28,8 @@ STREAM_CURSOR = 3
 class ResponsesFetchScenario(Scenario):
     """Fetching a stored response emits a ``fetch_response`` span.
 
-    The operation performs no inference, so no token usage is recorded and
-    ``gen_ai.client.token.usage`` is intentionally absent.
+    The span may carry usage from the original generation. The fetch itself
+    performs no inference, so ``gen_ai.client.token.usage`` is intentionally absent.
     """
 
     expected_spans = {"fetch_response": 1}
