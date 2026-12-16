@@ -1439,6 +1439,135 @@ def test_responses_streaming_image_generation_identical_partial_and_final_omits_
     )
 
 
+def test_responses_streaming_changed_final_item_payload_counts_tpoc(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    base_response = _base_responses_payload("resp_changed_done")
+    events: list[dict[str, object]] = [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "ig_1",
+                "type": "image_generation_call",
+                "status": "in_progress",
+                "result": "cHJldmlldw==",
+            },
+        },
+        {
+            "type": "response.image_generation_call.completed",
+            "sequence_number": 2,
+            "item_id": "ig_1",
+            "output_index": 0,
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "item": {
+                "id": "ig_1",
+                "type": "image_generation_call",
+                "status": "completed",
+                "result": "ZmluYWw=",
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 4,
+            "output_index": 1,
+            "item": {
+                "id": "ws_1",
+                "type": "web_search_call",
+                "status": "in_progress",
+                "action": {"type": "search", "query": "OpenTelemetry"},
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": {
+                "id": "ws_1",
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "OpenTelemetry GenAI"},
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 6,
+            "output_index": 2,
+            "item": {
+                "id": "ig_2",
+                "type": "image_generation_call",
+                "status": "in_progress",
+                "result": "c2FtZQ==",
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 2,
+            "item": {
+                "id": "ig_2",
+                "type": "image_generation_call",
+                "status": "completed",
+                "result": "c2FtZQ==",
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+    # start=100.0; 9 events at +0.1 each -> qualifying outputs at idx 1
+    # (100.2, ig_1 added), idx 3 (100.4, ig_1 changed final result), idx 4
+    # (100.5, ws_1 added), idx 5 (100.6, ws_1 changed query), and idx 6
+    # (100.7, ig_2 added); idx 7 repeats ig_2 result and is excluded.
+    clock = iter([100.0 + 0.1 * i for i in range(10)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Draw and search", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.2)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.2)
+    (tpoc,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    ].data.data_points
+    # Gaps: 0.2 (100.4 - 100.2), 0.1 (100.5 - 100.4), 0.1 (100.6 - 100.5),
+    # 0.1 (100.7 - 100.6) -> count=4, sum=0.5.
+    assert tpoc.count == 4
+    assert tpoc.sum == pytest.approx(0.5)
+
+
 _REASONING_STREAM_KWARGS = {
     "messages": REASONING_PROMPT,
     "model": REASONING_MODEL,
