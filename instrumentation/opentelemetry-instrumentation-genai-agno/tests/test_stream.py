@@ -16,7 +16,7 @@ from agno.agent import Agent
 from agno.models.response import ModelResponse
 from agno.team import Team
 from agno.tools.function import Function, FunctionCall
-from tests.mock_model import MockModel
+from tests.mock_model import MockModel, ScriptedModel
 
 from opentelemetry.instrumentation.genai.agno.utils import _run_metrics_cls
 from opentelemetry.semconv._incubating.attributes import (
@@ -27,6 +27,21 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.trace import INVALID_SPAN, get_current_span
 from opentelemetry.trace.status import StatusCode
+
+
+class LeaderModel(ScriptedModel):
+    """A leader that runs out of responses, i.e. dies mid-delegation."""
+
+    def _next(self) -> Any:
+        if not self.responses:
+            raise RuntimeError("the leader failed after delegating")
+        return self.responses.pop(0)
+
+    def invoke(self, *args: Any, **kwargs: Any) -> Any:
+        return self._next()
+
+    def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
+        yield self._next()
 
 
 def _patch_agent_stream(side_effect):
@@ -1571,7 +1586,7 @@ def _team_with_a_delegating_leader(
     The delegation makes agno forward the member's own events — including the
     member's ``RunCompleted`` and its metrics — on the team's stream.
     """
-    from tests.mock_model import ScriptedModel, message_metrics_cls
+    from tests.mock_model import message_metrics_cls
 
     metrics_cls = message_metrics_cls()
     delegate = ModelResponse(
@@ -1603,18 +1618,6 @@ def _team_with_a_delegating_leader(
             input_tokens=11, output_tokens=3, total_tokens=14
         ),
     )
-
-    class LeaderModel(ScriptedModel):
-        def _next(self) -> Any:
-            if not self.responses:
-                raise RuntimeError("the leader failed after delegating")
-            return self.responses.pop(0)
-
-        def invoke(self, *args: Any, **kwargs: Any) -> Any:
-            return self._next()
-
-        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
-            yield self._next()
 
     member = Agent(
         name="researcher",
@@ -1826,7 +1829,7 @@ def _nested_team_that_fails_before_its_own_completion() -> Team:
     outer stream with the inner team's run id; the outer team's own completion
     never arrives.
     """
-    from tests.mock_model import ScriptedModel, message_metrics_cls
+    from tests.mock_model import message_metrics_cls
 
     metrics_cls = message_metrics_cls()
 
@@ -1858,20 +1861,6 @@ def _nested_team_that_fails_before_its_own_completion() -> Team:
                 input_tokens=input_tokens, output_tokens=1, total_tokens=1
             ),
         )
-
-    class LeaderModel(ScriptedModel):
-        """A leader that runs out of responses, i.e. dies mid-delegation."""
-
-        def _next(self) -> Any:
-            if not self.responses:
-                raise RuntimeError("the leader failed after delegating")
-            return self.responses.pop(0)
-
-        def invoke(self, *args: Any, **kwargs: Any) -> Any:
-            return self._next()
-
-        def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
-            yield self._next()
 
     worker = Agent(
         name="researcher",

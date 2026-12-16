@@ -651,7 +651,7 @@ def _excludes_reasoning_from_output_tokens(
         return True
     if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
         return False
-    return _provider_excludes_reasoning(getattr(invocation, "provider", None))
+    return _provider_excludes_reasoning(invocation.provider)
 
 
 def record_model_token_usage(
