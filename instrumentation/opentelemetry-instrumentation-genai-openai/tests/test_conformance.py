@@ -30,6 +30,7 @@ from .conformance.multimodal import (
     ChatCompletionsMultimodalScenario,
     ResponsesMultimodalScenario,
 )
+from .conformance.realtime import RealtimeScenario
 from .conformance.responses_compaction import ResponsesCompactionScenario
 from .conformance.responses_conversation import ResponsesConversationScenario
 from .conformance.responses_fetch import (
@@ -66,6 +67,7 @@ from .conformance.tool_calling import ToolCallingScenario
         ResponsesStreamingScenario(),
         ResponsesToolCallingScenario(),
         ResponsesServerToolCallingScenario(),
+        RealtimeScenario(),
     ],
     ids=lambda s: type(s).__name__,
 )
