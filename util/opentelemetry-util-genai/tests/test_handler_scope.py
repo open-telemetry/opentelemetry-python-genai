@@ -5,14 +5,13 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import (
     TelemetryHandler,
 )
 from opentelemetry.util.genai.version import __version__
 
-_SCHEMA_URL = Schemas.V1_37_0.value
+_SCHEMA_URL = "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
 _UTIL_SCOPE = "opentelemetry.util.genai.handler"
 
 

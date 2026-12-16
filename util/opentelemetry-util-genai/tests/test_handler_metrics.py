@@ -9,12 +9,13 @@ from unittest.mock import patch
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import Error
 
-_DEFAULT_SCHEMA_URL = Schemas.V1_37_0.value
+_DEFAULT_SCHEMA_URL = (
+    "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
+)
 
 SCOPE = "opentelemetry.util.genai.handler"
 
