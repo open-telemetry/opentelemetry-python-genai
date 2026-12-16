@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 from crewai.llms.base_llm import BaseLLM
 from crewai.task import Task
 from crewai.tools.base_tool import Tool
+from crewai.tools.structured_tool import CrewStructuredTool
+from crewai.tools.tool_calling import InstructorToolCalling, ToolCalling
 from crewai.utilities.agent_utils import (
     extract_tool_call_info,
     is_inside_event_loop,
@@ -52,8 +54,9 @@ from ._messages import (
 
 if TYPE_CHECKING:
     from crewai import Agent
+    from crewai.agents.agent_executor import AgentExecutor
     from crewai.tools.base_tool import BaseTool
-    from crewai.tools.structured_tool import CrewStructuredTool
+    from crewai.tools.tool_usage import ToolUsage
     from crewai.utilities.types import LLMMessage
 
 _InstanceT = TypeVar("_InstanceT")
@@ -81,8 +84,8 @@ _NATIVE_TOOL_CALL_ID: ContextVar[str | None] = ContextVar(
 class _ReactCall:
     """One ReAct tool call, covering CrewAI's internal retries of it."""
 
-    usage: object
-    tool: object
+    usage: ToolUsage
+    tool: CrewStructuredTool | None
     arguments: dict[str, Any] | None
     invocation: ToolInvocation | None = None
     error: BaseException | None = None
@@ -441,22 +444,31 @@ def structured_tool_ainvoke(
     return wrapper
 
 
-def _is_react_retry(usage: object) -> bool:
+def _is_react_retry(usage: ToolUsage) -> bool:
     call = _REACT_CALL.get()
     return call is not None and call.usage is usage
 
 
-def _calling_arguments(calling: object) -> dict[str, Any] | None:
-    arguments = getattr(calling, "arguments", None)
-    if isinstance(arguments, dict):
-        return dict(cast("dict[str, Any]", arguments))
-    return None
+def _calling_arguments(
+    calling: ToolCalling | InstructorToolCalling,
+) -> dict[str, Any] | None:
+    if calling.arguments is None:
+        return None
+    return dict(calling.arguments)
 
 
 @contextmanager
-def _react_call(usage: object, bound: dict[str, Any]) -> Iterator[_ReactCall]:
+def _react_call(
+    usage: ToolUsage, bound: dict[str, Any]
+) -> Iterator[_ReactCall]:
+    tool = bound.get("tool")
+    calling = bound.get("calling")
     call = _ReactCall(
-        usage, bound.get("tool"), _calling_arguments(bound.get("calling"))
+        usage,
+        tool if isinstance(tool, CrewStructuredTool) else None,
+        _calling_arguments(calling)
+        if isinstance(calling, (ToolCalling, InstructorToolCalling))
+        else None,
     )
     token = _REACT_CALL.set(call)
     try:
@@ -479,7 +491,7 @@ def _finish_react_call(call: _ReactCall, error: BaseException | None) -> None:
 
 def tool_usage_use(
     wrapped: Callable[..., Any],
-    instance: object,
+    instance: ToolUsage,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
@@ -502,7 +514,7 @@ def tool_usage_use(
 
 async def tool_usage_ause(
     wrapped: Callable[..., Any],
-    instance: object,
+    instance: ToolUsage,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
@@ -531,7 +543,7 @@ def _native_tool_call_id(call_id: str | None) -> Iterator[None]:
 
 def native_tool_call(
     wrapped: Callable[..., Any],
-    instance: object,
+    instance: AgentExecutor,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
