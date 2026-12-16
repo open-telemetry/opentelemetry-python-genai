@@ -70,6 +70,7 @@ from .test_utils import (
     assert_all_attributes,
     assert_cache_attributes,
     assert_fetch_response_attributes,
+    assert_fetch_usage_details,
     assert_inference_event_without_content,
     assert_messages_attribute,
     assert_reasoning_attributes,
@@ -78,6 +79,7 @@ from .test_utils import (
     get_responses_custom_tool_loop_input,
     get_responses_tool_loop_input,
     get_responses_weather_tool_definition,
+    with_fetch_usage_details,
 )
 
 try:
@@ -647,8 +649,28 @@ def test_responses_retrieve_basic(
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
     )
+    assert_fetch_usage_details(
+        span.attributes, cache_read=0, cache_write=0, reasoning=0
+    )
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+
+
+def test_responses_retrieve_usage_details(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    _skip_if_not_latest()
+    with vcr.use_cassette(
+        "test_responses_retrieve_basic[content_mode0].yaml",
+        record_mode="none",
+        before_record_response=with_fetch_usage_details,
+    ):
+        openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_usage_details(
+        span.attributes, cache_read=8, cache_write=2, reasoning=3
+    )
 
 
 @pytest.mark.vcr()
