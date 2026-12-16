@@ -9,12 +9,9 @@ from unittest.mock import patch
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import Error
-
-_DEFAULT_SCHEMA_URL = Schemas.V1_37_0.value
 
 SCOPE = "opentelemetry.util.genai.handler"
 
@@ -270,7 +267,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         ):
             invocation.stop()
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
         self.assertIn("gen_ai.client.inference.duration", metrics)
         self.assertNotIn("gen_ai.client.operation.duration", metrics)
@@ -404,7 +401,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.attributes = {"should not be on metrics": "value"}
         invocation.stop()
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
         self.assertIn("gen_ai.client.inference.duration", metrics)
         points = [
@@ -434,7 +431,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         with patch("timeit.default_timer", return_value=2001.0):
             invocation.fail(Error(message="boom", type="ValueError"))
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
         self.assertEqual(
             set(metrics),
@@ -888,7 +885,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         with patch("timeit.default_timer", return_value=1001.5):
             invocation.stop()
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
 
         # Duration should be recorded
@@ -941,7 +938,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation.response_model_name = "embed-response-model"
         invocation.stop()
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
 
         self.assertIn("gen_ai.client.embeddings.duration", metrics)
@@ -976,7 +973,7 @@ class TelemetryHandlerMetricsTest(TestBase):
         with patch("timeit.default_timer", return_value=3002.5):
             invocation.fail(error)
 
-        self._assert_metric_scope_schema_urls(_DEFAULT_SCHEMA_URL)
+        self._assert_metric_scope_schema_urls(_SCHEMA_URL)
         metrics = self._harvest_metrics()
 
         self.assertIn("gen_ai.client.embeddings.duration", metrics)
