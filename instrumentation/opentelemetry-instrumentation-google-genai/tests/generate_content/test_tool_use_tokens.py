@@ -132,7 +132,7 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
         content_capture="NO_CONTENT",
     ):
         if asynchronous:
-            with Client(
+            client = Client(
                 api_key="test-key",
                 vertexai=False,
                 http_options=types.HttpOptions(
@@ -140,38 +140,38 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
                         "transport": httpx.MockTransport(_transport)
                     },
                 ),
-            ) as client:
-                if streaming:
-                    stream = await client.aio.models.generate_content_stream(
-                        model="gemini-2.5-flash",
-                        contents="run code",
-                    )
-                    async for _ in stream:
-                        pass
-                else:
-                    await client.aio.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents="run code",
-                    )
+            )
+            if streaming:
+                stream = await client.aio.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
+                async for _ in stream:
+                    pass
+            else:
+                await client.aio.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
         else:
-            with Client(
+            client = Client(
                 api_key="test-key",
                 vertexai=False,
                 http_options=types.HttpOptions(
                     client_args={"transport": httpx.MockTransport(_transport)},
                 ),
-            ) as client:
-                if streaming:
-                    for _ in client.models.generate_content_stream(
-                        model="gemini-2.5-flash",
-                        contents="run code",
-                    ):
-                        pass
-                else:
-                    client.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents="run code",
-                    )
+            )
+            if streaming:
+                for _ in client.models.generate_content_stream(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                ):
+                    pass
+            else:
+                client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents="run code",
+                )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
