@@ -645,6 +645,8 @@ def test_responses_retrieve_basic(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
@@ -691,6 +693,8 @@ def test_responses_retrieve_incomplete(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="incomplete",
         finish_reasons=("length",),
         response_service_tier=response.service_tier,
@@ -713,6 +717,8 @@ def test_responses_retrieve_failed_generation_is_not_a_fetch_error(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="failed",
         finish_reasons=("error",),
         response_service_tier=response.service_tier,
@@ -743,6 +749,8 @@ def test_responses_retrieve_streaming(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         request_stream=True,
@@ -780,6 +788,8 @@ def test_responses_retrieve_streaming_no_content(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         request_stream=True,
@@ -948,6 +958,8 @@ def test_responses_retrieve_raw_response(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
@@ -1058,8 +1070,18 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
     _skip_if_not_latest()
 
     with vcr.use_cassette("test_responses_retrieve_basic[content_mode0].yaml"):
-        openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
+    assert response.usage is not None
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == response.usage.input_tokens
+    )
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == response.usage.output_tokens
+    )
     metrics = _collect_metrics(metric_reader)
     assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
 
