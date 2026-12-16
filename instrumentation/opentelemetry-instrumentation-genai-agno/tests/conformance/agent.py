@@ -184,6 +184,11 @@ class AgentEventStreamScenario(UsageScenario):
         metrics_cls = message_metrics_cls()
         response = ModelResponse(
             content="Conformance stream usage back!",
+            provider_data={
+                "id": "msg-conformance",
+                "model": "claude-sonnet",
+                "finish_reason": "end_turn",
+            },
             response_usage=metrics_cls(
                 input_tokens=12,
                 output_tokens=8,
@@ -200,7 +205,11 @@ class AgentEventStreamScenario(UsageScenario):
         ):
             agent = Agent(
                 name="test-conformance-event-stream-agent",
-                model=ScriptedModel([response], provider="Anthropic"),
+                model=ScriptedModel(
+                    [response],
+                    provider="Anthropic",
+                    base_url="https://api.anthropic.com",
+                ),
                 session_id="session-conformance-stream",
             )
             list(

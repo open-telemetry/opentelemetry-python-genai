@@ -58,9 +58,12 @@ class ScriptedModel(Model):
         *,
         provider: str = "Anthropic",
         model_id: str = "claude-sonnet",
+        base_url: str | None = None,
     ) -> None:
         super().__init__(id=model_id, name=model_id, provider=provider)
         self.responses = list(responses)
+        if base_url is not None:
+            self.base_url = base_url
 
     def invoke(self, *args: Any, **kwargs: Any) -> Any:
         return self.responses.pop(0)
