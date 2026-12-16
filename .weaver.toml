@@ -51,3 +51,28 @@ exclude = ["missing_metric"]
 signal_type = "metric"
 sample_names = ["gen_ai.client.inference.duration"]
 exclude = ["missing_metric"]
+
+# Added in open-telemetry/semantic-conventions-genai#374, #521, and #578 after the pinned
+# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #578.
+[[live-check.finding_filters]]
+signal_type = "metric"
+sample_names = [
+  "gen_ai.client.inference.usage.input_tokens",
+  "gen_ai.client.inference.usage.output_tokens",
+  "gen_ai.client.inference.usage.cache_read.input_tokens",
+  "gen_ai.client.inference.usage.cache_write.input_tokens",
+  "gen_ai.client.inference.usage.reasoning.output_tokens",
+  "gen_ai.client.inference.operation.input_tokens",
+  "gen_ai.client.inference.operation.output_tokens",
+  "gen_ai.client.embeddings.operation.input_tokens",
+  "gen_ai.client.inference.time_to_first_chunk",
+  "gen_ai.client.inference.time_per_output_chunk",
+]
+exclude = ["missing_metric"]
+
+# Added in open-telemetry/semantic-conventions-genai#374 after the pinned
+# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #374.
+[[live-check.finding_filters]]
+signal_type = "metric"
+sample_names = ["gen_ai.token.modality"]
+exclude = ["missing_attribute"]

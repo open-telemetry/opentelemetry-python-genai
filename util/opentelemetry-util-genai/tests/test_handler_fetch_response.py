@@ -354,7 +354,7 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
         self.assertNotIn(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, span.attributes)
         metrics = self._get_metrics()
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.client.operation.duration"})
 
         duration = metrics["gen_ai.client.operation.duration"]
         (point,) = duration.data.data_points
