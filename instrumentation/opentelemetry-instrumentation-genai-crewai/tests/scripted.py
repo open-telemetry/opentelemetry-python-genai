@@ -10,6 +10,7 @@ from typing import Any
 
 from crewai import BaseLLM
 from crewai.tools import BaseTool, tool
+from crewai.tools.tool_failure import ToolFailure
 from pydantic import BaseModel, Field
 
 FINAL_ANSWER = "Thought: I now know the final answer\nFinal Answer: {}"
@@ -133,6 +134,25 @@ class FailingTool(BaseTool):
 
     async def _arun(self, left: int, right: int) -> int:
         raise TOOL_ERROR
+
+
+TOOL_FAILURE = ToolFailure(
+    message="Channel C123 was not found.", code="channel_not_found"
+)
+
+
+class ReportingTool(BaseTool):
+    """Returns a ``ToolFailure`` instead of raising."""
+
+    name: str = "report"
+    description: str = "Always reports a failure."
+    args_schema: type[BaseModel] = AddArgs
+
+    def _run(self, left: int, right: int) -> ToolFailure:
+        return TOOL_FAILURE
+
+    async def _arun(self, left: int, right: int) -> ToolFailure:
+        return TOOL_FAILURE
 
 
 @tool("Multiply Numbers")

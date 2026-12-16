@@ -9,6 +9,9 @@ import importlib
 from collections.abc import Callable, Collection
 from typing import Any
 
+from crewai import Agent
+from crewai.tools.base_tool import BaseTool, Tool
+from crewai.tools.structured_tool import CrewStructuredTool
 from wrapt import wrap_function_wrapper
 
 from opentelemetry.instrumentation.genai.crewai.package import _instruments
@@ -17,6 +20,8 @@ from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from . import patch
 
 __all__ = ["CrewAIInstrumentor"]
 
@@ -50,13 +55,6 @@ class CrewAIInstrumentor(BaseInstrumentor):
 
     def _instrument(self, **kwargs: Any) -> None:
         """Enable CrewAI instrumentation."""
-        # pylint: disable=import-outside-toplevel
-        from crewai import Agent
-        from crewai.tools.base_tool import BaseTool, Tool
-        from crewai.tools.structured_tool import CrewStructuredTool
-
-        from . import patch
-
         handler = TelemetryHandler(
             tracer_provider=kwargs.get("tracer_provider"),
             meter_provider=kwargs.get("meter_provider"),

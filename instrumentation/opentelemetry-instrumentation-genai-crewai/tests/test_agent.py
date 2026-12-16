@@ -32,12 +32,14 @@ from .scripted import (
     REACT_ADD,
     AddTool,
     FlakyAddTool,
+    ReportingTool,
     ScriptedLLM,
     native_add_call,
 )
 
 PROMPT = "What is 2 + 3?"
 TASK_ANSWER = FINAL_ANSWER.format("5")
+REACT_REPORT = REACT_ADD.replace("Action: add", "Action: report")
 
 
 def _agent(llm: ScriptedLLM, **kwargs: Any) -> Agent:
@@ -317,6 +319,29 @@ def test_react_tool_failure_is_one_span(
     assert (span.attributes or {})[
         error_attributes.ERROR_TYPE
     ] == "RuntimeError"
+
+
+@pytest.mark.usefixtures("instrument_crewai")
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+def test_react_tool_reported_failure(
+    span_exporter: InMemorySpanExporter, run_async: bool
+) -> None:
+    agent = _agent(
+        ScriptedLLM(responses=[REACT_REPORT, TASK_ANSWER]),
+        tools=[ReportingTool()],
+    )
+    if run_async:
+        _aexecute_task(agent)
+    else:
+        _execute_task(agent)
+
+    span = _only(span_exporter, "execute_tool")
+    _assert_child_of(span, _only(span_exporter, "invoke_agent"))
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    assert (span.attributes or {})[
+        error_attributes.ERROR_TYPE
+    ] == "tool_reported"
 
 
 @pytest.mark.usefixtures("instrument_crewai_with_content")

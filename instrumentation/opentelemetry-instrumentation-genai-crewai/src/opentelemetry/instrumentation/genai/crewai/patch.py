@@ -25,6 +25,7 @@ from crewai.task import Task
 from crewai.tools.base_tool import Tool
 from crewai.tools.structured_tool import CrewStructuredTool
 from crewai.tools.tool_calling import InstructorToolCalling, ToolCalling
+from crewai.tools.tool_failure import ToolFailure
 from crewai.utilities.agent_utils import (
     extract_tool_call_info,
     is_inside_event_loop,
@@ -36,6 +37,7 @@ from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
     ToolInvocation,
 )
+from opentelemetry.util.genai.types import Error
 from opentelemetry.util.genai.utils import (
     bind_arguments,
     object_to_any_value,
@@ -293,6 +295,8 @@ def _start_tool(
 def _record_tool_result(invocation: ToolInvocation, result: object) -> None:
     if invocation.should_capture_content:
         invocation.tool_result = object_to_any_value(result)
+    if isinstance(result, ToolFailure):
+        invocation.fail(Error(type=result.reason.value, message=None))
 
 
 def _start_run(

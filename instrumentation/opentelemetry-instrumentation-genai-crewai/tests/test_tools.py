@@ -24,8 +24,10 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from .scripted import (
     TOOL_ERROR,
+    TOOL_FAILURE,
     AddTool,
     FailingTool,
+    ReportingTool,
     async_multiply,
     multiply,
 )
@@ -111,6 +113,21 @@ def test_tool_failure(
     span = _tool_span(span_exporter)
     assert span.status.status_code is StatusCode.ERROR
     assert (span.attributes or {})[error_attributes.ERROR_TYPE] == "ValueError"
+
+
+@pytest.mark.usefixtures("instrument_crewai")
+@pytest.mark.parametrize("call", ENTRY_POINTS)
+def test_tool_reported_failure(
+    span_exporter: InMemorySpanExporter, call: Callable[[BaseTool], object]
+) -> None:
+    assert call(ReportingTool()) is TOOL_FAILURE
+
+    span = _tool_span(span_exporter)
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    attributes = dict(span.attributes or {})
+    assert attributes[error_attributes.ERROR_TYPE] == "tool_reported"
+    assert GenAI.GEN_AI_TOOL_CALL_RESULT not in attributes
 
 
 @pytest.mark.usefixtures("instrument_crewai")
