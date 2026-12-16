@@ -281,7 +281,7 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             span.attributes[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS], 3
         )
         metrics = self._get_metrics()
-        self.assertNotIn("gen_ai.client.token.usage", metrics)
+        self.assertEqual(set(metrics), {"gen_ai.client.operation.duration"})
         (point,) = metrics["gen_ai.client.operation.duration"].data.data_points
         self.assertFalse(
             any(k.startswith("gen_ai.usage.") for k in point.attributes)
@@ -317,14 +317,19 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             )
 
         metrics = self._get_metrics()
-        points = metrics["gen_ai.client.token.usage"].data.data_points
-        self.assertCountEqual(
-            [(p.count, p.sum) for p in points], [(1, 25), (1, 12)]
-        )
-        for point in points:
+        for direction, total in (("input", 25), ("output", 12)):
+            (counter,) = metrics[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ].data.data_points
+            self.assertEqual(counter.value, total)
             self.assertEqual(
-                point.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
+                counter.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
             )
+            (histogram,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ].data.data_points
+            self.assertEqual(histogram.count, 1)
+            self.assertEqual(histogram.sum, total)
 
     def test_suppressed_fetch_propagates_zero_totals_only(self) -> None:
         with self._fetch_response():
