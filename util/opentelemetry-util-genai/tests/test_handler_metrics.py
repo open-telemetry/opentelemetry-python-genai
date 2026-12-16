@@ -176,6 +176,52 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(point.count, 1)
         self.assertEqual(point.sum, 20)
 
+    def test_modality_counts_exceeding_totals_use_only_aggregate(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        for model, total in (("positive", 5), ("zero", 0)):
+            invocation = handler.inference("prov", request_model=model)
+            invocation.input_tokens = total
+            invocation.text_input_tokens = 6
+            invocation.output_tokens = total
+            invocation.text_output_tokens = 6
+            invocation.cache_read_input_tokens = total
+            invocation.text_cache_read_input_tokens = 6
+            invocation.stop()
+        metrics = self._harvest_metrics()
+        for suffix in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read.input_tokens",
+        ):
+            with self.subTest(counter=suffix):
+                (point,) = metrics[f"gen_ai.client.inference.usage.{suffix}"]
+                self.assertEqual(point.value, 5)
+                self.assertEqual(
+                    point.attributes["gen_ai.token.modality"], "unknown"
+                )
+                self.assertEqual(
+                    point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "positive"
+                )
+        for direction in ("input", "output"):
+            with self.subTest(histogram=direction):
+                points = metrics[
+                    f"gen_ai.client.inference.operation.{direction}_tokens"
+                ]
+                self.assertEqual(len(points), 2)
+                self.assertEqual(
+                    {
+                        point.attributes[GenAI.GEN_AI_REQUEST_MODEL]: (
+                            point.count,
+                            point.sum,
+                        )
+                        for point in points
+                    },
+                    {"positive": (1, 5), "zero": (1, 0)},
+                )
+
     def test_non_inference_operations_do_not_emit_token_metrics(self) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
