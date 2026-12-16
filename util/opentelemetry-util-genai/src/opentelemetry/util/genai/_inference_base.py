@@ -203,6 +203,16 @@ class _BaseInferenceInvocation(GenAIInvocation):
         modalities: tuple[tuple[str, int | None], ...],
         attributes: dict[str, AttributeValue],
     ) -> None:
+        if (
+            total is not None
+            and sum(
+                count
+                for _, count in modalities
+                if count is not None and count > 0
+            )
+            > total
+        ):
+            modalities = ()
         known_tokens = 0
         for modality, count in modalities:
             if count is not None and count > 0:
