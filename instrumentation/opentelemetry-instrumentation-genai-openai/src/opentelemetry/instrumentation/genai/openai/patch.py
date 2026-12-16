@@ -8,7 +8,7 @@ import base64
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from openai import AsyncStream, Stream
 from openai.types import Completion, CreateEmbeddingResponse
@@ -37,6 +37,11 @@ from .completion_wrappers import (
     AsyncCompletionStreamWrapper,
     CompletionStreamWrapper,
 )
+from .realtime_wrappers import (
+    AsyncRealtimeConnectionManagerWrapper,
+    RealtimeConnectionManagerWrapper,
+    create_realtime_tracker,
+)
 from .utils import (
     _prepare_output_messages,
     create_chat_invocation,
@@ -64,6 +69,12 @@ if TYPE_CHECKING:
     )
     from openai.resources.completions import (
         Completions as LegacyCompletions,
+    )
+    from openai.resources.realtime.realtime import (
+        AsyncRealtime,
+        AsyncRealtimeConnectionManager,
+        Realtime,
+        RealtimeConnectionManager,
     )
 
 _logger = logging.getLogger(__name__)
@@ -383,3 +394,45 @@ def _safe_set_embeddings_response_properties(
             "Failed to extract embeddings response properties",
             exc_info=True,
         )
+
+
+def realtime_connect(
+    handler: TelemetryHandler,
+) -> Callable[..., RealtimeConnectionManager]:
+    """Wrap ``Realtime.connect`` to trace Realtime API sessions."""
+
+    def traced_method(
+        wrapped: Callable[..., RealtimeConnectionManager],
+        instance: Realtime,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> RealtimeConnectionManager:
+        manager = wrapped(*args, **kwargs)
+        tracker = create_realtime_tracker(handler, instance, kwargs)
+        return cast(
+            "RealtimeConnectionManager",
+            RealtimeConnectionManagerWrapper(manager, tracker),
+        )
+
+    return traced_method
+
+
+def async_realtime_connect(
+    handler: TelemetryHandler,
+) -> Callable[..., AsyncRealtimeConnectionManager]:
+    """Wrap ``AsyncRealtime.connect`` to trace async Realtime API sessions."""
+
+    def traced_method(
+        wrapped: Callable[..., AsyncRealtimeConnectionManager],
+        instance: AsyncRealtime,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> AsyncRealtimeConnectionManager:
+        manager = wrapped(*args, **kwargs)
+        tracker = create_realtime_tracker(handler, instance, kwargs)
+        return cast(
+            "AsyncRealtimeConnectionManager",
+            AsyncRealtimeConnectionManagerWrapper(manager, tracker),
+        )
+
+    return traced_method

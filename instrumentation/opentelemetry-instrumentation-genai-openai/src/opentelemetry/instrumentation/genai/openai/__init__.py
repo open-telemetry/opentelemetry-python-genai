@@ -78,10 +78,12 @@ from .patch import (
     async_chat_completions_stream,
     async_completions_create,
     async_embeddings_create,
+    async_realtime_connect,
     chat_completions_create_v_new,
     chat_completions_stream,
     completions_create,
     embeddings_create,
+    realtime_connect,
 )
 from .patch_responses import (
     async_responses_create,
@@ -90,10 +92,6 @@ from .patch_responses import (
     responses_create,
     responses_retrieve,
     responses_stream,
-)
-from .realtime_wrappers import (
-    async_realtime_connect,
-    realtime_connect,
 )
 
 

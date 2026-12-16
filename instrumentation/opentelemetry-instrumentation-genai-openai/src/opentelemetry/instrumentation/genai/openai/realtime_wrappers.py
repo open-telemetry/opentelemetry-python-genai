@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
@@ -519,7 +519,7 @@ class _AsyncRealtimeConnectionProxy(_EventHandlerProxy):
             self._self_tracker.finish(error=None)
 
 
-class _SyncRealtimeConnectionManagerProxy(_EventHandlerProxy):
+class RealtimeConnectionManagerWrapper(_EventHandlerProxy):
     """Transparent proxy over ``RealtimeConnectionManager``."""
 
     __wrapped__: RealtimeConnectionManager
@@ -561,7 +561,7 @@ class _SyncRealtimeConnectionManagerProxy(_EventHandlerProxy):
             self._self_tracker.finish(error=exc_val)
 
 
-class _AsyncRealtimeConnectionManagerProxy(_EventHandlerProxy):
+class AsyncRealtimeConnectionManagerWrapper(_EventHandlerProxy):
     """Transparent proxy over ``AsyncRealtimeConnectionManager``."""
 
     __wrapped__: AsyncRealtimeConnectionManager
@@ -603,7 +603,7 @@ class _AsyncRealtimeConnectionManagerProxy(_EventHandlerProxy):
             self._self_tracker.finish(error=exc_val)
 
 
-def _create_tracker(
+def create_realtime_tracker(
     handler: TelemetryHandler,
     instance: Realtime | AsyncRealtime,
     kwargs: dict[str, Any],
@@ -623,45 +623,3 @@ def _create_tracker(
         server_port=server_port,
         parent_context=get_current(),
     )
-
-
-def realtime_connect(
-    handler: TelemetryHandler,
-) -> Callable[..., RealtimeConnectionManager]:
-    """Wrap ``Realtime.connect`` to trace Realtime API sessions."""
-
-    def traced_method(
-        wrapped: Callable[..., RealtimeConnectionManager],
-        instance: Realtime,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> RealtimeConnectionManager:
-        manager = wrapped(*args, **kwargs)
-        tracker = _create_tracker(handler, instance, kwargs)
-        return cast(
-            "RealtimeConnectionManager",
-            _SyncRealtimeConnectionManagerProxy(manager, tracker),
-        )
-
-    return traced_method
-
-
-def async_realtime_connect(
-    handler: TelemetryHandler,
-) -> Callable[..., AsyncRealtimeConnectionManager]:
-    """Wrap ``AsyncRealtime.connect`` to trace async Realtime API sessions."""
-
-    def traced_method(
-        wrapped: Callable[..., AsyncRealtimeConnectionManager],
-        instance: AsyncRealtime,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> AsyncRealtimeConnectionManager:
-        manager = wrapped(*args, **kwargs)
-        tracker = _create_tracker(handler, instance, kwargs)
-        return cast(
-            "AsyncRealtimeConnectionManager",
-            _AsyncRealtimeConnectionManagerProxy(manager, tracker),
-        )
-
-    return traced_method
