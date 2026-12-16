@@ -106,7 +106,7 @@ def test_transformers_generate_records_the_response(
     assert outputs[0]["finish_reason"] == ""
 
     metrics = metrics_by_name(metric_reader)
-    duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
+    duration = metrics["gen_ai.client.inference.duration"]
     assert duration.unit == "s"
     assert data_point_attributes(duration) == [
         {
@@ -328,7 +328,7 @@ def test_user_subclass_keeps_its_provider(
     (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
     assert attr(span, GenAI.GEN_AI_PROVIDER_NAME) == "mlx"
     duration = metrics_by_name(metric_reader)[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        "gen_ai.client.inference.duration"
     ]
     assert data_point_attributes(duration)[0][GenAI.GEN_AI_PROVIDER_NAME] == (
         "mlx"
@@ -769,7 +769,7 @@ def test_generate_stream_records_chunk_metrics(
     _drain_stream(model)
 
     metrics = metrics_by_name(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metrics
+    assert "gen_ai.client.inference.duration" in metrics
     assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE in metrics
     assert (
         gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK in metrics
