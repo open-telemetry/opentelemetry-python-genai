@@ -14,14 +14,14 @@ Key Components
 - ``CompletionHook`` -- protocol for uploading content to external storage (built-in ``fsspec`` support)
 - Metrics -- ``gen_ai.client.inference.duration``, ``gen_ai.client.embeddings.duration``,
   ``gen_ai.client.invoke_agent.duration``, ``gen_ai.retrieval.duration``,
-   and ``gen_ai.client.operation.duration`` histograms.
-   ``gen_ai.client.token.usage`` and its ``gen_ai.token.type`` dimension are replaced
-   by ``gen_ai.client.inference.usage.*`` counters for aggregate inference usage,
-   ``gen_ai.client.inference.operation.input_tokens`` and
-   ``gen_ai.client.inference.operation.output_tokens`` histograms for per-operation
-   distributions, and the ``gen_ai.client.embeddings.operation.input_tokens``
-   histogram for embeddings. Update token queries to these instruments.
-   Streamed inference also records
+  and ``gen_ai.client.operation.duration`` histograms.
+  ``gen_ai.client.token.usage`` and its ``gen_ai.token.type`` dimension are replaced
+  by ``gen_ai.client.inference.usage.*`` counters for aggregate inference usage,
+  ``gen_ai.client.inference.operation.input_tokens`` and
+  ``gen_ai.client.inference.operation.output_tokens`` histograms for per-operation
+  distributions, and the ``gen_ai.client.embeddings.operation.input_tokens``
+  histogram for embeddings. Update token queries to these instruments.
+  Streamed inference also records
   ``gen_ai.client.inference.time_to_first_chunk`` and
   ``gen_ai.client.inference.time_per_output_chunk``. Update queries for those
   two histograms from the old ``gen_ai.client.operation.*`` names.
