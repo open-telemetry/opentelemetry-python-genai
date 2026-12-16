@@ -11,7 +11,7 @@ Key Components
 
 - ``TelemetryHandler`` -- manages LLM invocation lifecycles (spans, metrics, events)
 - ``InferenceInvocation`` and message types (``TextPart``, ``ReasoningPart``, ``BlobPart``, etc.) -- structured data model for GenAI interactions
-- ``CompletionHook`` -- protocol for uploading content to external storage (built-in ``fsspec`` support)
+- ``CompletionHook`` -- base class for handling and uploading content to external storage (built-in ``fsspec`` support)
 - Metrics -- ``gen_ai.client.inference.duration``, ``gen_ai.client.embeddings.duration``,
   ``gen_ai.client.invoke_agent.duration``, ``gen_ai.retrieval.duration``,
   ``gen_ai.client.operation.duration``, and ``gen_ai.client.token.usage`` histograms, plus

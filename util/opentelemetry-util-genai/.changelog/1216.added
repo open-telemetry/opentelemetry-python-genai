@@ -1,0 +1,1 @@
+Add ``CompletionHook.enabled()`` and ``CompletionHook.on_content()`` for dynamic hook gating and generic content attribute handling.

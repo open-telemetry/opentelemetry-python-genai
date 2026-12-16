@@ -1,0 +1,1 @@
+Convert ``CompletionHook`` from a ``Protocol`` to a concrete base class, evaluate ``should_capture_content`` dynamically, invoke ``on_content()`` before recording content attributes on spans and events, and update the ``upload`` hook to implement ``on_content()``.

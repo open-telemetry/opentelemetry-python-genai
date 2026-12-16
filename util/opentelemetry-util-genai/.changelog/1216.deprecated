@@ -1,0 +1,1 @@
+Deprecate ``CompletionHook.on_completion()`` in favor of ``CompletionHook.on_content()``.
