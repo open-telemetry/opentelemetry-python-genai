@@ -35,7 +35,7 @@ _PDF_FILE_ID = "file_01Y6v8cAFmoHdUxx9G1vVdcJ"
 class MultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

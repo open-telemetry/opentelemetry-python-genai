@@ -11,6 +11,7 @@ from typing import Final
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -496,6 +497,9 @@ class InferenceInvocation(_BaseInferenceInvocation):
             self.data.system_instructions = system_instructions
             self.data.prompt_variable = prompt_variable
             self.data.tool_definitions = tool_definitions
+
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.inference_duration
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs = dict(self._start_attributes)

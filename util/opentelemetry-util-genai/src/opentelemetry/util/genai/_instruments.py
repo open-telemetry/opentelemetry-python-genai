@@ -10,19 +10,17 @@ from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS: Final = [
     0.01,
-    0.02,
-    0.04,
-    0.08,
-    0.16,
-    0.32,
-    0.64,
-    1.28,
-    2.56,
-    5.12,
-    10.24,
-    20.48,
-    40.96,
-    81.92,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30,
+    60,
 ]
 
 _GEN_AI_CLIENT_TOKEN_USAGE_BUCKETS: Final = [
@@ -46,8 +44,25 @@ _GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS: Final = (
     _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS
 )
 
-_GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS: Final = [
+_GEN_AI_CLIENT_INFERENCE_DURATION: Final = "gen_ai.client.inference.duration"
+_GEN_AI_CLIENT_EMBEDDINGS_DURATION: Final = "gen_ai.client.embeddings.duration"
+_GEN_AI_CLIENT_INVOKE_AGENT_DURATION: Final = (
+    "gen_ai.client.invoke_agent.duration"
+)
+_GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
+_GEN_AI_RETRIEVAL_DURATION: Final = "gen_ai.retrieval.duration"
+_GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
+_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
+    "gen_ai.invoke_agent.inference_calls"
+)
+_GEN_AI_INVOKE_AGENT_TOOL_CALLS: Final = "gen_ai.invoke_agent.tool_calls"
+_GEN_AI_INVOKE_AGENT_CALLS_BUCKETS: Final = [1, 2, 4, 8, 16, 32, 64, 128]
+_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS: Final = [
+    0.1,
+    0.25,
+    0.5,
     1,
+    2.5,
     5,
     10,
     30,
@@ -58,30 +73,9 @@ _GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS: Final = [
     1800,
     3600,
     7200,
-]
-
-_GEN_AI_EXECUTE_TOOL_DURATION: Final = "gen_ai.execute_tool.duration"
-_GEN_AI_INVOKE_WORKFLOW_DURATION: Final = "gen_ai.invoke_workflow.duration"
-_GEN_AI_INVOKE_AGENT_DURATION: Final = "gen_ai.invoke_agent.duration"
-_GEN_AI_INVOKE_AGENT_INFERENCE_CALLS: Final = (
-    "gen_ai.invoke_agent.inference_calls"
-)
-_GEN_AI_INVOKE_AGENT_TOOL_CALLS: Final = "gen_ai.invoke_agent.tool_calls"
-_GEN_AI_INVOKE_AGENT_CALLS_BUCKETS: Final = [1, 2, 4, 8, 16, 32, 64, 128]
-_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS: Final = [
-    0.1,
-    0.2,
-    0.4,
-    0.8,
-    1.6,
-    3.2,
-    6.4,
-    12.8,
-    25.6,
-    51.2,
-    102.4,
-    204.8,
-    409.6,
+    21600,
+    43200,
+    86400,
 ]
 
 
@@ -94,6 +88,24 @@ class _Instruments:
             description="Duration of GenAI client operation",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
+        )
+        self.inference_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_CLIENT_INFERENCE_DURATION,
+            description="GenAI client inference operation duration.",
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
+        )
+        self.embeddings_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_CLIENT_EMBEDDINGS_DURATION,
+            description="GenAI client embeddings operation duration.",
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
+        )
+        self.client_invoke_agent_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_CLIENT_INVOKE_AGENT_DURATION,
+            description="GenAI client invoke agent operation duration.",
+            unit="s",
+            explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS,
         )
         self.token_usage: Histogram = meter.create_histogram(
             name=gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
@@ -119,15 +131,19 @@ class _Instruments:
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_EXECUTE_TOOL_DURATION_BUCKETS,
         )
-        self.invoke_workflow_duration: Histogram = meter.create_histogram(
-            name=_GEN_AI_INVOKE_WORKFLOW_DURATION,
-            description="Measures the duration of a workflow execution.",
+        self.retrieval_duration: Histogram = meter.create_histogram(
+            name=_GEN_AI_RETRIEVAL_DURATION,
+            description=(
+                "The duration of a retrieval operation - an execution of a"
+                " framework retrieval pipeline that returns documents relevant"
+                " to a query."
+            ),
             unit="s",
-            explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_WORKFLOW_DURATION_BUCKETS,
+            explicit_bucket_boundaries_advisory=_GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS,
         )
         self.invoke_agent_duration: Histogram = meter.create_histogram(
             name=_GEN_AI_INVOKE_AGENT_DURATION,
-            description="Measures the duration of an in-process agent invocation.",
+            description="Measures the duration of an in-process agent or workflow invocation.",
             unit="s",
             explicit_bucket_boundaries_advisory=_GEN_AI_INVOKE_AGENT_DURATION_BUCKETS,
         )
