@@ -52,6 +52,21 @@ else:
     from wrapt import ObjectProxy as _ObjectProxy
 
 
+def _select_stream_finish_reason(
+    provider_finish_reason: str | None,
+    *,
+    exhausted: bool,
+    has_output: bool,
+) -> str | None:
+    if provider_finish_reason:
+        return provider_finish_reason
+    if not exhausted:
+        return "interrupted"
+    if has_output:
+        return "error"
+    return None
+
+
 def _build_stream_parts(
     all_indices: list[int],
     text_blocks: dict[int, str],
@@ -194,14 +209,11 @@ class _BedrockConverseStreamMixin:
 
     def _on_stream_end(self) -> None:
         provider_finish_reason = map_finish_reason(self._self_stop_reason)
-        if provider_finish_reason:
-            finish_reason: str | None = provider_finish_reason
-        elif not self._self_exhausted:
-            finish_reason = "interrupted"
-        elif self._self_has_output:
-            finish_reason = "error"
-        else:
-            finish_reason = None
+        finish_reason = _select_stream_finish_reason(
+            provider_finish_reason,
+            exhausted=self._self_exhausted,
+            has_output=self._self_has_output,
+        )
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
@@ -491,14 +503,11 @@ class _BedrockInvokeModelStreamMixin:
 
     def _on_stream_end(self) -> None:
         provider_finish_reason = map_finish_reason(self._self_stop_reason)
-        if provider_finish_reason:
-            finish_reason: str | None = provider_finish_reason
-        elif not self._self_exhausted:
-            finish_reason = "interrupted"
-        elif self._self_has_output:
-            finish_reason = "error"
-        else:
-            finish_reason = None
+        finish_reason = _select_stream_finish_reason(
+            provider_finish_reason,
+            exhausted=self._self_exhausted,
+            has_output=self._self_has_output,
+        )
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
 
