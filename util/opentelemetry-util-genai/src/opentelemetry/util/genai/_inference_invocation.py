@@ -559,18 +559,6 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        if self.data.usage_input_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (
-                self.data.usage_input_tokens
-            )
-        if self.data.usage_output_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.OUTPUT.value] = (
-                self.data.usage_output_tokens
-            )
-        return counts
-
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
