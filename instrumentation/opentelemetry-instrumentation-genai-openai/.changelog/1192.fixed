@@ -1,0 +1,1 @@
+Record errors on chat spans when a raw response stream fails during iteration.

@@ -3,12 +3,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
+import threading
 import timeit
 from abc import ABCMeta, abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import (
+    AsyncIterable,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+)
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import wraps
 from types import TracebackType
 from typing import (
@@ -22,6 +30,10 @@ from typing import (
 )
 
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
+from opentelemetry.util.genai._agent_invocation import RemoteAgentInvocation
+from opentelemetry.util.genai._fetch_response_invocation import (
+    FetchResponseInvocation,
+)
 from opentelemetry.util.genai._inference_invocation import InferenceInvocation
 from opentelemetry.util.genai._invocation import GenAIInvocation
 from opentelemetry.util.genai._tool_invocation import ToolInvocation
@@ -60,13 +72,6 @@ _logger = logging.getLogger(__name__)
 
 class _StreamInvocation(Protocol):
     def activate(self) -> AbstractContextManager[None]: ...
-
-
-def _mark_streamed(invocation: _StreamInvocation | None) -> None:
-    # Chunk timing is defined for inference only; other invocation types can
-    # be passed to the wrappers for context scoping without emitting it.
-    if isinstance(invocation, InferenceInvocation):
-        invocation._request_stream = True
 
 
 class _StreamingInvocation(_StreamInvocation, Protocol):
@@ -121,16 +126,72 @@ def _activation(
     return nullcontext()
 
 
+_Reader = asyncio.Task[object] | int
+
+
+def _async_reader() -> _Reader:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return task if task is not None else threading.get_ident()
+
+
 class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
     """Finalize-once bookkeeping and telemetry hooks shared by both wrappers."""
 
+    _reader: staticmethod[[], _Reader] = staticmethod(threading.get_ident)
+    _self_reader: _Reader | None = None
+    _self_close_requested: bool = False
     _self_finalized: bool
+
+    def _init_telemetry(self, invocation: _StreamInvocation | None) -> None:
+        self._self_finalized = False
+        self._self_invocation = invocation
+        # Chunk timing is defined for inference only, while gen_ai.request.stream
+        # is defined for inference, fetch_response, and client invoke_agent spans.
+        if isinstance(
+            invocation,
+            (
+                InferenceInvocation,
+                FetchResponseInvocation,
+                RemoteAgentInvocation,
+            ),
+        ):
+            invocation.request_stream = True
+
+    @contextmanager
+    def _reading(self) -> Iterator[None]:
+        self._self_reader = self._reader()
+        try:
+            yield
+        finally:
+            self._self_reader = None
 
     def _finalize_success(self) -> None:
         if self._self_finalized:
             return
+        # SDK cleanup can close the response inside a read before raising.
+        # A close from another asyncio task or thread ends the stream immediately.
+        reader = self._self_reader
+        if reader is not None and reader == self._reader():
+            self._self_close_requested = True
+            return
         self._self_finalized = True
         self._on_stream_end()
+
+    def _finish_chunk(self, chunk: ChunkT) -> ChunkT:
+        invocation = self._self_invocation
+        if isinstance(invocation, InferenceInvocation):
+            chunk_at = timeit.default_timer()
+            self._process_chunk(chunk)
+            # Record after _process_chunk so response.model is on the metrics.
+            invocation._on_stream_chunk(chunk_at)
+        else:
+            self._process_chunk(chunk)
+        if self._self_close_requested:
+            self._finalize_success()
+        return chunk
 
     def _finalize_failure(self, error: BaseException) -> None:
         if self._self_finalized:
@@ -198,9 +259,7 @@ class SyncStreamWrapper(
         invocation: _StreamInvocation | None = None,
     ):
         super().__init__(stream)
-        self._self_finalized = False
-        self._self_invocation = invocation
-        _mark_streamed(invocation)
+        self._init_telemetry(invocation)
         self._bind_stream(stream)
 
     # The SDK stream, held loosely typed: subclasses re-expose it through a
@@ -253,10 +312,17 @@ class SyncStreamWrapper(
             self.close()
             return False
 
+    def _finalize_on_close(self, wrapped: WrappedT) -> WrappedT:
+        """Proxy ``wrapped`` so closing it closes this wrapper."""
+        return cast(WrappedT, _CloseHookProxy(wrapped, self._close_with))
+
     def close(self) -> None:
+        self._close_with(self._self_stream.close)
+
+    def _close_with(self, close: Callable[[], object]) -> None:
         with self._execution_context():
             try:
-                self._self_stream.close()
+                close()
             except BaseException as error:
                 self._finalize_failure(error)
                 raise
@@ -287,22 +353,15 @@ class SyncStreamWrapper(
     def _advance(self, read: Callable[[], ChunkT]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = read()
+                with self._reading():
+                    chunk = read()
             except StopIteration:
                 self._finalize_success()
                 raise
             except BaseException as error:
                 self._finalize_failure(error)
                 raise
-            invocation = self._self_invocation
-            if not isinstance(invocation, InferenceInvocation):
-                self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
-            return chunk
+            return self._finish_chunk(chunk)
 
 
 class AsyncStreamWrapper(
@@ -327,15 +386,15 @@ class AsyncStreamWrapper(
     are owned by this base class.
     """
 
+    _reader = staticmethod(_async_reader)
+
     def __init__(
         self,
         stream: _AsyncStream[ChunkT],
         invocation: _StreamInvocation | None = None,
     ):
         super().__init__(stream)
-        self._self_finalized = False
-        self._self_invocation = invocation
-        _mark_streamed(invocation)
+        self._init_telemetry(invocation)
         self._bind_stream(stream)
 
     # See ``SyncStreamWrapper._self_stream``.
@@ -441,9 +500,12 @@ class AsyncStreamWrapper(
 
     def _sync_close(self) -> Any:
         """Close a stream exposing a synchronous ``close`` and finalize telemetry."""
+        return self._sync_close_with(self._self_stream.close)
+
+    def _sync_close_with(self, close: Callable[[], Any]) -> Any:
         with self._execution_context():
             try:
-                res = self._self_stream.close()
+                res = close()
             except BaseException as error:
                 self._finalize_failure(error)
                 _logger.debug(
@@ -455,6 +517,15 @@ class AsyncStreamWrapper(
                 return self._await_close(res)
             self._finalize_success()
             return res
+
+    def _finalize_on_aclose(self, wrapped: WrappedT) -> WrappedT:
+        """Proxy ``wrapped`` so closing it closes this wrapper."""
+        return cast(
+            WrappedT,
+            _AcloseHookProxy(
+                wrapped, self._sync_close_with, self._await_close
+            ),
+        )
 
     if TYPE_CHECKING:
         # Declared for type checkers only. Defining them for real would make
@@ -506,7 +577,8 @@ class AsyncStreamWrapper(
     async def _advance(self, read: Callable[[], Awaitable[ChunkT]]) -> ChunkT:
         with self._execution_context():
             try:
-                chunk = await read()
+                with self._reading():
+                    chunk = await read()
             except StopAsyncIteration:
                 self._finalize_success()
                 raise
@@ -514,15 +586,7 @@ class AsyncStreamWrapper(
                 self._finalize_failure(error)
                 raise
 
-            invocation = self._self_invocation
-            if not isinstance(invocation, InferenceInvocation):
-                self._process_chunk(chunk)
-                return chunk
-            chunk_at = timeit.default_timer()
-            self._process_chunk(chunk)
-            # Record after _process_chunk so response.model is on the metrics.
-            invocation._on_stream_chunk(chunk_at)
-            return chunk
+            return self._finish_chunk(chunk)
 
 
 class SyncToolStreamWrapper(SyncStreamWrapper[ChunkT]):
@@ -622,6 +686,35 @@ class AsyncToolStreamWrapper(AsyncStreamWrapper[ChunkT]):
 _ExecutionContextFactory = Callable[[], AbstractContextManager[None]]
 
 
+class _CloseHookProxy(_ObjectProxy):
+    """Routes ``close`` on ``wrapped`` through a stream wrapper's close path."""
+
+    def __init__(
+        self,
+        wrapped: object,
+        close_with: Callable[[Callable[[], Any]], Any],
+    ) -> None:
+        super().__init__(wrapped)
+        self._self_close_with = close_with
+
+    def close(self) -> Any:
+        return self._self_close_with(self.__wrapped__.close)
+
+
+class _AcloseHookProxy(_CloseHookProxy):
+    def __init__(
+        self,
+        wrapped: object,
+        close_with: Callable[[Callable[[], Any]], Any],
+        await_close: Callable[[Awaitable[Any]], Awaitable[Any]],
+    ) -> None:
+        super().__init__(wrapped, close_with)
+        self._self_await_close = await_close
+
+    async def aclose(self) -> Any:
+        return await self._self_await_close(self.__wrapped__.aclose())
+
+
 class _CloseFinalizingProxy(_ObjectProxy):
     def __init__(
         self,
@@ -672,6 +765,10 @@ def finalize_on_close(
     same way the stream wrapper scopes its own ``close``; a stream wrapper
     passes its ``_execution_context`` so this cleanup path finalizes in the
     same context as the others.
+
+    .. deprecated:: 1.4b0
+        Use ``SyncStreamWrapper._finalize_on_close`` instead, which also
+        records errors raised by ``close``.
     """
     return cast(
         WrappedT, _CloseFinalizingProxy(wrapped, finalize, execution_context)
@@ -683,7 +780,12 @@ def finalize_on_aclose(
     finalize: Callable[[], None],
     execution_context: _ExecutionContextFactory | None = None,
 ) -> WrappedT:
-    """Async counterpart of ``finalize_on_close``, hooking ``aclose``."""
+    """Async counterpart of ``finalize_on_close``, hooking ``aclose``.
+
+    .. deprecated:: 1.4b0
+        Use ``AsyncStreamWrapper._finalize_on_aclose`` instead, which also
+        records errors raised by ``close`` / ``aclose``.
+    """
     return cast(
         WrappedT, _AcloseFinalizingProxy(wrapped, finalize, execution_context)
     )

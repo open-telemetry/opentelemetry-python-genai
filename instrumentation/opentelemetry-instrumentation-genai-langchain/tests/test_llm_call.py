@@ -318,7 +318,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metric_names
+    assert "gen_ai.client.inference.duration" in metric_names
 
 
 @pytest.mark.skipif(
@@ -541,7 +541,7 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     metrics = resource_metrics[0].scope_metrics[0].metrics
     assert len(metrics) == 2
     for metric in metrics:
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION:
+        if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
         if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
             assert_token_usage_metric(metric, spans[0])
@@ -627,7 +627,7 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert len(resource_metrics) == 1
     metrics = resource_metrics[0].scope_metrics[0].metrics
     assert len(metrics) == 1
-    assert metrics[0].name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    assert metrics[0].name == "gen_ai.client.inference.duration"
     assert_duration_metric_when_error(metrics[0], spans[0])
 
     # verify logs: the operation details event and the exception event
@@ -2239,4 +2239,30 @@ def test_chat_openai_astreamed_response_model(
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == "gpt-3.5-turbo-0125"
+    )
+
+
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
+def test_mistral_provider_name(
+    span_exporter,
+    start_instrumentation,
+    ls_provider,
+):
+    class _FakeMistralChatModel(FakeMessagesListChatModel):
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {
+                "ls_provider": ls_provider,
+                "ls_model_name": "mistral-large-latest",
+                "ls_model_type": "chat",
+            }
+
+    model = _FakeMistralChatModel(responses=[AIMessage(content="Paris")])
+    response = model.invoke([HumanMessage(content="Capital of France?")])
+    assert response.content == "Paris"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert (
+        span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
+        == "mistral"
     )

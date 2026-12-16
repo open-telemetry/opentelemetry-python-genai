@@ -1,0 +1,1 @@
+Record `gen_ai.request.stream = true` on Bedrock `invoke_agent` and `invoke_inline_agent` (`invoke_agent`) spans.

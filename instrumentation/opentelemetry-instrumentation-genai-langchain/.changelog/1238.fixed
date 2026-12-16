@@ -1,0 +1,1 @@
+Instrument applications that install `langchain-core` without `langchain`, such as LangGraph apps.
