@@ -1,0 +1,1 @@
+Add Realtime API (``client.realtime.connect``) spans, session lifecycle events, and token usage instrumentation.
