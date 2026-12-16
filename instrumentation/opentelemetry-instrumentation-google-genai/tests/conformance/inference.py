@@ -25,7 +25,7 @@ from ..interactions.util import create_request_parameters
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

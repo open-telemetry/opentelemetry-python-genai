@@ -31,7 +31,10 @@ from .conformance.multimodal import (
     OpenAIStandardBlockMultimodalScenario,
 )
 from .conformance.retrieval import RetrievalScenario
-from .conformance.tool_calling import ToolCallingScenario
+from .conformance.tool_calling import (
+    ToolCallingScenario,
+    ToolResultErrorScenario,
+)
 from .conformance.workflow import WorkflowScenario
 
 
@@ -48,6 +51,7 @@ from .conformance.workflow import WorkflowScenario
         AgentScenario(),
         NamedAgentScenario(),
         ToolCallingScenario(),
+        ToolResultErrorScenario(),
         WorkflowScenario(),
         RetrievalScenario(),
     ],

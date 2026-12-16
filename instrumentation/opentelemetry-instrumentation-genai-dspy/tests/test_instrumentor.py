@@ -202,6 +202,10 @@ def test_uninstrument_preserves_foreign_legacy_lm_wrappers(
         pytest.skip("dspy.clients.execution._engine not available")
 
     lm_mod = importlib.import_module(dspy.LM.__module__)
+    if not hasattr(lm_mod, "litellm_completion") or not hasattr(
+        lm_mod, "alitellm_completion"
+    ):
+        pytest.skip("legacy litellm completion helpers not available")
     foreign_sync = wrapt.FunctionWrapper(
         lm_mod.litellm_completion, _passthrough_wrapper
     )
