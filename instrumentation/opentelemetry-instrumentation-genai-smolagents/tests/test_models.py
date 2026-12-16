@@ -39,7 +39,6 @@ from opentelemetry.instrumentation.genai.smolagents.provider import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,

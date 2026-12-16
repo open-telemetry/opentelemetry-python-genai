@@ -27,9 +27,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )

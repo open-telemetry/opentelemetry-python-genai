@@ -92,7 +92,11 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         self.assertEqual(
             set(metrics),
-            {"gen_ai.client.inference.duration", *token_histograms},
+            {
+                "gen_ai.client.inference.duration",
+                "gen_ai.client.embeddings.duration",
+                *token_histograms,
+            },
         )
         for name in token_histograms:
             (point,) = metrics[name]
@@ -190,9 +194,11 @@ class TelemetryHandlerMetricsTest(TestBase):
         self.assertEqual(
             set(self._harvest_metrics()),
             {
-                "gen_ai.client.inference.duration",
+                "gen_ai.client.operation.duration",
+                "gen_ai.client.invoke_agent.duration",
                 "gen_ai.execute_tool.duration",
                 "gen_ai.invoke_agent.duration",
+                "gen_ai.retrieval.duration",
             },
         )
 
@@ -243,6 +249,9 @@ class TelemetryHandlerMetricsTest(TestBase):
                 f"gen_ai.client.inference.usage.{direction}_tokens"
             ]
             self.assertEqual(usage.value, expected)
+            self.assertEqual(
+                usage.attributes["gen_ai.token.modality"], "unknown"
+            )
 
     def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
         handler = TelemetryHandler(
@@ -292,9 +301,6 @@ class TelemetryHandlerMetricsTest(TestBase):
                 tuple(metrics[name][0].explicit_bounds),
                 expected_bounds,
                 msg=f"Unexpected bucket boundaries for {name}",
-            )
-            self.assertEqual(
-                usage.attributes["gen_ai.token.modality"], "unknown"
             )
 
     def test_inference_stop_records_duration_and_tokens_with_additional_attributes(
