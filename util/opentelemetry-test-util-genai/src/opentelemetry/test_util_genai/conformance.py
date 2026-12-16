@@ -523,3 +523,44 @@ def _check_violations(
             "report — likely fixed upstream. Remove these entries:\n"
             + "\n".join(f"- {ev}" for ev in unmet)
         )
+
+
+def assert_tool_result_error(
+    report: LiveCheckReport, *, expected_result: str
+) -> None:
+    """Assert that a tool-result error emitted ``error.type="_OTHER"`` with no exception event."""
+    tool_spans = [
+        entry["span"]
+        for entry in report["samples"]
+        if "span" in entry
+        and any(
+            attr["name"] == "gen_ai.operation.name"
+            and attr["value"] == "execute_tool"
+            for attr in entry["span"]["attributes"]
+        )
+    ]
+    assert len(tool_spans) == 1
+    tool_attrs = {
+        attr["name"]: attr["value"] for attr in tool_spans[0]["attributes"]
+    }
+    assert tool_attrs["error.type"] == "_OTHER"
+    assert tool_attrs["gen_ai.tool.call.result"] == expected_result
+
+    metrics = {
+        entry["metric"]["name"]: entry["metric"]
+        for entry in report["samples"]
+        if "metric" in entry
+    }
+    (point,) = metrics["gen_ai.execute_tool.duration"]["data_points"]
+    metric_attrs = {
+        attr["name"]: attr["value"] for attr in point["attributes"]
+    }
+    assert metric_attrs["error.type"] == "_OTHER"
+
+    exception_logs = [
+        entry["log"]
+        for entry in report["samples"]
+        if "log" in entry
+        and entry["log"].get("event_name") == "gen_ai.execute_tool.exception"
+    ]
+    assert exception_logs == []

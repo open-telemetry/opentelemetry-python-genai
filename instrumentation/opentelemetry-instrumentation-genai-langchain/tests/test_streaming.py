@@ -27,14 +27,26 @@ from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 _CHUNKS = ("Paris", " is", " the", " capital")
 
 
+# langchain-core >= 1.9.5 raises IncompleteStreamError unless a chunk carries
+# a finish reason.
+_FINISH = {"finish_reason": "stop"}
+
+
+def _chunk(index, token):
+    metadata = _FINISH if index == len(_CHUNKS) - 1 else {}
+    return ChatGenerationChunk(
+        message=AIMessageChunk(content=token, response_metadata=metadata)
+    )
+
+
 def _fake_stream(self, messages, stop=None, run_manager=None, **kwargs):
-    for token in _CHUNKS:
-        yield ChatGenerationChunk(message=AIMessageChunk(content=token))
+    for index, token in enumerate(_CHUNKS):
+        yield _chunk(index, token)
 
 
 async def _fake_astream(self, messages, stop=None, run_manager=None, **kwargs):
-    for token in _CHUNKS:
-        yield ChatGenerationChunk(message=AIMessageChunk(content=token))
+    for index, token in enumerate(_CHUNKS):
+        yield _chunk(index, token)
 
 
 def _fake_generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -182,7 +194,7 @@ def test_end_of_stream_marker_omits_timing_metrics(
     def one_chunk_stream(
         self, messages, stop=None, run_manager=None, **kwargs
     ):
-        message = AIMessageChunk(content="")
+        message = AIMessageChunk(content="", response_metadata=_FINISH)
         message.chunk_position = "last"
         yield ChatGenerationChunk(message=message)
 
