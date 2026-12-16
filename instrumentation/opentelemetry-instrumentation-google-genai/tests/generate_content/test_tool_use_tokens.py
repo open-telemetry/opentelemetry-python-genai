@@ -25,7 +25,10 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..common.local_server import local_server
+try:
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 
 _CONFORMANCE_CASSETTES_DIR = (
     Path(__file__).resolve().parent.parent / "cassettes"
@@ -115,49 +118,66 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
             json.dumps(_generate_content_payload()).encode(),
         )
 
-    with (
-        local_server(respond) as base_url,
-        instrument(
-            GoogleGenAiSdkInstrumentor(),
-            tracer_provider=tracer_provider,
-            meter_provider=meter_provider,
-            logger_provider=logger_provider,
-            content_capture="NO_CONTENT",
-        ),
-    ):
-        client = Client(
-            api_key="test-key",
-            vertexai=False,
-            http_options=types.HttpOptions(
-                base_url=base_url,
-                headers={"accept-encoding": "identity"},
-            ),
+    def _transport(request: httpx.Request) -> httpx.Response:
+        status, content_type, body = respond()
+        return httpx.Response(
+            status, headers={"content-type": content_type}, content=body
         )
+
+    with instrument(
+        GoogleGenAiSdkInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="NO_CONTENT",
+    ):
         if asynchronous:
-            if streaming:
-                stream = await client.aio.models.generate_content_stream(
-                    model="gemini-2.5-flash",
-                    contents="run code",
-                )
-                async for _ in stream:
-                    pass
-            else:
-                await client.aio.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents="run code",
-                )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_transport)
+            ) as async_http:
+                with Client(
+                    api_key="test-key",
+                    vertexai=False,
+                    http_options=types.HttpOptions(
+                        httpx_async_client=async_http,
+                    ),
+                ) as client:
+                    if streaming:
+                        stream = (
+                            await client.aio.models.generate_content_stream(
+                                model="gemini-2.5-flash",
+                                contents="run code",
+                            )
+                        )
+                        async for _ in stream:
+                            pass
+                    else:
+                        await client.aio.models.generate_content(
+                            model="gemini-2.5-flash",
+                            contents="run code",
+                        )
         else:
-            if streaming:
-                for _ in client.models.generate_content_stream(
-                    model="gemini-2.5-flash",
-                    contents="run code",
-                ):
-                    pass
-            else:
-                client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents="run code",
-                )
+            with httpx.Client(
+                transport=httpx.MockTransport(_transport)
+            ) as sync_http:
+                with Client(
+                    api_key="test-key",
+                    vertexai=False,
+                    http_options=types.HttpOptions(
+                        httpx_client=sync_http,
+                    ),
+                ) as client:
+                    if streaming:
+                        for _ in client.models.generate_content_stream(
+                            model="gemini-2.5-flash",
+                            contents="run code",
+                        ):
+                            pass
+                    else:
+                        client.models.generate_content(
+                            model="gemini-2.5-flash",
+                            contents="run code",
+                        )
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1

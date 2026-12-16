@@ -409,7 +409,7 @@ def _get_response_property(response: GenerateContentResponse, path: str):
         if isinstance(current_context, dict):
             current_context = current_context.get(path_segment)
         else:
-            current_context = getattr(current_context, path_segment, None)
+            current_context = getattr(current_context, path_segment)
     return current_context
 
 

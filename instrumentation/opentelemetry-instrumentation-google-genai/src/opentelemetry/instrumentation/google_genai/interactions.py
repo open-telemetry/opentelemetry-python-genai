@@ -328,7 +328,10 @@ def _apply_usage(
         return
     invocation.input_tokens = _sum_tokens(
         _sum_tokens(
-            (usage.total_input_tokens, _get_field(usage, "total_tool_use_tokens"))
+            (
+                usage.total_input_tokens,
+                _get_field(usage, "total_tool_use_tokens"),
+            )
         )
         for usage in hop_usages
     )
@@ -361,8 +364,12 @@ def _apply_usage(
         )
 
 
-def _sum_tokens(counts: Iterable[int | None]) -> int | None:
-    present = [count for count in counts if count is not None]
+def _sum_tokens(counts: Iterable[Any]) -> int | None:
+    present = [
+        count
+        for count in counts
+        if isinstance(count, int) and not isinstance(count, bool)
+    ]
     return sum(present) if present else None
 
 
@@ -374,12 +381,14 @@ def _modality_tokens(
     for usage in hop_usages:
         for name in names:
             entries = _get_field(usage, name)
-            if entries is None:
+            if not isinstance(entries, (list, tuple)):
                 continue
             reported = True
             for entry in entries:
                 modality = _get_field(entry, "modality") or ""
                 tokens = _get_field(entry, "tokens")
+                if not isinstance(tokens, int) or isinstance(tokens, bool):
+                    tokens = None
                 if modality not in totals:
                     totals[modality] = tokens
                 else:
