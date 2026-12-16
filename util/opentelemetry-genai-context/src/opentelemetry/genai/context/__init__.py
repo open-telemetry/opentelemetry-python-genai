@@ -19,17 +19,6 @@ from opentelemetry import context as otel_context
 from opentelemetry.context import Context
 
 from ._scoping import use_context, wrap_async_generator
-from ._suppression import (
-    CLIENT_EMBEDDING_CONTEXT_KEY,
-    CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
-    CLIENT_INFERENCE_CONTEXT_KEY,
-    CLIENT_RETRIEVAL_CONTEXT_KEY,
-    ClientOperation,
-    clear_client_operations,
-    is_operation_suppressed,
-    suppress_operation,
-    with_suppressed_operation,
-)
 
 _T = TypeVar("_T")
 _S = TypeVar("_S")
@@ -128,14 +117,8 @@ def with_agent_invocation(
     conversation_id: str | None = None,
     context: Context | None = None,
 ) -> Context:
-    """Return a new ``Context`` for entering an agent or workflow invocation.
-
-    Also clears active client leaf-operation suppression keys so model calls
-    inside nested agents emit their own telemetry.
-    """
-    base = clear_client_operations(
-        otel_context.get_current() if context is None else context
-    )
+    """Return a new ``Context`` for entering an agent or workflow invocation."""
+    base = otel_context.get_current() if context is None else context
     existing = get_genai_context(base)
     name = agent_name or None
 
@@ -170,13 +153,10 @@ def with_runner_invocation(
 ) -> Context:
     """Return a new ``Context`` for entering a runner or entrypoint scope.
 
-    Clears ``agent_name`` and client-operation suppression keys while anchoring
-    ``main_agent_name`` across the run (including sibling handoffs) when
-    provided.
+    Clears ``agent_name`` while anchoring ``main_agent_name`` across the run
+    (including sibling handoffs) when provided.
     """
-    base = clear_client_operations(
-        otel_context.get_current() if context is None else context
-    )
+    base = otel_context.get_current() if context is None else context
     existing = get_genai_context(base)
 
     if existing is not None and existing.main_agent_locked:
@@ -203,18 +183,6 @@ def with_runner_invocation(
         conversation_id=resolved_conv,
     )
     return otel_context.set_value(_GENAI_CONTEXT_KEY, new_state, context=base)
-
-
-def with_tool_invocation(context: Context | None = None) -> Context:
-    """Return a new ``Context`` for entering a tool execution scope.
-
-    Preserves agent and conversation fields while clearing client leaf-operation
-    suppression keys so model, embedding, or retrieval calls inside a tool emit
-    their own telemetry.
-    """
-    return clear_client_operations(
-        otel_context.get_current() if context is None else context
-    )
 
 
 def with_conversation_id(
@@ -308,14 +276,6 @@ def runner_invocation(
         yield new_ctx
 
 
-@contextmanager
-def tool_invocation(context: Context | None = None) -> Iterator[Context]:
-    """Context manager for a tool execution suppression boundary."""
-    new_ctx = with_tool_invocation(context=context)
-    with use_context(new_ctx):
-        yield new_ctx
-
-
 @overload
 def wrap_agent_async_generator(
     agen: AsyncGenerator[_T, _S],
@@ -393,30 +353,19 @@ def wrap_runner_async_generator(
 
 
 __all__ = [
-    "CLIENT_EMBEDDING_CONTEXT_KEY",
-    "CLIENT_FETCH_RESPONSE_CONTEXT_KEY",
-    "CLIENT_INFERENCE_CONTEXT_KEY",
-    "CLIENT_RETRIEVAL_CONTEXT_KEY",
-    "ClientOperation",
     "GenAIContext",
     "agent_invocation",
-    "clear_client_operations",
     "get_agent_metric_attributes",
     "get_agent_name",
     "get_conversation_id",
     "get_genai_context",
     "get_main_agent_name",
-    "is_operation_suppressed",
     "is_root_invocation",
     "runner_invocation",
-    "suppress_operation",
-    "tool_invocation",
     "with_agent_invocation",
     "with_conversation_id",
     "with_main_agent",
     "with_runner_invocation",
-    "with_suppressed_operation",
-    "with_tool_invocation",
     "wrap_agent_async_generator",
     "wrap_runner_async_generator",
 ]

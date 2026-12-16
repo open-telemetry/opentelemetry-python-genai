@@ -12,37 +12,22 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from opentelemetry import context as otel_context
 from opentelemetry.context import Context
 from opentelemetry.genai.context import (
-    CLIENT_EMBEDDING_CONTEXT_KEY,
-    CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
-    CLIENT_INFERENCE_CONTEXT_KEY,
-    CLIENT_RETRIEVAL_CONTEXT_KEY,
     GenAIContext,
     agent_invocation,
-    clear_client_operations,
     get_agent_metric_attributes,
     get_agent_name,
     get_conversation_id,
     get_genai_context,
     get_main_agent_name,
-    is_operation_suppressed,
     is_root_invocation,
     runner_invocation,
-    suppress_operation,
-    tool_invocation,
     with_agent_invocation,
     with_conversation_id,
     with_main_agent,
     with_runner_invocation,
-    with_suppressed_operation,
-    with_tool_invocation,
     wrap_agent_async_generator,
     wrap_runner_async_generator,
 )
-
-
-class _DummyContextData:
-    def merge(self, other: object) -> None:
-        del other
 
 
 class _PlainAsyncIter:
@@ -247,12 +232,6 @@ class TestGenAIContext(unittest.TestCase):
         )
         self.assertIsNone(get_agent_name(runner_ctx))
         self.assertEqual(get_main_agent_name(runner_ctx), "runner_main")
-
-        suppressed = with_suppressed_operation("inference", context=ctx)
-        self.assertTrue(is_operation_suppressed("inference", suppressed))
-        tool_ctx = with_tool_invocation(context=suppressed)
-        self.assertFalse(is_operation_suppressed("inference", tool_ctx))
-        self.assertEqual(get_agent_name(tool_ctx), "pure_agent")
 
     def test_async_generator_handoff_no_caller_leak(self) -> None:
         llm_calls: list[dict[str, str]] = []
@@ -543,99 +522,6 @@ class TestGenAIContext(unittest.TestCase):
         closable = asyncio.run(run())
         self.assertTrue(closable.closed)
         self.assertEqual(closable.close_agent_name, "closable_agent")
-
-    def test_layered_inference_suppression(self) -> None:
-        self.assertFalse(is_operation_suppressed("inference"))
-        with suppress_operation("inference"):
-            self.assertTrue(is_operation_suppressed("inference"))
-            with suppress_operation("inference"):
-                self.assertTrue(is_operation_suppressed("inference"))
-            self.assertTrue(is_operation_suppressed("inference"))
-        self.assertFalse(is_operation_suppressed("inference"))
-
-    def test_zero_dep_sdk_interop_both_directions(self) -> None:
-        empty_mapping: dict[str, object] = {}
-        markers: tuple[object, ...] = (
-            True,
-            empty_mapping,
-            _DummyContextData(),
-        )
-        for marker in markers:
-            token = otel_context.attach(
-                otel_context.set_value(CLIENT_INFERENCE_CONTEXT_KEY, marker)
-            )
-            try:
-                self.assertTrue(is_operation_suppressed("inference"))
-                # Existing marker is preserved instead of overwritten with True.
-                ctx = with_suppressed_operation("inference")
-                self.assertIs(
-                    otel_context.get_value(
-                        CLIENT_INFERENCE_CONTEXT_KEY, context=ctx
-                    ),
-                    marker,
-                )
-            finally:
-                otel_context.detach(token)
-
-        with suppress_operation("inference"):
-            self.assertIs(
-                otel_context.get_value(CLIENT_INFERENCE_CONTEXT_KEY), True
-            )
-
-    def test_tool_boundary_clears_suppression_preserves_agent(self) -> None:
-        with agent_invocation("research_agent"):
-            with suppress_operation("inference"):
-                self.assertTrue(is_operation_suppressed("inference"))
-
-                with tool_invocation():
-                    self.assertFalse(is_operation_suppressed("inference"))
-                    self.assertEqual(
-                        get_agent_metric_attributes(),
-                        {
-                            "gen_ai.agent.name": "research_agent",
-                            "gen_ai.main_agent.name": "research_agent",
-                        },
-                    )
-                    with suppress_operation("inference"):
-                        self.assertTrue(is_operation_suppressed("inference"))
-
-                self.assertTrue(is_operation_suppressed("inference"))
-
-    def test_cross_operation_independence_and_clear_all(self) -> None:
-        with suppress_operation("retrieval"):
-            self.assertTrue(is_operation_suppressed("retrieval"))
-            self.assertFalse(is_operation_suppressed("embedding"))
-            self.assertFalse(is_operation_suppressed("embeddings"))
-            self.assertFalse(is_operation_suppressed("inference"))
-            self.assertFalse(is_operation_suppressed("fetch_response"))
-
-        ctx = Context()
-        for key in (
-            CLIENT_INFERENCE_CONTEXT_KEY,
-            CLIENT_EMBEDDING_CONTEXT_KEY,
-            CLIENT_RETRIEVAL_CONTEXT_KEY,
-            CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
-        ):
-            ctx = otel_context.set_value(key, True, context=ctx)
-        cleared = clear_client_operations(ctx)
-        for op in ("inference", "embedding", "retrieval", "fetch_response"):
-            self.assertFalse(is_operation_suppressed(op, context=cleared))
-
-    def test_unknown_operation_raises_value_error(self) -> None:
-        with self.assertRaises(ValueError):
-            is_operation_suppressed("unknown_op")
-        with self.assertRaises(ValueError):
-            with_suppressed_operation("unknown_op")
-
-    def test_invalid_or_false_suppression_marker_ignored(self) -> None:
-        for bad_val in ("invalid-data", False, 123):
-            token = otel_context.attach(
-                otel_context.set_value(CLIENT_INFERENCE_CONTEXT_KEY, bad_val)
-            )
-            try:
-                self.assertFalse(is_operation_suppressed("inference"))
-            finally:
-                otel_context.detach(token)
 
 
 if __name__ == "__main__":

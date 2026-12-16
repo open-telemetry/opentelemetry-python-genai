@@ -25,11 +25,6 @@ Key Features
 - **Read helpers**: ``get_genai_context``, ``get_agent_name``,
   ``get_main_agent_name``, ``get_conversation_id``, ``is_root_invocation``, and
   ``get_agent_metric_attributes``.
-- **Client leaf-operation suppression**: ``suppress_operation``,
-  ``with_suppressed_operation``, ``is_operation_suppressed``,
-  ``clear_client_operations``, ``with_tool_invocation``, and
-  ``tool_invocation`` coordinate duplicate-span suppression across layered
-  instrumentations via well-known plain-string Context keys.
 
 
 Usage
@@ -63,21 +58,6 @@ Wrapping async generator agent runs:
         runner_run(),
         main_agent_name="root_agent",
     )
-
-Suppressing duplicate nested client spans and resetting at tool boundaries:
-
-.. code-block:: python
-
-    from opentelemetry.genai.context import (
-        is_operation_suppressed,
-        suppress_operation,
-        tool_invocation,
-    )
-
-    with suppress_operation("inference"):
-        assert is_operation_suppressed("inference")
-        with tool_invocation():
-            assert not is_operation_suppressed("inference")
 
 
 Installation
