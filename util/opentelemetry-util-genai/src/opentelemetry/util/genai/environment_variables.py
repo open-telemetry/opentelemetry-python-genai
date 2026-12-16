@@ -58,3 +58,14 @@ OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE = (
 The maximum number of concurrent uploads to queue. New uploads will be dropped if the queue is
 full. Defaults to 20.
 """
+
+OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE = (
+    "OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE"
+)
+"""
+.. envvar:: OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE
+
+The minimum serialized payload size in bytes required to upload an attribute. Payloads smaller
+than this threshold are skipped and no ``*_ref`` attribute is stamped (under ``NO_CONTENT``,
+skipped payloads are not recorded anywhere). Defaults to ``0`` (upload all non-empty attributes).
+"""
