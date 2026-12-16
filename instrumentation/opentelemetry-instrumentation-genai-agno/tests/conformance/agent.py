@@ -168,7 +168,7 @@ class AgentUsageScenario(UsageScenario):
 class AgentEventStreamScenario(UsageScenario):
     """Conformance scenario: an agent event stream that reports token usage."""
 
-    expected_spans = {"invoke_agent": 1}
+    expected_spans = {"invoke_agent": 1, "chat": 1}
     expected_metrics = ("gen_ai.invoke_agent.duration",)
 
     def run(
