@@ -62,8 +62,10 @@ Check out the `manual example <examples/manual>`_ for more details.
 Instrumenting all clients
 *************************
 
-When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, legacy completions (``client.completions.create(...)``, reported as ``text_completion``), the Responses API, and embeddings.
+When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, legacy completions (``client.completions.create(...)``, reported as ``text_completion``), the Responses API, the Realtime API (``client.realtime.connect(...)``), and embeddings.
 You can also optionally capture prompts and completions as log events.
+
+Realtime API sessions emit ``gen_ai.client.realtime_session.started`` and ``gen_ai.client.realtime_session.ended`` lifecycle events, ``user_speech`` spans for detected speech segments, and ``realtime_inference`` spans with token usage and finish reasons for each model response turn.
 
 Fetching a stored response with ``client.responses.retrieve(...)`` performs no
 inference, so it is reported as a ``fetch_response`` operation rather than as an

@@ -91,6 +91,10 @@ from .patch_responses import (
     responses_retrieve,
     responses_stream,
 )
+from .realtime_wrappers import (
+    async_realtime_connect,
+    realtime_connect,
+)
 
 
 def _is_parse_supported():
@@ -195,6 +199,8 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 async_responses_stream,
                 responses_retrieve,
                 async_responses_retrieve,
+                realtime_connect,
+                async_realtime_connect,
             )
         }
         # The chat stream() wrappers take no handler.
@@ -324,6 +330,25 @@ class OpenAIInstrumentor(BaseInstrumentor):
                     self._active(async_responses_create),
                 )
 
+        realtime_module = _get_realtime_module()
+        if realtime_module is not None:
+            if hasattr(realtime_module, "Realtime") and hasattr(
+                realtime_module.Realtime, "connect"
+            ):
+                wrap_function_wrapper(
+                    "openai.resources.realtime.realtime",
+                    "Realtime.connect",
+                    self._active(realtime_connect),
+                )
+            if hasattr(realtime_module, "AsyncRealtime") and hasattr(
+                realtime_module.AsyncRealtime, "connect"
+            ):
+                wrap_function_wrapper(
+                    "openai.resources.realtime.realtime",
+                    "AsyncRealtime.connect",
+                    self._active(async_realtime_connect),
+                )
+
     def _uninstrument(self, **kwargs):
         self._wrappers = {}
 
@@ -354,10 +379,27 @@ class OpenAIInstrumentor(BaseInstrumentor):
             if self._responses_parse_supported:
                 unwrap(responses_module.Responses, "parse")
                 unwrap(responses_module.AsyncResponses, "parse")
+        realtime_module = _get_realtime_module()
+        if realtime_module is not None:
+            if hasattr(realtime_module, "Realtime") and hasattr(
+                realtime_module.Realtime, "connect"
+            ):
+                unwrap(realtime_module.Realtime, "connect")
+            if hasattr(realtime_module, "AsyncRealtime") and hasattr(
+                realtime_module.AsyncRealtime, "connect"
+            ):
+                unwrap(realtime_module.AsyncRealtime, "connect")
 
 
 def _get_responses_module():
     try:
         return import_module("openai.resources.responses.responses")
+    except ImportError:
+        return None
+
+
+def _get_realtime_module():
+    try:
+        return import_module("openai.resources.realtime.realtime")
     except ImportError:
         return None

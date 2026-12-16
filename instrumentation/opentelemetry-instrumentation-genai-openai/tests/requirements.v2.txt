@@ -38,7 +38,7 @@
 # the latest openai v2.x release (httpx-based, as opposed to the httpx2-based v3.x).
 # It also includes opentelemetry-instrumentation-httpx to exercise the httpx interop tests.
 
-openai==2.54.0
+openai[realtime]==2.54.0
 pydantic==2.14.4
 httpx==0.29.0
 opentelemetry-instrumentation-httpx==0.67b1
