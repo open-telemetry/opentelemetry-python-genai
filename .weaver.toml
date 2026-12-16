@@ -13,66 +13,13 @@ exclude_samples = [
 ]
 
 # Added in open-telemetry/semantic-conventions-genai#689 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #689.
+# SEMCONV_GENAI_REF (v0.1.0). Remove once SEMCONV_GENAI_REF includes #689.
 [[live-check.finding_filters]]
 sample_names = ["gen_ai.agent.invocation.root"]
 exclude = ["missing_attribute"]
 
 # Added in open-telemetry/semantic-conventions-genai#718 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #718.
+# SEMCONV_GENAI_REF (v0.1.0). Remove once SEMCONV_GENAI_REF includes #718.
 [[live-check.finding_filters]]
 sample_names = ["gen_ai.request.service_tier", "gen_ai.response.service_tier"]
-exclude = ["missing_attribute"]
-
-# Added in open-telemetry/semantic-conventions-genai#578 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #578.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = ["gen_ai.client.embeddings.duration"]
-exclude = ["missing_metric"]
-
-# Added in open-telemetry/semantic-conventions-genai#635 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #635.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = ["gen_ai.client.invoke_agent.duration"]
-exclude = ["missing_metric"]
-
-# Added in open-telemetry/semantic-conventions-genai#644 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #644.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = ["gen_ai.retrieval.duration"]
-exclude = ["missing_metric"]
-
-# Added in open-telemetry/semantic-conventions-genai#521 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #521.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = ["gen_ai.client.inference.duration"]
-exclude = ["missing_metric"]
-
-# Added in open-telemetry/semantic-conventions-genai#374, #521, and #578 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #578.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = [
-  "gen_ai.client.inference.usage.input_tokens",
-  "gen_ai.client.inference.usage.output_tokens",
-  "gen_ai.client.inference.usage.cache_read.input_tokens",
-  "gen_ai.client.inference.usage.cache_write.input_tokens",
-  "gen_ai.client.inference.usage.reasoning.output_tokens",
-  "gen_ai.client.inference.operation.input_tokens",
-  "gen_ai.client.inference.operation.output_tokens",
-  "gen_ai.client.embeddings.operation.input_tokens",
-  "gen_ai.client.inference.time_to_first_chunk",
-  "gen_ai.client.inference.time_per_output_chunk",
-]
-exclude = ["missing_metric"]
-
-# Added in open-telemetry/semantic-conventions-genai#374 after the pinned
-# SEMCONV_GENAI_REF (94f432d7). Remove once SEMCONV_GENAI_REF includes #374.
-[[live-check.finding_filters]]
-signal_type = "metric"
-sample_names = ["gen_ai.token.modality"]
 exclude = ["missing_attribute"]

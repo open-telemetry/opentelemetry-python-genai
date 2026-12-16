@@ -1,1 +1,0 @@
-Emit `gen_ai.client.embeddings.duration` instead of `gen_ai.client.operation.duration` for `EmbeddingInvocation`.
