@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from functools import wraps
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from google.genai import Client
@@ -53,25 +53,6 @@ class _FakeMcpClientSession:
             self.list_tools = AsyncMock(
                 return_value=SimpleNamespace(tools=tools or [])
             )
-
-
-class _RecordingCompletionHook(CompletionHook):
-    def __init__(self) -> None:
-        self.tool_definitions: list[object] = []
-
-    def on_completion(
-        self,
-        *,
-        inputs,
-        outputs,
-        system_instruction,
-        tool_definitions=None,
-        span=None,
-        log_record=None,
-        **kwargs,
-    ) -> None:
-        if tool_definitions is not None:
-            self.tool_definitions.extend(tool_definitions)
 
 
 async def _run_async_generate_content(
@@ -189,7 +170,7 @@ async def test_mcp_list_tools_called_for_completion_hook_in_no_content_mode(
     session = _FakeMcpClientSession(
         tools=[_FakeMcpTool("get_weather", "Get the weather")]
     )
-    hook = _RecordingCompletionHook()
+    hook = Mock(spec=CompletionHook)
     await _run_async_generate_content(
         monkeypatch,
         tracer_provider,
@@ -205,7 +186,8 @@ async def test_mcp_list_tools_called_for_completion_hook_in_no_content_mode(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.is_ok
     assert "gen_ai.tool.definitions" not in (span.attributes or {})
-    assert hook.tool_definitions == [
+    hook.on_completion.assert_called_once()
+    assert hook.on_completion.call_args.kwargs["tool_definitions"] == [
         FunctionToolDefinition(
             name="get_weather",
             description="Get the weather",
