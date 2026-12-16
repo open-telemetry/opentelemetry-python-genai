@@ -1,0 +1,1 @@
+Record file-backed base64 image and document sources as `BlobPart` without `content` (without reading the file or stream) instead of dropping the part.

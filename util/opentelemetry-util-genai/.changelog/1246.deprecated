@@ -1,0 +1,1 @@
+Deprecate `finalize_on_close` and `finalize_on_aclose` in `opentelemetry.util.genai.stream`; use the `_finalize_on_close` / `_finalize_on_aclose` methods on the stream wrappers instead.

@@ -105,7 +105,7 @@ def test_embeddings_with_dimensions(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )
@@ -289,7 +289,7 @@ def test_embeddings_bad_endpoint(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )
@@ -341,7 +341,7 @@ def test_embeddings_model_not_found(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )
@@ -391,7 +391,7 @@ def test_embeddings_token_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )

@@ -61,12 +61,14 @@ class ToolInvocation(GenAIInvocation):
     - gen_ai.tool.name: Name of the tool (Recommended)
     - gen_ai.agent.name: Human-readable name of the agent executing the tool
       (Conditionally Required "When applicable")
+    - gen_ai.conversation.id: Unique identifier for a conversation (Conditionally
+      Required "If available"; span only, not set on metrics)
     - gen_ai.tool.call.id: Tool call identifier (Recommended if available)
     - gen_ai.tool.type: Type classification - "function", "extension", or "datastore" (Recommended if available)
     - gen_ai.tool.description: Tool description (Recommended if available)
     - gen_ai.tool.call.arguments: Parameters passed to tool (Opt-In, may contain sensitive data)
-    - gen_ai.tool.call.result: Result returned by tool (Opt-In, may contain sensitive data)
-    - error.type: Error type if operation failed (Conditionally Required)
+    - gen_ai.tool.call.result: Result returned by the tool call, including error results (Opt-In, may contain sensitive data)
+    - error.type: Error type if the tool call failed or its result indicates an error (Conditionally Required)
     """
 
     _exception_event_name = "gen_ai.execute_tool.exception"
@@ -87,6 +89,7 @@ class ToolInvocation(GenAIInvocation):
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
+        conversation_id: str | None = None,
     ) -> None:
         """Use handler.tool(name) instead of calling this directly.
 
@@ -124,6 +127,7 @@ class ToolInvocation(GenAIInvocation):
             start_attributes=start_attributes,
             context=context,
             _attach_to_context=_attach_to_context,
+            conversation_id=conversation_id,
             content_capturing_mode=content_capturing_mode,
             attributes=self._data.attributes,
             metric_attributes=self._data.metric_attributes,
@@ -214,6 +218,7 @@ class ToolInvocation(GenAIInvocation):
                 (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
                 (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
                 (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
+                (GenAI.GEN_AI_CONVERSATION_ID, self.conversation_id or None),
             )
             base_attributes = {
                 k: v for k, v in optional_attrs if v is not None

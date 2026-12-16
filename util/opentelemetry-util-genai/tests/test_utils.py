@@ -522,6 +522,8 @@ class TestTelemetryHandler(unittest.TestCase):
             BlobPart(
                 mime_type=None, modality=Modality.IMAGE, content=b"\x00\xff"
             ),
+            BlobPart(mime_type="video/mp4", modality=Modality.VIDEO),
+            BlobPart(mime_type=None, modality=Modality.IMAGE),
             FilePart(
                 mime_type="application/pdf", modality="document", file_id=""
             ),
@@ -545,6 +547,12 @@ class TestTelemetryHandler(unittest.TestCase):
             {"type": "compaction"},
             {"id": "", "content": "", "type": "compaction"},
             {"modality": "image", "content": b"\x00\xff", "type": "blob"},
+            {
+                "mime_type": "video/mp4",
+                "modality": "video",
+                "type": "blob",
+            },
+            {"modality": "image", "type": "blob"},
             {
                 "mime_type": "application/pdf",
                 "modality": "document",
@@ -2018,6 +2026,7 @@ class TestMessageModels(unittest.TestCase):
             TranscriptionPart(content="spoken"),
             CompactionPart(),
             BlobPart(mime_type=None, modality="image", content=b"data"),
+            BlobPart(mime_type=None, modality="image"),
             FilePart(mime_type=None, modality="document", file_id="file"),
             UriPart(
                 mime_type=None, modality="image", uri="https://example.test"
@@ -2680,6 +2689,48 @@ class TestObjectToAnyValue(unittest.TestCase):
             {"id": "", "score": 0.0},
         )
         self.assertEqual(object_to_any_value(RetrievalDocument()), {})
+        empty_blob = BlobPart(
+            mime_type="image/png", modality="image", content=b""
+        )
+        self.assertEqual(
+            dict(empty_blob),
+            {
+                "mime_type": "image/png",
+                "modality": "image",
+                "content": b"",
+                "type": "blob",
+            },
+        )
+        self.assertEqual(
+            object_to_any_value(empty_blob),
+            {
+                "mime_type": "image/png",
+                "modality": "image",
+                "content": b"",
+                "type": "blob",
+            },
+        )
+
+    def test_blob_part_optional_content(self):
+        video_blob = BlobPart(mime_type="video/mp4", modality=Modality.VIDEO)
+        self.assertIsNone(video_blob.content)
+        self.assertEqual(
+            dict(video_blob),
+            {"mime_type": "video/mp4", "modality": "video", "type": "blob"},
+        )
+        self.assertEqual(
+            object_to_any_value(video_blob),
+            {"mime_type": "video/mp4", "modality": "video", "type": "blob"},
+        )
+
+        minimal_blob = BlobPart(mime_type=None, modality="image", content=None)
+        self.assertEqual(
+            dict(minimal_blob), {"modality": "image", "type": "blob"}
+        )
+        self.assertEqual(
+            object_to_any_value(minimal_blob),
+            {"modality": "image", "type": "blob"},
+        )
 
     def test_genai_types_omit_unset_tool_definition_parameters(self):
         self.assertEqual(

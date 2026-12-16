@@ -970,6 +970,55 @@ class TestUploadCompletionHookIntegration(TestBase):
             f"{ref_uri=} does not start with final destination uri memory://",
         )
 
+    def test_upload_blob_part_without_content_omits_content_field(
+        self,
+    ) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH, upload_format="json")
+        self.addCleanup(hook.shutdown)
+        log_record = LogRecord()
+
+        hook.on_completion(
+            inputs=[
+                types.InputMessage(
+                    role="user",
+                    parts=[
+                        types.BlobPart(
+                            mime_type="video/mp4",
+                            modality=types.Modality.VIDEO,
+                        ),
+                        types.BlobPart(
+                            mime_type=None, modality=types.Modality.IMAGE
+                        ),
+                    ],
+                )
+            ],
+            outputs=[
+                types.OutputMessage(
+                    role="assistant",
+                    parts=[
+                        types.BlobPart(
+                            mime_type="image/png",
+                            modality=types.Modality.IMAGE,
+                        )
+                    ],
+                    finish_reason="stop",
+                )
+            ],
+            system_instruction=[],
+            tool_definitions=[],
+            log_record=log_record,
+        )
+        hook.shutdown()
+
+        self.assert_fsspec_equal(
+            log_record.attributes["gen_ai.input.messages_ref"],
+            '[{"parts":[{"mime_type":"video/mp4","modality":"video","type":"blob"},{"modality":"image","type":"blob"}],"role":"user"}]\n',
+        )
+        self.assert_fsspec_equal(
+            log_record.attributes["gen_ai.output.messages_ref"],
+            '[{"finish_reason":"stop","parts":[{"mime_type":"image/png","modality":"image","type":"blob"}],"role":"assistant"}]\n',
+        )
+
     def test_on_content_uploads_generic_attributes_and_stamps_refs(
         self,
     ) -> None:
