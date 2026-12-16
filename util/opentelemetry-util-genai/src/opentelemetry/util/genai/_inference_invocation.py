@@ -11,7 +11,7 @@ from typing import Final
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
-from opentelemetry.metrics import Histogram
+from opentelemetry.metrics import Counter, Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -37,6 +37,7 @@ from opentelemetry.util.genai.types import (
     ErrorTypeResolver,
     InputMessage,
     MessagePart,
+    Modality,
     OutputMessage,
     SystemInstructionPart,
     ToolDefinition,
@@ -50,6 +51,7 @@ _GEN_AI_CONVERSATION_COMPACTED: Final = "gen_ai.conversation.compacted"
 _GEN_AI_PROMPT_VERSION: Final = "gen_ai.prompt.version"
 _GEN_AI_REQUEST_SERVICE_TIER: Final = "gen_ai.request.service_tier"
 _GEN_AI_RESPONSE_SERVICE_TIER: Final = "gen_ai.response.service_tier"
+_GEN_AI_TOKEN_MODALITY: Final = "gen_ai.token.modality"
 
 
 CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
@@ -558,6 +560,117 @@ class InferenceInvocation(_BaseInferenceInvocation):
             attrs[server_attributes.SERVER_PORT] = self.data.server_port
         attrs.update(self.metric_attributes)
         return attrs
+
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        """Record aggregate histograms and positive modality-aware usage counters."""
+        input_tokens = self.input_tokens
+        if input_tokens is None:
+            input_tokens = sum(
+                count
+                for count in (
+                    self.text_input_tokens,
+                    self.image_input_tokens,
+                    self.audio_input_tokens,
+                )
+                if count is not None and count > 0
+            )
+        output_tokens = self.output_tokens
+        if output_tokens is None:
+            output_tokens = sum(
+                count
+                for count in (
+                    self.text_output_tokens,
+                    self.image_output_tokens,
+                    self.audio_output_tokens,
+                )
+                if count is not None and count > 0
+            )
+        self._instruments.inference_input_tokens.record(
+            input_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
+        self._instruments.inference_output_tokens.record(
+            output_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
+        for counter, total, modalities in (
+            (
+                self._instruments.inference_usage_input_tokens,
+                self.input_tokens,
+                (
+                    (Modality.TEXT, self.text_input_tokens),
+                    (Modality.IMAGE, self.image_input_tokens),
+                    (Modality.AUDIO, self.audio_input_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_output_tokens,
+                self.output_tokens,
+                (
+                    (Modality.TEXT, self.text_output_tokens),
+                    (Modality.IMAGE, self.image_output_tokens),
+                    (Modality.AUDIO, self.audio_output_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_cache_read_input_tokens,
+                self.cache_read_input_tokens,
+                (
+                    (Modality.TEXT, self.text_cache_read_input_tokens),
+                    (Modality.IMAGE, self.image_cache_read_input_tokens),
+                    (Modality.AUDIO, self.audio_cache_read_input_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_cache_write_input_tokens,
+                self.cache_write_input_tokens,
+                (),
+            ),
+        ):
+            self._record_token_usage(counter, total, modalities, attributes)
+        if self.thinking_tokens is not None and self.thinking_tokens > 0:
+            self._instruments.inference_usage_reasoning_output_tokens.add(
+                self.thinking_tokens,
+                attributes=attributes,
+                context=self._span_context,
+            )
+
+    def _record_token_usage(
+        self,
+        counter: Counter,
+        total: int | None,
+        modalities: tuple[tuple[str, int | None], ...],
+        attributes: dict[str, AttributeValue],
+    ) -> None:
+        if (
+            total is not None
+            and sum(
+                count
+                for _, count in modalities
+                if count is not None and count > 0
+            )
+            > total
+        ):
+            modalities = ()
+        known_tokens = 0
+        for modality, count in modalities:
+            if count is not None and count > 0:
+                counter.add(
+                    count,
+                    attributes=attributes | {_GEN_AI_TOKEN_MODALITY: modality},
+                    context=self._span_context,
+                )
+                known_tokens += count
+        if total is not None and total > known_tokens:
+            counter.add(
+                total - known_tokens,
+                attributes=attributes | {_GEN_AI_TOKEN_MODALITY: "unknown"},
+                context=self._span_context,
+            )
 
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:

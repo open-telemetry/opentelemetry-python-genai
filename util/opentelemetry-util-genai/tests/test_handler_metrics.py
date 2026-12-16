@@ -151,7 +151,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         invocation = handler.inference("prov")
         invocation.image_input_tokens = 12
         invocation.audio_input_tokens = 8
-        invocation.output_tokens = 7
+        invocation.text_input_tokens = -3
+        invocation.text_output_tokens = -2
         invocation.audio_output_tokens = 7
         invocation.image_cache_read_input_tokens = 4
         invocation.audio_cache_read_input_tokens = 2
@@ -172,9 +173,12 @@ class TelemetryHandlerMetricsTest(TestBase):
                 },
                 expected,
             )
-        (point,) = metrics["gen_ai.client.inference.operation.input_tokens"]
-        self.assertEqual(point.count, 1)
-        self.assertEqual(point.sum, 20)
+        for direction, expected_total in (("input", 20), ("output", 7)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, expected_total)
 
     def test_modality_counts_exceeding_totals_use_only_aggregate(self) -> None:
         handler = TelemetryHandler(
@@ -299,7 +303,7 @@ class TelemetryHandlerMetricsTest(TestBase):
                 usage.attributes["gen_ai.token.modality"], "unknown"
             )
 
-    def test_duration_histograms_use_decimal_bucket_boundaries(self) -> None:
+    def test_histogram_bucket_boundaries(self) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
             meter_provider=self.meter_provider,
@@ -346,6 +350,35 @@ class TelemetryHandlerMetricsTest(TestBase):
             self.assertEqual(
                 tuple(metrics[name][0].explicit_bounds),
                 expected_bounds,
+                msg=f"Unexpected bucket boundaries for {name}",
+            )
+
+        expected_token_bounds = (
+            1,
+            4,
+            16,
+            64,
+            256,
+            1024,
+            4096,
+            16384,
+            65536,
+            262144,
+            1048576,
+            4194304,
+            16777216,
+            67108864,
+        )
+        for name in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+            "gen_ai.client.embeddings.operation.input_tokens",
+        ):
+            self.assertIn(name, metrics)
+            (point,) = metrics[name]
+            self.assertEqual(
+                tuple(point.explicit_bounds),
+                expected_token_bounds,
                 msg=f"Unexpected bucket boundaries for {name}",
             )
 
