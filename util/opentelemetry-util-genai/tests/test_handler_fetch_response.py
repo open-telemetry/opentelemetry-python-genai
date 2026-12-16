@@ -287,6 +287,45 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             any(k.startswith("gen_ai.usage.") for k in point.attributes)
         )
 
+    def test_completed_poll_and_later_read_count_usage_once(self) -> None:
+        with self.handler.inference(
+            "openai", request_model="gpt-4o-mini"
+        ) as chat:
+            with self._fetch_response() as poll:
+                poll.input_tokens = 25
+                poll.output_tokens = 12
+            chat.response_id = RESPONSE_ID
+            chat.input_tokens = poll.input_tokens
+            chat.output_tokens = poll.output_tokens
+
+        with self._fetch_response() as later:
+            later.input_tokens = 25
+            later.output_tokens = 12
+
+        completed, inference, reread = self._get_finished_spans()
+        self.assertEqual(completed.parent.span_id, inference.context.span_id)
+        self.assertIsNone(reread.parent)
+        for span in (completed, inference, reread):
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_RESPONSE_ID], RESPONSE_ID
+            )
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 25
+            )
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 12
+            )
+
+        metrics = self._get_metrics()
+        points = metrics["gen_ai.client.token.usage"].data.data_points
+        self.assertCountEqual(
+            [(p.count, p.sum) for p in points], [(1, 25), (1, 12)]
+        )
+        for point in points:
+            self.assertEqual(
+                point.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
+            )
+
     def test_suppressed_fetch_propagates_zero_totals_only(self) -> None:
         with self._fetch_response():
             inner = self._fetch_response()
