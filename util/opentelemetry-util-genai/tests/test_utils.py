@@ -35,7 +35,7 @@ from opentelemetry.semconv.attributes import (
     server_attributes,
 )
 from opentelemetry.trace.status import StatusCode
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import (
     Blob,
     BlobPart,
@@ -76,8 +76,6 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
     tool_arguments_to_any_value,
 )
-
-_SCHEMA_URL = "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
 
 
 def _create_input_message(
