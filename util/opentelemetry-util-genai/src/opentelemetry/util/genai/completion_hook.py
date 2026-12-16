@@ -91,7 +91,7 @@ class CompletionHook:
         ``*_ref``) via ``span.set_attributes(...)`` and ``event_attributes``.
 
         Args:
-            attributes: Mutable mapping of non-empty in-scope content capture
+            attributes: Mutable mapping of in-scope content capture
                 attributes keyed by semantic convention attribute name.
             span: The span associated with the GenAI operation.
             event_attributes: Mutable mapping of attributes for the operation's

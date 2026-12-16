@@ -23,6 +23,7 @@ from opentelemetry.util.genai._invocation import (
     _resolve_suppressed_content_and_hook,
 )
 from opentelemetry.util.genai.completion_hook import (
+    CompletionHook,
     _NoOpCompletionHook,
 )
 from opentelemetry.util.genai.types import RetrievalDocument
@@ -75,6 +76,7 @@ class RetrievalInvocation(GenAIInvocation):
     """
 
     _exception_event_name = "gen_ai.client.operation.exception"
+    _supports_legacy_completion_hook = False
 
     def __init__(
         self,
@@ -82,6 +84,7 @@ class RetrievalInvocation(GenAIInvocation):
         instruments: _Instruments,
         logger: Logger,
         *,
+        completion_hook: CompletionHook | None = None,
         data_source_id: str | None = None,
         provider: str | None = None,
         request_model: str | None = None,
@@ -116,7 +119,9 @@ class RetrievalInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            _NoOpCompletionHook(),
+            completion_hook
+            if completion_hook is not None
+            else _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {data_source_id}"
             if data_source_id
@@ -248,12 +253,7 @@ class RetrievalInvocation(GenAIInvocation):
         )
         return {k: v for k, v in optional_attrs if v is not None}
 
-    def _get_content_attributes_for_span(self) -> dict[str, AttributeValue]:
-        if (
-            not self.span.is_recording()
-            or not self._should_capture_content_on_span
-        ):
-            return {}
+    def _get_content_attributes(self) -> dict[str, AttributeValue]:
         documents: list[AttributeValue] | None = None
         if self._data.retrieval_documents is not None:
             documents = []
@@ -298,11 +298,11 @@ class RetrievalInvocation(GenAIInvocation):
             self._enrich_from_context(ctx_data)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        attributes = self._get_attributes()
-        attributes.update(self._get_content_attributes_for_span())
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
         self._record_client_metrics()
+        self._apply_attributes_and_hook(
+            self._get_attributes() if self.span.is_recording() else {},
+            build_content_attributes=self._get_content_attributes,
+        )
 
 
 class SuppressedRetrievalInvocation(RetrievalInvocation):
@@ -318,6 +318,7 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         instruments: _Instruments,
         logger: Logger,
         *,
+        completion_hook: CompletionHook | None = None,
         data_source_id: str | None = None,
         provider: str | None = None,
         request_model: str | None = None,
@@ -330,16 +331,17 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         ctx_data = get_value(CLIENT_RETRIEVAL_CONTEXT_KEY, context=context)
         (
             self._capture_content_to_context,
-            _upload_completion,
+            self._upload_completion,
             effective_content_mode,
-            _,
+            effective_completion_hook,
         ) = _resolve_suppressed_content_and_hook(
-            ctx_data, content_capturing_mode, None
+            ctx_data, content_capturing_mode, completion_hook
         )
         super().__init__(
             tracer,
             instruments,
             logger,
+            completion_hook=effective_completion_hook,
             data_source_id=data_source_id,
             provider=provider,
             request_model=request_model,
@@ -367,6 +369,10 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         if self._finished:
             return
         self._finished = True
+        if self._upload_completion:
+            self._call_completion_hook(
+                build_content_attributes=self._get_content_attributes
+            )
         ctx_data = get_value(
             CLIENT_RETRIEVAL_CONTEXT_KEY, context=self._span_context
         )
