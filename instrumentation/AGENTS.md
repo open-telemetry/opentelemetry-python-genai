@@ -161,7 +161,9 @@ Instrumentation observes; it should not change what a call returns or when its w
   different or already-parsed type does not. A method that returned a coroutine must still return
   one.
 - **Keep wrappers transparent.** A wrapper should be indistinguishable from what it wraps —
-  attributes and behavior forward unchanged, only telemetry is added.
+  attributes and behavior forward unchanged, only telemetry is added. Prefix anything a proxy adds
+  with `_` (`_self_` for state), so users inspecting the returned object don't see wrapper members
+  and SDK attributes aren't shadowed.
 - **Decorate replacement functions with `@functools.wraps(original)`.** Whenever a function or bound
   method is swapped for a stand-in (`obj.close = _close`, wrapt patches), so introspection and
   `help()` still see the original. Not needed for proxy-class methods, which shadow rather than
@@ -226,6 +228,10 @@ Instrumentation runs on every call of the instrumented library.
 - Don't use private (`_`-prefixed) modules, functions, or attributes of other packages (util,
   other instrumentations). Keep your own helpers private. For the instrumented library, prefer
   its public API and use internals only when there is no good public way to do it.
+- Exception: protected stream-wrapper hooks and helpers meant for subclasses (`_process_chunk`,
+  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`),
+  `_self_*` attributes, and `_attach_to_context`. They're internal to end users but part of the
+  contract between util and instrumentations.
 
 ## Exception handling
 

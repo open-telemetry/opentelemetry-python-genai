@@ -63,15 +63,22 @@ def _build_handler() -> MagicMock:
     return MagicMock()
 
 
-def test_trace_start_end_creates_and_stops_workflow() -> None:
+@pytest.mark.parametrize(
+    ("trace_name", "expected_name"),
+    [("Agent workflow", None), ("weather-triage", "weather-triage")],
+    ids=["default", "custom"],
+)
+def test_trace_start_end_creates_and_stops_workflow(
+    trace_name: str, expected_name: str | None
+) -> None:
     handler = _build_handler()
     handler.workflow.return_value = MagicMock(attributes={})
     processor = GenAITracingProcessor(handler, provider="openai")
-    trace = _Trace("trace-1", "Agent workflow")
+    trace = _Trace("trace-1", trace_name)
 
     processor.on_trace_start(trace)
     handler.workflow.assert_called_once_with(
-        name="Agent workflow", conversation_id=None
+        name=expected_name, conversation_id=None
     )
     workflow_invocation = handler.workflow.return_value
 
@@ -88,7 +95,7 @@ def test_trace_group_id_is_passed_as_conversation_id() -> None:
     processor.on_trace_start(trace)
 
     handler.workflow.assert_called_once_with(
-        name="Agent workflow", conversation_id="chat-thread-42"
+        name=None, conversation_id="chat-thread-42"
     )
 
 

@@ -63,6 +63,8 @@ GEN_AI_CONVERSATION_COMPACTED = "gen_ai.conversation.compacted"
 # in https://github.com/open-telemetry/semantic-conventions-genai/pull/353.
 GEN_AI_REQUEST_STREAM_CURSOR = "gen_ai.request.stream_cursor"
 GEN_AI_RESPONSE_STATUS = "gen_ai.response.status"
+GEN_AI_REQUEST_SERVICE_TIER = "gen_ai.request.service_tier"
+GEN_AI_RESPONSE_SERVICE_TIER = "gen_ai.response.service_tier"
 GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = (
     "gen_ai.usage.cache_creation.input_tokens"
 )
@@ -461,26 +463,11 @@ def assert_all_attributes(
     if server_port != 443 and server_port > 0:
         assert server_port == span.attributes[ServerAttributes.SERVER_PORT]
 
-    request_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
+    _assert_optional_attribute(
+        span, GEN_AI_REQUEST_SERVICE_TIER, request_service_tier
     )
     _assert_optional_attribute(
-        span,
-        request_service_tier_attr_name,
-        request_service_tier,
-    )
-
-    response_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_RESPONSE_SERVICE_TIER
-    )
-    _assert_optional_attribute(
-        span,
-        response_service_tier_attr_name,
-        response_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
 
@@ -491,6 +478,7 @@ def assert_fetch_response_attributes(
     response_model: str | None = None,
     response_status: str | None = None,
     finish_reasons: tuple | None = None,
+    request_stream: bool | None = None,
     stream_cursor: str | None = None,
     response_service_tier: str | None = None,
     server_address: str = "api.openai.com",
@@ -498,8 +486,8 @@ def assert_fetch_response_attributes(
     """Assert a ``gen_ai.fetch_response.client`` span matches the semconv.
 
     Fetching a stored response performs no inference, so the span must carry
-    neither request-side attributes nor any token usage from the fetched
-    response — those counts belong to the original generation.
+    neither inference-only request attributes nor any token usage from the
+    fetched response — those counts belong to the original generation.
     """
     # The response id is high cardinality, so it stays out of the span name.
     assert span.name == FETCH_RESPONSE_OPERATION_NAME
@@ -523,7 +511,17 @@ def assert_fetch_response_attributes(
     assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
     assert GenAIAttributes.GEN_AI_REQUEST_MODEL not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+
+    if request_stream is None:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM]
+            is request_stream
+        )
+        assert isinstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
 
     _assert_optional_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, response_model
@@ -536,9 +534,7 @@ def assert_fetch_response_attributes(
         span, GEN_AI_REQUEST_STREAM_CURSOR, stream_cursor
     )
     _assert_optional_attribute(
-        span,
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER,
-        response_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
 
@@ -929,6 +925,52 @@ def assert_embedding_attributes(
             span.attributes["gen_ai.embeddings.dimension.count"]
             == expected_dimensions
         )
+
+
+class ErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return next(self._inner)
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class AsyncErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return await self._inner.__anext__()
+
+    async def close(self):
+        return await self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 def test_prepare_input_messages_reduces_tool_content_to_data():

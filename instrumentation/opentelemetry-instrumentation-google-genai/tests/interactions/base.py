@@ -493,10 +493,10 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 5)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )
 
     def test_generates_agent_span(self) -> None:
@@ -512,6 +512,9 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(
             span.attributes["server.address"],
             "generativelanguage.googleapis.com",
+        )
+        self.assertNotIn(
+            GenAIAttributes.GEN_AI_REQUEST_STREAM, span.attributes
         )
 
     def test_streaming_generates_agent_span(self) -> None:
@@ -531,6 +534,12 @@ class TestCase(CommonTestCaseBase):
 
         self.otel.assert_has_span_named("invoke_agent my_agent")
         span = self.otel.get_span_named("invoke_agent my_agent")
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
+        self.assertIsInstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 5)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
 
@@ -587,6 +596,12 @@ class TestCase(CommonTestCaseBase):
             agent="my_agent", input="Streaming test", stream=True
         )
         span = self.otel.get_span_named("invoke_agent my_agent")
+        self.assertIs(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
+        )
+        self.assertIsInstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
         self.assertEqual(
             span.attributes["gen_ai.response.finish_reasons"], ("stop",)
         )

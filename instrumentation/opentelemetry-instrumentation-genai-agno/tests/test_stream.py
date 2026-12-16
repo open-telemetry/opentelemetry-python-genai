@@ -492,7 +492,7 @@ def test_workflow_run_stream_spans(
         == "invoke_workflow"
     )
     assert (
-        span.attributes.get(GenAIAttributes.GEN_AI_WORKFLOW_NAME)
+        span.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
         == "test-stream-workflow"
     )
     assert span.status.status_code != StatusCode.ERROR
@@ -595,7 +595,7 @@ def test_workflow_arun_stream_spans(
         == "invoke_workflow"
     )
     assert (
-        span.attributes.get(GenAIAttributes.GEN_AI_WORKFLOW_NAME)
+        span.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
         == "test-async-stream-workflow"
     )
     assert span.status.status_code != StatusCode.ERROR
@@ -781,8 +781,8 @@ def test_agent_stream_no_llm_client_metrics(
         for sm in rm.scope_metrics
         for m in sm.metrics
     ]
-    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metric_names
 
 
 def test_agent_stream_keeps_the_run_provider_for_completion_usage(

@@ -9,6 +9,7 @@ from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -170,6 +171,9 @@ class EmbeddingInvocation(GenAIInvocation):
         """
         self._merge_context_data(self._data, data)
 
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.embeddings_duration
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
@@ -185,12 +189,14 @@ class EmbeddingInvocation(GenAIInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        if self._data.usage_input_tokens is not None:
-            return {
-                GenAI.GenAiTokenTypeValues.INPUT.value: self._data.usage_input_tokens
-            }
-        return {}
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        self._instruments.embeddings_input_tokens.record(
+            0 if self.input_tokens is None else self.input_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
