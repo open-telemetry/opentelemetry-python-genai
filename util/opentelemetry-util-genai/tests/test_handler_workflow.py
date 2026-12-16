@@ -21,7 +21,10 @@ from opentelemetry.test.test_base import TestBase
 from opentelemetry.trace import INVALID_SPAN, SpanKind
 from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.genai.invocation import WorkflowInvocation
+from opentelemetry.util.genai.invocation import (
+    LocalAgentInvocation,
+    WorkflowInvocation,
+)
 from opentelemetry.util.genai.types import (
     ContentCapturingMode,
     Error,
@@ -59,6 +62,9 @@ class TelemetryHandlerWorkflowTest(_WorkflowTestBase):
         invocation.stop()
         self.assertEqual(invocation.workflow_name, "wf")
         self.assertEqual(invocation.workflow_name, invocation.agent_name)
+
+    def test_workflow_invocation_is_local_agent_invocation(self) -> None:
+        self.assertIs(WorkflowInvocation, LocalAgentInvocation)
 
     def test_operation_name_tells_workflows_from_agents(self) -> None:
         workflow = self.handler.workflow(name="wf")

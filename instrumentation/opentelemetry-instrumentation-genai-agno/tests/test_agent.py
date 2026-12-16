@@ -1265,10 +1265,10 @@ def test_workflow_continue_run_spans(
 
 
 def test_workflow_acontinue_run_spans(
-    instrument_agno,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Test that Workflow.acontinue_run emits a workflow span."""
+    """Test that Workflow.acontinue_run emits a workflow span without agent inputs."""
     from agno.workflow.workflow import Workflow
 
     if not hasattr(Workflow, "acontinue_run"):
@@ -1328,6 +1328,7 @@ def test_workflow_acontinue_run_spans(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "wf-async-session-cont"
     )
+    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
 def test_workflow_acontinue_run_without_run_id_or_response_preserves_error(
