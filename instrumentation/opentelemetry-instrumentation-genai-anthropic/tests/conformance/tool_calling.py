@@ -46,7 +46,7 @@ def validate_tool_calling(report: LiveCheckReport, tool_call_id: str) -> None:
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 

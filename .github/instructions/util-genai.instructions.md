@@ -42,6 +42,9 @@ land the semconv change first.
   instrumentations it checked, in this repo and in opentelemetry-python-contrib.
 - Private modules and module-private objects start with `_`.
 - Default to internal (`_`-prefixed) unless instrumentations need it public.
+- Flag public methods or attributes on proxies returned to users (stream wrappers, close hooks):
+  they show up on the user's object and can shadow SDK attributes. Use `_`-prefixed protected
+  methods and `_self_` state instead.
 - Flag every `Any` in the public API (anything not under a `_`-prefixed module) — parameters,
   return types, and dataclass fields alike. Require the narrowest type that fits: the semconv
   model's type where one exists, `AttributeValue`, or a union/`TypeAlias` of the shapes actually accepted.

@@ -15,11 +15,12 @@
 # Latest version requirements for langchain unit tests.
 
 langchain==1.5.2
-langchain-openai==1.8.7
-langchain-aws==1.10.0
-langchain-google-genai==4.5.4
-langchain-anthropic==1.9.0
-boto3==1.43.126
+langchain-core==1.9.5
+langchain-openai==1.8.9
+langchain-aws==1.10.3
+langchain-google-genai==4.6.0
+langchain-anthropic==1.9.1
+boto3==1.44.4
 
 -e util/opentelemetry-util-genai[wrapt]
 -e instrumentation/opentelemetry-instrumentation-genai-langchain[instruments]
