@@ -15,9 +15,6 @@ from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionChunk
 from wrapt import ObjectProxy
 
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
 from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
@@ -110,7 +107,6 @@ class _ChatStreamMixin:
     _self_capture_content: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
-    _self_service_tier: str | None
     _self_usage: CompletionUsage | None
 
     def _set_response_model(self, chunk: ChatCompletionChunk) -> None:
@@ -130,12 +126,15 @@ class _ChatStreamMixin:
             self._self_response_id = chunk.id
 
     def _set_response_service_tier(self, chunk: ChatCompletionChunk) -> None:
-        if self._self_service_tier:
+        # Set eagerly so the per-chunk streaming timing metrics carry
+        # gen_ai.response.service_tier.
+        if self._self_invocation.response_service_tier:
             return
 
+        # Not present on ChatCompletionChunk in older supported SDK versions.
         service_tier = getattr(chunk, "service_tier", None)
         if service_tier:
-            self._self_service_tier = service_tier
+            self._self_invocation.response_service_tier = service_tier
 
     def _build_streaming_response(self, chunk: ChatCompletionChunk) -> None:
         if chunk.choices is None:
@@ -246,12 +245,6 @@ class _ChatStreamMixin:
         ]
         if finish_reasons:
             self._self_invocation.finish_reasons = finish_reasons
-        if self._self_service_tier:
-            self._self_invocation.attributes.update(
-                {
-                    OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: self._self_service_tier
-                },
-            )
 
         self._set_output_messages()
 
@@ -276,7 +269,6 @@ class ChatStreamWrapper(
         self._self_choice_buffers = []
         self._self_capture_content = capture_content
         self._self_response_id = None
-        self._self_service_tier = None
         self._self_usage = None
         _register_entered_chat_stream(self)
 
@@ -303,7 +295,6 @@ class AsyncChatStreamWrapper(
         self._self_choice_buffers = []
         self._self_capture_content = capture_content
         self._self_response_id = None
-        self._self_service_tier = None
         self._self_usage = None
         _register_entered_chat_stream(self)
 

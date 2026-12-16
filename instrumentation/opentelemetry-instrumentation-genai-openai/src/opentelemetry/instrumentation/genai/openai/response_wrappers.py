@@ -425,6 +425,9 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
             event, "response", None
         )
 
+        # Unlike the model, the service tier isn't set eagerly: early events
+        # report the requested tier (e.g. "auto"), only the final response
+        # carries the tier that processed the request.
         if response and not self._self_invocation.response_model_name:
             model = getattr(response, "model", None)
             if model:

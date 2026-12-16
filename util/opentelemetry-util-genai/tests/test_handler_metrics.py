@@ -249,6 +249,122 @@ class TelemetryHandlerMetricsTest(TestBase):
             chunk_point.attributes[GenAI.GEN_AI_RESPONSE_MODEL], "model-2025"
         )
 
+    def test_inference_metrics_record_response_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.input_tokens = 5
+        invocation.output_tokens = 7
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        points = (
+            metrics["gen_ai.client.inference.duration"]
+            + metrics["gen_ai.client.token.usage"]
+        )
+        self.assertEqual(len(points), 3)
+        for point in points:
+            self.assertEqual(
+                point.attributes["gen_ai.response.service_tier"], "default"
+            )
+            self.assertNotIn("gen_ai.request.service_tier", point.attributes)
+
+    def test_inference_fail_records_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(span.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertEqual(
+            span.attributes["gen_ai.response.service_tier"], "default"
+        )
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertEqual(point.attributes["error.type"], "ValueError")
+        self.assertEqual(
+            point.attributes["gen_ai.response.service_tier"], "default"
+        )
+
+    def test_inference_fail_omits_unknown_response_service_tier(self) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.request_service_tier = "auto"
+        invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(
+            span.attributes["gen_ai.request.service_tier"], "auto"
+        )
+        self.assertNotIn("gen_ai.response.service_tier", span.attributes)
+        (point,) = self._harvest_metrics()["gen_ai.client.inference.duration"]
+        self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+
+    def test_streaming_metrics_use_service_tier_known_at_first_chunk(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation.response_service_tier = "default"
+        invocation._on_stream_chunk(1000.1)
+        invocation.response_service_tier = "priority"
+        invocation._on_stream_chunk(1000.2)
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        for point in (ttfc, per_chunk):
+            self.assertEqual(
+                point.attributes["gen_ai.response.service_tier"], "default"
+            )
+        (duration,) = metrics["gen_ai.client.inference.duration"]
+        self.assertEqual(
+            duration.attributes["gen_ai.response.service_tier"], "priority"
+        )
+
+    def test_streaming_metrics_omit_service_tier_set_after_first_chunk(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation._on_stream_chunk(1000.1)
+        invocation.response_service_tier = "default"
+        invocation._on_stream_chunk(1000.2)
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        (ttfc,) = metrics["gen_ai.client.operation.time_to_first_chunk"]
+        (per_chunk,) = metrics["gen_ai.client.operation.time_per_output_chunk"]
+        for point in (ttfc, per_chunk):
+            self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+        (duration,) = metrics["gen_ai.client.inference.duration"]
+        self.assertEqual(
+            duration.attributes["gen_ai.response.service_tier"], "default"
+        )
+
     def test_streaming_records_ttfc_span_attribute(self) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
