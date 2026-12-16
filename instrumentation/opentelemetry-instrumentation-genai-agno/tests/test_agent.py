@@ -3257,6 +3257,58 @@ def test_continue_run_subtracts_reasoning_tokens_from_baseline(
     )
 
 
+@pytest.mark.parametrize(
+    "fork,status", [(True, "paused"), (False, "completed")]
+)
+def test_forked_continuation_records_its_own_usage(
+    instrument_agno,
+    span_exporter,
+    fork: bool,
+    status: str,
+) -> None:
+    """A fork starts from fresh metrics, so the paused counters are not subtracted."""
+    import agno.agent
+    from agno.agent import RunOutput
+    from agno.run.base import RunStatus
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_response=...) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-fork-continuation-agent",
+        model=MockModel(id="claude-sonnet-4-5"),
+    )
+    paused = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        status=RunStatus.paused if status == "paused" else RunStatus.completed,
+        metrics=RunMetrics(
+            input_tokens=6, output_tokens=2, cache_read_tokens=1000
+        ),
+    )
+    resumed = RunOutput(
+        run_id="run-2",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=9, output_tokens=1, cache_read_tokens=1000
+        ),
+    )
+    call_kwargs: dict[str, object] = {"fork": True} if fork else {}
+
+    with patch("agno.agent._run.continue_run_dispatch", return_value=resumed):
+        agent.continue_run(run_response=paused, **call_kwargs)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == (
+        1009
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
+
+
 def _run_dict_inputs(
     runs: list[tuple[Any, dict[str, Any]]],
     *,

@@ -1028,6 +1028,30 @@ def _as_run_response(value: object) -> RunOutput | TeamRunOutput | None:
     return None
 
 
+def _continuation_resets_metrics(
+    response: RunOutput | TeamRunOutput,
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> bool:
+    """Whether agno starts this continuation with a fresh metrics object.
+
+    ``fork=True`` / ``regenerate=True`` and continuing a completed run clone
+    the run with empty metrics in agno 3.x, so there is nothing to subtract;
+    subtracting the paused run's counters would erase the fork's own usage.
+    """
+    if get_argument("fork", wrapped, args, kwargs) or get_argument(
+        "regenerate", wrapped, args, kwargs
+    ):
+        return True
+    if not hasattr(response, "forked_from_session_id"):
+        return False
+    status = getattr(response.status, "value", response.status)
+    return str(status).lower() == "completed" or bool(
+        response.forked_from_session_id
+    )
+
+
 def _continuation_usage_baseline(
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
@@ -1048,6 +1072,8 @@ def _continuation_usage_baseline(
         return UNOBSERVABLE_USAGE
     response = _as_run_response(run_response)
     if response is None:
+        return None
+    if _continuation_resets_metrics(response, wrapped, args, kwargs):
         return None
     return usage_baseline(response.metrics, response=response)
 
