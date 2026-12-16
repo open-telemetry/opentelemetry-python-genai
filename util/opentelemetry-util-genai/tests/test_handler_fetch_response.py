@@ -222,6 +222,18 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS], ("stop",)
         )
 
+    def test_stop_sets_response_service_tier_on_span_only(self) -> None:
+        invocation = self._fetch_response()
+        invocation.response_service_tier = "default"
+        invocation.stop()
+
+        attrs = self._get_finished_spans()[0].attributes
+        self.assertEqual(attrs["gen_ai.response.service_tier"], "default")
+        (point,) = self._get_metrics()[
+            "gen_ai.client.operation.duration"
+        ].data.data_points
+        self.assertNotIn("gen_ai.response.service_tier", point.attributes)
+
     def test_stop_omits_unset_attributes(self) -> None:
         self._fetch_response().stop()
 
@@ -231,6 +243,7 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         self.assertNotIn(GenAI.GEN_AI_RESPONSE_FINISH_REASONS, attrs)
         self.assertNotIn(GenAI.GEN_AI_REQUEST_STREAM, attrs)
         self.assertNotIn(GEN_AI_REQUEST_STREAM_CURSOR, attrs)
+        self.assertNotIn("gen_ai.response.service_tier", attrs)
         self.assertNotIn(server_attributes.SERVER_ADDRESS, attrs)
         self.assertNotIn(server_attributes.SERVER_PORT, attrs)
 

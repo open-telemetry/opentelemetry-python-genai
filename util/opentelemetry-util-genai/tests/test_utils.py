@@ -1737,6 +1737,27 @@ class TestTelemetryHandler(unittest.TestCase):
         assert attrs["gen_ai.request.previous_response.id"] == "resp_123"
         assert attrs["gen_ai.conversation.compacted"] is True
 
+    def test_inference_service_tier(self):
+        invocation = self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        )
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs["gen_ai.request.service_tier"] == "auto"
+        assert attrs["gen_ai.response.service_tier"] == "default"
+
+    def test_inference_service_tier_omitted_when_unset(self):
+        self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        ).stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert "gen_ai.request.service_tier" not in attrs
+        assert "gen_ai.response.service_tier" not in attrs
+
     def test_inference_prompt_template_attributes(self):
         invocation = self.telemetry_handler.inference(
             "test-provider", request_model="test-model"
