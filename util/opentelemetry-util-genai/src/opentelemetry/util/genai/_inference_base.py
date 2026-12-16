@@ -162,25 +162,37 @@ class _TokenUsageInvocation(GenAIInvocation):
     def cache_read_input_tokens(self, value: int | None) -> None:
         self._token_usage_data.usage_cache_read_input_tokens = value
 
-    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
+    def _get_token_usage_attributes(
+        self, *, omit_zero_details: bool = False
+    ) -> dict[str, AttributeValue]:
         data = self._token_usage_data
-        optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
+        totals = (
             (GenAI.GEN_AI_USAGE_INPUT_TOKENS, data.usage_input_tokens),
             (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, data.usage_output_tokens),
+        )
+        details = (
             (
                 _GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
-                data.usage_cache_write_input_tokens or None,
+                data.usage_cache_write_input_tokens,
             ),
             (
                 GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
-                data.usage_cache_read_input_tokens or None,
+                data.usage_cache_read_input_tokens,
             ),
             (
                 GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
-                data.usage_reasoning_output_tokens or None,
+                data.usage_reasoning_output_tokens,
             ),
         )
-        return {k: v for k, v in optional_attrs if v is not None}
+        attrs: dict[str, AttributeValue] = {
+            k: v for k, v in totals if v is not None
+        }
+        attrs.update(
+            (k, v)
+            for k, v in details
+            if v is not None and (not omit_zero_details or v != 0)
+        )
+        return attrs
 
 
 class _BaseInferenceInvocation(_TokenUsageInvocation):
@@ -481,11 +493,12 @@ class _BaseInferenceInvocation(_TokenUsageInvocation):
         attrs: dict[str, AttributeValue] = {
             k: v for k, v in optional_attrs if v is not None
         }
-        attrs.update(self._get_token_usage_attributes())
+        attrs.update(self._get_inference_usage_attributes())
         return attrs
 
-    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
-        attrs = super()._get_token_usage_attributes()
+    def _get_inference_usage_attributes(self) -> dict[str, AttributeValue]:
+        # Inference omits zero detail counts but keeps explicit zero totals.
+        attrs = self._get_token_usage_attributes(omit_zero_details=True)
         data = self._inference_data
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (
