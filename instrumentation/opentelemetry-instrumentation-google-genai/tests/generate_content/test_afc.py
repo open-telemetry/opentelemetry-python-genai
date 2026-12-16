@@ -1297,20 +1297,21 @@ async def test_preflight_outer_error_before_model_call_fails_span(
     invalid_config = cast(
         types.GenerateContentConfigOrDict, {"not_a_real_field": 1}
     )
+    unextractable_contents = cast(types.ContentListUnion, object())
 
     with instrument(
         GoogleGenAiSdkInstrumentor(),
         tracer_provider=tracer_provider,
         meter_provider=meter_provider,
         logger_provider=logger_provider,
-        content_capture="NO_CONTENT",
+        content_capture="SPAN_ONLY",
     ):
         before = context.get_current()
         with pytest.raises(ValidationError):
             if is_async and stream:
                 async_stream = await client.aio.models.generate_content_stream(
                     model="gemini-2.5-flash",
-                    contents="Hello",
+                    contents=unextractable_contents,
                     config=invalid_config,
                 )
                 async with async_stream:
@@ -1318,13 +1319,13 @@ async def test_preflight_outer_error_before_model_call_fails_span(
             elif is_async:
                 await client.aio.models.generate_content(
                     model="gemini-2.5-flash",
-                    contents="Hello",
+                    contents=unextractable_contents,
                     config=invalid_config,
                 )
             elif stream:
                 sync_stream = client.models.generate_content_stream(
                     model="gemini-2.5-flash",
-                    contents="Hello",
+                    contents=unextractable_contents,
                     config=invalid_config,
                 )
                 with sync_stream:
@@ -1332,7 +1333,7 @@ async def test_preflight_outer_error_before_model_call_fails_span(
             else:
                 client.models.generate_content(
                     model="gemini-2.5-flash",
-                    contents="Hello",
+                    contents=unextractable_contents,
                     config=invalid_config,
                 )
         assert context.get_current() is before
@@ -1362,17 +1363,35 @@ async def test_afc_provider_error_on_second_turn_fails_only_second_turn_span(
             for part in item.get("parts", [])
         )
         if not has_fn_response:
+            fn_part: dict[str, object] = {
+                "functionCall": {
+                    "name": "ask_expert",
+                    "args": {"question": "meaning of life?"},
+                }
+            }
+            if "streamGenerateContent" in request.url.path:
+                return _sse_response(
+                    [
+                        _gemini_payload(
+                            [fn_part],
+                            model="gemini-2.5-pro",
+                            response_id="outer-turn-1",
+                            finish_reason=None,
+                        ),
+                        _gemini_payload(
+                            [],
+                            model="gemini-2.5-pro",
+                            input_tokens=10,
+                            output_tokens=5,
+                            response_id="outer-turn-1",
+                            finish_reason="STOP",
+                        ),
+                    ]
+                )
             return _http_response(
                 request,
                 _gemini_payload(
-                    [
-                        {
-                            "functionCall": {
-                                "name": "ask_expert",
-                                "args": {"question": "meaning of life?"},
-                            }
-                        }
-                    ],
+                    [fn_part],
                     model="gemini-2.5-pro",
                     input_tokens=10,
                     output_tokens=5,

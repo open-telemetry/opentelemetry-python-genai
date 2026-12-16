@@ -569,6 +569,14 @@ def _create_turn_invocation(
     outer_state: _OuterCallState,
     model: str,
 ) -> InferenceInvocation:
+    # google-genai < 3.0 breaks out of the turn-1 stream loop on a trailing
+    # usage frame with empty parts instead of draining to StopIteration; end
+    # that completed turn before starting the next turn.
+    if outer_state.active_stream is not None:
+        outer_state.active_stream._flush_output_messages()
+        outer_state.active_stream = None
+    if outer_state.active_turn is not None:
+        outer_state.active_turn.stop()
     _, server_address = _get_client_info(instance)
     invocation = telemetry_handler.inference(
         provider=_determine_genai_system(instance),
@@ -587,6 +595,7 @@ def _create_turn_invocation(
                 outer_state.trace_context,
             )
             outer_state.has_parent_span = True
+    outer_state.active_turn = invocation
     return invocation
 
 
@@ -718,6 +727,11 @@ def _fail_unstarted_outer_call(
             outer_state.wrapped_config,
             outer_state.tool_definitions,
             outer_state.extra_attributes,
+        )
+    except Exception:  # pylint: disable=broad-exception-caught
+        _logger.debug(
+            "Failed to populate request attributes on unstarted call",
+            exc_info=True,
         )
     finally:
         invocation.fail(error)
@@ -1021,13 +1035,6 @@ def _register_active_turn_stream(
     invocation: InferenceInvocation,
     wrapper: GenerateContentStreamWrapper | AsyncGenerateContentStreamWrapper,
 ) -> None:
-    # google-genai < 3.0 breaks out of the turn-1 stream loop on a trailing
-    # usage frame with empty parts instead of draining to StopIteration; end
-    # that completed turn before replacing its stream reference.
-    if outer_state.active_stream is not None:
-        outer_state.active_stream._flush_output_messages()
-    if outer_state.active_turn is not None:
-        outer_state.active_turn.stop()
     outer_state.active_turn = invocation
     outer_state.active_stream = wrapper
 
