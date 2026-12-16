@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from agno.agent import Agent
-from agno.models.response import ModelResponse, ToolExecution
+from agno.models.response import ModelResponse
 from agno.team import Team
 from agno.tools.function import Function, FunctionCall
 from tests.mock_model import MockModel
@@ -1690,13 +1690,15 @@ def test_continue_run_stream_records_the_added_usage_once(
 
     metrics_cls = message_metrics_cls()
     paused = ModelResponse(
-        tool_executions=[
-            ToolExecution(
-                tool_call_id="call_1",
-                tool_name="lookup_order",
-                tool_args={"order_id": "1"},
-                external_execution_required=True,
-            )
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "lookup_order",
+                    "arguments": json.dumps({"order_id": "1"}),
+                },
+            }
         ],
         response_usage=metrics_cls(
             input_tokens=6,
@@ -1892,6 +1894,64 @@ def _nested_team_that_fails_before_its_own_completion() -> Team:
             [delegate("subteam", "call_1", 3)], provider="Anthropic"
         ),
     )
+
+
+def test_resumed_team_stream_keeps_ownership_with_a_nested_team(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed Team stream names its run before a nested team starts."""
+    if not hasattr(Team, "continue_run"):
+        pytest.skip(
+            "Team.continue_run is not supported in this version of agno"
+        )
+    team_run_mod = pytest.importorskip("agno.run.team")
+    if not hasattr(team_run_mod, "RunContinuedEvent"):
+        pytest.skip("this agno does not report a continued team stream")
+    import agno.team._run  # noqa: F401
+    from agno.run.team import (
+        RunCompletedEvent,
+        RunContinuedEvent,
+        RunStartedEvent,
+        TeamRunOutput,
+    )
+    from tests.mock_model import MockModel
+
+    metrics_cls = _run_metrics_cls()
+    team = Team(
+        name="crew",
+        members=[Agent(name="member", model=MockModel(id="member-model"))],
+        model=MockModel(id="leader-model"),
+        session_id="crew-session",
+    )
+
+    def dispatch(*args: Any, **kwargs: Any) -> Any:
+        yield RunContinuedEvent(run_id="crew-run")
+        yield RunStartedEvent(run_id="inner-run", model_provider="Anthropic")
+        yield RunCompletedEvent(
+            run_id="inner-run",
+            metrics=metrics_cls(input_tokens=11, output_tokens=3),
+        )
+        yield RunCompletedEvent(
+            run_id="crew-run",
+            metrics=metrics_cls(input_tokens=5, output_tokens=1),
+        )
+
+    paused = TeamRunOutput(run_id="crew-run", session_id="crew-session")
+    with patch("agno.team._run.continue_run_dispatch", side_effect=dispatch):
+        list(
+            team.continue_run(
+                run_response=paused, stream=True, stream_events=True
+            )
+        )
+
+    span = next(
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.name.startswith("invoke_agent ")
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 5
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
 
 
 def test_team_stream_does_not_take_a_nested_teams_usage(

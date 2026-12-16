@@ -2886,18 +2886,20 @@ def _paused_order_agent(responses: list[Any]) -> tuple[Any, Any]:
 
 
 def _paused_run_responses() -> list[Any]:
-    from agno.models.response import ModelResponse, ToolExecution
+    from agno.models.response import ModelResponse
     from tests.mock_model import message_metrics_cls
 
     metrics_cls = message_metrics_cls()
     paused = ModelResponse(
-        tool_executions=[
-            ToolExecution(
-                tool_call_id="call_1",
-                tool_name="lookup_order",
-                tool_args={"order_id": "1"},
-                external_execution_required=True,
-            )
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "lookup_order",
+                    "arguments": json.dumps({"order_id": "1"}),
+                },
+            }
         ],
         response_usage=metrics_cls(
             input_tokens=6,
@@ -3063,6 +3065,196 @@ def test_continue_run_keeps_model_and_output_model_baselines_apart(
     # 9 more prompt tokens on the model role and 4 on the output_model one.
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 13
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
+
+
+def test_agent_run_adds_gemini_reasoning_tokens_to_output_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Gemini reports candidate tokens apart from thought tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-gemini-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="579",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("Add 123 and 456")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 74
+    )
+
+
+def test_agent_run_does_not_add_reasoning_tokens_output_already_counts(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """OpenAI-schema output totals already include reasoning tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(name="test-reasoning-agent", model=MockModel(id="gpt-5"))
+    run_output = RunOutput(
+        content="answer",
+        model_provider="OpenAI",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    )
+
+
+def test_agent_arun_adds_gemini_reasoning_tokens_to_output_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async agent path includes Gemini reasoning in output usage too."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-async-gemini-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="579",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+    dispatch_target = (
+        "agno.agent._run.arun_dispatch"
+        if hasattr(agno.agent, "_run")
+        and hasattr(agno.agent._run, "arun_dispatch")
+        else "agno.agent.agent.Agent._arun"
+    )
+    with patch(dispatch_target, new=AsyncMock(return_value=run_output)):
+        asyncio.run(agent.arun("Add 123 and 456"))
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 74
+    )
+
+
+def test_agent_run_details_normalize_reasoning_tokens_per_model(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A mixed-provider run adds only the reasoning its models exclude."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.metrics import ModelMetrics
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-mixed-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="answer",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31,
+            output_tokens=30,
+            reasoning_tokens=60,
+            details={
+                "model": [
+                    ModelMetrics(
+                        provider="Google",
+                        id="gemini-2.5-flash",
+                        input_tokens=31,
+                        output_tokens=20,
+                        reasoning_tokens=54,
+                    )
+                ],
+                "output_model": [
+                    ModelMetrics(
+                        provider="OpenAI",
+                        id="gpt-x",
+                        output_tokens=10,
+                        reasoning_tokens=6,
+                    )
+                ],
+            },
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 84
+    )
+
+
+def test_continue_run_subtracts_reasoning_tokens_from_baseline(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A Gemini continuation records only the reasoning it added."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_response=...) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-reasoning-continuation-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    paused = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+    resumed = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=40, output_tokens=30, reasoning_tokens=64
+        ),
+    )
+
+    with patch("agno.agent._run.continue_run_dispatch", return_value=resumed):
+        agent.continue_run(run_response=paused)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 9
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    )
 
 
 def _run_dict_inputs(

@@ -1012,6 +1012,7 @@ def _set_invocation_output(
         getattr(result, "metrics", None),
         getattr(result, "model_provider", None),
         baseline=baseline,
+        messages=getattr(result, "messages", None),
     )
 
 
@@ -1033,7 +1034,9 @@ def _continuation_usage_baseline(
     run_response = get_argument("run_response", wrapped, args, kwargs)
     if run_response is None:
         return UNOBSERVABLE_USAGE
-    return usage_baseline(getattr(run_response, "metrics", None))
+    return usage_baseline(
+        getattr(run_response, "metrics", None), response=run_response
+    )
 
 
 def _model_provider(instance: Any, run_response: Any = None) -> str | None:

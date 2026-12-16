@@ -149,13 +149,14 @@ class _AgentStreamMixin:
         if provider and self._self_model_provider is None:
             self._self_model_provider = provider
 
-        # The team's own start event names the run the team span stands for;
-        # every event carrying another run id came from a member.
+        # The team's own start (or continued) event names the run the team
+        # span stands for; every event carrying another run id came from a
+        # member.
         if (
             self._self_is_team
             and self._self_team_run_id is None
             and _is_team_event(event_name, chunk_type)
-            and event_name.endswith("RunStarted")
+            and event_name.endswith(("RunStarted", "RunContinued"))
             and str(getattr(chunk, "run_id", None) or "")
         ):
             self._self_team_run_id = str(chunk.run_id)
