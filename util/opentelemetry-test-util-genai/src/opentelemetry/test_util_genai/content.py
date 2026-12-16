@@ -43,14 +43,19 @@ def _to_json_like(value: Any, path: str) -> Any:
     return value
 
 
-def _bytes_to_base64(value: Any) -> Any:
+def _encode_blob_content(value: Any) -> Any:
     # The schema expects blob content as a base64 string, as in OTLP JSON.
-    if isinstance(value, bytes):
-        return base64.b64encode(value).decode("ascii")
     if isinstance(value, list):
-        return [_bytes_to_base64(v) for v in value]
+        return [_encode_blob_content(v) for v in value]
     if isinstance(value, dict):
-        return {k: _bytes_to_base64(v) for k, v in value.items()}
+        if value.get("type") == "blob" and isinstance(
+            value.get("content"), bytes
+        ):
+            return {
+                **value,
+                "content": base64.b64encode(value["content"]).decode("ascii"),
+            }
+        return {k: _encode_blob_content(v) for k, v in value.items()}
     return value
 
 
@@ -68,7 +73,7 @@ def get_content_attribute(
     normalized = _to_json_like(value, name)
     errors = [
         e.message
-        for e in _validator(name).iter_errors(_bytes_to_base64(normalized))
+        for e in _validator(name).iter_errors(_encode_blob_content(normalized))
     ]
     assert not errors, f"{name} does not match the semconv schema: {errors}"
     return normalized
