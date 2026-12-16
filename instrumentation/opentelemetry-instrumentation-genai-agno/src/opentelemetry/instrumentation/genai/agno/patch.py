@@ -28,12 +28,14 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from agno.agent import RunOutput
     from agno.knowledge.document.base import Document
     from agno.knowledge.embedder.base import Embedder
     from agno.knowledge.knowledge import Knowledge
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse, ToolExecution
+    from agno.team import TeamRunOutput
     from agno.tools.function import FunctionCall, FunctionExecutionResult
     from wrapt import BoundFunctionWrapper, FunctionWrapper
 
@@ -1016,6 +1018,16 @@ def _set_invocation_output(
     )
 
 
+def _as_run_response(value: object) -> RunOutput | TeamRunOutput | None:
+    """Narrow a continuation argument to the agno result type it must be."""
+    from agno.agent import RunOutput as AgnoRunOutput
+    from agno.team import TeamRunOutput as AgnoTeamRunOutput
+
+    if isinstance(value, (AgnoRunOutput, AgnoTeamRunOutput)):
+        return value
+    return None
+
+
 def _continuation_usage_baseline(
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
@@ -1034,19 +1046,25 @@ def _continuation_usage_baseline(
     run_response = get_argument("run_response", wrapped, args, kwargs)
     if run_response is None:
         return UNOBSERVABLE_USAGE
-    return usage_baseline(
-        getattr(run_response, "metrics", None), response=run_response
-    )
+    response = _as_run_response(run_response)
+    if response is None:
+        return None
+    return usage_baseline(response.metrics, response=response)
 
 
-def _model_provider(instance: Any, run_response: Any = None) -> str | None:
+def _model_provider(
+    instance: Any,
+    run_response: RunOutput | TeamRunOutput | None = None,
+) -> str | None:
     """The provider to normalize cached tokens with when no chunk names one.
 
     A resumed stream on agno 2.x reports ``RunContinued`` and no later event
     carries a provider, so the token accounting would fall back to counting
     only the uncached part of the prompt.
     """
-    provider = getattr(run_response, "model_provider", None)
+    provider = (
+        run_response.model_provider if run_response is not None else None
+    )
     if provider:
         return str(provider)
     model = getattr(instance, "model", None)
@@ -1068,7 +1086,7 @@ def _continuation_provider(
     if not is_continue:
         return None
     run_response = get_argument("run_response", wrapped, args, kwargs)
-    return _model_provider(instance, run_response)
+    return _model_provider(instance, _as_run_response(run_response))
 
 
 def _start_agent_invocation(

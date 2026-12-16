@@ -10,21 +10,23 @@ import mimetypes
 import os
 import sys
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from agno.agent import RunOutput
     from agno.knowledge.document.base import Document
     from agno.knowledge.embedder.base import Embedder
     from agno.media import Audio, File, Image, Video
 
     # Renamed from agno.models.metrics.Metrics in Agno 3; TYPE_CHECKING keeps 2.x runtime-safe.
-    from agno.metrics import MessageMetrics, RunMetrics
+    from agno.metrics import MessageMetrics, ModelMetrics, RunMetrics
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse
+    from agno.team import TeamRunOutput
     from agno.workflow.types import WorkflowMetrics
 
     MediaItem = Image | Audio | Video | File
@@ -173,7 +175,7 @@ def record_token_usage(
     provider: str | None = None,
     *,
     baseline: UsageBaseline | UnobservableUsage | None = None,
-    messages: Sequence[Any] | None = None,
+    messages: Sequence[Message] | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
@@ -206,10 +208,14 @@ def record_token_usage(
         return
     if (
         isinstance(baseline, UsageBaseline)
-        and getattr(metrics, "details", None) is None
+        and _run_metrics_details(metrics) is None
     ):
         if messages is None:
-            messages = getattr(baseline.response, "messages", None)
+            messages = (
+                baseline.response.messages
+                if baseline.response is not None
+                else None
+            )
         added = _added_message_usage(messages, baseline, provider)
         if added is not None:
             input_tokens, output_tokens = added
@@ -220,8 +226,7 @@ def record_token_usage(
             if output_tokens is not None:
                 invocation.output_tokens = output_tokens
             return
-    input_tokens = _run_input_tokens(metrics, provider, baseline)
-    output_tokens = _run_output_usage(metrics, provider, baseline)
+    input_tokens, output_tokens = _run_usage(metrics, provider, baseline)
     if not any((input_tokens, output_tokens)):
         # All-zero metrics mean agno reported nothing, not that the run used
         # no tokens.
@@ -233,7 +238,7 @@ def record_token_usage(
 
 
 def _added_message_usage(
-    messages: Sequence[Any] | None,
+    messages: Sequence[Message] | None,
     baseline: UsageBaseline,
     provider: str | None,
 ) -> tuple[int | None, int | None] | None:
@@ -245,27 +250,14 @@ def _added_message_usage(
     output_total: int | None = None
     excludes_reasoning = _provider_excludes_reasoning(provider)
     for message in messages:
-        if id(message) in previous:
+        if id(message) in previous or message.role != "assistant":
             continue
-        role = getattr(message, "role", None)
-        if role not in (None, "assistant"):
-            continue
-        message_metrics = getattr(message, "metrics", None)
-        if message_metrics is None:
-            continue
-        input_tokens = safe_int(getattr(message_metrics, "input_tokens", None))
-        cache_read = safe_int(
-            getattr(message_metrics, "cache_read_tokens", None)
-        )
-        cache_write = safe_int(
-            getattr(message_metrics, "cache_write_tokens", None)
-        )
-        output_tokens = safe_int(
-            getattr(message_metrics, "output_tokens", None)
-        )
-        reasoning_tokens = safe_int(
-            getattr(message_metrics, "reasoning_tokens", None)
-        )
+        message_metrics = message.metrics
+        input_tokens = safe_int(message_metrics.input_tokens)
+        cache_read = safe_int(message_metrics.cache_read_tokens)
+        cache_write = safe_int(message_metrics.cache_write_tokens)
+        output_tokens = safe_int(message_metrics.output_tokens)
+        reasoning_tokens = safe_int(message_metrics.reasoning_tokens)
         if (
             input_tokens is None
             and cache_read is None
@@ -290,20 +282,26 @@ def _added_message_usage(
     return input_total, output_total
 
 
-def _run_output_usage(
+def _run_usage(
     metrics: RunMetrics,
     provider: str | None,
     baseline: UsageBaseline | None = None,
-) -> int | None:
-    """The run's output tokens, with excluded reasoning folded in."""
-    per_model = _per_model_output_tokens(
-        getattr(metrics, "details", None), baseline
+) -> tuple[int | None, int | None]:
+    """The run's input and output tokens, normalized per model when possible."""
+    per_model_input, per_model_output = _per_model_totals(
+        _run_metrics_details(metrics), baseline
     )
-    if per_model is not None:
-        return per_model
+    if per_model_input is not None and per_model_output is not None:
+        return per_model_input, per_model_output
+    input_tokens = safe_int(metrics.input_tokens)
+    cache_read = safe_int(metrics.cache_read_tokens)
+    cache_write = safe_int(metrics.cache_write_tokens)
     output_tokens = safe_int(metrics.output_tokens)
     reasoning_tokens = safe_int(metrics.reasoning_tokens)
     if baseline is not None:
+        input_tokens = _counted_since(input_tokens, baseline.input_tokens)
+        cache_read = _counted_since(cache_read, baseline.cache_read_tokens)
+        cache_write = _counted_since(cache_write, baseline.cache_write_tokens)
         output_tokens = _counted_since(output_tokens, baseline.output_tokens)
         reasoning_tokens = _counted_since(
             reasoning_tokens, baseline.reasoning_tokens
@@ -314,32 +312,9 @@ def _run_output_usage(
         and _provider_excludes_reasoning(provider)
     ):
         output_tokens = (output_tokens or 0) + reasoning_tokens
-    return output_tokens
-
-
-def _run_input_tokens(
-    metrics: RunMetrics,
-    provider: str | None,
-    baseline: UsageBaseline | None = None,
-) -> int | None:
-    """The run's input tokens, with cached prompt tokens folded in per model."""
-    per_model = _per_model_input_tokens(
-        getattr(metrics, "details", None), baseline
-    )
-    if per_model is not None:
-        return per_model
-    input_tokens = safe_int(metrics.input_tokens)
-    cache_read = safe_int(metrics.cache_read_tokens)
-    cache_write = safe_int(metrics.cache_write_tokens)
-    if baseline is not None:
-        input_tokens = _counted_since(input_tokens, baseline.input_tokens)
-        cache_read = _counted_since(cache_read, baseline.cache_read_tokens)
-        cache_write = _counted_since(cache_write, baseline.cache_write_tokens)
-    return total_input_tokens(
-        input_tokens,
-        cache_read,
-        cache_write,
-        provider,
+    return (
+        total_input_tokens(input_tokens, cache_read, cache_write, provider),
+        output_tokens,
     )
 
 
@@ -348,6 +323,10 @@ def _counted_since(now: int | None, was: int) -> int | None:
     if now is None:
         return None
     return max(now - was, 0)
+
+
+_ModelKey = tuple[str, str, str]
+_ModelCounters = tuple[int, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -369,11 +348,11 @@ class UsageBaseline:
     reasoning_tokens: int = 0
     models: tuple[tuple[str, str, str, int, int, int, int, int], ...] = ()
     message_ids: tuple[int, ...] = ()
-    response: Any = field(default=None, compare=False)
+    response: RunOutput | TeamRunOutput | None = field(
+        default=None, compare=False
+    )
 
-    def model_counters(
-        self,
-    ) -> dict[tuple[str, str, str], tuple[int, int, int, int, int]]:
+    def model_counters(self) -> dict[_ModelKey, _ModelCounters]:
         """Per-model counters, keyed the way ``details`` entries identify one.
 
         agno keys ``details`` by the model's role in the run (``model``,
@@ -401,38 +380,63 @@ class UsageBaseline:
         }
 
 
-def usage_baseline(metrics: Any, response: Any = None) -> UsageBaseline | None:
+def _run_metrics_details(
+    metrics: RunMetrics,
+) -> dict[str, list[ModelMetrics]] | None:
+    """Per-model metrics when this agno version tracks them (3.x only)."""
+    details = getattr(metrics, "details", None)
+    if isinstance(details, dict):
+        return cast("dict[str, list[ModelMetrics]]", details)
+    return None
+
+
+def _iter_model_counters(
+    details: dict[str, list[ModelMetrics]] | None,
+) -> Iterator[tuple[_ModelKey, str, _ModelCounters]]:
+    """Yield each model's key, provider and token counters in one traversal."""
+    if not details:
+        return
+    for role, entries in details.items():
+        for entry in entries:
+            yield (
+                (str(role), str(entry.provider), str(entry.id)),
+                str(entry.provider),
+                (
+                    safe_int(entry.input_tokens) or 0,
+                    safe_int(entry.cache_read_tokens) or 0,
+                    safe_int(entry.cache_write_tokens) or 0,
+                    safe_int(entry.output_tokens) or 0,
+                    safe_int(entry.reasoning_tokens) or 0,
+                ),
+            )
+
+
+def usage_baseline(
+    metrics: RunMetrics | None,
+    response: RunOutput | TeamRunOutput | None = None,
+) -> UsageBaseline | None:
     """Snapshot a run's counters, or ``None`` when there is nothing to offset."""
     if not isinstance(metrics, _run_metrics_cls()):
         return None
     models: list[tuple[str, str, str, int, int, int, int, int]] = []
-    details = getattr(metrics, "details", None)
-    if isinstance(details, dict):
-        for role, entries in cast("dict[str, Any]", details).items():
-            if not isinstance(entries, (list, tuple)):
-                continue
-            for entry in cast("Sequence[Any]", entries):
-                models.append(
-                    (
-                        str(role),
-                        str(getattr(entry, "provider", "") or ""),
-                        str(getattr(entry, "id", "") or ""),
-                        safe_int(getattr(entry, "input_tokens", None)) or 0,
-                        safe_int(getattr(entry, "cache_read_tokens", None))
-                        or 0,
-                        safe_int(getattr(entry, "cache_write_tokens", None))
-                        or 0,
-                        safe_int(getattr(entry, "output_tokens", None)) or 0,
-                        safe_int(getattr(entry, "reasoning_tokens", None))
-                        or 0,
-                    )
-                )
-    message_ids: tuple[int, ...] = ()
-    messages = getattr(response, "messages", None)
-    if isinstance(messages, (list, tuple)):
-        message_ids = tuple(
-            id(message) for message in cast("Sequence[Any]", messages)
+    for (role, provider, model_id), _, counters in _iter_model_counters(
+        _run_metrics_details(metrics)
+    ):
+        models.append(
+            (
+                role,
+                provider,
+                model_id,
+                counters[0],
+                counters[1],
+                counters[2],
+                counters[3],
+                counters[4],
+            )
         )
+    message_ids: tuple[int, ...] = ()
+    if response is not None and response.messages is not None:
+        message_ids = tuple(id(message) for message in response.messages)
     return UsageBaseline(
         response=response,
         input_tokens=safe_int(metrics.input_tokens) or 0,
@@ -445,102 +449,40 @@ def usage_baseline(metrics: Any, response: Any = None) -> UsageBaseline | None:
     )
 
 
-def _per_model_input_tokens(
-    details: Any, baseline: UsageBaseline | None = None
-) -> int | None:
-    """Sum each model's input tokens, normalizing with that model's provider.
+def _per_model_totals(
+    details: dict[str, list[ModelMetrics]] | None,
+    baseline: UsageBaseline | None = None,
+) -> tuple[int | None, int | None]:
+    """Sum input and output tokens per model, normalizing with each provider.
 
     With ``baseline``, only the tokens a model added since the baseline run are
     counted: a continuation reports the paused run's counts plus its own, and
     the paused part was already recorded on the first span.
     """
-    if not isinstance(details, dict):
-        return None
-    typed = cast("dict[str, Any]", details)
-    if not typed:
-        return None
+    if not details:
+        return None, None
     known = baseline.model_counters() if baseline is not None else {}
-    total = 0
+    input_total = 0
+    output_total = 0
     counted = False
-    for role, entries in typed.items():
-        if not isinstance(entries, (list, tuple)):
-            continue
-        for entry in cast("Sequence[Any]", entries):
-            input_tokens = safe_int(getattr(entry, "input_tokens", None))
-            cache_read = safe_int(getattr(entry, "cache_read_tokens", None))
-            cache_write = safe_int(getattr(entry, "cache_write_tokens", None))
-            if input_tokens is None and cache_read is None:
-                continue
-            key = (
-                str(role),
-                str(getattr(entry, "provider", "") or ""),
-                str(getattr(entry, "id", "") or ""),
-            )
-            counters = known.get(key)
-            if counters is not None:
-                was_input, was_read, was_write = counters[:3]
-            else:
-                was_input = was_read = was_write = 0
-            input_tokens = max((input_tokens or 0) - was_input, 0)
-            cache_read = max((cache_read or 0) - was_read, 0)
-            cache_write = max((cache_write or 0) - was_write, 0)
-            counted = True
-            total += input_tokens
-            if (
-                _normalize_provider(getattr(entry, "provider", None))
-                in _CACHE_TOKENS_OUTSIDE_INPUT
-            ):
-                total += cache_read + cache_write
-    return total if counted else None
-
-
-def _per_model_output_tokens(
-    details: Any, baseline: UsageBaseline | None = None
-) -> int | None:
-    """Sum each model's output tokens, adding excluded reasoning per model.
-
-    With ``baseline``, only the tokens a model added since the baseline run are
-    counted. Models whose provider reports reasoning outside ``output_tokens``
-    have it folded in; those whose grammar already includes it keep the raw
-    total so the same tokens are not counted twice.
-    """
-    if not isinstance(details, dict):
-        return None
-    typed = cast("dict[str, Any]", details)
-    if not typed:
-        return None
-    known = baseline.model_counters() if baseline is not None else {}
-    total = 0
-    counted = False
-    for role, entries in typed.items():
-        if not isinstance(entries, (list, tuple)):
-            continue
-        for entry in cast("Sequence[Any]", entries):
-            output_tokens = safe_int(getattr(entry, "output_tokens", None))
-            reasoning_tokens = safe_int(
-                getattr(entry, "reasoning_tokens", None)
-            )
-            if output_tokens is None and reasoning_tokens is None:
-                continue
-            key = (
-                str(role),
-                str(getattr(entry, "provider", "") or ""),
-                str(getattr(entry, "id", "") or ""),
-            )
-            counters = known.get(key)
-            if counters is not None:
-                was_output, was_reasoning = counters[-2], counters[-1]
-            else:
-                was_output = was_reasoning = 0
-            output_tokens = max((output_tokens or 0) - was_output, 0)
-            reasoning_tokens = max((reasoning_tokens or 0) - was_reasoning, 0)
-            counted = True
-            total += output_tokens
-            if reasoning_tokens > 0 and _provider_excludes_reasoning(
-                getattr(entry, "provider", None)
-            ):
-                total += reasoning_tokens
-    return total if counted else None
+    for key, provider, counters in _iter_model_counters(details):
+        previous = known.get(key, (0, 0, 0, 0, 0))
+        input_tokens = max(counters[0] - previous[0], 0)
+        cache_read = max(counters[1] - previous[1], 0)
+        cache_write = max(counters[2] - previous[2], 0)
+        output_tokens = max(counters[3] - previous[3], 0)
+        reasoning_tokens = max(counters[4] - previous[4], 0)
+        counted = True
+        input_total += (
+            total_input_tokens(input_tokens, cache_read, cache_write, provider)
+            or 0
+        )
+        output_total += output_tokens
+        if reasoning_tokens > 0 and _provider_excludes_reasoning(provider):
+            output_total += reasoning_tokens
+    if not counted:
+        return None, None
+    return input_total, output_total
 
 
 def safe_float(val: Any) -> float | None:

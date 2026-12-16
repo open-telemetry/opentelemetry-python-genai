@@ -179,24 +179,18 @@ class AgentEventStreamScenario(UsageScenario):
         logger_provider: LoggerProvider,
         vcr: Any,
     ) -> None:
-        from agno.agent import RunCompletedEvent, RunStartedEvent
+        from tests.mock_model import ScriptedModel, message_metrics_cls
 
-        from opentelemetry.instrumentation.genai.agno.utils import (
-            _run_metrics_cls,
+        metrics_cls = message_metrics_cls()
+        response = ModelResponse(
+            content="Conformance stream usage back!",
+            response_usage=metrics_cls(
+                input_tokens=12,
+                output_tokens=8,
+                total_tokens=1020,
+                cache_read_tokens=1000,
+            ),
         )
-
-        metrics_cls = _run_metrics_cls()
-
-        def dispatch(*args: Any, **kwargs: Any) -> Any:
-            yield RunStartedEvent(model_provider="Anthropic")
-            yield RunCompletedEvent(
-                metrics=metrics_cls(
-                    input_tokens=12,
-                    output_tokens=8,
-                    cache_read_tokens=1000,
-                )
-            )
-
         with instrument(
             AgnoInstrumentor(),
             tracer_provider=tracer_provider,
@@ -206,9 +200,13 @@ class AgentEventStreamScenario(UsageScenario):
         ):
             agent = Agent(
                 name="test-conformance-event-stream-agent",
-                model=MockModel(id="mock-model"),
+                model=ScriptedModel([response], provider="Anthropic"),
                 session_id="session-conformance-stream",
             )
-            with patch("agno.agent._run.run_dispatch", side_effect=dispatch):
-                for _ in agent.run("hello conformance stream", stream=True):
-                    pass
+            list(
+                agent.run(
+                    "hello conformance stream",
+                    stream=True,
+                    stream_events=True,
+                )
+            )
