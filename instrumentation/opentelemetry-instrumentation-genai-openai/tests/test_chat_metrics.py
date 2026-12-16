@@ -18,19 +18,17 @@ from opentelemetry.util.genai.utils import is_experimental_mode
 
 _DURATION_BUCKETS = (
     0.01,
-    0.02,
-    0.04,
-    0.08,
-    0.16,
-    0.32,
-    0.64,
-    1.28,
-    2.56,
-    5.12,
-    10.24,
-    20.48,
-    40.96,
-    81.92,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30,
+    60,
 )
 _TOKEN_USAGE_BUCKETS = (
     1,
@@ -126,7 +124,7 @@ def test_chat_completion_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -203,7 +201,7 @@ async def test_async_chat_completion_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )

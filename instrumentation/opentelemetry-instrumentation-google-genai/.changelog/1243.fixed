@@ -1,0 +1,1 @@
+Include thinking tokens in `gen_ai.usage.output_tokens` for `interactions.create`, as `generate_content` already does.

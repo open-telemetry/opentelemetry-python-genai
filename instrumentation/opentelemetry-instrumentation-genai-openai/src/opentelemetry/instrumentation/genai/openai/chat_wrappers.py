@@ -21,8 +21,6 @@ from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamWrapper,
-    finalize_on_aclose,
-    finalize_on_close,
 )
 from opentelemetry.util.genai.types import (
     OutputMessage,
@@ -244,11 +242,7 @@ class ChatStreamWrapper(
         # ChatCompletionStream (chat.completions.stream()) closes this HTTP
         # response directly instead of the stream, so that close has to
         # finalize telemetry too.
-        return finalize_on_close(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_close(self._self_stream.response)
 
 
 class AsyncChatStreamWrapper(
@@ -273,11 +267,7 @@ class AsyncChatStreamWrapper(
     @property
     def response(self) -> _http_lib.Response:
         # See ChatStreamWrapper.response.
-        return finalize_on_aclose(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 class ChatStreamManagerWrapper(ObjectProxy, Generic[ResponseFormatT]):

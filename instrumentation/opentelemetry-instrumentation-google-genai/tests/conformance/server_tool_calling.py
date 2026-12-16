@@ -36,7 +36,7 @@ def _output_parts(report: LiveCheckReport) -> list[dict[str, Any]]:
 class GenerateContentServerToolCallingScenario(Scenario):
     expected_spans = {"generate_content": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 
@@ -104,7 +104,7 @@ class GenerateContentServerToolCallingScenario(Scenario):
 class InteractionsServerToolCallingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 
