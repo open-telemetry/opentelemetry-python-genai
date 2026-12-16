@@ -21,12 +21,6 @@ from .test_utils import (
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def fixture_vcr() -> None:
-    """These tests build chunks in memory, so no cassette is involved."""
-    return
-
-
 def _chunk(
     delta: dict, finish_reason: str | None = None
 ) -> ChatCompletionChunk:
