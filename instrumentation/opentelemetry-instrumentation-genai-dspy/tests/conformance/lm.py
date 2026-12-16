@@ -107,7 +107,13 @@ class LMScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.cache_read.input_tokens",
+        "gen_ai.client.inference.usage.cache_write.input_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -210,7 +216,10 @@ class LMResponsesScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -308,7 +317,10 @@ class LMStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
