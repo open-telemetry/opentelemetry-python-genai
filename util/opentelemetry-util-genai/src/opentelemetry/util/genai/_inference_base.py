@@ -120,20 +120,6 @@ class _BaseInferenceInvocation(GenAIInvocation):
     def _inference_data(self) -> _InferenceData:
         """Return the typed data container backing shared inference accessors."""
 
-    def _get_metric_attributes(self) -> dict[str, AttributeValue]:
-        data = self._inference_data
-        attrs = dict(self._start_attributes)
-        optional_attrs = (
-            (GenAI.GEN_AI_PROVIDER_NAME, data.provider_name),
-            (GenAI.GEN_AI_REQUEST_MODEL, data.request_model),
-            (GenAI.GEN_AI_RESPONSE_MODEL, data.response_model),
-            (server_attributes.SERVER_ADDRESS, data.server_address),
-            (server_attributes.SERVER_PORT, data.server_port),
-        )
-        attrs.update({k: v for k, v in optional_attrs if v is not None})
-        attrs.update(self.metric_attributes)
-        return attrs
-
     def _record_token_metrics(
         self, attributes: dict[str, AttributeValue]
     ) -> None:
