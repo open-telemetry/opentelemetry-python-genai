@@ -12,6 +12,13 @@ from opentelemetry.instrumentation.genai.openai.chat_wrappers import (
     ChatStreamWrapper,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.utils import is_experimental_mode
+
+from .test_utils import (
+    DEFAULT_MODEL,
+    USER_ONLY_PROMPT,
+    assert_all_attributes,
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -99,3 +106,86 @@ def test_streamed_content_is_still_buffered_when_capture_is_on(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
     assert "gen_ai.output.messages" in span.attributes
+
+
+def test_public_stream_capture_off_does_not_buffer_content(
+    span_exporter, openai_client, instrument_no_content, vcr
+) -> None:
+    """#1236: the instrumented sync client carries capture off end to end."""
+    response_id = response_model = None
+    usage = None
+    with vcr.use_cassette("test_chat_completion_streaming.yaml"):
+        stream = openai_client.chat.completions.create(
+            model=DEFAULT_MODEL,
+            messages=USER_ONLY_PROMPT,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        for chunk in stream:
+            if chunk.id:
+                response_id = chunk.id
+            if chunk.model:
+                response_model = chunk.model
+            if chunk.usage is not None:
+                usage = chunk.usage
+
+    (choice,) = stream._self_choice_buffers
+    assert choice.text_content == []
+    assert choice.refusal == []
+    assert choice.tool_calls_buffers == []
+
+    assert usage is not None
+    (span,) = span_exporter.get_finished_spans()
+    assert_all_attributes(
+        span,
+        DEFAULT_MODEL,
+        is_experimental_mode(),
+        response_id,
+        response_model,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    )
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert "gen_ai.output.messages" not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_public_stream_capture_off_does_not_buffer_content(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+) -> None:
+    """#1236: the instrumented async client carries capture off end to end."""
+    response_id = response_model = None
+    usage = None
+    with vcr.use_cassette("test_async_chat_completion_streaming.yaml"):
+        stream = await async_openai_client.chat.completions.create(
+            model=DEFAULT_MODEL,
+            messages=USER_ONLY_PROMPT,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        async for chunk in stream:
+            if chunk.id:
+                response_id = chunk.id
+            if chunk.model:
+                response_model = chunk.model
+            if chunk.usage is not None:
+                usage = chunk.usage
+
+    (choice,) = stream._self_choice_buffers
+    assert choice.text_content == []
+    assert choice.refusal == []
+    assert choice.tool_calls_buffers == []
+
+    assert usage is not None
+    (span,) = span_exporter.get_finished_spans()
+    assert_all_attributes(
+        span,
+        DEFAULT_MODEL,
+        is_experimental_mode(),
+        response_id,
+        response_model,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    )
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert "gen_ai.output.messages" not in span.attributes
