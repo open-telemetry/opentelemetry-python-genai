@@ -7,9 +7,9 @@ import array
 import base64
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from openai import AsyncStream, Stream
 from openai.types import Completion, CreateEmbeddingResponse
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from openai.resources.completions import (
         Completions as LegacyCompletions,
     )
+    from openai.types.chat import CompletionCreateParams
 
 _logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ def _create_embedding_invocation(
 
 @contextmanager
 def _capture_chat_request(
-    kwargs: dict[str, Any],
+    kwargs: CompletionCreateParams,
     invocation: InferenceInvocation,
     capture_content: bool,
 ) -> Iterator[None]:
@@ -109,8 +110,11 @@ def _capture_chat_request(
         yield
         return
 
-    messages_capture = IteratorCapture.from_property(kwargs, "messages")
-    tools_capture = IteratorCapture.from_property(kwargs, "tools")
+    # IteratorCapture rewrites the request properties in place; TypedDict keys
+    # are not visible to a MutableMapping[str, object] parameter.
+    properties = cast("MutableMapping[str, object]", kwargs)
+    messages_capture = IteratorCapture.from_property(properties, "messages")
+    tools_capture = IteratorCapture.from_property(properties, "tools")
     try:
         yield
     finally:
