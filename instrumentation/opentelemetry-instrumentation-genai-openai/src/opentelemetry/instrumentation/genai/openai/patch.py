@@ -363,8 +363,17 @@ def _stop_completion(
 
 def _set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
-    result: CreateEmbeddingResponse,
+    result: CreateEmbeddingResponse | ParsableResponse,
 ) -> None:
+    if isinstance(result, ParsableResponse):
+        if inspect.iscoroutinefunction(result.parse):
+            # Async with_streaming_response: the caller awaits parse(), which
+            # reads the body, so there is nothing to record yet.
+            return
+        # with_raw_response / sync with_streaming_response: parse() memoizes its
+        # result so the caller's own parse() returns the same object.
+        result = result.parse()
+
     if getattr(result, "model", None):
         invocation.response_model_name = result.model
 
@@ -393,7 +402,7 @@ def _set_embeddings_response_properties(
 
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
-    result: CreateEmbeddingResponse,
+    result: CreateEmbeddingResponse | ParsableResponse,
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 

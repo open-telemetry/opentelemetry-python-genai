@@ -411,3 +411,27 @@ def test_embeddings_token_metrics(
 
     # Verify the token counts match what was reported in the response
     assert input_token_point.sum == response.usage.prompt_tokens
+
+
+def test_embeddings_with_raw_response(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    """Test that embeddings.with_raw_response.create records response attributes."""
+    latest_experimental_enabled = is_experimental_mode()
+    input_text = "This is a test for embeddings token metrics"
+
+    with vcr.use_cassette("test_embeddings_token_metrics.yaml"):
+        raw_response = openai_client.embeddings.with_raw_response.create(
+            model=DEFAULT_EMBEDDING_MODEL,
+            input=input_text,
+        )
+        response = raw_response.parse()
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_embedding_attributes(
+        spans[0],
+        DEFAULT_EMBEDDING_MODEL,
+        latest_experimental_enabled,
+        response,
+    )
