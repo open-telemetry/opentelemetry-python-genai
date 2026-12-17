@@ -19,6 +19,8 @@ interactions:
       X-Amz-Date:
       - !!binary |
         MjAyNjExMDlUMjIwNDQ0Wg==
+      X-Amzn-Bedrock-Service-Tier:
+      - priority
       amz-sdk-invocation-id:
       - !!binary |
         MWI4MzQ4MWUtODljNy00YjMyLWI0MGMtZDBkMDIzNDNkMmE0
@@ -92,6 +94,8 @@ interactions:
       - chunked
       X-Amzn-Bedrock-Content-Type:
       - application/json
+      X-Amzn-Bedrock-Service-Tier:
+      - priority
     status:
       code: 200
       message: OK

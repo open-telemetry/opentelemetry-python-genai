@@ -19,6 +19,8 @@ interactions:
       X-Amz-Date:
       - !!binary |
         MjAyNjExMDlUMjIwNDM2Wg==
+      X-Amzn-Bedrock-Service-Tier:
+      - flex
       amz-sdk-invocation-id:
       - !!binary |
         YTZhYjRhNTgtNDE2YS00YTJkLWI5YzYtNWY5Mjc3ZjcyMmI0
@@ -51,6 +53,8 @@ interactions:
       - '345'
       X-Amzn-Bedrock-Output-Token-Count:
       - '10'
+      X-Amzn-Bedrock-Service-Tier:
+      - flex
     status:
       code: 200
       message: OK

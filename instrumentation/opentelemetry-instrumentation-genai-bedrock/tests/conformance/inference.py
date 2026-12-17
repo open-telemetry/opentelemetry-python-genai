@@ -13,11 +13,14 @@ from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+from ._service_tier import assert_service_tier
 
 
 class InferenceScenario(Scenario):
@@ -39,6 +42,10 @@ class InferenceScenario(Scenario):
             message_substring="gen_ai.response.model",
         ),
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier(report, request="priority", response="default")
 
     def run(
         self,
@@ -73,4 +80,5 @@ class InferenceScenario(Scenario):
                         "topP": 1,
                         "stopSequences": ["|"],
                     },
+                    serviceTier={"type": "priority"},
                 )

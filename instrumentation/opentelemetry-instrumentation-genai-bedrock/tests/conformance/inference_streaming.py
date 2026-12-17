@@ -20,6 +20,8 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from ._service_tier import assert_service_tier
+
 
 class InferenceStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
@@ -56,6 +58,13 @@ class InferenceStreamingScenario(Scenario):
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
         )
+        # ConverseStream reports the tier only in the final metadata event.
+        assert_service_tier(
+            report,
+            request="priority",
+            response="priority",
+            timing_response=None,
+        )
 
     def run(
         self,
@@ -90,6 +99,7 @@ class InferenceStreamingScenario(Scenario):
                         "topP": 1,
                         "stopSequences": ["|"],
                     },
+                    serviceTier={"type": "priority"},
                 )
                 stream = response.get("stream")
                 if stream:

@@ -19,11 +19,14 @@ interactions:
           "stopSequences": [
             "|"
           ]
+        },
+        "serviceTier": {
+          "type": "priority"
         }
       }
     headers:
       Content-Length:
-      - '170'
+      - '207'
       Content-Type:
       - !!binary |
         YXBwbGljYXRpb24vanNvbg==
@@ -61,6 +64,9 @@ interactions:
               ],
               "role": "assistant"
             }
+          },
+          "serviceTier": {
+            "type": "default"
           },
           "stopReason": "max_tokens",
           "usage": {
