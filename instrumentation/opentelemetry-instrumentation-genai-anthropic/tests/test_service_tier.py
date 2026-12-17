@@ -66,6 +66,37 @@ def test_messages_create_records_service_tier(
     _assert_metrics_response_tier(metric_reader, TOKEN_METRICS, "standard")
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="extra_body_only"),
+        pytest.param(
+            {"service_tier": "auto"},
+            id="extra_body_overrides_kwarg",
+            marks=pytest.mark.skipif(
+                "service_tier"
+                not in inspect.signature(Messages.create).parameters,
+                reason="installed anthropic does not accept service_tier",
+            ),
+        ),
+    ],
+)
+def test_messages_create_records_service_tier_from_extra_body(
+    span_exporter, anthropic_client, instrument_no_content, vcr, kwargs
+):
+    with vcr.use_cassette("inference_conformance.yaml"):
+        anthropic_client.messages.create(
+            model=MODEL,
+            max_tokens=100,
+            messages=MESSAGES,
+            extra_body={"service_tier": "standard_only"},
+            **kwargs,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "standard_only"
+
+
 def _create_stream(client):
     return client.messages.create(
         model=MODEL, max_tokens=100, messages=MESSAGES, stream=True

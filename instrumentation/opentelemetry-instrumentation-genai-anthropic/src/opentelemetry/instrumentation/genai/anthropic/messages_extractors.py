@@ -331,6 +331,11 @@ def extract_params(  # pylint: disable=too-many-locals
         ):
             top_k = body_top_k
 
+        # The SDK merges extra_body over the request body, so it wins.
+        body_service_tier = body.get("service_tier")
+        if isinstance(body_service_tier, str):
+            service_tier = body_service_tier
+
     return MessageRequestParams(
         model=model,
         max_tokens=max_tokens,
