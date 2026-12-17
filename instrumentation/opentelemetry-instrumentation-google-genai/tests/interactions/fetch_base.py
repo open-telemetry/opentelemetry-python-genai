@@ -556,7 +556,8 @@ class TestCase(CommonTestCaseBase):
                 f"fetch_response must not report token usage, got {attribute}",
             )
         self.assertEqual(
-            self.otel.get_metrics_data_named("gen_ai.client.token.usage"), []
+            {metric.name for metric in self.otel.get_metrics_data()},
+            {"gen_ai.client.operation.duration"},
         )
 
     def test_records_duration_metric(self) -> None:

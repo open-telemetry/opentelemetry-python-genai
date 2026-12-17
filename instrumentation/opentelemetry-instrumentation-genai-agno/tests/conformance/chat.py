@@ -157,7 +157,13 @@ class ChatScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.cache_read.input_tokens",
+        "gen_ai.client.inference.usage.cache_write.input_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
     expected_violations = _OPENAI_CHAT_GAPS
 
@@ -256,7 +262,12 @@ class ChatGeminiScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.cache_read.input_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
     expected_violations = _GEMINI_CHAT_GAPS
 
@@ -342,9 +353,13 @@ class ChatStreamingScenario(Scenario):
     expected_spans = {"chat": 4}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _OPENAI_CHAT_GAPS
 
@@ -474,9 +489,13 @@ class ChatGeminiStreamingScenario(Scenario):
     expected_spans = {"chat": 2}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _GEMINI_CHAT_GAPS
 
@@ -556,7 +575,10 @@ class ChatToolCallingScenario(Scenario):
     expected_spans = {"chat": 2, "execute_tool": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.execute_tool.duration",
     )
     expected_violations = _OPENAI_CHAT_GAPS
@@ -687,7 +709,10 @@ class ChatMultimodalScenario(Scenario):
     expected_spans = {"chat": 2}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = _OPENROUTER_CHAT_GAPS
 
@@ -867,9 +892,12 @@ class ChatAudioOutputScenario(Scenario):
     expected_spans = {"chat": 2}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
     expected_violations = _OPENAI_AUDIO_STREAM_GAPS
 
@@ -989,7 +1017,10 @@ class ChatOpenAIResponsesScenario(Scenario):
     expected_spans = {"chat": 4, "execute_tool": 4}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.execute_tool.duration",
     )
     expected_violations = _OPENAI_CHAT_GAPS

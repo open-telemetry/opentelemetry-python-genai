@@ -344,10 +344,10 @@ class StreamingTestCase(TestCase):
         )
 
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )
 
     def test_log_has_extra_genai_attributes(self):

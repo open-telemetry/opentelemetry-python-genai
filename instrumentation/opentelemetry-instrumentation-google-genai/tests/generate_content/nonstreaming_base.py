@@ -816,7 +816,12 @@ class NonStreamingTestCase(TestCase):
     def test_records_metrics_data(self):
         self.configure_valid_response()
         self.generate_content(model="gemini-2.0-flash", contents="Some input")
-        self.otel.assert_has_metrics_data_named("gen_ai.client.token.usage")
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.operation.input_tokens"
+        )
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.operation.output_tokens"
+        )
         self.otel.assert_has_metrics_data_named(
             "gen_ai.client.inference.duration"
         )
@@ -837,12 +842,8 @@ class NonStreamingTestCase(TestCase):
         )
 
         (token_metric,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.token.usage"
+            "gen_ai.client.inference.operation.output_tokens"
         )
-        output_points = [
-            point
-            for point in token_metric.data.data_points
-            if point.attributes["gen_ai.token.type"] == "output"
-        ]
+        output_points = token_metric.data.data_points
         self.assertEqual(len(output_points), 1)
         self.assertEqual(output_points[0].sum, 456 + 17)
