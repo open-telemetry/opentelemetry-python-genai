@@ -312,8 +312,11 @@ def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
 
     package_py_files = sorted((pkg_dir / "src").glob("**/package.py"))
 
+    if pyproject_instruments_raw is None and pyproject_instruments_any_raw:
+        return errors
+
     if pyproject_instruments_raw is None and not package_py_files:
-        if is_instrumentation and not pyproject_instruments_any_raw:
+        if is_instrumentation:
             errors.append(
                 f"{pkg_dir.name}: instrumentation package must declare a non-empty "
                 "[project.optional-dependencies] instruments (or instruments-any) extra"

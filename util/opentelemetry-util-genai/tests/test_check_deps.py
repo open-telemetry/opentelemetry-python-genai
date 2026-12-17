@@ -217,7 +217,12 @@ class TestCheckInstrumentsMatch(unittest.TestCase):
             / "instrumentation"
             / "opentelemetry-instrumentation-genai-any"
         )
-        (instr_dir / "src").mkdir(parents=True)
+        src_dir = instr_dir / "src" / "pkg"
+        src_dir.mkdir(parents=True)
+        (src_dir / "package.py").write_text(
+            '_instruments = ("some-pkg >= 1.0.0, < 2",)\n',
+            encoding="utf-8",
+        )
         pyproject = {
             "project": {
                 "optional-dependencies": {
