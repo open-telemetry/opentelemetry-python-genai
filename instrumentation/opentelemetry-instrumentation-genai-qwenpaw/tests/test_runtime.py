@@ -649,7 +649,10 @@ async def test_caller_error_in_aclosing(
     assert span.status.status_code is (
         StatusCode.ERROR if v2_0_0 else StatusCode.UNSET
     )
-    assert span.attributes.get(ERROR_TYPE) != "ValueError"
+    if v2_0_0:
+        assert span.attributes[ERROR_TYPE] == "RuntimeError"
+    else:
+        assert ERROR_TYPE not in span.attributes
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
     assert output_text(span) == ["Runtime reply."]
 
