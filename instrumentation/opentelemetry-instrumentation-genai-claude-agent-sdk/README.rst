@@ -107,10 +107,11 @@ Traces stay off until all three switches are set::
     export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
     export OTEL_TRACES_EXPORTER=otlp
 
-Set ``OTEL_TRACES_EXPORTER`` to an exporter the CLI supports, for example
-``otlp``. Leaving it unset or empty, or setting it to ``none``, does not enable
-built-in tracing. Setting it alone is not enough, and neither is the beta flag
-without it.
+Set ``OTEL_TRACES_EXPORTER`` to ``otlp``. The CLI also accepts ``console``, but
+the SDK uses standard output as its message channel, so do not use ``console``
+with the SDK. Leaving the variable unset or empty, or setting it to ``none``,
+does not enable built-in tracing. Setting it alone is not enough, and neither
+is the beta flag without it.
 
 The three can be set in the process environment or in ``ClaudeAgentOptions.env``.
 A value in ``ClaudeAgentOptions.env`` overrides the process environment.
