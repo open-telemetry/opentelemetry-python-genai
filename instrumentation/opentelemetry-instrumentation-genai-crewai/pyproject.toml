@@ -32,6 +32,8 @@ dependencies = [
 
 [project.optional-dependencies]
 instruments = [
+  # Older releases set CrewAI's own global TracerProvider when none is set,
+  # exporting our spans (and captured content) to telemetry.crewai.com.
   "crewai >= 1.15.15, < 2",
 ]
 
