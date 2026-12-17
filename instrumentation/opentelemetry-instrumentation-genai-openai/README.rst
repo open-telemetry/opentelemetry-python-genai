@@ -69,8 +69,8 @@ Fetching a stored response with ``client.responses.retrieve(...)`` performs no
 inference, so it is reported as a ``fetch_response`` operation rather than as an
 inference call. The span includes the response identifier, model, status,
 finish reasons, and any token counts returned by the provider. Those counts
-describe the original generation. Repeated reads do not emit additional
-``gen_ai.client.token.usage`` measurements.
+describe the original generation, so fetches don't record token usage
+metrics.
 
 Make sure to configure OpenTelemetry tracing, logging, and events to capture all telemetry emitted by the instrumentation.
 
