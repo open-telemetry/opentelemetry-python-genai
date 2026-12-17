@@ -2035,14 +2035,21 @@ def test_chat_openai_flex_tier_token_details(
     assert span.attributes["gen_ai.request.service_tier"] == "flex"
     assert span.attributes["gen_ai.response.service_tier"] == "flex"
 
-    metrics = metric_reader.get_metrics_data().resource_metrics[0]
-    (duration,) = [
-        metric
-        for metric in metrics.scope_metrics[0].metrics
-        if metric.name == "gen_ai.client.inference.duration"
-    ]
-    (point,) = duration.data.data_points
-    assert point.attributes["gen_ai.response.service_tier"] == "flex"
+    metrics = {
+        metric.name: metric
+        for metric in metric_reader.get_metrics_data()
+        .resource_metrics[0]
+        .scope_metrics[0]
+        .metrics
+    }
+    assert "gen_ai.client.inference.duration" in metrics
+    assert "gen_ai.client.inference.operation.input_tokens" in metrics
+    for name, metric in metrics.items():
+        for point in metric.data.data_points:
+            assert (
+                point.attributes["gen_ai.response.service_tier"] == "flex"
+            ), name
+            assert "gen_ai.request.service_tier" not in point.attributes
 
 
 @pytest.mark.vcr()

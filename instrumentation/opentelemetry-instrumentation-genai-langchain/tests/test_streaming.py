@@ -12,7 +12,12 @@ the same either way.
 import asyncio
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    SystemMessage,
+)
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
@@ -147,73 +152,51 @@ def test_astream_records_stream_attributes_and_timing_metrics(
     _assert_stream_metrics(metric_reader)
 
 
-def _fake_stream_with_service_tier(
-    self, messages, stop=None, run_manager=None, **kwargs
-):
-    yield from _fake_stream(self, messages)
-    # langchain-openai reports the tier only on the chunk with the finish reason.
-    yield ChatGenerationChunk(
-        message=AIMessageChunk(content=""),
-        generation_info={"finish_reason": "stop", "service_tier": "default"},
-    )
-
-
-async def _fake_astream_with_service_tier(
-    self, messages, stop=None, run_manager=None, **kwargs
-):
-    for chunk in _fake_stream_with_service_tier(self, messages):
-        yield chunk
-
-
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_stream_records_service_tier(
+# langchain-openai only surfaces the response tier on the chunk carrying the
+# finish reason, so it arrives after the first chunk.
+@pytest.mark.skipif(
+    "service_tier" not in ChatOpenAI.model_fields,
+    reason="older langchain-openai doesn't surface the service tier",
+)
+@pytest.mark.cassette("inference_streaming_conformance")
+@pytest.mark.vcr()
+def test_stream_records_late_service_tier(
     span_exporter,
     metric_reader,
     start_instrumentation,
     chat_openai_gpt_3_5_turbo_model,
-    monkeypatch,
-    asynchronous,
 ):
-    monkeypatch.setattr(ChatOpenAI, "_stream", _fake_stream_with_service_tier)
-    monkeypatch.setattr(
-        ChatOpenAI, "_astream", _fake_astream_with_service_tier
+    llm = chat_openai_gpt_3_5_turbo_model.model_copy(
+        update={"service_tier": "auto", "stream_usage": True}
     )
-    messages = [HumanMessage(content="What is the capital of France?")]
-
-    async def drain():
-        return [
-            chunk
-            async for chunk in chat_openai_gpt_3_5_turbo_model.astream(
-                messages, service_tier="auto"
-            )
-        ]
-
-    if asynchronous:
-        asyncio.run(drain())
-    else:
-        list(
-            chat_openai_gpt_3_5_turbo_model.stream(
-                messages, service_tier="auto"
-            )
+    list(
+        llm.stream(
+            [
+                SystemMessage(content="You are a helpful assistant!"),
+                HumanMessage(content="What is the capital of France?"),
+            ]
         )
+    )
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes["gen_ai.request.service_tier"] == "auto"
     assert span.attributes["gen_ai.response.service_tier"] == "default"
 
+    timing_metrics = {
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
+    }
     metrics = _metrics_by_name(metric_reader)
-    (duration_point,) = metrics[
-        "gen_ai.client.inference.duration"
-    ].data.data_points
-    assert (
-        duration_point.attributes["gen_ai.response.service_tier"] == "default"
-    )
-    assert "gen_ai.request.service_tier" not in duration_point.attributes
-    # The tier arrives after the first chunk, so timing metrics don't carry it.
-    (ttfc_point,) = metrics[
-        "gen_ai.client.inference.time_to_first_chunk"
-    ].data.data_points
-    assert "gen_ai.response.service_tier" not in ttfc_point.attributes
+    assert timing_metrics < metrics.keys()
+    assert "gen_ai.client.inference.operation.input_tokens" in metrics
+    for name, metric in metrics.items():
+        expected = None if name in timing_metrics else "default"
+        for point in metric.data.data_points:
+            assert (
+                point.attributes.get("gen_ai.response.service_tier")
+                == expected
+            ), name
+            assert "gen_ai.request.service_tier" not in point.attributes
 
 
 def test_non_streamed_call_omits_stream_telemetry(

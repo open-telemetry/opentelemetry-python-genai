@@ -28,6 +28,8 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from .inference import assert_service_tiers
+
 
 class InferenceStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
@@ -67,6 +69,7 @@ class InferenceStreamingScenario(Scenario):
             "streaming chat should set gen_ai.request.stream=true on the chat "
             f"span; saw {stream_values}"
         )
+        assert_service_tiers(report)
 
     def run(
         self,
@@ -98,6 +101,7 @@ class InferenceStreamingScenario(Scenario):
                     presence_penalty=0.5,
                     stop_sequences=["\n", "Human:", "AI:"],
                     seed=100,
+                    service_tier="auto",
                     stream_usage=True,
                 )
                 with vcr.use_cassette("inference_streaming_conformance.yaml"):
