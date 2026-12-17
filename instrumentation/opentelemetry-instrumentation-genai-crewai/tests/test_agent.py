@@ -269,6 +269,50 @@ def test_crew_tool_spans_nest_under_agent(
     )
 
 
+@pytest.mark.usefixtures("instrument_crewai")
+def test_delegated_agent_nests_under_delegate_tool(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    delegate = (
+        "Thought: I should delegate.\nAction: Delegate work to coworker\n"
+        'Action Input: {"task": "Add 2 and 3", "context": "", '
+        '"coworker": "Adder"}'
+    )
+    manager = Agent(
+        role="Manager",
+        goal="Delegate",
+        backstory="You delegate.",
+        llm=ScriptedLLM(responses=[delegate, TASK_ANSWER]),
+        allow_delegation=True,
+        max_retry_limit=0,
+    )
+    adder = Agent(
+        role="Adder",
+        goal="Add numbers",
+        backstory="You add numbers.",
+        llm=ScriptedLLM(responses=[REACT_ADD, TASK_ANSWER]),
+        tools=[AddTool()],
+        max_retry_limit=0,
+    )
+
+    Crew(agents=[manager, adder], tasks=[_task(manager)]).kickoff()
+
+    agents = {
+        (s.attributes or {})[GenAI.GEN_AI_AGENT_NAME]: s
+        for s in _spans(span_exporter, "invoke_agent")
+    }
+    tools = {
+        (s.attributes or {})[GenAI.GEN_AI_TOOL_NAME]: s
+        for s in _spans(span_exporter, "execute_tool")
+    }
+    assert agents.keys() == {"Manager", "Adder"}
+    delegate_tool = tools["delegate_work_to_coworker"]
+    _assert_child_of(delegate_tool, agents["Manager"])
+    _assert_child_of(agents["Adder"], delegate_tool)
+    _assert_child_of(tools["add"], agents["Adder"])
+    assert (tools["add"].attributes or {})[GenAI.GEN_AI_AGENT_NAME] == "Adder"
+
+
 def _react_tool_span(
     span_exporter: InMemorySpanExporter, tool: FlakyAddTool, *, run_async: bool
 ) -> ReadableSpan:

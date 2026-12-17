@@ -33,6 +33,7 @@ from opentelemetry.util.genai.types import (
 from opentelemetry.util.genai.utils import (
     decode_base64,
     image_from_url,
+    object_to_any_value,
     tool_arguments_to_any_value,
 )
 
@@ -102,37 +103,53 @@ def kickoff_messages_to_input_messages(
                 role=Role.USER.value, parts=[TextPart(content=messages)]
             )
         ]
-    return [_to_input_message(message) for message in messages]
+    result: list[InputMessage] = []
+    for message in messages:
+        converted = _to_input_message(message)
+        if converted is not None:
+            result.append(converted)
+    return result
 
 
-def _to_input_message(message: LLMMessage) -> InputMessage:
-    content: str | list[dict[str, Any]] | None = None
-    if "content" in message:
-        content = message["content"]
-    role = message["role"]
+def _to_input_message(message: object) -> InputMessage | None:
+    mapping = _mapping(message)
+    if mapping is None:
+        return None
+    role = _str(mapping.get("role"))
+    if role is None:
+        return None
+    content = mapping.get("content")
     if role == Role.TOOL.value:
-        tool_call_id: str | None = None
-        if "tool_call_id" in message:
-            tool_call_id = message["tool_call_id"]
         return InputMessage(
             role=role,
-            parts=[ToolCallResponsePart(response=content, id=tool_call_id)],
+            parts=[
+                ToolCallResponsePart(
+                    response=object_to_any_value(content),
+                    id=_str(mapping.get("tool_call_id")),
+                )
+            ],
         )
     parts = _content_parts(content)
-    if "tool_calls" in message:
-        for tool_call in message["tool_calls"]:
-            part = _tool_call_part(tool_call)
-            if part is not None:
-                parts.append(part)
-    name: str | None = None
-    if "name" in message:
-        name = message["name"]
-    return InputMessage(role=role, parts=parts, name=name)
+    tool_calls = _sequence(mapping.get("tool_calls"))
+    if tool_calls is not None:
+        for tool_call in tool_calls:
+            tool_call_mapping = _mapping(tool_call)
+            if tool_call_mapping is not None:
+                part = _tool_call_part(tool_call_mapping)
+                if part is not None:
+                    parts.append(part)
+    return InputMessage(role=role, parts=parts, name=_str(mapping.get("name")))
 
 
 def _mapping(value: object) -> Mapping[str, object] | None:
     if isinstance(value, Mapping):
         return cast("Mapping[str, object]", value)
+    return None
+
+
+def _sequence(value: object) -> Sequence[object] | None:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return cast("Sequence[object]", value)
     return None
 
 
@@ -151,18 +168,21 @@ def _tool_call_part(tool_call: Mapping[str, object]) -> MessagePart | None:
     )
 
 
-def _content_parts(
-    content: str | list[dict[str, Any]] | None,
-) -> list[MessagePart]:
+def _content_parts(content: object) -> list[MessagePart]:
     if content is None:
         return []
     if isinstance(content, str):
         return [TextPart(content=content)]
+    blocks = _sequence(content)
+    if blocks is None:
+        return []
     parts: list[MessagePart] = []
-    for block in content:
-        part = _content_block_part(block)
-        if part is not None:
-            parts.append(part)
+    for block in blocks:
+        block_mapping = _mapping(block)
+        if block_mapping is not None:
+            part = _content_block_part(block_mapping)
+            if part is not None:
+                parts.append(part)
     return parts
 
 

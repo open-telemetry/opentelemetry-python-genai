@@ -24,7 +24,6 @@ from crewai.llms.base_llm import BaseLLM
 from crewai.task import Task
 from crewai.tools.base_tool import Tool
 from crewai.tools.structured_tool import CrewStructuredTool
-from crewai.tools.tool_calling import InstructorToolCalling, ToolCalling
 from crewai.tools.tool_failure import ToolFailure
 from crewai.utilities.agent_utils import (
     extract_tool_call_info,
@@ -88,7 +87,6 @@ class _ReactCall:
 
     usage: ToolUsage
     tool: CrewStructuredTool | None
-    arguments: dict[str, Any] | None
     invocation: ToolInvocation | None = None
     error: BaseException | None = None
     result: object = None
@@ -143,12 +141,11 @@ def _record_agent_output(
         invocation.output_messages = agent_output_to_output_messages(result)
 
 
-def _start_execute_task(
-    handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
-) -> LocalAgentInvocation:
-    invocation = _start_agent(handler, agent)
+def _populate_execute_task(
+    invocation: LocalAgentInvocation, agent: Agent, bound: dict[str, Any]
+) -> None:
     if not invocation.should_capture_content:
-        return invocation
+        return
     tools = bound.get("tools")
     invocation.tool_definitions = tool_definitions(
         tools if tools is not None else agent.tools or []
@@ -159,7 +156,6 @@ def _start_execute_task(
         invocation.input_messages = task_to_input_messages(
             task, context if isinstance(context, str) else None
         )
-    return invocation
 
 
 def agent_execute_task(handler: TelemetryHandler) -> _Wrapper[Agent]:
@@ -173,11 +169,12 @@ def agent_execute_task(handler: TelemetryHandler) -> _Wrapper[Agent]:
         task = bound.get("task")
         if _is_retry(instance, task):
             return wrapped(*args, **kwargs)
-        invocation = _start_execute_task(handler, instance, bound)
+        invocation = _start_agent(handler, instance)
         with (
             invocation,
             _agent_scope(instance, task if isinstance(task, Task) else None),
         ):
+            _populate_execute_task(invocation, instance, bound)
             result = wrapped(*args, **kwargs)
             _record_agent_output(invocation, result)
         return result
@@ -196,11 +193,12 @@ def agent_aexecute_task(handler: TelemetryHandler) -> _Wrapper[Agent]:
         task = bound.get("task")
         if _is_retry(instance, task):
             return await wrapped(*args, **kwargs)
-        invocation = _start_execute_task(handler, instance, bound)
+        invocation = _start_agent(handler, instance)
         with (
             invocation,
             _agent_scope(instance, task if isinstance(task, Task) else None),
         ):
+            _populate_execute_task(invocation, instance, bound)
             result = await wrapped(*args, **kwargs)
             _record_agent_output(invocation, result)
         return result
@@ -214,19 +212,17 @@ def _restores_checkpoint(bound: dict[str, Any]) -> bool:
     return getattr(checkpoint, "restore_from", None) is not None
 
 
-def _start_kickoff(
-    handler: TelemetryHandler, agent: Agent, bound: dict[str, Any]
-) -> LocalAgentInvocation:
-    invocation = _start_agent(handler, agent)
+def _populate_kickoff(
+    invocation: LocalAgentInvocation, agent: Agent, bound: dict[str, Any]
+) -> None:
     if not invocation.should_capture_content:
-        return invocation
+        return
     invocation.tool_definitions = tool_definitions(agent.tools or [])
     messages = bound.get("messages")
     if isinstance(messages, (str, list)):
         invocation.input_messages = kickoff_messages_to_input_messages(
             cast("str | list[LLMMessage]", messages)
         )
-    return invocation
 
 
 def agent_kickoff(handler: TelemetryHandler) -> _Wrapper[Agent]:
@@ -239,8 +235,9 @@ def agent_kickoff(handler: TelemetryHandler) -> _Wrapper[Agent]:
         bound = bind_arguments(wrapped, args, kwargs)
         if _restores_checkpoint(bound) or is_inside_event_loop():
             return wrapped(*args, **kwargs)
-        invocation = _start_kickoff(handler, instance, bound)
+        invocation = _start_agent(handler, instance)
         with invocation, _agent_scope(instance, None):
+            _populate_kickoff(invocation, instance, bound)
             result = wrapped(*args, **kwargs)
             _record_agent_output(invocation, result)
         return result
@@ -258,8 +255,9 @@ def agent_kickoff_async(handler: TelemetryHandler) -> _Wrapper[Agent]:
         bound = bind_arguments(wrapped, args, kwargs)
         if _restores_checkpoint(bound):
             return await wrapped(*args, **kwargs)
-        invocation = _start_kickoff(handler, instance, bound)
+        invocation = _start_agent(handler, instance)
         with invocation, _agent_scope(instance, None):
+            _populate_kickoff(invocation, instance, bound)
             result = await wrapped(*args, **kwargs)
             _record_agent_output(invocation, result)
         return result
@@ -379,17 +377,16 @@ def _react_attempt(
     handler: TelemetryHandler,
     call: _ReactCall,
     tool: CrewStructuredTool,
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
 ) -> Iterator[None]:
     """
     The first attempt starts the span. A failed attempt is remembered, not
     ended, since CrewAI may retry it.
     """
     if call.invocation is None:
-        call.invocation = _start_tool(handler, tool, None)
-        if call.invocation.should_capture_content:
-            call.invocation.arguments = tool_arguments_to_any_value(
-                call.arguments
-            )
+        call.invocation = _start_invoke(handler, tool, wrapped, args, kwargs)
     token = attach(call.invocation.context)
     try:
         yield
@@ -411,7 +408,9 @@ def structured_tool_invoke(
     ) -> Any:
         call = _current_react_call(instance)
         if call is not None:
-            with _react_attempt(handler, call, instance):
+            with _react_attempt(
+                handler, call, instance, wrapped, args, kwargs
+            ):
                 result = wrapped(*args, **kwargs)
             call.error, call.result = None, result
             return result
@@ -435,7 +434,9 @@ def structured_tool_ainvoke(
     ) -> Any:
         call = _current_react_call(instance)
         if call is not None:
-            with _react_attempt(handler, call, instance):
+            with _react_attempt(
+                handler, call, instance, wrapped, args, kwargs
+            ):
                 result = await wrapped(*args, **kwargs)
             call.error, call.result = None, result
             return result
@@ -453,26 +454,14 @@ def _is_react_retry(usage: ToolUsage) -> bool:
     return call is not None and call.usage is usage
 
 
-def _calling_arguments(
-    calling: ToolCalling | InstructorToolCalling,
-) -> dict[str, Any] | None:
-    if calling.arguments is None:
-        return None
-    return dict(calling.arguments)
-
-
 @contextmanager
 def _react_call(
     usage: ToolUsage, bound: dict[str, Any]
 ) -> Iterator[_ReactCall]:
     tool = bound.get("tool")
-    calling = bound.get("calling")
     call = _ReactCall(
         usage,
         tool if isinstance(tool, CrewStructuredTool) else None,
-        _calling_arguments(calling)
-        if isinstance(calling, (ToolCalling, InstructorToolCalling))
-        else None,
     )
     token = _REACT_CALL.set(call)
     try:

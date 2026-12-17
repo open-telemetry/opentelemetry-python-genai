@@ -20,9 +20,7 @@ are parented under the ``invoke_agent`` span.
 
 CrewAI's built-in usage telemetry is not changed. See the
 `CrewAI telemetry documentation <https://docs.crewai.com/en/telemetry>`_ to
-opt out of it. CrewAI releases before 1.15.15 install their own global
-``TracerProvider`` when none is set yet, so configure your ``TracerProvider``
-before running CrewAI.
+opt out of it.
 
 Installation
 ------------
