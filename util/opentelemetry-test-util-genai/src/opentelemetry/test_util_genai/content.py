@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import json
 from collections.abc import Mapping
@@ -42,6 +43,22 @@ def _to_json_like(value: Any, path: str) -> Any:
     return value
 
 
+def _encode_blob_content(value: Any) -> Any:
+    # The schema expects blob content as a base64 string, as in OTLP JSON.
+    if isinstance(value, list):
+        return [_encode_blob_content(v) for v in value]
+    if isinstance(value, dict):
+        if value.get("type") == "blob" and isinstance(
+            value.get("content"), bytes
+        ):
+            return {
+                **value,
+                "content": base64.b64encode(value["content"]).decode("ascii"),
+            }
+        return {k: _encode_blob_content(v) for k, v in value.items()}
+    return value
+
+
 def get_content_attribute(
     attributes: Mapping[str, Any], name: str
 ) -> list[dict[str, Any]]:
@@ -54,6 +71,9 @@ def get_content_attribute(
         f"{name}: expected tuple, got {type(value).__name__}"
     )
     normalized = _to_json_like(value, name)
-    errors = [e.message for e in _validator(name).iter_errors(normalized)]
+    errors = [
+        e.message
+        for e in _validator(name).iter_errors(_encode_blob_content(normalized))
+    ]
     assert not errors, f"{name} does not match the semconv schema: {errors}"
     return normalized

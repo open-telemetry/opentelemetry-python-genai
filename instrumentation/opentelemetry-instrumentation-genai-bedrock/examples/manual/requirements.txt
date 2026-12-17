@@ -1,4 +1,4 @@
 boto3>=1.43.126
-opentelemetry-sdk~=1.46.0
+opentelemetry-sdk~=1.46.1
 opentelemetry-instrumentation-genai-bedrock
-opentelemetry-exporter-otlp-proto-grpc~=1.46.0
+opentelemetry-exporter-otlp-proto-grpc~=1.46.1

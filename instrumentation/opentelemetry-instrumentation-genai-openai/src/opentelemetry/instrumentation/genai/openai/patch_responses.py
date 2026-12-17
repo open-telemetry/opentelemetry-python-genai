@@ -213,6 +213,7 @@ def _start_fetch_response_invocation(
 ) -> FetchResponseInvocation:
     invocation = handler.fetch_response(
         **get_fetch_response_creation_kwargs(response_id, instance),
+        request_stream=True if is_streaming(kwargs) else None,
         _attach_to_context=False,
     )
     invocation.stream_cursor = _get_stream_cursor(kwargs)

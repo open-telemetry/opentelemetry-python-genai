@@ -3,12 +3,9 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 import logging
 import os
 import re
-import urllib.error
-import urllib.request
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("instrumentation_readme_generator")
@@ -50,22 +47,25 @@ def get_release_workflow_packages(root_path: str) -> set[str]:
     return packages
 
 
-def get_pypi_status(package_name: str) -> str:
-    url = f"https://pypi.org/pypi/{package_name}/json"
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "opentelemetry-readme-generator"}
+def is_released(instrumentation_path: str, local_version: str) -> bool:
+    changelog_path = os.path.join(instrumentation_path, "CHANGELOG.md")
+    if not os.path.exists(changelog_path):
+        return False
+    with open(changelog_path, encoding="utf-8") as fh:
+        versions = re.findall(r"^## Version\s+(\S+)", fh.read(), re.MULTILINE)
+    if local_version.endswith(".dev"):
+        return bool(versions)
+    # Exclude the in-flight prepare-release version so brand-new packages aren't
+    # linked on PyPI before publish; release-all.yml's finalize job bumps to
+    # .dev and regenerates README.md to graduate them after publish.
+    return any(v != local_version for v in versions)
+
+
+def get_pypi_badge(package_name: str) -> str:
+    return (
+        f"[![PyPI](https://img.shields.io/pypi/v/{package_name}"
+        f"?include_prereleases)](https://pypi.org/project/{package_name}/)"
     )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as response:
-            data = json.loads(response.read().decode())
-            version = data.get("info", {}).get("version")
-            if version:
-                return f"[{version}](https://pypi.org/project/{package_name}/)"
-            return "skeleton"
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return "skeleton"
-        raise
 
 
 def main(base_instrumentation_path):
@@ -125,19 +125,18 @@ def main(base_instrumentation_path):
                 exec(fh.read(), version_info)
         local_version = version_info.get("__version__", "")
 
-        status = get_pypi_status(instrumentation)
-
-        if status == "skeleton":
+        if not is_released(instrumentation_path, local_version):
             if instrumentation in release_workflow_packages:
                 unreleased_status = "to be released"
             else:
                 unreleased_status = "skeleton"
             unreleased_rows.append(
-                f"| [{instrumentation}](./instrumentation/{instrumentation}) | {', '.join(instruments_all)} | {local_version} | {unreleased_status} |"
+                f"| [{instrumentation}](./instrumentation/{instrumentation}) | {', '.join(instruments_all)} | {unreleased_status} |"
             )
         else:
+            badge = get_pypi_badge(instrumentation)
             released_rows.append(
-                f"| [{instrumentation}](./instrumentation/{instrumentation}) | {', '.join(instruments_all)} | {status} |"
+                f"| [{instrumentation}](./instrumentation/{instrumentation}) | {', '.join(instruments_all)} | {badge} |"
             )
 
     generated_content = []
@@ -156,10 +155,10 @@ def main(base_instrumentation_path):
     if unreleased_rows:
         generated_content.append("## Unreleased Instrumentations\n")
         generated_content.append(
-            "| Instrumentation | Supported Package | Version | Status |"
+            "| Instrumentation | Supported Package | Status |"
         )
         generated_content.append(
-            "| --------------- | ----------------- | ------- | ------ |"
+            "| --------------- | ----------------- | ------ |"
         )
         generated_content.extend(unreleased_rows)
         generated_content.append("")

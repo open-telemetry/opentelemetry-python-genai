@@ -23,6 +23,9 @@ from pydantic import BaseModel
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -35,14 +38,16 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind
+from opentelemetry.trace.status import StatusCode
 
 from .test_utils import (
     COMPLETION_MODEL,
+    DEFAULT_MODEL,
     TEXT_COMPLETION_OPERATION_NAME,
     assert_messages_attribute,
+    format_simple_expected_output_message,
     format_text_output_messages,
 )
 
@@ -129,11 +134,13 @@ class _FailingStream(httpx.SyncByteStream, httpx.AsyncByteStream):
         raise self._error
 
 
-def _failing_sse_handler(error: BaseException):
+def _failing_sse_handler(error: BaseException, chunk: dict | None = None):
     return lambda request: httpx.Response(
         200,
         headers={"content-type": "text/event-stream"},
-        stream=_FailingStream(_sse_event(_CHUNKS[0]), error),
+        stream=_FailingStream(
+            _sse_event(_CHUNKS[0] if chunk is None else chunk), error
+        ),
     )
 
 
@@ -238,14 +245,23 @@ def test_completion_records_text_completion_span(
         for metric in resource_metrics.scope_metrics[0].metrics
     }
     for name in (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION,
-        gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     ):
         for point in metrics[name].data.data_points:
             assert (
                 point.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
                 == TEXT_COMPLETION_OPERATION_NAME
             )
+    for direction, tokens in (("input", 9), ("output", 7)):
+        (point,) = metrics[
+            f"gen_ai.client.inference.operation.{direction}_tokens"
+        ].data.data_points
+        assert point.count == 1
+        assert point.sum == tokens
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -670,6 +686,74 @@ async def test_async_completion_with_raw_response_stream_error_mid_read(
 
 
 @pytest.mark.asyncio()
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "content_mode",
+    [(True, "no_content"), (True, "span_only")],
+    indirect=True,
+    ids=["without-content", "with-content"],
+)
+async def test_chat_with_raw_response_stream_error_mid_read(
+    span_exporter: InMemorySpanExporter,
+    instrument_with_content: OpenAIInstrumentor,
+    content_mode: tuple[bool, str],
+    asynchronous: bool,
+) -> None:
+    error = ConnectionError("connection dropped")
+    handler = _failing_sse_handler(
+        error,
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4",
+            "choices": [{"index": 0, "delta": {"content": "hello"}}],
+        },
+    )
+    kwargs = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    if asynchronous:
+        async with _async_client(handler) as client:
+            raw = await client.chat.completions.with_raw_response.create(
+                **kwargs
+            )
+            stream = raw.parse()
+            assert (await anext(stream)).choices[0].delta.content == "hello"
+            with pytest.raises(ConnectionError) as raised:
+                await anext(stream)
+    else:
+        with _client(handler) as client:
+            raw = client.chat.completions.with_raw_response.create(**kwargs)
+            stream = raw.parse()
+            assert next(stream).choices[0].delta.content == "hello"
+            with pytest.raises(ConnectionError) as raised:
+                next(stream)
+
+    assert raised.value is error
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat gpt-4"
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+    if content_mode[1] == "span_only":
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+            _expected_input_messages(["hi"]),
+        )
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_simple_expected_output_message(
+                "hello", finish_reason="error"
+            ),
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio()
 async def test_async_completion_with_streaming_response(
     span_exporter, instrument_with_content, recwarn
 ):
@@ -730,3 +814,94 @@ def test_uninstrument_stops_tracing_completions(
         model=COMPLETION_MODEL, prompt=_PROMPTS
     ).parse()
     assert len(span_exporter.get_finished_spans()) == 0
+
+
+_CHAT_ANSWER = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": DEFAULT_MODEL,
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "hi"},
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("api", ["chat", "completions"])
+def test_whole_number_sampling_params_are_recorded_as_doubles(
+    span_exporter, instrument_no_content, api, asynchronous
+):
+    sampling = {
+        "temperature": 1,
+        "top_p": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 1,
+    }
+    if api == "chat":
+        handler = _json_handler(_CHAT_ANSWER)
+        kwargs = {
+            "model": DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            **sampling,
+        }
+    else:
+        handler = _json_handler(_ANSWER)
+        kwargs = {"model": COMPLETION_MODEL, "prompt": "hi", **sampling}
+
+    if asynchronous:
+        client = _async_client(handler)
+        create = (
+            client.chat.completions.create
+            if api == "chat"
+            else client.completions.create
+        )
+        asyncio.run(create(**kwargs))
+    else:
+        client = _client(handler)
+        create = (
+            client.chat.completions.create
+            if api == "chat"
+            else client.completions.create
+        )
+        create(**kwargs)
+
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, expected in (
+        (GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_TOP_P, 1.0),
+        (GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY, 0.0),
+        (GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY, 1.0),
+    ):
+        value = span.attributes[attribute]
+        assert value == expected
+        assert isinstance(value, float), attribute
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sampling_param_too_large_for_double_is_dropped(
+    span_exporter, instrument_no_content, asynchronous
+):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=_CHAT_ANSWER)
+
+    kwargs = {
+        "model": DEFAULT_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 10**400,
+    }
+    if asynchronous:
+        asyncio.run(_async_client(handler).chat.completions.create(**kwargs))
+    else:
+        _client(handler).chat.completions.create(**kwargs)
+
+    assert len(requests) == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE not in span.attributes
