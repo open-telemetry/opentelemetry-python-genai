@@ -26,6 +26,8 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from ._service_tier import assert_service_tier
+
 
 class InferenceStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
@@ -52,6 +54,7 @@ class InferenceStreamingScenario(Scenario):
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
         )
+        assert_service_tier(report, request="auto", response="standard")
 
     def run(
         self,
@@ -74,9 +77,7 @@ class InferenceStreamingScenario(Scenario):
                 meter_provider=meter_provider,
                 content_capture="SPAN_ONLY",
             ):
-                with vcr.use_cassette(
-                    "test_sync_messages_create_streaming.yaml"
-                ):
+                with vcr.use_cassette("inference_streaming_conformance.yaml"):
                     with Anthropic().messages.create(
                         model="claude-sonnet-5-5",
                         max_tokens=100,
@@ -87,6 +88,7 @@ class InferenceStreamingScenario(Scenario):
                             }
                         ],
                         stream=True,
+                        service_tier="auto",
                     ) as stream:
                         for _ in stream:
                             pass
