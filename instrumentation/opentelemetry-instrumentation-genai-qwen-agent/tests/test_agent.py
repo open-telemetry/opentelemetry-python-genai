@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from qwen_agent.agent import Agent
 from qwen_agent.agents import Assistant
+from qwen_agent.agents.dialogue_simulator import DialogueSimulator
 from qwen_agent.agents.doc_qa import ParallelDocQA
 from qwen_agent.llm import base as qwen_llm_base
 from qwen_agent.llm import function_calling as qwen_fn_call
@@ -697,6 +698,33 @@ def _call_observations(metric_reader):
                 point.attributes[GenAIAttributes.GEN_AI_AGENT_NAME]
             ] = (point.count, point.sum)
     return observations
+
+
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_agent_run")
+def test_dialogue_simulator_reports_only_child_calls(
+    span_exporter, metric_reader, instrument_no_content
+):
+    """A delegating agent has a span but no call-count observations."""
+    child = Assistant(
+        llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+        name="TestAssistant",
+        system_message="You are a helpful assistant.",
+    )
+    simulator = DialogueSimulator(
+        user_agent=MagicMock(),
+        assistant_agent=child,
+        max_round=1,
+        name="Simulator",
+    )
+    responses = list(
+        simulator.run([{"role": "user", "content": "Hello, what is 1+1?"}])
+    )
+    assert responses[-1]
+    assert len(_spans_named(span_exporter, "invoke_agent Simulator")) == 1
+    observations = _call_observations(metric_reader)
+    assert observations[INFERENCE_CALLS_METRIC] == {"TestAssistant": (1, 1)}
+    assert observations[TOOL_CALLS_METRIC] == {"TestAssistant": (1, 0)}
 
 
 @pytest.mark.vcr()

@@ -118,26 +118,19 @@ def wrap_agent_run(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     handler: TelemetryHandler,
-    *,
-    excluded_types: tuple[type[Any], ...] = (),
 ) -> Any:
     """Wrapper for ``Agent.run()`` producing an ``invoke_agent`` span."""
     # Agent.run() is a generator function; calling it never raises.
     result = wrapped(*args, **kwargs)
     messages: Any = get_argument("messages", wrapped, args, kwargs, default=[])
-    if isinstance(instance, excluded_types):
-        invocation = create_agent_invocation(handler, instance, messages)
-    else:
-        run_context = _AgentRunContext(agent=instance)
-        invocation = create_agent_invocation(
-            handler,
-            instance,
-            messages,
-            context=set_value(_AGENT_RUN_CONTEXT_KEY, run_context),
-        )
-        run_context.invocation = invocation
-        invocation.inference_calls = 0
-        invocation.tool_calls = 0
+    run_context = _AgentRunContext(agent=instance)
+    invocation = create_agent_invocation(
+        handler,
+        instance,
+        messages,
+        context=set_value(_AGENT_RUN_CONTEXT_KEY, run_context),
+    )
+    run_context.invocation = invocation
     return _AgentRunStreamWrapper(
         result, invocation, handler.should_capture_content()
     )
@@ -157,8 +150,10 @@ def wrap_agent_call_llm(
     """
     del handler
     invocation = _active_invocation(instance)
-    if invocation is not None and invocation.inference_calls is not None:
-        invocation.inference_calls += 1
+    if invocation is not None:
+        invocation.inference_calls = (invocation.inference_calls or 0) + 1
+        if invocation.tool_calls is None:
+            invocation.tool_calls = 0
     return wrapped(*args, **kwargs)
 
 
@@ -178,12 +173,10 @@ def wrap_agent_call_tool(
     tool = function_map.get(tool_name)
 
     invocation = _active_invocation(instance)
-    if (
-        has_tool
-        and invocation is not None
-        and invocation.tool_calls is not None
-    ):
-        invocation.tool_calls += 1
+    if has_tool and invocation is not None:
+        invocation.tool_calls = (invocation.tool_calls or 0) + 1
+        if invocation.inference_calls is None:
+            invocation.inference_calls = 0
 
     tool_invocation = handler.tool(
         tool_name,
