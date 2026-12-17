@@ -429,9 +429,34 @@ def test_embeddings_with_raw_response(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    if latest_experimental_enabled:
+        assert spans[0].attributes is not None
+        assert spans[0].attributes.get(
+            "gen_ai.embeddings.dimension.count"
+        ) == len(response.data[0].embedding)
     assert_embedding_attributes(
         spans[0],
         DEFAULT_EMBEDDING_MODEL,
         latest_experimental_enabled,
         response,
     )
+
+
+def test_embeddings_with_streaming_response_does_not_buffer_stream(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    """Sync with_streaming_response must not eagerly call parse() or buffer the stream."""
+    input_text = "This is a test for embeddings token metrics"
+
+    with vcr.use_cassette("test_embeddings_token_metrics.yaml"):
+        with openai_client.embeddings.with_streaming_response.create(
+            model=DEFAULT_EMBEDDING_MODEL,
+            input=input_text,
+        ) as stream_response:
+            assert stream_response.http_response.is_stream_consumed is False
+            response = stream_response.parse()
+            assert stream_response.http_response.is_stream_consumed is True
+            assert len(response.data[0].embedding) > 0
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1

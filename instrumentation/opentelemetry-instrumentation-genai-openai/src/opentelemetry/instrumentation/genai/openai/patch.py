@@ -366,12 +366,16 @@ def _set_embeddings_response_properties(
     result: CreateEmbeddingResponse | ParsableResponse,
 ) -> None:
     if isinstance(result, ParsableResponse):
-        if inspect.iscoroutinefunction(result.parse):
-            # Async with_streaming_response: the caller awaits parse(), which
-            # reads the body, so there is nothing to record yet.
+        http_response = getattr(result, "http_response", None)
+        if inspect.iscoroutinefunction(result.parse) or (
+            http_response is not None
+            and not getattr(http_response, "is_stream_consumed", True)
+        ):
+            # with_streaming_response: the body has not been read yet, so avoid
+            # eagerly calling parse() and buffering the stream.
             return
-        # with_raw_response / sync with_streaming_response: parse() memoizes its
-        # result so the caller's own parse() returns the same object.
+        # with_raw_response: the body is already buffered and parse() memoizes
+        # its result, so the caller's own parse() returns the same object.
         result = result.parse()
 
     if getattr(result, "model", None):
