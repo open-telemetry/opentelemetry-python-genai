@@ -1,0 +1,1 @@
+Close the stream before failing the invocation when the caller raises inside a stream wrapper's `with` block.
