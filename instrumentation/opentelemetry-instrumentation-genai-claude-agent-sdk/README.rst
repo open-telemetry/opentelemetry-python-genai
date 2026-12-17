@@ -103,12 +103,14 @@ disabled by default. When it's enabled, this instrumentation doesn't report
 
 Traces stay off until all three switches are set::
 
-    CLAUDE_CODE_ENABLE_TELEMETRY=1
-    CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
-    OTEL_TRACES_EXPORTER=otlp
+    export CLAUDE_CODE_ENABLE_TELEMETRY=1
+    export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
+    export OTEL_TRACES_EXPORTER=otlp
 
-``OTEL_TRACES_EXPORTER`` takes any exporter other than ``none``; setting it
-alone is not enough, and neither is the beta flag without it.
+Set ``OTEL_TRACES_EXPORTER`` to an exporter the CLI supports, for example
+``otlp``. Leaving it unset or empty, or setting it to ``none``, does not enable
+built-in tracing. Setting it alone is not enough, and neither is the beta flag
+without it.
 
 The three can be set in the process environment or in ``ClaudeAgentOptions.env``.
 A value in ``ClaudeAgentOptions.env`` overrides the process environment.
@@ -123,10 +125,10 @@ If the package is installed as a dependency of something else, disable it with
 The built-in tracing partially follows GenAI semantic conventions, doesn't emit
 GenAI metrics, log events and doesn't support upload hooks.
 
-Tools created with ``create_sdk_mcp_server()`` run in your own process, so a
-span the CLI emits for one of them covers the round trip over the control
-protocol rather than the tool's own execution. This package emits no span for
-them.
+Tools created with ``create_sdk_mcp_server()`` run in your own process. The
+span the CLI emits for one of them covers the whole control-protocol round
+trip, which includes the tool's own execution time; the span cannot separate
+that time from the protocol overhead. This package emits no span for them.
 
 
 References
