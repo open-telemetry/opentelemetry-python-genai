@@ -10,6 +10,7 @@ dependencies = [
   "opentelemetry-instrumentation",
   "opentelemetry-test-utils",
   "opentelemetry-test-util-genai",
+  "opentelemetry-genai-context",
   "opentelemetry-util-genai",
   "opentelemetry-instrumentation-genai-agno[instruments]",
   "opentelemetry-instrumentation-genai-anthropic[instruments]",
@@ -54,6 +55,7 @@ override-dependencies = [
 # https://docs.astral.sh/uv/reference/settings/#sources
 [tool.uv.sources]
 opentelemetry-test-util-genai = { workspace = true }
+opentelemetry-genai-context = { workspace = true }
 opentelemetry-util-genai = { workspace = true }
 opentelemetry-instrumentation-genai-agno = { workspace = true }
 opentelemetry-instrumentation-genai-anthropic = { workspace = true }
@@ -77,6 +79,7 @@ opentelemetry-instrumentation-genai-weaviate-client = { workspace = true }
 [tool.uv.workspace]
 members = [
   "instrumentation/*",
+  "util/opentelemetry-genai-context",
   "util/opentelemetry-test-util-genai",
   "util/opentelemetry-util-genai",
 ]
@@ -142,6 +145,7 @@ include = [
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client",
+  "util/opentelemetry-genai-context",
   "util/opentelemetry-util-genai",
 ]
 # We should also add type hints to the test suite - It helps on finding bugs.

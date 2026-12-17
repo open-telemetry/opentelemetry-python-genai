@@ -13,10 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def main() -> None:
     packages = sorted(
         p for p in (ROOT / "instrumentation").iterdir() if p.is_dir()
-    )
-    util_pkg = ROOT / "util" / "opentelemetry-util-genai"
-    if util_pkg.is_dir():
-        packages.append(util_pkg)
+    ) + sorted(p for p in (ROOT / "util").iterdir() if p.is_dir())
 
     error = False
     for pkg in packages:
