@@ -10,7 +10,7 @@ import json
 import struct
 import zlib
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from typing import Any
 
 import aiobotocore.session
@@ -393,7 +393,7 @@ def test_invoke_agent_sync_caller_error_during_stream(
         )
         assert isinstance(response["completion"], EventStream)
         with pytest.raises(RuntimeError, match="caller error"):
-            with response["completion"] as stream:
+            with closing(response["completion"]) as stream:
                 for _ in stream:
                     raise RuntimeError("caller error")
 
@@ -402,9 +402,9 @@ def test_invoke_agent_sync_caller_error_during_stream(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 def test_invoke_agent_sync_early_close(
@@ -713,7 +713,7 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
         )
         assert isinstance(response["completion"], EventStream)
         with pytest.raises(RuntimeError, match="caller error"):
-            with response["completion"] as stream:
+            with closing(response["completion"]) as stream:
                 for _ in stream:
                     raise RuntimeError("caller error")
 
@@ -722,9 +722,9 @@ def test_invoke_inline_agent_sync_caller_error_during_stream(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 def test_invoke_inline_agent_sync_early_close(
@@ -1270,7 +1270,7 @@ async def test_async_invoke_agent_caller_error_during_stream(
         )
         assert isinstance(response["completion"], AioEventStream)
         with pytest.raises(RuntimeError, match="caller error"):
-            async with response["completion"] as stream:
+            with closing(response["completion"]) as stream:
                 async for _ in stream:
                     raise RuntimeError("caller error")
 
@@ -1279,9 +1279,9 @@ async def test_async_invoke_agent_caller_error_during_stream(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -1609,7 +1609,7 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
         )
         assert isinstance(response["completion"], AioEventStream)
         with pytest.raises(RuntimeError, match="caller error"):
-            async with response["completion"] as stream:
+            with closing(response["completion"]) as stream:
                 async for _ in stream:
                     raise RuntimeError("caller error")
 
@@ -1618,9 +1618,9 @@ async def test_async_invoke_inline_agent_caller_error_during_stream(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -2366,7 +2366,7 @@ def test_retrieve_and_generate_stream_sync_caller_error(
         )
         assert isinstance(response["stream"], EventStream)
         with pytest.raises(ValueError, match="caller failed"):
-            with response["stream"] as stream:
+            with closing(response["stream"]) as stream:
                 for _ in stream:
                     raise ValueError("caller failed")
 
@@ -2375,8 +2375,8 @@ def test_retrieve_and_generate_stream_sync_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ValueError"
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -2588,7 +2588,7 @@ async def test_async_retrieve_and_generate_stream_caller_error(
         )
         assert isinstance(response["stream"], AioEventStream)
         with pytest.raises(RuntimeError, match="async caller failed"):
-            async with response["stream"] as stream:
+            with closing(response["stream"]) as stream:
                 async for _ in stream:
                     raise RuntimeError("async caller failed")
 
@@ -2597,8 +2597,8 @@ async def test_async_retrieve_and_generate_stream_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 def test_convert_bedrock_parameters_to_json_schema():

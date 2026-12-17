@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -489,7 +490,6 @@ async def test_async_converse_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "converse_stream",
@@ -502,17 +502,17 @@ async def test_async_converse_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["stream"] as stream:
+            with contextlib.closing(response["stream"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_converse_stream_async_with_success(
+async def test_async_converse_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -529,7 +529,7 @@ async def test_async_converse_stream_async_with_success(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
-        async with response["stream"] as stream:
+        with contextlib.closing(response["stream"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
 
@@ -1124,7 +1124,6 @@ async def test_async_invoke_model_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1139,17 +1138,17 @@ async def test_async_invoke_model_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["body"] as stream:
+            with contextlib.closing(response["body"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_invoke_model_stream_async_with_success(
+async def test_async_invoke_model_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -1168,7 +1167,7 @@ async def test_async_invoke_model_stream_async_with_success(
             )
         )
 
-        async with response["body"] as stream:
+        with contextlib.closing(response["body"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(INVOKE_MODEL_STREAM_EVENTS)
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Iterator
 from unittest.mock import patch
 
@@ -527,7 +528,7 @@ def test_tool_call_execute_streaming_caller_error(
     assert result.status == "success"
 
     with pytest.raises(RuntimeError, match="caller-side failure"):
-        with result.result as stream:
+        with contextlib.closing(result.result) as stream:
             for item in stream:
                 if item == "chunk_a":
                     raise RuntimeError("caller-side failure")
@@ -535,7 +536,11 @@ def test_tool_call_execute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert "error.type" not in span.attributes
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT)
+        == "chunk_a"
+    )
 
 
 def test_tool_call_aexecute_streaming_success(
@@ -622,7 +627,7 @@ def test_tool_call_aexecute_streaming_caller_error(
     async def _test() -> None:
         result = await call.aexecute()
         with pytest.raises(RuntimeError, match="caller async error"):
-            async with result.result as stream:
+            async with contextlib.aclosing(result.result) as stream:
                 async for chunk in stream:
                     if chunk == "a":
                         raise RuntimeError("caller async error")
@@ -632,7 +637,8 @@ def test_tool_call_aexecute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert "error.type" not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT) == "a"
 
 
 def test_cancelled_tool_finishes(
@@ -930,11 +936,11 @@ def test_async_tool_stream_mid_iteration_error(
     ] * 2
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_tool_stream_early_break(
     instrument_agno_content_capture,
     span_exporter,
-    use_context_manager: bool,
+    use_closing: bool,
 ) -> None:
     from opentelemetry.trace import StatusCode, get_current_span
 
@@ -960,8 +966,8 @@ def test_tool_stream_early_break(
     assert get_current_span() is caller
 
     chunks = []
-    if use_context_manager:
-        with result.result as stream:
+    if use_closing:
+        with contextlib.closing(result.result) as stream:
             for chunk in stream:
                 chunks.append(chunk)
                 assert get_current_span() is caller
@@ -995,11 +1001,11 @@ def test_tool_stream_early_break(
     ]
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_async_tool_stream_early_break(
     instrument_agno_content_capture,
     span_exporter,
-    use_context_manager: bool,
+    use_closing: bool,
 ) -> None:
     from opentelemetry.trace import StatusCode, get_current_span
 
@@ -1026,8 +1032,8 @@ def test_async_tool_stream_early_break(
         assert get_current_span() is caller
 
         chunks = []
-        if use_context_manager:
-            async with result.result as stream:
+        if use_closing:
+            async with contextlib.aclosing(result.result) as stream:
                 async for chunk in stream:
                     chunks.append(chunk)
                     assert get_current_span() is caller

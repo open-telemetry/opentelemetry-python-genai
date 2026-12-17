@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 from unittest.mock import patch
 
@@ -170,7 +171,7 @@ def test_agent_run_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that an error raised by caller inside 'with stream:' re-raises and marks span error."""
+    """Test that a caller error inside 'with closing(stream):' re-raises and ends the span without error."""
     agent = Agent(
         name="test-stream-agent-caller-error", model=MockModel(id="mock-model")
     )
@@ -185,7 +186,7 @@ def test_agent_run_stream_caller_error(
         stream = agent.run("hello stream", stream=True)
         with (
             pytest.raises(RuntimeError, match="caller aborted stream"),
-            stream,
+            contextlib.closing(stream),
         ):
             for _ in stream:
                 raise RuntimeError("caller aborted stream")
@@ -194,8 +195,8 @@ def test_agent_run_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_agent test-stream-agent-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
 
 
 def test_agent_arun_stream_spans(
@@ -314,7 +315,7 @@ def test_agent_arun_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that an error inside 'async with stream:' re-raises and marks span error."""
+    """Test that a caller error inside 'async with aclosing(stream):' re-raises and ends the span without error."""
     agent = Agent(
         name="test-async-stream-caller-error",
         model=MockModel(id="mock-model"),
@@ -332,7 +333,7 @@ def test_agent_arun_stream_caller_error(
             with (
                 pytest.raises(RuntimeError, match="async caller abort"),
             ):
-                async with stream:
+                async with contextlib.aclosing(stream):
                     async for _ in stream:
                         raise RuntimeError("async caller abort")
 
@@ -342,8 +343,8 @@ def test_agent_arun_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_agent test-async-stream-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
 
 
 def test_team_run_stream_spans(
@@ -490,7 +491,7 @@ def test_workflow_run_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller error inside 'with stream:' for Workflow re-raises and marks error."""
+    """Test that a Workflow caller error inside 'with closing(stream):' re-raises and ends the span without error."""
     pytest.importorskip("agno.workflow.workflow")
     from agno.workflow.workflow import Workflow
 
@@ -502,7 +503,7 @@ def test_workflow_run_stream_caller_error(
 
     with (
         pytest.raises(RuntimeError, match="wf caller abort"),
-        stream,
+        contextlib.closing(stream),
     ):
         for _ in stream:
             raise RuntimeError("wf caller abort")
@@ -511,8 +512,8 @@ def test_workflow_run_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_workflow test-stream-wf-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
 
 
 def test_workflow_run_stream_error_mid_iteration(
@@ -593,7 +594,7 @@ def test_workflow_arun_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller error inside 'async with stream:' for Workflow re-raises and marks error."""
+    """Test that a Workflow caller error inside 'async with aclosing(stream):' re-raises and ends the span without error."""
     pytest.importorskip("agno.workflow.workflow")
     from agno.workflow.workflow import Workflow
 
@@ -609,7 +610,7 @@ def test_workflow_arun_stream_caller_error(
         if inspect.isawaitable(stream):
             stream = await stream
         with pytest.raises(RuntimeError, match="async wf caller abort"):
-            async with stream:
+            async with contextlib.aclosing(stream):
                 async for _ in stream:
                     raise RuntimeError("async wf caller abort")
 
@@ -619,8 +620,8 @@ def test_workflow_arun_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_workflow test-async-stream-wf-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
 
 
 def test_workflow_arun_stream_error_mid_iteration(

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from unittest.mock import MagicMock
 
@@ -293,20 +294,20 @@ def test_stream_wrapper_caller_side_error(
     ]
 
     wrapper = BedrockInvokeModelStreamWrapper(
-        stream=events,  # type: ignore[arg-type]
+        stream=(event for event in events),  # type: ignore[arg-type]
         invocation=invocation,
     )
 
     with pytest.raises(RuntimeError, match="caller exploded"):
-        with wrapper as stream:
+        with contextlib.closing(wrapper) as stream:
             for _ in stream:
                 raise RuntimeError("caller exploded")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 def test_stream_wrapper_stream_side_error(

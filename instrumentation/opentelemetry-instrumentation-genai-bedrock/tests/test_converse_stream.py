@@ -3,6 +3,7 @@
 
 """Tests for Amazon Bedrock converse_stream API instrumentation."""
 
+import contextlib
 from unittest import mock
 
 import pytest
@@ -376,7 +377,7 @@ def test_converse_stream_caller_side_error(
     )
 
     with pytest.raises(RuntimeError, match="caller aborted stream"):
-        with response["stream"] as stream:
+        with contextlib.closing(response["stream"]) as stream:
             for _event in stream:
                 raise RuntimeError("caller aborted stream")
 
@@ -384,8 +385,8 @@ def test_converse_stream_caller_side_error(
     assert len(spans) == 1
     span = spans[0]
 
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
 def test_stream_wrapper_no_content(tracer_provider) -> None:

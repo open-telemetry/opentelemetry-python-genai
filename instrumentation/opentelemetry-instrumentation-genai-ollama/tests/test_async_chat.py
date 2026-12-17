@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import ollama
 import pytest
@@ -178,7 +179,7 @@ async def test_async_chat_stream_closed_after_caller_error_ends_span(
 
 
 @pytest.mark.asyncio
-async def test_async_chat_stream_caller_error_in_async_with_is_recorded(
+async def test_async_chat_stream_caller_error_in_aclosing_ends_span(
     instrument_no_content, span_exporter, vcr
 ):
     with vcr.use_cassette(
@@ -188,13 +189,13 @@ async def test_async_chat_stream_caller_error_in_async_with_is_recorded(
             model=CHAT_MODEL, messages=MESSAGES, stream=True
         )
         with pytest.raises(ValueError, match="boom"):
-            async with stream:
+            async with contextlib.aclosing(stream):
                 async for _ in stream:
                     raise ValueError("boom")
 
     (span,) = span_exporter.get_finished_spans()
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[error_attributes.ERROR_TYPE] == "ValueError"
+    assert span.status.status_code == StatusCode.UNSET
+    assert error_attributes.ERROR_TYPE not in span.attributes
 
 
 @pytest.mark.asyncio
