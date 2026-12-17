@@ -181,6 +181,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import decode_base64
 
+from .generate_content import merge_modality_tokens
+
 _logger = logging.getLogger(__name__)
 
 
@@ -364,38 +366,30 @@ def _apply_usage(
         )
 
 
-def _sum_tokens(counts: Iterable[Any]) -> int | None:
-    present = [
-        count
-        for count in counts
-        if isinstance(count, int) and not isinstance(count, bool)
-    ]
+def _sum_tokens(counts: Iterable[int | None]) -> int | None:
+    present = [count for count in counts if count is not None]
     return sum(present) if present else None
 
 
 def _modality_tokens(
     hop_usages: Sequence[Usage], *names: str
 ) -> ModalityTokens | None:
-    totals: dict[str, int | None] = {}
-    reported = False
+    groups: list[ModalityTokens | None] = []
     for usage in hop_usages:
         for name in names:
             entries = _get_field(usage, name)
-            if not isinstance(entries, (list, tuple)):
+            if entries is None:
                 continue
-            reported = True
-            for entry in entries:
-                modality = _get_field(entry, "modality") or ""
-                tokens = _get_field(entry, "tokens")
-                if not isinstance(tokens, int) or isinstance(tokens, bool):
-                    tokens = None
-                if modality not in totals:
-                    totals[modality] = tokens
-                else:
-                    totals[modality] = _sum_tokens((totals[modality], tokens))
-    if not reported:
-        return None
-    return list(totals.items())
+            groups.append(
+                [
+                    (
+                        _get_field(entry, "modality") or "",
+                        _get_field(entry, "tokens"),
+                    )
+                    for entry in entries
+                ]
+            )
+    return merge_modality_tokens(*groups)
 
 
 def _get_field(obj: Any, name: str) -> Any:

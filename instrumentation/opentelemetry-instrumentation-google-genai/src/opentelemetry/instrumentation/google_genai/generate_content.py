@@ -382,7 +382,7 @@ def _modality_tokens(
     return [(entry.modality or "", entry.token_count) for entry in entries]
 
 
-def _merge_modality_tokens(
+def merge_modality_tokens(
     *groups: ModalityTokens | None,
 ) -> ModalityTokens | None:
     totals: dict[str, int | None] = {}
@@ -491,7 +491,7 @@ def _apply_response_attributes(
         invocation.output_tokens = candidates_tokens + thinking_tokens
     if response.usage_metadata is not None:
         invocation.set_input_tokens(
-            _merge_modality_tokens(
+            merge_modality_tokens(
                 _modality_tokens(
                     response, "usage_metadata.prompt_tokens_details"
                 ),
