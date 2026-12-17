@@ -13,6 +13,9 @@ from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAIAttributes,
+)
 from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     Scenario,
@@ -81,7 +84,14 @@ class ResponsesFetchStreamingScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         assert_span_only_streaming(report, "streaming fetch_response")
-        assert_fetch_usage_details(_fetch_attributes(report))
+        attributes = _fetch_attributes(report)
+        for key, expected in (
+            (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, 23),
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, 6),
+        ):
+            assert type(attributes[key]) is int
+            assert attributes[key] == expected
+        assert_fetch_usage_details(attributes)
 
     def run(
         self,
