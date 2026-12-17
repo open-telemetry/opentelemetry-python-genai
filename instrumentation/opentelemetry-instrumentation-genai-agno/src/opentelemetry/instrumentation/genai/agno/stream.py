@@ -642,7 +642,14 @@ class AgnoOuterSyncStreamWrapper(_OuterStreamMixin, SyncStreamWrapper[Any]):
     def _on_stream_error(self, error: BaseException) -> None:
         inner = self._self_inner_stream
         if inner is not None and not inner._self_finalized:
-            inner.__exit__(type(error), error, error.__traceback__)
+            # The outer generator won't resume the inner one, and this wrapper
+            # keeps it alive, so close it here.
+            with inner._execution_context():
+                try:
+                    with contextlib.suppress(Exception):
+                        inner._self_stream.close()
+                finally:
+                    inner._finalize_failure(error)
 
 
 class AsyncAgnoOuterStreamWrapper(_OuterStreamMixin, AsyncStreamWrapper[Any]):
