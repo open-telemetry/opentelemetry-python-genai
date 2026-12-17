@@ -510,6 +510,7 @@ async def test_async_converse_stream_caller_error(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert spans[0].status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
@@ -1187,6 +1188,7 @@ async def test_async_invoke_model_stream_caller_error(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert spans[0].status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
