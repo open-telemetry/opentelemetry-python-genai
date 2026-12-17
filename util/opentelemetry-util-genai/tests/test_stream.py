@@ -326,6 +326,28 @@ def test_sync_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
     assert wrapper._self_failures == [user_error]
 
 
+def test_sync_stream_wrapper_exit_closes_stream_before_failing():
+    events = []
+
+    class _Stream(_FakeSyncStream):
+        def close(self):
+            events.append("close")
+            super().close()
+
+    class _Wrapper(_TestSyncStreamWrapper):
+        def _on_stream_error(self, error):
+            events.append("fail")
+            super()._on_stream_error(error)
+
+    wrapper = _Wrapper(_Stream(chunks=["chunk"]))
+
+    with pytest.raises(ValueError, match="user failure"):
+        with wrapper:
+            raise ValueError("user failure")
+
+    assert events == ["close", "fail"]
+
+
 def test_sync_stream_wrapper_getattr_passthrough():
     wrapper = _TestSyncStreamWrapper(_FakeSyncStream())
 
@@ -701,6 +723,31 @@ def test_async_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
         assert wrapper._self_failures == [user_error]
 
     asyncio.run(exercise())
+
+
+def test_async_stream_wrapper_exit_closes_stream_before_failing():
+    events = []
+
+    class _Stream(_FakeAsyncStream):
+        async def close(self):
+            events.append("close")
+            await super().close()
+
+    class _Wrapper(_TestAsyncStreamWrapper):
+        def _on_stream_error(self, error):
+            events.append("fail")
+            super()._on_stream_error(error)
+
+    async def exercise():
+        wrapper = _Wrapper(_Stream(chunks=["chunk"]))
+
+        with pytest.raises(ValueError, match="user failure"):
+            async with wrapper:
+                raise ValueError("user failure")
+
+    asyncio.run(exercise())
+
+    assert events == ["close", "fail"]
 
 
 def test_async_stream_wrapper_getattr_passthrough():
