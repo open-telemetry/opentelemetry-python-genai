@@ -1072,7 +1072,8 @@ def test_invoke_model_cohere(
 
 def test_invoke_model_cohere_command_r(
     bedrock_client,
-    instrument_with_content,
+    content_capture,
+    instrument_bedrock,
     span_exporter,
 ) -> None:
     stubber = Stubber(bedrock_client)
@@ -1118,8 +1119,11 @@ def test_invoke_model_cohere_command_r(
         "stop",
     )
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "r-1"
-    output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
-    assert output_msgs[0]["parts"][0]["content"] == "Paris"
+    if content_capture is ContentCapturingMode.NO_CONTENT:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    else:
+        output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+        assert output_msgs[0]["parts"][0]["content"] == "Paris"
 
 
 def test_invoke_model_openai(

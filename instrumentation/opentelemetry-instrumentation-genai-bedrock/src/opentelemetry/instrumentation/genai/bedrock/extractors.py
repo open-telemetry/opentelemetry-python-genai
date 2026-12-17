@@ -871,7 +871,6 @@ def extract_invoke_model_response(
             OutputMessage(
                 role="assistant",
                 parts=[TextPart(content=body["text"])],
-                finish_reason=finish_reason or "error",
             )
         ]
 
