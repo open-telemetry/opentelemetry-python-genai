@@ -300,6 +300,29 @@ def extract_instruments_from_package_py(
     return (), f"_instruments definition not found in {package_py_path}"
 
 
+def _validate_extra_bounds(
+    pkg_name: str, extra_name: str, raw_reqs: list[str]
+) -> tuple[set[Requirement] | None, list[str]]:
+    errors: list[str] = []
+    try:
+        reqs = {Requirement(r) for r in raw_reqs}
+    except Exception as exc:
+        return None, [
+            f"{pkg_name}: invalid requirement in pyproject.toml {extra_name} extra: {exc}"
+        ]
+
+    for req in sorted(reqs, key=lambda r: str(r)):
+        if not has_lower_bound(req):
+            errors.append(
+                f"{pkg_name}: requirement '{req}' in pyproject.toml {extra_name} extra is missing a lower bound (e.g. '>= x.y.z')."
+            )
+        if not has_upper_bound(req):
+            errors.append(
+                f"{pkg_name}: requirement '{req}' in pyproject.toml {extra_name} extra is missing an upper bound (e.g. '< 2')."
+            )
+    return reqs, errors
+
+
 def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
     """Verify that package.py _instruments matches pyproject.toml [project.optional-dependencies] instruments."""
     errors: list[str] = []
@@ -309,6 +332,12 @@ def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
     pyproject_instruments_raw = optional_deps.get("instruments", None)
     pyproject_instruments_any_raw = optional_deps.get("instruments-any", None)
     is_instrumentation = pkg_dir.parent.name == "instrumentation"
+
+    if pyproject_instruments_any_raw:
+        _, any_errors = _validate_extra_bounds(
+            pkg_dir.name, "instruments-any", pyproject_instruments_any_raw
+        )
+        errors.extend(any_errors)
 
     package_py_files = sorted((pkg_dir / "src").glob("**/package.py"))
 
@@ -361,12 +390,11 @@ def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
         errors.append(f"{pkg_dir.name}: {parse_err}")
         return errors
 
-    try:
-        pyproject_reqs = {Requirement(r) for r in pyproject_instruments_raw}
-    except Exception as exc:
-        errors.append(
-            f"{pkg_dir.name}: invalid requirement in pyproject.toml instruments extra: {exc}"
-        )
+    pyproject_reqs, extra_errors = _validate_extra_bounds(
+        pkg_dir.name, "instruments", pyproject_instruments_raw
+    )
+    if pyproject_reqs is None:
+        errors.extend(extra_errors)
         return errors
 
     try:
@@ -383,16 +411,7 @@ def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
             f"does not match pyproject.toml instruments extra ({pyproject_instruments_raw})."
         )
 
-    for req in sorted(pyproject_reqs, key=lambda r: str(r)):
-        if not has_lower_bound(req):
-            errors.append(
-                f"{pkg_dir.name}: requirement '{req}' in pyproject.toml instruments extra is missing a lower bound (e.g. '>= x.y.z')."
-            )
-        if not has_upper_bound(req):
-            errors.append(
-                f"{pkg_dir.name}: requirement '{req}' in pyproject.toml instruments extra is missing an upper bound (e.g. '< 2')."
-            )
-
+    errors.extend(extra_errors)
     return errors
 
 

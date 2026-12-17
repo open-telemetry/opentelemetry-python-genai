@@ -232,6 +232,23 @@ class TestCheckInstrumentsMatch(unittest.TestCase):
         }
         self.assertEqual(check_instruments_match(instr_dir, pyproject), [])
 
+    def test_instrumentation_with_unbounded_instruments_any_fails(self):
+        instr_dir = (
+            Path(self.temp_dir.name)
+            / "instrumentation"
+            / "opentelemetry-instrumentation-genai-any"
+        )
+        (instr_dir / "src").mkdir(parents=True)
+        pyproject = {
+            "project": {
+                "optional-dependencies": {"instruments-any": ["some-pkg"]}
+            }
+        }
+        errors = check_instruments_match(instr_dir, pyproject)
+        self.assertEqual(len(errors), 2)
+        self.assertIn("missing a lower bound", errors[0])
+        self.assertIn("missing an upper bound", errors[1])
+
     def test_util_without_instruments_extra_passes(self):
         util_dir = (
             Path(self.temp_dir.name) / "util" / "opentelemetry-util-genai"
