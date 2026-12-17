@@ -49,6 +49,8 @@ class ToolCallingScenario(Scenario):
         ),
     )
     cassette = "tool_calling_conformance.yaml"
+    model = "gemini-2.5-flash"
+    response_ids = ("SDDyari6N5-o5NoPoc-H2AU", "STDyaoPFMfzMytMP4p6H6AU")
     stream = False
 
     def run(
@@ -81,14 +83,14 @@ class ToolCallingScenario(Scenario):
                 )
                 if self.stream:
                     for _ in client.models.generate_content_stream(
-                        model="gemini-2.5-flash",
+                        model=self.model,
                         contents="What is the weather in Boston?",
                         config={"tools": [get_weather]},
                     ):
                         pass
                 else:
                     client.models.generate_content(
-                        model="gemini-2.5-flash",
+                        model=self.model,
                         contents="What is the weather in Boston?",
                         config={"tools": [get_weather]},
                     )
@@ -108,8 +110,8 @@ class ToolCallingScenario(Scenario):
             _attr(span, "gen_ai.response.id"): span for span in inference_spans
         }
         return (
-            spans_by_id["SDDyari6N5-o5NoPoc-H2AU"],
-            spans_by_id["STDyaoPFMfzMytMP4p6H6AU"],
+            spans_by_id[self.response_ids[0]],
+            spans_by_id[self.response_ids[1]],
         )
 
     def validate(self, report: LiveCheckReport) -> None:
@@ -143,11 +145,13 @@ class ToolCallingScenario(Scenario):
 
 class ToolCallingStreamingScenario(ToolCallingScenario):
     cassette = "tool_calling_streaming_conformance.yaml"
+    model = "gemini-3.5-flash-lite"
+    response_ids = ("6C0ja6HZGezG0PEPxaiC6AQ", "6y0ja5K6LOzSsNYPt8mXsQs")
     stream = True
     expected_metrics = (
         *ToolCallingScenario.expected_metrics,
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:

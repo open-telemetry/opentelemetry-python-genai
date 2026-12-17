@@ -30,7 +30,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
@@ -189,6 +188,12 @@ def _build_afc_client(*, split_stream_turns: bool = False) -> genai.Client:
     )
 
 
+_TOKEN_METRICS_TO_TYPE = {
+    "gen_ai.client.inference.operation.input_tokens": "input",
+    "gen_ai.client.inference.operation.output_tokens": "output",
+}
+
+
 def _collect_token_metrics(
     metric_reader: InMemoryMetricReader,
 ) -> dict[tuple[str, str], tuple[int, float]]:
@@ -197,13 +202,14 @@ def _collect_token_metrics(
     for resource_metrics in metrics_data.resource_metrics:
         for scope_metrics in resource_metrics.scope_metrics:
             for metric in scope_metrics.metrics:
-                if metric.name != gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
+                token_type = _TOKEN_METRICS_TO_TYPE.get(metric.name)
+                if token_type is None:
                     continue
                 for point in metric.data.data_points:
                     attrs = point.attributes or {}
                     key = (
                         str(attrs[gen_ai_attributes.GEN_AI_REQUEST_MODEL]),
-                        str(attrs[gen_ai_attributes.GEN_AI_TOKEN_TYPE]),
+                        token_type,
                     )
                     prev_count, prev_sum = results.get(key, (0, 0.0))
                     results[key] = (
@@ -885,15 +891,53 @@ async def test_partially_consumed_stream_abandoned_ends_with_other_error(
     assert (span.attributes or {})[ERROR_TYPE] == "_OTHER"
 
 
+# (cassette, model, ((turn1 id, input, output), (turn2 id, input, output)))
+_NONSTREAMING_CASSETTE = (
+    "tool_calling_conformance.yaml",
+    "gemini-2.5-flash",
+    (("SDDyari6N5-o5NoPoc-H2AU", 44, 73), ("STDyaoPFMfzMytMP4p6H6AU", 74, 7)),
+)
+_STREAMING_CASSETTE = (
+    "tool_calling_streaming_conformance.yaml",
+    "gemini-3.5-flash-lite",
+    (("6C0ja6HZGezG0PEPxaiC6AQ", 57, 16), ("6y0ja5K6LOzSsNYPt8mXsQs", 88, 7)),
+)
+
+
+_REQUIRES_GENAI_V3_STREAMING_AFC = pytest.mark.skipif(
+    int(genai.__version__.split(".")[0]) < 3,
+    reason=(
+        "google-genai < 3.0 overwrites function response parts when a "
+        "streaming turn ends with a trailing empty-text SSE frame"
+    ),
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("is_async", "stream", "cassette_name"),
+    ("is_async", "stream", "cassette_name", "model", "expected"),
     [
-        (False, True, "tool_calling_streaming_conformance.yaml"),
-        (True, False, "tool_calling_conformance.yaml"),
-        (True, True, "tool_calling_streaming_conformance.yaml"),
+        pytest.param(
+            False,
+            True,
+            *_STREAMING_CASSETTE,
+            id="sync-stream",
+            marks=_REQUIRES_GENAI_V3_STREAMING_AFC,
+        ),
+        pytest.param(
+            True,
+            False,
+            *_NONSTREAMING_CASSETTE,
+            id="async-nonstream",
+        ),
+        pytest.param(
+            True,
+            True,
+            *_STREAMING_CASSETTE,
+            id="async-stream",
+            marks=_REQUIRES_GENAI_V3_STREAMING_AFC,
+        ),
     ],
-    ids=["sync-stream", "async-nonstream", "async-stream"],
 )
 async def test_cassette_backed_afc_async_and_streaming(
     tracer_provider: TracerProvider,
@@ -904,6 +948,8 @@ async def test_cassette_backed_afc_async_and_streaming(
     is_async: bool,
     stream: bool,
     cassette_name: str,
+    model: str,
+    expected: tuple[tuple[str, int, int], tuple[str, int, int]],
 ) -> None:
     def get_weather(location: str) -> str:
         """Get weather for location"""
@@ -926,7 +972,7 @@ async def test_cassette_backed_afc_async_and_streaming(
             )
             if is_async and stream:
                 async_stream = await client.aio.models.generate_content_stream(
-                    model="gemini-2.5-flash",
+                    model=model,
                     contents="What is the weather in Boston?",
                     config={"tools": [get_weather]},
                 )
@@ -936,14 +982,14 @@ async def test_cassette_backed_afc_async_and_streaming(
                     )
             elif is_async:
                 resp = await client.aio.models.generate_content(
-                    model="gemini-2.5-flash",
+                    model=model,
                     contents="What is the weather in Boston?",
                     config={"tools": [get_weather]},
                 )
                 text = resp.text or ""
             else:
                 sync_stream = client.models.generate_content_stream(
-                    model="gemini-2.5-flash",
+                    model=model,
                     contents="What is the weather in Boston?",
                     config={"tools": [get_weather]},
                 )
@@ -952,8 +998,9 @@ async def test_cassette_backed_afc_async_and_streaming(
 
     assert text == "The weather in Boston is sunny."
     spans = list(span_exporter.get_finished_spans())
-    turn1 = _span_with_response_id(spans, "SDDyari6N5-o5NoPoc-H2AU")
-    turn2 = _span_with_response_id(spans, "STDyaoPFMfzMytMP4p6H6AU")
+    (turn1_id, turn1_in, turn1_out), (turn2_id, turn2_in, turn2_out) = expected
+    turn1 = _span_with_response_id(spans, turn1_id)
+    turn2 = _span_with_response_id(spans, turn2_id)
     tool_span = next(s for s in spans if s.name == "execute_tool get_weather")
     assert len(spans) == 3
 
@@ -966,13 +1013,25 @@ async def test_cassette_backed_afc_async_and_streaming(
     assert turn2.status.status_code == StatusCode.UNSET
     assert turn1.attributes is not None
     assert turn2.attributes is not None
-    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 44
-    assert turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 73
+    assert (
+        turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == turn1_in
+    )
+    assert (
+        turn1.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == turn1_out
+    )
     assert turn1.attributes[
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
     ] == ("stop",)
-    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 74
-    assert turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
+    assert (
+        turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == turn2_in
+    )
+    assert (
+        turn2.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == turn2_out
+    )
     assert turn2.attributes[
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
     ] == ("stop",)
