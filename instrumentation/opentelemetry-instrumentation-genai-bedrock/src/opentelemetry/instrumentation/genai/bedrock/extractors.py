@@ -743,14 +743,18 @@ def extract_invoke_model_response(
         finish_obj = body["completions"][0].get("finishReason")
         if _is_dict(finish_obj):
             raw_finish_reason = finish_obj.get("reason")
+    elif "finish_reason" in body and isinstance(body["finish_reason"], str):
+        raw_finish_reason = body["finish_reason"]
 
     finish_reason = map_finish_reason(raw_finish_reason)
     if finish_reason:
         invocation.finish_reasons = [finish_reason]
 
-    # Response ID (e.g. Anthropic msg_...)
+    # Response ID (e.g. Anthropic msg_..., Cohere Command R response_id)
     if "id" in body and isinstance(body["id"], str):
         invocation.response_id = body["id"]
+    elif "response_id" in body and isinstance(body["response_id"], str):
+        invocation.response_id = body["response_id"]
 
     # 4. Content capture
     if not capture_content:
@@ -861,6 +865,15 @@ def extract_invoke_model_response(
                     finish_reason=finish_reason or "error",
                 )
             ]
+    # Cohere Command R
+    elif "text" in body and isinstance(body["text"], str):
+        invocation.output_messages = [
+            OutputMessage(
+                role="assistant",
+                parts=[TextPart(content=body["text"])],
+                finish_reason=finish_reason or "error",
+            )
+        ]
 
 
 def is_embedding_model(model_id: str | None) -> bool:
