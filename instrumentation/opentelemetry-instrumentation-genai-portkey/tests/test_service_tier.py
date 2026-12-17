@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Iterator
 
 import httpx
 import portkey_ai
@@ -15,113 +14,108 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 
+from ._http_fake import json_response, patch_transport, sse_response
+
 _REQUEST_TIER = "gen_ai.request.service_tier"
 _RESPONSE_TIER = "gen_ai.response.service_tier"
+_TIMING_METRICS = (
+    "gen_ai.client.inference.time_to_first_chunk",
+    "gen_ai.client.inference.time_per_output_chunk",
+)
+_USAGE = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
 
 
-class _ResponseStream(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self, chunks: list[bytes]) -> None:
-        self._chunks = chunks
+def _mock_http(
+    monkeypatch: pytest.MonkeyPatch, tiers: list[str | None]
+) -> None:
+    """Non-streaming responses carry ``tiers[0]``; streams send one chunk per tier."""
 
-    def __iter__(self) -> Iterator[bytes]:
-        yield from self._chunks
-        yield b"data: [DONE]\n\n"
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for chunk in self:
-            yield chunk
-
-
-def _portkey_major() -> str:
-    from importlib.metadata import version
-
-    return version("portkey-ai").split(".", 1)[0]
-
-
-def _envelope(payload: dict[str, object]) -> dict[str, object]:
-    # portkey-ai 1.x parses bodies into a GenericResponse envelope model.
-    if _portkey_major() == "1":
-        return {"success": True, "data": payload, "warning": None, **payload}
-    return payload
-
-
-def _mock_http(monkeypatch: pytest.MonkeyPatch, tier: str | None) -> None:
-    def response(request: httpx.Request) -> httpx.Response:
-        body: dict[str, object] = {
+    def respond(request: httpx.Request) -> httpx.Response:
+        base: dict[str, object] = {
             "id": "completion-test",
-            "object": "chat.completion",
             "created": 1,
             "model": "test-model",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "reply"},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": 2,
-                "total_tokens": 12,
-            },
         }
-        if tier is not None:
-            body["service_tier"] = tier
         if not json.loads(request.content).get("stream"):
-            return httpx.Response(200, json=_envelope(body), request=request)
+            body: dict[str, object] = {
+                **base,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "reply"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": _USAGE,
+            }
+            if tiers[0] is not None:
+                body["service_tier"] = tiers[0]
+            return json_response(request, body)
 
-        chunks = [
-            {
-                **body,
+        chunks: list[dict[str, object]] = []
+        for index, tier in enumerate(tiers):
+            last = index == len(tiers) - 1
+            chunk: dict[str, object] = {
+                **base,
                 "object": "chat.completion.chunk",
                 "choices": [
                     {
                         "index": 0,
-                        "delta": {"content": text},
-                        "finish_reason": finish_reason,
+                        "delta": {"content": "r"},
+                        "finish_reason": "stop" if last else None,
                     }
                 ],
-                "usage": None,
+                "usage": _USAGE if last else None,
             }
-            for text, finish_reason in (("re", None), ("ply", "stop"))
-        ]
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            stream=_ResponseStream(
-                [
-                    ("data: " + json.dumps(_envelope(c)) + "\n\n").encode()
-                    for c in chunks
-                ]
-            ),
-            request=request,
-        )
+            if tier is not None:
+                chunk["service_tier"] = tier
+            chunks.append(chunk)
+        return sse_response(request, chunks)
 
-    def handle_request(
-        _transport: httpx.HTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        return response(request)
-
-    async def handle_async_request(
-        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        return response(request)
-
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
-    )
+    patch_transport(monkeypatch, respond)
 
 
-def _metric_points(metric_reader: InMemoryMetricReader) -> dict[str, list]:
+def _metric_tiers(
+    metric_reader: InMemoryMetricReader,
+) -> dict[str, list[object]]:
     data = metric_reader.get_metrics_data()
     assert data is not None
     return {
-        metric.name: list(metric.data.data_points)
+        metric.name: [
+            (point.attributes or {}).get(_RESPONSE_TIER)
+            for point in metric.data.data_points
+        ]
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
     }
+
+
+def _span_tiers(
+    span_exporter: InMemorySpanExporter,
+) -> tuple[object, object]:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    return span.attributes.get(_REQUEST_TIER), span.attributes.get(
+        _RESPONSE_TIER
+    )
+
+
+def _stream(tiers: list[str | None], monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_http(monkeypatch, tiers)
+    client = portkey_ai.Portkey(
+        api_key="test-key",
+        provider="openai",
+        base_url="https://portkey.test/v1",
+    )
+    stream = client.chat.completions.create(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        service_tier="auto",
+    )
+    assert len(list(stream)) == len(tiers)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -147,7 +141,7 @@ async def test_chat_service_tier(
     asynchronous: bool,
     streaming: bool,
 ) -> None:
-    _mock_http(monkeypatch, "default")
+    _mock_http(monkeypatch, ["default", "default", "default"])
     client_type = (
         getattr(portkey_ai, "AsyncPortkey")
         if asynchronous
@@ -172,46 +166,57 @@ async def test_chat_service_tier(
         else:
             _ = list(result)
 
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert span.attributes[_REQUEST_TIER] == "auto"
-    assert span.attributes[_RESPONSE_TIER] == "default"
-
-    points = _metric_points(metric_reader)
-    expected_metrics = ["gen_ai.client.inference.duration"]
+    assert _span_tiers(span_exporter) == ("auto", "default")
+    metrics = _metric_tiers(metric_reader)
+    expected = {
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    }
     if streaming:
-        expected_metrics += [
-            "gen_ai.client.inference.time_to_first_chunk",
-            "gen_ai.client.inference.time_per_output_chunk",
-        ]
-    else:
-        expected_metrics.append(
-            "gen_ai.client.inference.operation.input_tokens"
-        )
-    for name in expected_metrics:
-        assert points[name], name
-        for point in points[name]:
-            assert point.attributes[_RESPONSE_TIER] == "default", name
-            assert _REQUEST_TIER not in point.attributes
+        expected.update(_TIMING_METRICS)
+    assert expected <= metrics.keys()
+    for name, tiers in metrics.items():
+        assert tiers and set(tiers) == {"default"}, name
 
 
+def test_stream_service_tier_after_first_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    instrument_portkey: object,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    _stream([None, "default", "default"], monkeypatch)
+
+    assert _span_tiers(span_exporter) == ("auto", "default")
+    metrics = _metric_tiers(metric_reader)
+    assert metrics["gen_ai.client.inference.duration"] == ["default"]
+    for name in _TIMING_METRICS:
+        assert metrics[name] and set(metrics[name]) == {None}, name
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_chat_service_tier_not_set(
     monkeypatch: pytest.MonkeyPatch,
     instrument_portkey: object,
     span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    streaming: bool,
 ) -> None:
-    _mock_http(monkeypatch, None)
+    _mock_http(monkeypatch, [None, None])
     client = portkey_ai.Portkey(
         api_key="test-key",
         provider="openai",
         base_url="https://portkey.test/v1",
     )
-    client.chat.completions.create(
+    result = client.chat.completions.create(
         model="test-model",
         messages=[{"role": "user", "content": "hello"}],
+        stream=streaming,
     )
+    if streaming:
+        _ = list(result)
 
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert _REQUEST_TIER not in span.attributes
-    assert _RESPONSE_TIER not in span.attributes
+    assert _span_tiers(span_exporter) == (None, None)
+    for name, tiers in _metric_tiers(metric_reader).items():
+        assert set(tiers) == {None}, name

@@ -9,7 +9,8 @@ interactions:
           }
         ],
         "model": "gemini-3.5-flash",
-        "stream": false
+        "stream": false,
+        "service_tier": "flex"
       }
     headers:
       accept:
@@ -21,7 +22,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '103'
+      - '125'
       content-type:
       - application/json
       host:
@@ -95,7 +96,8 @@ interactions:
             "prompt_tokens_details": {
               "cached_tokens": 0
             }
-          }
+          },
+          "service_tier": "flex"
         }
     headers:
       Set-Cookie: test_set_cookie
@@ -108,7 +110,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '474'
+      - '496'
       content-type:
       - application/json; charset=UTF-8
       date:
@@ -126,7 +128,7 @@ interactions:
       x-frame-options:
       - SAMEORIGIN
       x-gemini-service-tier:
-      - standard
+      - flex
       x-portkey-cache-status:
       - DISABLED
       x-portkey-last-used-option-index:
