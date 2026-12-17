@@ -303,15 +303,21 @@ def extract_instruments_from_package_py(
 def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
     """Verify that package.py _instruments matches pyproject.toml [project.optional-dependencies] instruments."""
     errors: list[str] = []
-    pyproject_instruments_raw = (
-        pyproject.get("project", {})
-        .get("optional-dependencies", {})
-        .get("instruments", None)
+    optional_deps = pyproject.get("project", {}).get(
+        "optional-dependencies", {}
     )
+    pyproject_instruments_raw = optional_deps.get("instruments", None)
+    pyproject_instruments_any_raw = optional_deps.get("instruments-any", None)
+    is_instrumentation = pkg_dir.parent.name == "instrumentation"
 
     package_py_files = sorted((pkg_dir / "src").glob("**/package.py"))
 
     if pyproject_instruments_raw is None and not package_py_files:
+        if is_instrumentation and not pyproject_instruments_any_raw:
+            errors.append(
+                f"{pkg_dir.name}: instrumentation package must declare a non-empty "
+                "[project.optional-dependencies] instruments (or instruments-any) extra"
+            )
         return errors
 
     if pyproject_instruments_raw is not None and not package_py_files:
@@ -323,6 +329,17 @@ def check_instruments_match(pkg_dir: Path, pyproject: dict) -> list[str]:
     if pyproject_instruments_raw is None and package_py_files:
         errors.append(
             f"{pkg_dir.name}: package.py found under src/, but pyproject.toml is missing [project.optional-dependencies] instruments"
+        )
+        return errors
+
+    if (
+        is_instrumentation
+        and not pyproject_instruments_raw
+        and not pyproject_instruments_any_raw
+    ):
+        errors.append(
+            f"{pkg_dir.name}: instrumentation package must declare a non-empty "
+            "[project.optional-dependencies] instruments (or instruments-any) extra"
         )
         return errors
 
