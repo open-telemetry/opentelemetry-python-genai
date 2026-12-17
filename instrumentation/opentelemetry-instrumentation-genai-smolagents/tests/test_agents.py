@@ -34,7 +34,6 @@ from opentelemetry.instrumentation.genai.smolagents import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
 
@@ -419,14 +418,8 @@ def test_streaming_run_records_no_chunk_metrics(
 
     metrics = metrics_by_name(metric_reader)
     assert "gen_ai.invoke_agent.duration" in metrics
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_streaming_run_with_stream_outputs(
@@ -454,20 +447,20 @@ def test_agent_run_metrics(
     agent.run("Test question")
 
     metrics = metrics_by_name(metric_reader)
+    assert set(metrics) == {"gen_ai.invoke_agent.duration"}
     duration = metrics["gen_ai.invoke_agent.duration"]
     assert {
         GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
         GenAI.GEN_AI_AGENT_NAME: "CodeAgent",
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
+        "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
-    # A run reports no token counts of its own: each model call records its
-    # own, and totalling the steps here would count them a second time.
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )
     assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+    assert attr(agent_span, "gen_ai.agent.invocation.root") is True
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -3,17 +3,19 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from unittest.mock import patch
 
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import (
+    _SCHEMA_URL,
     TelemetryHandler,
 )
 from opentelemetry.util.genai.version import __version__
 
-_SCHEMA_URL = Schemas.V1_37_0.value
 _UTIL_SCOPE = "opentelemetry.util.genai.handler"
+_VERSIONS_ENV = Path(__file__).parents[3] / "versions.env"
 
 
 class TelemetryHandlerScopeTest(TestBase):
@@ -85,3 +87,16 @@ class TelemetryHandlerScopeTest(TestBase):
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.instrumentation_scope.name, _UTIL_SCOPE)
         self.assertEqual(span.instrumentation_scope.version, __version__)
+
+
+def test_schema_url_matches_pinned_semconv_genai() -> None:
+    # A semconv-genai release vX.Y.Z publishes semconv-genai-dev/X.Y.Z-dev.
+    ref = re.search(
+        r"^SEMCONV_GENAI_REF=v(\S+)$",
+        _VERSIONS_ENV.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert ref is not None
+    assert _SCHEMA_URL == (
+        f"https://opentelemetry.io/schemas/semconv-genai-dev/{ref[1]}-dev"
+    ), "Update _SCHEMA_URL in handler.py to match SEMCONV_GENAI_REF"

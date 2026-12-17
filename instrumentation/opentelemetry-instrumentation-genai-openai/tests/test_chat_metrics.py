@@ -2,7 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from tests.test_utils import DEFAULT_MODEL, USER_ONLY_PROMPT
+from tests.test_utils import (
+    DEFAULT_MODEL,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
+    REASONING_MODEL,
+    REASONING_PROMPT,
+    USER_ONLY_PROMPT,
+)
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -13,24 +20,21 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 _DURATION_BUCKETS = (
     0.01,
-    0.02,
-    0.04,
-    0.08,
-    0.16,
-    0.32,
-    0.64,
-    1.28,
-    2.56,
-    5.12,
-    10.24,
-    20.48,
-    40.96,
-    81.92,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30,
+    60,
 )
 _TOKEN_USAGE_BUCKETS = (
     1,
@@ -83,28 +87,44 @@ def assert_all_metric_attributes(data_point, latest_experimental_enabled):
         if latest_experimental_enabled
         else GenAIAttributes.GEN_AI_OPENAI_RESPONSE_SYSTEM_FINGERPRINT
     )
-    response_service_tier_attr_key = (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_RESPONSE_SERVICE_TIER
-    )
-    request_service_tier_attr_key = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
-    )
 
     assert system_fingerprint_attr_key in data_point.attributes
     assert (
         data_point.attributes[system_fingerprint_attr_key] == "fp_0ba0d124f1"
     )
-    assert request_service_tier_attr_key not in data_point.attributes
-    assert response_service_tier_attr_key in data_point.attributes
-    assert data_point.attributes[response_service_tier_attr_key] == "default"
+    assert GEN_AI_REQUEST_SERVICE_TIER not in data_point.attributes
+    assert data_point.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
     assert (
         data_point.attributes[ServerAttributes.SERVER_ADDRESS]
         == "api.openai.com"
     )
+
+
+def _assert_token_metrics(
+    metric_data, input_tokens, output_tokens, latest_experimental_enabled
+):
+    metrics = {metric.name: metric for metric in metric_data}
+    assert "gen_ai.client.token.usage" not in metrics
+    for direction, count in (
+        ("input", input_tokens),
+        ("output", output_tokens),
+    ):
+        (histogram,) = metrics[
+            f"gen_ai.client.inference.operation.{direction}_tokens"
+        ].data.data_points
+        assert histogram.count == 1
+        assert histogram.sum == count
+        assert histogram.explicit_bounds == _TOKEN_USAGE_BUCKETS
+        assert histogram.bucket_counts[2] == 1
+        assert "gen_ai.token.type" not in histogram.attributes
+        assert "gen_ai.token.modality" not in histogram.attributes
+        assert_all_metric_attributes(histogram, latest_experimental_enabled)
+        (usage,) = metrics[
+            f"gen_ai.client.inference.usage.{direction}_tokens"
+        ].data.data_points
+        assert usage.value == count
+        assert usage.attributes["gen_ai.token.modality"] == "unknown"
+        assert_all_metric_attributes(usage, latest_experimental_enabled)
 
 
 def test_chat_completion_metrics(
@@ -120,13 +140,13 @@ def test_chat_completion_metrics(
     assert len(metrics) == 1
 
     metric_data = metrics[0].scope_metrics[0].metrics
-    assert len(metric_data) == 2
+    assert len(metric_data) == 5
 
     duration_metric = next(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -137,50 +157,7 @@ def test_chat_completion_metrics(
     assert_all_metric_attributes(duration_point, latest_experimental_enabled)
     assert duration_point.explicit_bounds == _DURATION_BUCKETS
 
-    token_usage_metric = next(
-        (
-            m
-            for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
-        ),
-        None,
-    )
-    assert token_usage_metric is not None
-
-    input_token_usage = next(
-        (
-            d
-            for d in token_usage_metric.data.data_points
-            if d.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-            == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        ),
-        None,
-    )
-    assert input_token_usage is not None
-    assert input_token_usage.sum == 12
-
-    assert input_token_usage.explicit_bounds == _TOKEN_USAGE_BUCKETS
-    assert input_token_usage.bucket_counts[2] == 1
-    assert_all_metric_attributes(
-        input_token_usage, latest_experimental_enabled
-    )
-
-    output_token_usage = next(
-        (
-            d
-            for d in token_usage_metric.data.data_points
-            if d.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-            == GenAIAttributes.GenAiTokenTypeValues.COMPLETION.value
-        ),
-        None,
-    )
-    assert output_token_usage is not None
-    assert output_token_usage.sum == 5
-    # assert against buckets [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
-    assert output_token_usage.bucket_counts[2] == 1
-    assert_all_metric_attributes(
-        output_token_usage, latest_experimental_enabled
-    )
+    _assert_token_metrics(metric_data, 12, 5, latest_experimental_enabled)
 
 
 @pytest.mark.asyncio()
@@ -197,13 +174,13 @@ async def test_async_chat_completion_metrics(
     assert len(metrics) == 1
 
     metric_data = metrics[0].scope_metrics[0].metrics
-    assert len(metric_data) == 2
+    assert len(metric_data) == 5
 
     duration_metric = next(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -213,47 +190,7 @@ async def test_async_chat_completion_metrics(
         duration_metric.data.data_points[0], latest_experimental_enabled
     )
 
-    token_usage_metric = next(
-        (
-            m
-            for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
-        ),
-        None,
-    )
-    assert token_usage_metric is not None
-
-    input_token_usage = next(
-        (
-            d
-            for d in token_usage_metric.data.data_points
-            if d.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-            == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        ),
-        None,
-    )
-
-    assert input_token_usage is not None
-    assert input_token_usage.sum == 12
-    assert_all_metric_attributes(
-        input_token_usage, latest_experimental_enabled
-    )
-
-    output_token_usage = next(
-        (
-            d
-            for d in token_usage_metric.data.data_points
-            if d.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-            == GenAIAttributes.GenAiTokenTypeValues.COMPLETION.value
-        ),
-        None,
-    )
-
-    assert output_token_usage is not None
-    assert output_token_usage.sum == 12
-    assert_all_metric_attributes(
-        output_token_usage, latest_experimental_enabled
-    )
+    _assert_token_metrics(metric_data, 12, 12, latest_experimental_enabled)
 
 
 def _metrics_by_name(metric_reader):
@@ -277,9 +214,7 @@ def _assert_streaming_timing_metrics(metric_reader):
     """
     metrics = _metrics_by_name(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     # Exactly one time-to-first-chunk record per stream.
@@ -296,9 +231,7 @@ def _assert_streaming_timing_metrics(metric_reader):
         == "gpt-4-0613"
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     # One record per inter-chunk gap; the streaming cassette has several
@@ -348,3 +281,61 @@ async def test_async_chat_completion_streaming_timing_metrics(
             pass
 
     _assert_streaming_timing_metrics(metric_reader)
+
+
+_REASONING_STREAM_KWARGS = {
+    "messages": REASONING_PROMPT,
+    "model": REASONING_MODEL,
+    "stream": True,
+    "stream_options": {"include_usage": True},
+    "extra_body": {
+        "max_completion_tokens": 1024,
+        "reasoning_effort": "medium",
+    },
+}
+
+
+def _assert_streaming_metrics_response_service_tier(metric_reader):
+    metrics = _metrics_by_name(metric_reader)
+    for name in (
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
+        "gen_ai.client.inference.duration",
+    ):
+        for point in metrics[name].data.data_points:
+            assert point.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
+
+
+def test_chat_completion_streaming_metrics_record_response_service_tier(
+    metric_reader, openai_client, instrument_with_content, vcr
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    with vcr.use_cassette(
+        "test_chat_completion_streaming_reasoning_tokens.yaml"
+    ):
+        response = openai_client.chat.completions.create(
+            **_REASONING_STREAM_KWARGS
+        )
+        for _ in response:
+            pass
+
+    _assert_streaming_metrics_response_service_tier(metric_reader)
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_streaming_metrics_record_response_service_tier(
+    metric_reader, async_openai_client, instrument_with_content, vcr
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    with vcr.use_cassette(
+        "test_chat_completion_streaming_reasoning_tokens.yaml"
+    ):
+        response = await async_openai_client.chat.completions.create(
+            **_REASONING_STREAM_KWARGS
+        )
+        async for _ in response:
+            pass
+
+    _assert_streaming_metrics_response_service_tier(metric_reader)

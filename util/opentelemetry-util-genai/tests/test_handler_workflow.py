@@ -458,6 +458,7 @@ class TestWorkflowInvocationMetrics(TestBase):
             {
                 GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
                 GenAI.GEN_AI_AGENT_NAME: "test-workflow",
+                "gen_ai.agent.invocation.root": True,
             },
         )
         self.assertAlmostEqual(duration_point.sum, 2.0, places=3)
@@ -502,6 +503,7 @@ class TestWorkflowInvocationMetrics(TestBase):
                 GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
                 GenAI.GEN_AI_AGENT_NAME: "test-workflow",
                 "error.type": "ValueError",
+                "gen_ai.agent.invocation.root": True,
             },
         )
         self.assertEqual(duration_point.count, 1)
@@ -518,7 +520,10 @@ class TestWorkflowInvocationMetrics(TestBase):
         (duration_point,) = metrics["gen_ai.invoke_agent.duration"]
         self.assertEqual(
             dict(duration_point.attributes),
-            {GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow"},
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_workflow",
+                "gen_ai.agent.invocation.root": True,
+            },
         )
         self.assertEqual(duration_point.count, 1)
 

@@ -20,6 +20,10 @@ individual retry attempts. ``opentelemetry-util-genai`` records these as histogr
 metrics, not span attributes. Counters remain unset for SDK spans that end
 before any agent-start or call-start hook is observed.
 
+The same hooks sum the token usage of each agent's own model calls into
+``gen_ai.usage.input_tokens`` and ``gen_ai.usage.output_tokens`` on its
+``invoke_agent`` span. Both stay unset once a model call reports no usage.
+
 Usage
 -----
 

@@ -21,19 +21,30 @@ from langchain_core.outputs import (
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 _CHUNKS = ("Paris", " is", " the", " capital")
 
 
+# langchain-core >= 1.9.5 raises IncompleteStreamError unless a chunk carries
+# a finish reason.
+_FINISH = {"finish_reason": "stop"}
+
+
+def _chunk(index, token):
+    metadata = _FINISH if index == len(_CHUNKS) - 1 else {}
+    return ChatGenerationChunk(
+        message=AIMessageChunk(content=token, response_metadata=metadata)
+    )
+
+
 def _fake_stream(self, messages, stop=None, run_manager=None, **kwargs):
-    for token in _CHUNKS:
-        yield ChatGenerationChunk(message=AIMessageChunk(content=token))
+    for index, token in enumerate(_CHUNKS):
+        yield _chunk(index, token)
 
 
 async def _fake_astream(self, messages, stop=None, run_manager=None, **kwargs):
-    for token in _CHUNKS:
-        yield ChatGenerationChunk(message=AIMessageChunk(content=token))
+    for index, token in enumerate(_CHUNKS):
+        yield _chunk(index, token)
 
 
 def _fake_generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -69,13 +80,11 @@ def _assert_stream_span(span):
 def _assert_stream_metrics(metric_reader):
     metrics = _metrics_by_name(metric_reader)
 
-    ttfc = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK]
+    ttfc = metrics["gen_ai.client.inference.time_to_first_chunk"]
     (ttfc_point,) = ttfc.data.data_points
     assert ttfc_point.count == 1
 
-    per_chunk = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    per_chunk = metrics["gen_ai.client.inference.time_per_output_chunk"]
     (per_chunk_point,) = per_chunk.data.data_points
     # One gap per chunk after the first. LangChain follows the provider's last
     # chunk with a contentless end-of-stream marker, which must not be counted.
@@ -159,14 +168,8 @@ def test_non_streamed_call_omits_stream_telemetry(
     )
 
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 @pytest.mark.parametrize(
@@ -190,7 +193,7 @@ def test_end_of_stream_marker_alone_does_not_mark_streaming(
     def one_chunk_stream(
         self, messages, stop=None, run_manager=None, **kwargs
     ):
-        message = AIMessageChunk(content="")
+        message = AIMessageChunk(content="", response_metadata=_FINISH)
         if chunk_position is not None:
             message.chunk_position = chunk_position
         yield ChatGenerationChunk(message=message)
