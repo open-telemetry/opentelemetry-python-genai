@@ -41,23 +41,31 @@ class _ResponseStream(httpx.SyncByteStream, httpx.AsyncByteStream):
 
 
 def json_response(
-    request: httpx.Request, body: dict[str, object]
+    request: httpx.Request,
+    body: dict[str, object],
+    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    return httpx.Response(200, json=envelope(body), request=request)
+    return httpx.Response(
+        200, json=envelope(body), headers=headers, request=request
+    )
 
 
 def sse_response(
     request: httpx.Request,
     payloads: list[dict[str, object]],
     error: Exception | None = None,
+    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
     chunks = [
         ("data: " + json.dumps(envelope(payload)) + "\n\n").encode()
         for payload in payloads
     ]
+    response_headers = {"content-type": "text/event-stream"}
+    if headers:
+        response_headers.update(headers)
     return httpx.Response(
         200,
-        headers={"content-type": "text/event-stream"},
+        headers=response_headers,
         stream=_ResponseStream(chunks, error),
         request=request,
     )

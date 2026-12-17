@@ -26,7 +26,9 @@ _USAGE = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
 
 
 def _mock_http(
-    monkeypatch: pytest.MonkeyPatch, tiers: list[str | None]
+    monkeypatch: pytest.MonkeyPatch,
+    tiers: list[str | None],
+    headers: dict[str, str] | None = None,
 ) -> None:
     """Non-streaming responses carry ``tiers[0]``; streams send one chunk per tier."""
 
@@ -51,7 +53,7 @@ def _mock_http(
             }
             if tiers[0] is not None:
                 body["service_tier"] = tiers[0]
-            return json_response(request, body)
+            return json_response(request, body, headers=headers)
 
         chunks: list[dict[str, object]] = []
         for index, tier in enumerate(tiers):
@@ -71,7 +73,7 @@ def _mock_http(
             if tier is not None:
                 chunk["service_tier"] = tier
             chunks.append(chunk)
-        return sse_response(request, chunks)
+        return sse_response(request, chunks, headers=headers)
 
     patch_transport(monkeypatch, respond)
 
@@ -220,3 +222,53 @@ def test_chat_service_tier_not_set(
     assert _span_tiers(span_exporter) == (None, None)
     for name, tiers in _metric_tiers(metric_reader).items():
         assert set(tiers) == {None}, name
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("body_tiers", "expected_tier"),
+    [
+        pytest.param([None, None], "standard", id="header_fallback"),
+        pytest.param(["priority", "priority"], "priority", id="body_wins"),
+    ],
+)
+def test_chat_service_tier_from_gemini_header(
+    monkeypatch: pytest.MonkeyPatch,
+    instrument_portkey: object,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    streaming: bool,
+    body_tiers: list[str | None],
+    expected_tier: str,
+) -> None:
+    _mock_http(
+        monkeypatch,
+        body_tiers,
+        headers={"x-gemini-service-tier": "standard"},
+    )
+    client = portkey_ai.Portkey(
+        api_key="test-key",
+        provider="google",
+        base_url="https://portkey.test/v1",
+    )
+    result = client.chat.completions.create(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=streaming,
+        service_tier="flex",
+    )
+    if streaming:
+        _ = list(result)
+
+    assert _span_tiers(span_exporter) == ("flex", expected_tier)
+    metrics = _metric_tiers(metric_reader)
+    expected = {
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    }
+    if streaming:
+        expected.update(_TIMING_METRICS)
+    assert expected <= metrics.keys()
+    for name, tiers in metrics.items():
+        assert tiers and set(tiers) == {expected_tier}, name

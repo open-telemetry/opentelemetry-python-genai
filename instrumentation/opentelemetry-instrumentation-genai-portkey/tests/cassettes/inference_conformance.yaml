@@ -96,8 +96,7 @@ interactions:
             "prompt_tokens_details": {
               "cached_tokens": 0
             }
-          },
-          "service_tier": "flex"
+          }
         }
     headers:
       Set-Cookie: test_set_cookie
@@ -110,7 +109,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '496'
+      - '474'
       content-type:
       - application/json; charset=UTF-8
       date:
@@ -128,7 +127,7 @@ interactions:
       x-frame-options:
       - SAMEORIGIN
       x-gemini-service-tier:
-      - flex
+      - standard
       x-portkey-cache-status:
       - DISABLED
       x-portkey-last-used-option-index:

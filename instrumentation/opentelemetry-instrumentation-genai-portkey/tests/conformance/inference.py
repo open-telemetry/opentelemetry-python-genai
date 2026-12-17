@@ -34,7 +34,7 @@ class InferenceScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_service_tier(report, "flex", "flex")
+        assert_service_tier(report, "flex", "standard")
 
     def run(
         self,

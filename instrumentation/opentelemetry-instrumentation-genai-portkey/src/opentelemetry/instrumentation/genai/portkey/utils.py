@@ -449,6 +449,22 @@ def create_inference_invocation(
     return invocation
 
 
+_SERVICE_TIER_HEADER = "x-gemini-service-tier"
+
+
+def extract_header_service_tier(headers: object) -> str | None:
+    if not isinstance(headers, Mapping):
+        return None
+    headers_map = cast(Mapping[object, object], headers)
+    value = headers_map.get(_SERVICE_TIER_HEADER)
+    if value is None:
+        for key, header_value in headers_map.items():
+            if isinstance(key, str) and key.lower() == _SERVICE_TIER_HEADER:
+                value = header_value
+                break
+    return value if isinstance(value, str) and value else None
+
+
 def set_response_properties(
     invocation: InferenceInvocation,
     result: Any,
@@ -466,6 +482,14 @@ def set_response_properties(
 
     if service_tier := get_property_value(result, "service_tier"):
         invocation.response_service_tier = str(service_tier)
+    else:
+        # Portkey's get_headers() strips non-x-portkey-* headers, so fall back
+        # to the private _headers attribute for provider response headers.
+        header_tier = extract_header_service_tier(
+            getattr(result, "_headers", None)
+        )
+        if header_tier is not None:
+            invocation.response_service_tier = header_tier
 
     choices = get_property_value(result, "choices")
     if choices is not None and isinstance(choices, Iterable):
