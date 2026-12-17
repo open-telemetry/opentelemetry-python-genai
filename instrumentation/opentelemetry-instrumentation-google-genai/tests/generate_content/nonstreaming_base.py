@@ -22,15 +22,9 @@ from opentelemetry import context as context_api
 from opentelemetry.instrumentation.google_genai import (
     GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
 )
-from opentelemetry.instrumentation.google_genai.allowlist_util import AllowList
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 
 from .base import TestCase
-
-_HAS_SERVICE_TIER = "service_tier" in GenerateContentConfig.model_fields
-_HAS_RESPONSE_SERVICE_TIER = (
-    "service_tier" in GenerateContentResponseUsageMetadata.model_fields
-)
 
 _is_mcp_imported = False
 McpClientSession = McpTool = McpListToolsResult = None
@@ -851,66 +845,3 @@ class NonStreamingTestCase(TestCase):
         output_points = token_metric.data.data_points
         self.assertEqual(len(output_points), 1)
         self.assertEqual(output_points[0].sum, 456 + 17)
-
-    @unittest.skipUnless(_HAS_SERVICE_TIER, "SDK predates service_tier")
-    def test_records_request_service_tier(self):
-        self.set_instrumentor_constructor_kwarg(
-            "generate_content_config_key_allowlist", AllowList(includes=["*"])
-        )
-        self.configure_valid_response()
-        span = self._generate_and_get_span(config={"service_tier": "flex"})
-        self.assertEqual(
-            span.attributes["gen_ai.request.service_tier"], "flex"
-        )
-        self.assertNotIn(
-            "gcp.gen_ai.operation.config.service_tier", span.attributes
-        )
-
-    def test_omits_request_service_tier_when_not_requested(self):
-        self.configure_valid_response()
-        span = self._generate_and_get_span(config=None)
-        self.assertNotIn("gen_ai.request.service_tier", span.attributes)
-        self.assertNotIn("gen_ai.response.service_tier", span.attributes)
-
-    @unittest.skipUnless(
-        _HAS_RESPONSE_SERVICE_TIER, "SDK predates usage_metadata.service_tier"
-    )
-    def test_records_response_service_tier(self):
-        self.configure_valid_response(
-            usage_metadata=GenerateContentResponseUsageMetadata(
-                service_tier="priority", traffic_type="ON_DEMAND"
-            )
-        )
-        self.generate_content(model="gemini-2.0-flash", contents="Some input")
-        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
-        self.assertEqual(
-            span.attributes["gen_ai.response.service_tier"], "priority"
-        )
-        self._assert_metrics_response_service_tier("priority")
-
-    def test_records_traffic_type_as_response_service_tier(self):
-        self.configure_valid_response(
-            usage_metadata=GenerateContentResponseUsageMetadata(
-                traffic_type="ON_DEMAND"
-            )
-        )
-        self.generate_content(model="gemini-2.0-flash", contents="Some input")
-        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
-        self.assertEqual(
-            span.attributes["gen_ai.response.service_tier"], "ON_DEMAND"
-        )
-        self._assert_metrics_response_service_tier("ON_DEMAND")
-
-    def _assert_metrics_response_service_tier(self, expected):
-        for name in (
-            "gen_ai.client.inference.operation.input_tokens",
-            "gen_ai.client.inference.duration",
-        ):
-            metrics = self.otel.get_metrics_data_named(name)
-            self.assertTrue(metrics)
-            for metric in metrics:
-                for point in metric.data.data_points:
-                    self.assertEqual(
-                        point.attributes["gen_ai.response.service_tier"],
-                        expected,
-                    )

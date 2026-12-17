@@ -20,6 +20,7 @@ from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 from ..interactions.util import create_request_parameters
+from .service_tier import assert_service_tier
 
 
 class InferenceScenario(Scenario):
@@ -56,6 +57,7 @@ class InferenceScenario(Scenario):
                 client.interactions.create(
                     model="gemini-2.5-flash",
                     input="Hello, how can you help me today?",
+                    service_tier="flex",
                     **parameters,
                 )
 
@@ -86,3 +88,4 @@ class InferenceScenario(Scenario):
             actual = attributes[name]
             assert actual == expected, name
             assert type(actual) is type(expected), name
+        assert_service_tier(report, request="flex", response="flex")

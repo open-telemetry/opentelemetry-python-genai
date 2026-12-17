@@ -20,6 +20,8 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from .service_tier import assert_service_tier
+
 
 class GenerateContentScenario(Scenario):
     expected_spans = {"generate_content": 1}
@@ -54,7 +56,9 @@ class GenerateContentScenario(Scenario):
                 client.models.generate_content(
                     model="gemini-2.5-flash",
                     contents="Say this is a test",
-                    config=GenerateContentConfig(top_k=40),
+                    config=GenerateContentConfig(
+                        top_k=40, service_tier="flex"
+                    ),
                 )
 
     def validate(self, report: LiveCheckReport) -> None:
@@ -79,3 +83,4 @@ class GenerateContentScenario(Scenario):
         assert [(attr["value"], attr["type"]) for attr in top_k] == [
             (40, "int")
         ], f"Expected gen_ai.request.top_k [(40, 'int')] but saw {top_k}"
+        assert_service_tier(report, request="flex", response="flex")

@@ -23,6 +23,8 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from .service_tier import assert_service_tier
+
 # Usage summed across both hops in the cassettes; output includes the
 # 3 + 2 thought tokens.
 _EXPECTED_ATTRIBUTES: dict[str, object] = {
@@ -76,6 +78,7 @@ class _ContinuationScenario(Scenario):
                 result = client.interactions.create(
                     model="gemini-2.5-flash",
                     input="What is OpenTelemetry?",
+                    service_tier="flex",
                     stream=self.stream,
                 )
                 if self.stream:
@@ -89,6 +92,9 @@ class _ContinuationScenario(Scenario):
             assert attributes.get(name) == expected, (
                 f"{name}: expected {expected!r}, saw {attributes.get(name)!r}"
             )
+        # The tier arrives with each hop's completion event, after the first
+        # chunk, so streaming timing metrics don't carry it.
+        assert_service_tier(report, request="flex", response="flex")
 
 
 class ContinuationScenario(_ContinuationScenario):

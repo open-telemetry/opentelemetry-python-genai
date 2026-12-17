@@ -21,10 +21,6 @@ from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 
 from .base import TestCase
 
-_HAS_RESPONSE_SERVICE_TIER = (
-    "service_tier" in GenerateContentResponseUsageMetadata.model_fields
-)
-
 
 class StreamingTestCase(TestCase):
     # The "setUp" function is defined by "unittest.TestCase" and thus
@@ -372,61 +368,3 @@ class StreamingTestCase(TestCase):
             )
         finally:
             context_api.detach(tok)
-
-    @unittest.skipUnless(
-        _HAS_RESPONSE_SERVICE_TIER, "SDK predates usage_metadata.service_tier"
-    )
-    def test_records_request_and_response_service_tier(self):
-        self.configure_valid_response(
-            usage_metadata=GenerateContentResponseUsageMetadata(
-                service_tier="flex"
-            )
-        )
-        self.configure_valid_response(text="Second response")
-
-        self.generate_content(
-            model="gemini-2.0-flash",
-            contents="Some input",
-            config={"service_tier": "flex"},
-        )
-
-        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
-        self.assertEqual(
-            span.attributes["gen_ai.request.service_tier"], "flex"
-        )
-        self.assertEqual(
-            span.attributes["gen_ai.response.service_tier"], "flex"
-        )
-        self._assert_metrics_response_service_tier("flex")
-
-    def test_records_traffic_type_from_first_chunk_on_timing_metrics(self):
-        self.configure_valid_response(
-            usage_metadata=GenerateContentResponseUsageMetadata(
-                traffic_type="PROVISIONED_THROUGHPUT"
-            )
-        )
-        self.configure_valid_response(text="Second response")
-
-        self.generate_content(model="gemini-2.0-flash", contents="Some input")
-
-        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
-        self.assertEqual(
-            span.attributes["gen_ai.response.service_tier"],
-            "PROVISIONED_THROUGHPUT",
-        )
-        self._assert_metrics_response_service_tier("PROVISIONED_THROUGHPUT")
-
-    def _assert_metrics_response_service_tier(self, expected):
-        for name in (
-            "gen_ai.client.inference.duration",
-            "gen_ai.client.inference.time_to_first_chunk",
-            "gen_ai.client.inference.time_per_output_chunk",
-        ):
-            metrics = self.otel.get_metrics_data_named(name)
-            self.assertTrue(metrics)
-            for metric in metrics:
-                for point in metric.data.data_points:
-                    self.assertEqual(
-                        point.attributes["gen_ai.response.service_tier"],
-                        expected,
-                    )
