@@ -61,6 +61,8 @@ from .test_utils import (
     EXPECTED_TOOL_DEFINITIONS,
     EXPECTED_TOOL_LOOP_INPUT_MESSAGES,
     GEN_AI_CONVERSATION_COMPACTED,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
@@ -304,9 +306,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
     """
     metrics = _collect_metrics(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     assert ttfc_point.count == 1
@@ -316,9 +316,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
         == GenAIAttributes.GenAiOperationNameValues.CHAT.value
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     assert per_chunk_point.count >= 1
@@ -400,6 +398,46 @@ def test_responses_create_basic(
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GEN_AI_CONVERSATION_COMPACTED not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "variant, tier_kwargs",
+    [
+        ("kwarg", {"service_tier": "auto"}),
+        ("extra_body", {"extra_body": {"service_tier": "auto"}}),
+        (
+            "extra_body_overrides_kwarg",
+            {
+                "service_tier": "default",
+                "extra_body": {"service_tier": "auto"},
+            },
+        ),
+    ],
+)
+def test_responses_create_records_auto_service_tier(
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    variant,
+    tier_kwargs,
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(
+        f"test_responses_create_auto_service_tier_{variant}.yaml"
+    ):
+        openai_client.responses.create(
+            model=DEFAULT_MODEL,
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=USER_ONLY_PROMPT[0]["content"],
+            stream=False,
+            **tier_kwargs,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 @pytest.mark.cassette("test_responses_create_basic[content_mode0]")
@@ -1019,7 +1057,7 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
         openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
     metrics = _collect_metrics(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
+    assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
 
     duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
     (point,) = duration.data.data_points
