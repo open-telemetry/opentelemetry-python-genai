@@ -798,12 +798,15 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             else None
                         )
                         raw_usage_map = (
-                            cast(Mapping[str, Any], raw_usage)
+                            cast(Mapping[str, AnyValue], raw_usage)
                             if isinstance(raw_usage, Mapping)
                             else None
                         )
+                        usage_metadata_map = cast(
+                            Mapping[str, AnyValue], usage_metadata
+                        )
                         llm_invocation.output_tokens = normalize_output_tokens(
-                            usage_metadata,
+                            usage_metadata_map,
                             raw_usage_map,
                             input_tokens,
                             output_tokens,
@@ -816,7 +819,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         ):
                             llm_invocation.thinking_tokens = (
                                 raw_vertex_thoughts_tokens(
-                                    usage_metadata,
+                                    usage_metadata_map,
                                     raw_usage_map,
                                     input_tokens,
                                     output_tokens,

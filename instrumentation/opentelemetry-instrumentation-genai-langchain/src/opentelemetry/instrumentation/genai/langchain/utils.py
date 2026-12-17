@@ -633,17 +633,17 @@ def resolve_response_model_and_id(
     return response_model, response_id
 
 
-def _is_int(value: Any) -> TypeGuard[int]:
+def _is_int(value: AnyValue) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def raw_vertex_thoughts_tokens(
-    usage_metadata: Mapping[str, Any],
-    raw_usage: Mapping[str, Any] | None,
+    usage_metadata: Mapping[str, AnyValue],
+    raw_usage: Mapping[str, AnyValue] | None,
     input_tokens: int | None,
     output_tokens: int,
 ) -> int | None:
-    """Return raw Vertex ``thoughts_token_count`` when raw counters agree with message usage."""
+    """Return raw Vertex ``thoughts_token_count`` when raw counters match."""
     if not isinstance(raw_usage, Mapping):
         return None
     total_tokens = usage_metadata.get("total_tokens")
@@ -676,8 +676,8 @@ def raw_vertex_thoughts_tokens(
 
 
 def normalize_output_tokens(
-    usage_metadata: Mapping[str, Any],
-    raw_usage: Mapping[str, Any] | None,
+    usage_metadata: Mapping[str, AnyValue],
+    raw_usage: Mapping[str, AnyValue] | None,
     input_tokens: int | None,
     output_tokens: int,
     reasoning_tokens: int | None,

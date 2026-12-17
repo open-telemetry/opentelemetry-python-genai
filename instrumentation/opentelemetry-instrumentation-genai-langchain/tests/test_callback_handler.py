@@ -76,7 +76,10 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
 from opentelemetry.instrumentation.genai.langchain.version import __version__
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.metrics.export import (
+    HistogramDataPoint,
+    InMemoryMetricReader,
+)
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -3617,6 +3620,8 @@ async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
         for metric in scope.metrics
         if metric.name == "gen_ai.client.token.usage"
         for point in metric.data.data_points
-        if point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
+        if isinstance(point, HistogramDataPoint)
+        and point.attributes is not None
+        and point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
     ]
     assert output_sums == [35]
