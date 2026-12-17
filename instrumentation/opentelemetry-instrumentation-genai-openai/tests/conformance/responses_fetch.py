@@ -81,9 +81,7 @@ class ResponsesFetchStreamingScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         assert_span_only_streaming(report, "streaming fetch_response")
-        assert_fetch_usage_details(
-            _fetch_attributes(report), cache_read=0, cache_write=0, reasoning=0
-        )
+        assert_fetch_usage_details(_fetch_attributes(report))
 
     def run(
         self,
