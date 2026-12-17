@@ -864,7 +864,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             # If the invocation does not exist, we cannot set attributes or end it
             return
 
-        llm_invocation.fail(error)
+        # LangChain reports a stream closed by the caller as an error.
+        if isinstance(error, GeneratorExit):
+            llm_invocation.stop()
+        else:
+            llm_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_start(
