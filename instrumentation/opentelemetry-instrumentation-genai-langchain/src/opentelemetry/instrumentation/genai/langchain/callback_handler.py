@@ -42,6 +42,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     normalize_output_tokens,
     normalize_provider,
     prepare_tool_definitions,
+    raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
     response_fields_from_generation,
     to_input_messages,
@@ -796,16 +797,31 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             if generation_info is not None
                             else None
                         )
-                        llm_invocation.output_tokens = normalize_output_tokens(
-                            usage_metadata,
+                        raw_usage_map = (
                             cast(Mapping[str, Any], raw_usage)
                             if isinstance(raw_usage, Mapping)
-                            else None,
+                            else None
+                        )
+                        llm_invocation.output_tokens = normalize_output_tokens(
+                            usage_metadata,
+                            raw_usage_map,
                             input_tokens,
                             output_tokens,
                             token_details.get("reasoning_tokens"),
                             provider=llm_invocation.provider,
                         )
+                        if (
+                            llm_invocation.thinking_tokens is None
+                            and raw_usage_map is not None
+                        ):
+                            llm_invocation.thinking_tokens = (
+                                raw_vertex_thoughts_tokens(
+                                    usage_metadata,
+                                    raw_usage_map,
+                                    input_tokens,
+                                    output_tokens,
+                                )
+                            )
                     elif (
                         llm_invocation.input_tokens is None
                         and llm_invocation.output_tokens is None

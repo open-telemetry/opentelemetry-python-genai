@@ -3568,3 +3568,55 @@ async def test_same_generation_message_usage_precedes_raw_usage(
     attrs = finished_chat(span_exporter).attributes
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == expected_input
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == expected_output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(
+                content="hi",
+                usage_metadata={
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "total_tokens": 45,
+                },
+            )
+        ],
+        generation_info={
+            "usage_metadata": {
+                "prompt_token_count": 10,
+                "candidates_token_count": 5,
+                "thoughts_token_count": 30,
+                "total_token_count": 45,
+            }
+        },
+    )
+    if asynchronous:
+        await model.ainvoke("Hello")
+    else:
+        model.invoke("Hello")
+
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 35
+    assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 30
+
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+    output_sums = [
+        point.sum
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "gen_ai.client.token.usage"
+        for point in metric.data.data_points
+        if point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
+    ]
+    assert output_sums == [35]

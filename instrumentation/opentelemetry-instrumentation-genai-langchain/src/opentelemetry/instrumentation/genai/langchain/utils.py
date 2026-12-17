@@ -637,6 +637,44 @@ def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def raw_vertex_thoughts_tokens(
+    usage_metadata: Mapping[str, Any],
+    raw_usage: Mapping[str, Any] | None,
+    input_tokens: int | None,
+    output_tokens: int,
+) -> int | None:
+    """Return raw Vertex ``thoughts_token_count`` when raw counters agree with message usage."""
+    if not isinstance(raw_usage, Mapping):
+        return None
+    total_tokens = usage_metadata.get("total_tokens")
+    candidates = raw_usage.get("candidates_token_count")
+    thoughts = raw_usage.get("thoughts_token_count")
+    raw_prompt = raw_usage.get("prompt_token_count")
+    raw_total = raw_usage.get("total_token_count")
+    if (
+        _is_int(candidates)
+        and _is_int(thoughts)
+        and thoughts > 0
+        and candidates == output_tokens
+        and (
+            not _is_int(raw_prompt)
+            or input_tokens is None
+            or raw_prompt == input_tokens
+        )
+        and (
+            not _is_int(raw_total)
+            or not _is_int(total_tokens)
+            or raw_total == total_tokens
+        )
+        and (
+            not _is_int(total_tokens)
+            or (input_tokens or 0) + candidates + thoughts <= total_tokens
+        )
+    ):
+        return thoughts
+    return None
+
+
 def normalize_output_tokens(
     usage_metadata: Mapping[str, Any],
     raw_usage: Mapping[str, Any] | None,
@@ -647,34 +685,14 @@ def normalize_output_tokens(
     provider: str | None = None,
 ) -> int:
     """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
-    total_tokens = usage_metadata.get("total_tokens")
-    if isinstance(raw_usage, Mapping):
-        candidates = raw_usage.get("candidates_token_count")
-        thoughts = raw_usage.get("thoughts_token_count")
-        raw_prompt = raw_usage.get("prompt_token_count")
-        raw_total = raw_usage.get("total_token_count")
-        if (
-            _is_int(candidates)
-            and _is_int(thoughts)
-            and thoughts > 0
-            and candidates == output_tokens
-            and (
-                not _is_int(raw_prompt)
-                or input_tokens is None
-                or raw_prompt == input_tokens
-            )
-            and (
-                not _is_int(raw_total)
-                or not _is_int(total_tokens)
-                or raw_total == total_tokens
-            )
-            and (
-                not _is_int(total_tokens)
-                or (input_tokens or 0) + candidates + thoughts <= total_tokens
-            )
-        ):
-            return candidates + thoughts
+    if (
+        raw_thoughts := raw_vertex_thoughts_tokens(
+            usage_metadata, raw_usage, input_tokens, output_tokens
+        )
+    ) is not None:
+        return output_tokens + raw_thoughts
 
+    total_tokens = usage_metadata.get("total_tokens")
     if (
         provider == GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
         and input_tokens is not None
