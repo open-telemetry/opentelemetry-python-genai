@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 from typing import Any
 
 import botocore.session
 import pytest
+from botocore.exceptions import IncompleteReadError
+from botocore.response import StreamingBody
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -194,4 +197,37 @@ def test_invoke_model_stream_service_tier_on_first_chunk(
     assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "priority"
     _assert_metrics_tier(
         metric_reader, NON_TIMING_METRICS + TIMING_METRICS, "priority"
+    )
+
+
+def _truncate_body(parsed: dict[str, Any], **_: Any) -> None:
+    parsed["body"] = StreamingBody(io.BytesIO(b"{}"), 1000)
+
+
+@requires_service_tier
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_llama_conformance")
+def test_invoke_model_body_read_failure_keeps_service_tier(
+    bedrock_client: Any,
+    instrument_no_content: Any,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    bedrock_client.meta.events.register(
+        "after-call.bedrock-runtime.InvokeModel", _truncate_body
+    )
+    with pytest.raises(IncompleteReadError):
+        bedrock_client.invoke_model(
+            modelId=LLAMA_MODEL_ID, body=LLAMA_BODY, serviceTier="flex"
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert (
+        span.attributes["error.type"]
+        == "botocore.exceptions.IncompleteReadError"
+    )
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "flex"
+    _assert_metrics_tier(
+        metric_reader, ("gen_ai.client.inference.duration",), "flex"
     )

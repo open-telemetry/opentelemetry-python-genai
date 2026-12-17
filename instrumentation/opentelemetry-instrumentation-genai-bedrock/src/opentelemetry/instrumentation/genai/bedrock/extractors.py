@@ -684,8 +684,6 @@ def extract_invoke_model_response(
     capture_content: bool = True,
 ) -> None:
     """Populate response attributes from InvokeModel response."""
-    extract_invoke_model_service_tier(response, invocation)
-
     # 1. Token counts from response headers (case-insensitive)
     resp_meta = response.get("ResponseMetadata")
     http_headers = (

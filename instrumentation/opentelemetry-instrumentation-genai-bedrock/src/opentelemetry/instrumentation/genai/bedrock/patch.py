@@ -266,8 +266,8 @@ def _handle_invoke_model(
                 capture_content=capture_content,
             )
 
+    extract_invoke_model_service_tier(response, invocation)
     if is_stream:
-        extract_invoke_model_service_tier(response, invocation)
         if "body" in response:
             response["body"] = BedrockInvokeModelStreamWrapper(
                 response["body"],
@@ -375,8 +375,8 @@ async def _handle_async_invoke_model(
                 capture_content=capture_content,
             )
 
+    extract_invoke_model_service_tier(response, invocation)
     if is_stream:
-        extract_invoke_model_service_tier(response, invocation)
         if "body" in response:
             response["body"] = AsyncBedrockInvokeModelStreamWrapper(
                 response["body"],
