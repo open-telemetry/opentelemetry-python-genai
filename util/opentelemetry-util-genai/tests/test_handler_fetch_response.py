@@ -259,33 +259,47 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
     # metrics — a fetch performs no inference, so no token usage
     # ------------------------------------------------------------------
 
-    def test_fetch_records_original_usage_only_on_span(self) -> None:
+    def _assert_fetch_usage_on_span_only(
+        self, error: ValueError | None = None
+    ) -> None:
         invocation = self._fetch_response()
         invocation.input_tokens = 23
         invocation.output_tokens = 6
         invocation.cache_read_input_tokens = 8
         invocation.cache_write_input_tokens = 2
         invocation.thinking_tokens = 3
-        invocation.stop()
+        if error is None:
+            invocation.stop()
+        else:
+            invocation.fail(error)
 
         (span,) = self._get_finished_spans()
-        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 23)
-        self.assertEqual(span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 6)
-        self.assertEqual(
-            span.attributes[GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS], 8
-        )
-        self.assertEqual(
-            span.attributes["gen_ai.usage.cache_write.input_tokens"], 2
-        )
-        self.assertEqual(
-            span.attributes[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS], 3
-        )
+        for key, expected in (
+            (GenAI.GEN_AI_USAGE_INPUT_TOKENS, 23),
+            (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, 6),
+            (GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, 8),
+            ("gen_ai.usage.cache_write.input_tokens", 2),
+            (GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, 3),
+        ):
+            self.assertIs(type(span.attributes[key]), int)
+            self.assertEqual(span.attributes[key], expected)
         metrics = self._get_metrics()
         self.assertEqual(set(metrics), {"gen_ai.client.operation.duration"})
         (point,) = metrics["gen_ai.client.operation.duration"].data.data_points
+        self.assertEqual(point.count, 1)
         self.assertFalse(
             any(k.startswith("gen_ai.usage.") for k in point.attributes)
         )
+        if error is not None:
+            self.assertEqual(span.status.status_code, StatusCode.ERROR)
+            self.assertEqual(span.attributes["error.type"], "ValueError")
+            self.assertEqual(point.attributes["error.type"], "ValueError")
+
+    def test_fetch_records_original_usage_only_on_span(self) -> None:
+        self._assert_fetch_usage_on_span_only()
+
+    def test_failed_fetch_records_original_usage_only_on_span(self) -> None:
+        self._assert_fetch_usage_on_span_only(ValueError("failed after usage"))
 
     def test_completed_poll_and_later_read_count_usage_once(self) -> None:
         with self.handler.inference(
@@ -331,7 +345,9 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             self.assertEqual(histogram.count, 1)
             self.assertEqual(histogram.sum, total)
 
-    def test_suppressed_fetch_preserves_explicit_zero_usage(self) -> None:
+    def test_suppressed_fetch_keeps_zero_totals_and_omits_zero_details(
+        self,
+    ) -> None:
         with self._fetch_response():
             inner = self._fetch_response()
             inner.input_tokens = 0
@@ -345,12 +361,15 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
         for key in (
             GenAI.GEN_AI_USAGE_INPUT_TOKENS,
             GenAI.GEN_AI_USAGE_OUTPUT_TOKENS,
+        ):
+            self.assertIs(type(span.attributes[key]), int)
+            self.assertEqual(span.attributes[key], 0)
+        for key in (
             GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
             "gen_ai.usage.cache_write.input_tokens",
             GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
         ):
-            self.assertIs(type(span.attributes[key]), int)
-            self.assertEqual(span.attributes[key], 0)
+            self.assertNotIn(key, span.attributes)
 
     def test_stop_records_duration_without_token_usage(self) -> None:
         invocation = self._fetch_response()
