@@ -588,7 +588,17 @@ def test_extract_converse_request_guardrail_and_prompt_variables(
                     "guardrailIdentifier": "sgi5gkybzqak",
                     "guardrailVersion": "1",
                 },
-                "outputConfig": {"textFormat": "json"},
+                "outputConfig": {
+                    "textFormat": {
+                        "type": "json_schema",
+                        "structure": {
+                            "jsonSchema": {
+                                "schema": '{"type": "object"}',
+                                "name": "answer",
+                            }
+                        },
+                    }
+                },
                 "promptVariables": {
                     "user_name": {"text": "Alice"},
                     "language": {"text": "French"},
@@ -760,6 +770,51 @@ def test_converse_records_whole_number_sampling_params_as_doubles(
     assert isinstance(temperature, float)
     assert top_p == 1.0
     assert isinstance(top_p, float)
+
+
+@pytest.mark.vcr
+def test_converse_records_output_type_for_json_schema_text_format(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "outputConfig": {
+            "textFormat": {
+                "type": "json_schema",
+                "structure": {
+                    "jsonSchema": {
+                        "schema": '{"type": "object"}',
+                        "name": "answer",
+                    }
+                },
+            }
+        },
+    }
+    response = {
+        "output": {
+            "message": {"role": "assistant", "content": [{"text": "{}"}]}
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response("converse", response, params)
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        ):
+            bedrock_client.converse(**params)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
 
 
 def test_extract_converse_request_system_instruction(tracer_provider) -> None:
