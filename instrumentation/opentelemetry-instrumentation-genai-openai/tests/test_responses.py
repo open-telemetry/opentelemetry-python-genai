@@ -73,6 +73,7 @@ from .test_utils import (
     assert_fetch_usage_details,
     assert_inference_event_without_content,
     assert_messages_attribute,
+    assert_pending_fetch,
     assert_reasoning_attributes,
     format_simple_expected_output_message,
     get_responses_custom_tool_definition,
@@ -80,6 +81,7 @@ from .test_utils import (
     get_responses_tool_loop_input,
     get_responses_weather_tool_definition,
     with_fetch_usage_details,
+    with_pending_fetch,
 )
 
 try:
@@ -649,9 +651,7 @@ def test_responses_retrieve_basic(
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
     )
-    assert_fetch_usage_details(
-        span.attributes, cache_read=0, cache_write=0, reasoning=0
-    )
+    assert_fetch_usage_details(span.attributes)
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
 
@@ -671,6 +671,22 @@ def test_responses_retrieve_usage_details(
     assert_fetch_usage_details(
         span.attributes, cache_read=8, cache_write=2, reasoning=3
     )
+
+
+def test_responses_retrieve_pending_without_usage(
+    span_exporter, metric_reader, openai_client, instrument_no_content, vcr
+):
+    _skip_if_not_latest()
+    with vcr.use_cassette(
+        "test_responses_retrieve_basic[content_mode0].yaml",
+        record_mode="none",
+        before_record_response=with_pending_fetch,
+    ):
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+
+    assert response.status == "in_progress"
+    assert response.usage is None
+    assert_pending_fetch(span_exporter, metric_reader)
 
 
 @pytest.mark.vcr()
