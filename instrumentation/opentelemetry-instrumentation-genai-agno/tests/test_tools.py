@@ -44,9 +44,7 @@ def _assert_abandoned(span_exporter) -> None:
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "execute_tool streaming_tool"
     assert span.status.status_code == StatusCode.ERROR
-    # Tool stream wrappers override __del__ and fail with GeneratorExit
-    # instead of the generic abandoned-stream _OTHER.
-    assert span.attributes.get(ERROR_TYPE) == "GeneratorExit"
+    assert span.attributes.get(ERROR_TYPE) == "_OTHER"
 
 
 _RAISE_OR_BREAK = pytest.mark.parametrize(

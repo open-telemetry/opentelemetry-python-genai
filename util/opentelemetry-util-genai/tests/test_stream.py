@@ -2329,7 +2329,7 @@ def test_sync_tool_stream_wrapper_finalizes_failure_on_del():
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].status.status_code is StatusCode.ERROR
-    assert spans[0].attributes["error.type"] == "GeneratorExit"
+    assert spans[0].attributes["error.type"] == "_OTHER"
 
 
 def test_async_tool_stream_wrapper_finalizes_failure_on_del():
@@ -2344,7 +2344,7 @@ def test_async_tool_stream_wrapper_finalizes_failure_on_del():
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         assert spans[0].status.status_code is StatusCode.ERROR
-        assert spans[0].attributes["error.type"] == "GeneratorExit"
+        assert spans[0].attributes["error.type"] == "_OTHER"
 
     asyncio.run(exercise())
 
@@ -2628,14 +2628,10 @@ def _suspended_tool_invocation():
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls, expected_error_type",
-    [
-        (_TestSyncStreamWrapper, "_OTHER"),
-        (SyncToolStreamWrapper, "GeneratorExit"),
-    ],
+    "wrapper_cls", [_TestSyncStreamWrapper, SyncToolStreamWrapper]
 )
 def test_abandoned_sync_stream_finalizes_without_leaking_context(
-    wrapper_cls, expected_error_type
+    wrapper_cls,
 ):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
@@ -2659,18 +2655,14 @@ def test_abandoned_sync_stream_finalizes_without_leaking_context(
     span = invocation.span
     assert span.end_time is not None
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes["error.type"] == expected_error_type
+    assert span.attributes["error.type"] == "_OTHER"
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls, expected_error_type",
-    [
-        (_TestAsyncStreamWrapper, "_OTHER"),
-        (AsyncToolStreamWrapper, "GeneratorExit"),
-    ],
+    "wrapper_cls", [_TestAsyncStreamWrapper, AsyncToolStreamWrapper]
 )
 def test_abandoned_async_stream_finalizes_without_leaking_context(
-    wrapper_cls, expected_error_type
+    wrapper_cls,
 ):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
@@ -2699,7 +2691,7 @@ def test_abandoned_async_stream_finalizes_without_leaking_context(
     span = invocation.span
     assert span.end_time is not None
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes["error.type"] == expected_error_type
+    assert span.attributes["error.type"] == "_OTHER"
 
 
 def test_default_execution_context_leaves_suppressed_inference_invocation_alone():

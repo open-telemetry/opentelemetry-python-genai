@@ -639,14 +639,6 @@ class SyncToolStreamWrapper(SyncStreamWrapper[ChunkT]):
         invocation._detach()
         self._self_chunks: list[Any] = []
 
-    def __del__(self) -> None:
-        try:
-            self._finalize_failure(
-                GeneratorExit("Stream garbage collected before completion")
-            )
-        except BaseException:  # pylint: disable=broad-exception-caught
-            pass
-
     def _process_chunk(self, chunk: ChunkT) -> None:
         if self._self_tool_invocation.should_capture_content:
             self._self_chunks.append(chunk)
@@ -683,14 +675,6 @@ class AsyncToolStreamWrapper(AsyncStreamWrapper[ChunkT]):
         self._self_tool_invocation = invocation
         invocation._detach()
         self._self_chunks: list[Any] = []
-
-    def __del__(self) -> None:
-        try:
-            self._finalize_failure(
-                GeneratorExit("Stream garbage collected before completion")
-            )
-        except BaseException:  # pylint: disable=broad-exception-caught
-            pass
 
     def _process_chunk(self, chunk: ChunkT) -> None:
         if self._self_tool_invocation.should_capture_content:
