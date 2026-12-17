@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
+from collections.abc import Iterator
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +25,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.trace import INVALID_SPAN, get_current_span
 from opentelemetry.trace.status import StatusCode
 
@@ -43,6 +46,31 @@ def _patch_agent_astream(side_effect):
         return patch("agno.agent._run.arun_dispatch", side_effect=side_effect)
     except (ImportError, AttributeError):
         return patch.object(Agent, "_arun_stream", side_effect=side_effect)
+
+
+@contextlib.contextmanager
+def _propagates(error: BaseException | None) -> Iterator[None]:
+    if error is None:
+        yield
+        return
+    with pytest.raises(type(error)) as excinfo:
+        yield
+    assert excinfo.value is error
+
+
+def _assert_abandoned(span_exporter, name: str) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == name
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.attributes.get(ErrorAttributes.ERROR_TYPE)
+        == ErrorTypeValues.OTHER.value
+    )
+
+
+_RAISE_OR_BREAK = pytest.mark.parametrize(
+    "caller_error", [True, False], ids=["raise", "break"]
+)
 
 
 def test_agent_run_stream_spans(
@@ -199,6 +227,37 @@ def test_agent_run_stream_caller_error(
     assert "error.type" not in span.attributes
 
 
+@_RAISE_OR_BREAK
+def test_agent_run_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    agent = Agent(name="test-stream-agent-dropped", model=MockModel(id="m"))
+    error = RuntimeError("caller abort") if caller_error else None
+
+    def fake_stream(*args, **kwargs):
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    with patch(
+        "agno.models.base.Model.response_stream", side_effect=fake_stream
+    ):
+        stream = agent.run("hello stream", stream=True)
+        with _propagates(error):
+            for _ in stream:
+                if error is not None:
+                    raise error
+                break
+
+    assert not span_exporter.get_finished_spans()
+    del stream
+    gc.collect()
+
+    _assert_abandoned(span_exporter, "invoke_agent test-stream-agent-dropped")
+    assert get_current_span() is INVALID_SPAN
+
+
 def test_agent_arun_stream_spans(
     instrument_agno_content_capture,
     span_exporter,
@@ -345,6 +404,40 @@ def test_agent_arun_stream_caller_error(
     assert span.name == "invoke_agent test-async-stream-caller-error"
     assert span.status.status_code != StatusCode.ERROR
     assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_agent_arun_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    agent = Agent(name="test-astream-agent-dropped", model=MockModel(id="m"))
+    error = RuntimeError("caller abort") if caller_error else None
+
+    async def fake_astream(*args, **kwargs):
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    async def _run() -> None:
+        with patch(
+            "agno.models.base.Model.aresponse_stream", side_effect=fake_astream
+        ):
+            stream = agent.arun("hello async stream", stream=True)
+            with _propagates(error):
+                async for _ in stream:
+                    if error is not None:
+                        raise error
+                    break
+
+        assert not span_exporter.get_finished_spans()
+        del stream
+        gc.collect()
+        assert get_current_span() is INVALID_SPAN
+
+    asyncio.run(_run())
+
+    _assert_abandoned(span_exporter, "invoke_agent test-astream-agent-dropped")
 
 
 def test_team_run_stream_spans(
@@ -516,6 +609,36 @@ def test_workflow_run_stream_caller_error(
     assert "error.type" not in span.attributes
 
 
+@_RAISE_OR_BREAK
+def test_workflow_run_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    pytest.importorskip("agno.workflow.workflow")
+    from agno.workflow.workflow import Workflow
+
+    def step1(step_input):
+        return "step1 output"
+
+    workflow = Workflow(name="test-stream-wf-dropped", steps=[step1])
+    error = RuntimeError("wf caller abort") if caller_error else None
+
+    stream = workflow.run("test input", stream=True)
+    with _propagates(error):
+        for _ in stream:
+            if error is not None:
+                raise error
+            break
+
+    assert not span_exporter.get_finished_spans()
+    del stream
+    gc.collect()
+
+    _assert_abandoned(span_exporter, "invoke_workflow test-stream-wf-dropped")
+    assert get_current_span() is INVALID_SPAN
+
+
 def test_workflow_run_stream_error_mid_iteration(
     instrument_agno,
     span_exporter,
@@ -622,6 +745,41 @@ def test_workflow_arun_stream_caller_error(
     assert span.name == "invoke_workflow test-async-stream-wf-caller-error"
     assert span.status.status_code != StatusCode.ERROR
     assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_workflow_arun_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    pytest.importorskip("agno.workflow.workflow")
+    from agno.workflow.workflow import Workflow
+
+    def step1(step_input):
+        return "async step1 output"
+
+    workflow = Workflow(name="test-astream-wf-dropped", steps=[step1])
+    error = RuntimeError("async wf caller abort") if caller_error else None
+
+    async def _run() -> None:
+        stream = workflow.arun("test input", stream=True)
+        if inspect.isawaitable(stream):
+            stream = await stream
+        with _propagates(error):
+            async for _ in stream:
+                if error is not None:
+                    raise error
+                break
+
+        assert not span_exporter.get_finished_spans()
+        del stream
+        gc.collect()
+        assert get_current_span() is INVALID_SPAN
+
+    asyncio.run(_run())
+
+    _assert_abandoned(span_exporter, "invoke_workflow test-astream-wf-dropped")
 
 
 def test_workflow_arun_stream_error_mid_iteration(

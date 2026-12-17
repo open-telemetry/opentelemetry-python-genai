@@ -6,11 +6,17 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import struct
 import zlib
 from collections.abc import AsyncIterator, Iterator
-from contextlib import closing, contextmanager
+from contextlib import (
+    AbstractContextManager,
+    closing,
+    contextmanager,
+    nullcontext,
+)
 from typing import Any
 
 import aiobotocore.session
@@ -24,6 +30,7 @@ from botocore.eventstream import EventStream
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock.extractors import (
     extract_retrieve_response,
 )
@@ -204,6 +211,19 @@ def _stub_agent_eventstream(
         yield raw_body
     finally:
         client.meta.events.unregister(event_name, _respond)
+
+
+def _caller_error(raises: bool) -> AbstractContextManager[object]:
+    if raises:
+        return pytest.raises(RuntimeError, match="caller error")
+    return nullcontext()
+
+
+def _assert_abandoned(span_exporter: Any) -> None:
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "_OTHER"
 
 
 # --- Sync invoke_agent tests ---
@@ -446,6 +466,39 @@ def test_invoke_agent_sync_early_close(
     output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "part 1"
+
+
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+def test_invoke_agent_sync_dropped_without_close(
+    caller_raises: bool,
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeAgent",
+        "session-dropped",
+        [b"part 1", b"part 2"],
+    ):
+        stream = agent_client.invoke_agent(
+            agentId="agent-12345",
+            agentAliasId="alias-12345",
+            sessionId="session-dropped",
+            inputText="Hi",
+        )["completion"]
+        with _caller_error(caller_raises):
+            for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
 
 
 # --- Sync invoke_inline_agent tests ---
@@ -768,6 +821,41 @@ def test_invoke_inline_agent_sync_early_close(
     output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "part 1"
+
+
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+def test_invoke_inline_agent_sync_dropped_without_close(
+    caller_raises: bool,
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline-dropped",
+        [b"part 1", b"part 2"],
+    ):
+        stream = agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction=(
+                "Test instruction for testing OpenTelemetry inline agent."
+            ),
+            sessionId="session-inline-dropped",
+            inputText="Hi",
+        )["completion"]
+        with _caller_error(caller_raises):
+            for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
 
 
 def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
@@ -1328,6 +1416,43 @@ async def test_async_invoke_agent_early_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_invoke_agent_dropped_without_close(
+    caller_raises: bool,
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeAgent",
+        "async-session-dropped",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ):
+        stream = (
+            await async_agent_client.invoke_agent(
+                agentId="agent-12345",
+                agentAliasId="alias-12345",
+                sessionId="async-session-dropped",
+                inputText="Hi",
+            )
+        )["completion"]
+        with _caller_error(caller_raises):
+            async for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
+
+
+@pytest.mark.asyncio
 async def test_async_invoke_inline_agent_with_content(
     async_agent_client,
     instrument_with_content,
@@ -1666,6 +1791,45 @@ async def test_async_invoke_inline_agent_early_close(
     output_msgs = span.attributes.get(GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "part 1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_invoke_inline_agent_dropped_without_close(
+    caller_raises: bool,
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "async-session-inline-dropped",
+        [b"part 1", b"part 2"],
+        asynchronous=True,
+    ):
+        stream = (
+            await async_agent_client.invoke_inline_agent(
+                foundationModel="amazon.nova-micro-v1:0",
+                instruction=(
+                    "Test instruction for testing OpenTelemetry inline agent."
+                ),
+                sessionId="async-session-inline-dropped",
+                inputText="Hi",
+            )
+        )["completion"]
+        with _caller_error(caller_raises):
+            async for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
 
 
 @pytest.mark.asyncio
@@ -2379,6 +2543,46 @@ def test_retrieve_and_generate_stream_sync_caller_error(
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
 
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+def test_retrieve_and_generate_stream_sync_dropped_without_close(
+    caller_raises: bool,
+    agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        agent_client,
+        "RetrieveAndGenerateStream",
+        "session-stream-dropped",
+        events=[
+            ("output", {"text": "part 1"}),
+            ("output", {"text": "part 2"}),
+        ],
+    ):
+        stream = agent_client.retrieve_and_generate_stream(
+            input={"text": "Stream question"},
+            retrieveAndGenerateConfiguration={
+                "type": "KNOWLEDGE_BASE",
+                "knowledgeBaseConfiguration": {
+                    "knowledgeBaseId": "kb-stream-123",
+                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
+                },
+            },
+        )["stream"]
+        with _caller_error(caller_raises):
+            for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
+
+
 @pytest.mark.asyncio
 async def test_async_retrieve_and_generate_with_content(
     async_agent_client,
@@ -2599,6 +2803,50 @@ async def test_async_retrieve_and_generate_stream_caller_error(
     span = spans[0]
     assert span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_retrieve_and_generate_stream_dropped_without_close(
+    caller_raises: bool,
+    async_agent_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "RetrieveAndGenerateStream",
+        "async-stream-dropped",
+        events=[
+            ("output", {"text": "part 1"}),
+            ("output", {"text": "part 2"}),
+        ],
+        asynchronous=True,
+    ):
+        stream = (
+            await async_agent_client.retrieve_and_generate_stream(
+                input={"text": "Stream question"},
+                retrieveAndGenerateConfiguration={
+                    "type": "KNOWLEDGE_BASE",
+                    "knowledgeBaseConfiguration": {
+                        "knowledgeBaseId": "kb-stream-123",
+                        "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0",
+                    },
+                },
+            )
+        )["stream"]
+        with _caller_error(caller_raises):
+            async for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    _assert_abandoned(span_exporter)
 
 
 def test_convert_bedrock_parameters_to_json_schema():

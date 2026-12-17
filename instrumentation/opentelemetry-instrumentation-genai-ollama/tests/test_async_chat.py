@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 
 import ollama
 import pytest
@@ -196,6 +197,35 @@ async def test_async_chat_stream_caller_error_in_aclosing_ends_span(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
     assert error_attributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_error", [True, False], ids=["raise", "break"])
+async def test_async_chat_stream_dropped_mid_iteration_ends_span(
+    caller_error, instrument_no_content, span_exporter, vcr
+):
+    with vcr.use_cassette(
+        "test_async_chat_stream_records_the_drained_response.yaml"
+    ):
+        stream = await ollama.AsyncClient(host=HOST).chat(
+            model=CHAT_MODEL, messages=MESSAGES, stream=True
+        )
+        with (
+            pytest.raises(ValueError, match="boom")
+            if caller_error
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_error:
+                    raise ValueError("boom")
+                break
+        del stream
+        gc.collect()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[error_attributes.ERROR_TYPE] == "_OTHER"
+    assert not trace.get_current_span().get_span_context().is_valid
 
 
 @pytest.mark.asyncio

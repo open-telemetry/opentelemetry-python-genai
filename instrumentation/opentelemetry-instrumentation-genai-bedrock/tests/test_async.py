@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import os
@@ -34,6 +35,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 
 from .bedrock_bodies import (
@@ -509,6 +511,47 @@ async def test_async_converse_stream_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_converse_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": _MockAsyncEventStream(CONVERSE_STREAM_EVENTS)},
+        modelId=NOVA_MODEL_ID,
+        messages=[],
+    ):
+        stream = (
+            await async_bedrock_client.converse_stream(
+                modelId=NOVA_MODEL_ID, messages=[]
+            )
+        )["stream"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 @pytest.mark.asyncio
@@ -1145,6 +1188,47 @@ async def test_async_invoke_model_stream_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_invoke_model_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)},
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        stream = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                modelId=MODEL_ID, body="{}"
+            )
+        )["body"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 @pytest.mark.asyncio

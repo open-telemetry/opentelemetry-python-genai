@@ -4,6 +4,7 @@
 """Tests for Amazon Bedrock converse_stream API instrumentation."""
 
 import contextlib
+import gc
 from unittest import mock
 
 import pytest
@@ -387,6 +388,48 @@ def test_converse_stream_caller_side_error(
 
     assert span.status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+def test_converse_stream_dropped_without_close(
+    caller_raises: bool,
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+    vcr,
+) -> None:
+    with vcr.use_cassette("test_converse_stream_with_content.yaml"):
+        stream = bedrock_client.converse_stream(
+            messages=[
+                {"role": "user", "content": [{"text": "Say this is a test"}]}
+            ],
+            modelId="amazon.nova-micro-v1:0",
+            inferenceConfig={
+                "maxTokens": 10,
+                "temperature": 0.8,
+                "topP": 1,
+                "stopSequences": ["|"],
+            },
+        )["stream"]
+        with (
+            pytest.raises(RuntimeError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 def test_stream_wrapper_no_content(tracer_provider) -> None:

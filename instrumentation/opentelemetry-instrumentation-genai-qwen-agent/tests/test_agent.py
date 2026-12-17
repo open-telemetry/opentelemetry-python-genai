@@ -4,6 +4,7 @@
 """Tests for Agent.run() instrumentation (invoke_agent spans)."""
 # pylint: disable=redefined-outer-name
 
+import gc
 import inspect
 import json
 from collections import UserList
@@ -267,6 +268,43 @@ def test_agent_run_early_close_finalizes_span(
     agent_spans = _spans_named(span_exporter, "invoke_agent EarlyCloseBot")
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code != StatusCode.ERROR
+
+
+class _CallerError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("raise_error", [True, False])
+def test_agent_run_dropped_generator_ends_span_as_abandoned(
+    span_exporter, tracer_provider, instrument_no_content, raise_error
+):
+    agent = _StubAgent.create(name="DroppedBot", llm=_StubLLM())
+
+    def fake_run(messages, **kwargs):
+        yield [Message(role="assistant", content="chunk 1")]
+        yield [Message(role="assistant", content="chunk 2")]
+
+    tracer = tracer_provider.get_tracer("test")
+    with patch.object(_StubAgent, "_run", side_effect=fake_run):
+        with tracer.start_as_current_span("caller") as caller:
+            run_iter = agent.run([Message(role="user", content="Go")])
+            error = _CallerError("caller failed")
+            try:
+                for _ in run_iter:
+                    if raise_error:
+                        raise error
+                    break
+            except _CallerError as caught:
+                assert caught is error
+            else:
+                assert not raise_error
+            del run_iter, _
+            gc.collect()
+            assert trace.get_current_span() is caller
+
+    (span,) = _spans_named(span_exporter, "invoke_agent DroppedBot")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 def test_agent_run_multiple_yields_single_span(
