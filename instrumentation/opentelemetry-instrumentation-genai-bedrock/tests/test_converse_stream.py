@@ -28,6 +28,8 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+from .sdk_support import requires_output_config
+
 
 @pytest.mark.vcr
 def test_converse_stream_with_content(
@@ -632,6 +634,7 @@ _JSON_SCHEMA_STREAM_EVENTS = [
 ]
 
 
+@requires_output_config
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
 @pytest.mark.parametrize("consume", [True, False])
 def test_converse_stream_records_output_type_for_json_schema_text_format(
@@ -668,6 +671,7 @@ def test_converse_stream_records_output_type_for_json_schema_text_format(
     assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
 
 
+@requires_output_config
 def test_converse_stream_records_output_type_when_request_fails(
     bedrock_client,
     instrument_no_content,
@@ -681,9 +685,10 @@ def test_converse_stream_records_output_type_when_request_fails(
             service_message="Invalid input",
             expected_params=params,
         )
-        with pytest.raises(ClientError):
+        with pytest.raises(ClientError) as exc_info:
             bedrock_client.converse_stream(**params)
 
+    assert exc_info.value.response["Error"]["Code"] == "ValidationException"
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"

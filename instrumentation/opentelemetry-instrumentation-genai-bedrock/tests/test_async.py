@@ -43,6 +43,7 @@ from .bedrock_bodies import (
     TITAN_MODEL_ID,
     TITAN_REQUEST,
 )
+from .sdk_support import requires_output_config
 
 MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
 NOVA_MODEL_ID = "amazon.nova-micro-v1:0"
@@ -324,6 +325,7 @@ _JSON_SCHEMA_OUTPUT_CONFIG = {
 }
 
 
+@requires_output_config
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture_enabled", [True, False])
 async def test_async_converse_records_output_type(
@@ -356,6 +358,7 @@ async def test_async_converse_records_output_type(
     assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
 
 
+@requires_output_config
 @pytest.mark.asyncio
 async def test_async_converse_records_output_type_when_request_fails(
     async_bedrock_client,
@@ -375,17 +378,20 @@ async def test_async_converse_records_output_type_when_request_fails(
         },
     )
 
-    with stubber, pytest.raises(Exception):
+    with stubber, pytest.raises(ClientError) as exc_info:
         await async_bedrock_client.converse(
             modelId=NOVA_MODEL_ID,
             messages=messages,
             outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
         )
 
+    assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
 
 
+@requires_output_config
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture_enabled", [True, False])
 @pytest.mark.parametrize("consume", [True, False])
