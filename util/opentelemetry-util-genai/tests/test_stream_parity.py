@@ -290,6 +290,52 @@ def test_detects_rewrapped_stream_error():
         )
 
 
+def _implicitly_chained_error() -> ConnectionError:
+    error = ConnectionError("connection reset")
+    error.__context__ = OSError("socket closed")
+    return error
+
+
+def test_detects_changed_exception_chaining():
+    with pytest.raises(AssertionError, match="  drain:"):
+        assert_stream_parity(
+            raw=lambda: _generator(_stream_error()),
+            instrumented=lambda: _generator(_implicitly_chained_error()),
+        )
+
+
+class _SuppressesStreamErrors(_SdkStream):
+    def __exit__(self, *exc_info: object) -> bool:
+        self.close()
+        return exc_info[0] is ConnectionError
+
+
+def test_detects_stream_error_suppressed_on_exit():
+    with pytest.raises(AssertionError, match="  with, drained:"):
+        assert_stream_parity(
+            raw=lambda: _SdkStream(_stream_error()),
+            instrumented=lambda: _SuppressesStreamErrors(_stream_error()),
+        )
+
+
+class _AsyncSuppressesStreamErrors(_AsyncSdkStream):
+    async def __aexit__(self, *exc_info: object) -> bool:
+        await self.close()
+        return exc_info[0] is ConnectionError
+
+
+def test_detects_stream_error_suppressed_on_async_exit():
+    with pytest.raises(AssertionError, match="  async with, drained:"):
+        asyncio.run(
+            assert_async_stream_parity(
+                raw=lambda: _AsyncSdkStream(_stream_error()),
+                instrumented=lambda: _AsyncSuppressesStreamErrors(
+                    _stream_error()
+                ),
+            )
+        )
+
+
 class _ReplacesCallerError(_SdkStream):
     def __exit__(self, *exc_info: object) -> None:
         self.close()

@@ -33,9 +33,10 @@ as the HTTP response, is closed at the end of each scenario. A resource that
 keeps serving buffered data after it is closed hides a wrapper that never
 closes it.
 
-Exceptions are compared by type along their ``__cause__`` / ``__context__``
-chain, not by message: messages of protocol errors name the object's class,
-which differs between a stream and its proxy.
+Exceptions are compared by type and by how each links to the next along
+their ``__cause__`` / ``__context__`` chain, not by message: messages of
+protocol errors name the object's class, which differs between a stream and
+its proxy.
 """
 
 from __future__ import annotations
@@ -81,18 +82,22 @@ def _same(item: Any) -> Any:
 def _error(
     error: BaseException, raised: BaseException | None = None
 ) -> _Outcome:
-    chain: list[type[BaseException]] = []
+    chain: list[tuple[type[BaseException], str | None, bool]] = []
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        chain.append(type(current))
+        following: BaseException | None = None
+        link: str | None = None
         if current.__cause__ is not None:
-            current = current.__cause__
-        elif current.__suppress_context__:
-            current = None
-        else:
-            current = current.__context__
+            following, link = current.__cause__, "cause"
+        elif (
+            current.__context__ is not None
+            and not current.__suppress_context__
+        ):
+            following, link = current.__context__, "context"
+        chain.append((type(current), link, current.__suppress_context__))
+        current = following
     if raised is None:
         return ("raise", tuple(chain))
     return ("raise", tuple(chain), error is raised)
@@ -108,8 +113,12 @@ def _methods(stream: Any, names: tuple[str, ...]) -> _Outcome:
     return ("methods", tuple(name for name in names if hasattr(stream, name)))
 
 
-def _too_long() -> AssertionError:
-    return AssertionError(f"stream did not end within {_MAX_ITEMS} items")
+class _TooLong(AssertionError):
+    pass
+
+
+def _too_long() -> _TooLong:
+    return _TooLong(f"stream did not end within {_MAX_ITEMS} items")
 
 
 class _Scenarios:
@@ -222,6 +231,28 @@ class _SyncScenarios(_Scenarios):
         outcomes.append(self._read(lambda: next(iterator)))
         return outcomes
 
+    def with_drained(self) -> list[_Outcome]:
+        stream = self._open()
+        iterator = iter(stream)
+        outcomes: list[_Outcome] = []
+        try:
+            # Stream errors reach ``__exit__``, which must not swallow them.
+            with stream:
+                for _ in range(_MAX_ITEMS + 1):
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        break
+                    outcomes.append(("item", self._normalize(item)))
+                else:
+                    raise _too_long()
+            outcomes.append(("exit",))
+        except _TooLong:
+            raise
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error))
+        return outcomes
+
     def send(self) -> list[_Outcome]:
         stream = self._open()
         if not hasattr(stream, "send"):
@@ -269,6 +300,7 @@ def record_stream_behavior(
             "with, caller raises": scenarios.recorded(
                 scenarios.with_exit(fail=True)
             ),
+            "with, drained": scenarios.recorded(scenarios.with_drained()),
             "send": scenarios.recorded(scenarios.send()),
             "throw": scenarios.recorded(scenarios.throw()),
         }
@@ -365,6 +397,27 @@ class _AsyncScenarios(_Scenarios):
         outcomes.append(await self._read(lambda: anext(iterator)))
         return outcomes
 
+    async def with_drained(self) -> list[_Outcome]:
+        stream = await self._open()
+        iterator = aiter(stream)
+        outcomes: list[_Outcome] = []
+        try:
+            async with stream:
+                for _ in range(_MAX_ITEMS + 1):
+                    try:
+                        item = await anext(iterator)
+                    except StopAsyncIteration:
+                        break
+                    outcomes.append(("item", self._normalize(item)))
+                else:
+                    raise _too_long()
+            outcomes.append(("exit",))
+        except _TooLong:
+            raise
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error))
+        return outcomes
+
     async def asend(self) -> list[_Outcome]:
         stream = await self._open()
         if not hasattr(stream, "asend"):
@@ -413,6 +466,9 @@ async def record_async_stream_behavior(
             ),
             "async with, caller raises": scenarios.recorded(
                 await scenarios.with_exit(fail=True)
+            ),
+            "async with, drained": scenarios.recorded(
+                await scenarios.with_drained()
             ),
             "asend": scenarios.recorded(await scenarios.asend()),
             "athrow": scenarios.recorded(await scenarios.athrow()),
