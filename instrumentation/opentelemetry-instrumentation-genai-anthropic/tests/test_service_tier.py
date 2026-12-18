@@ -97,30 +97,39 @@ def test_messages_create_records_service_tier_from_extra_body(
     assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "standard_only"
 
 
+STREAMING_MESSAGES = [{"role": "user", "content": "Say hi."}]
+
+
 def _create_stream(client):
     return client.messages.create(
-        model=MODEL, max_tokens=100, messages=MESSAGES, stream=True
+        model=MODEL, max_tokens=100, messages=STREAMING_MESSAGES, stream=True
     )
 
 
 def _messages_stream(client):
     return client.messages.stream(
-        model=MODEL, max_tokens=100, messages=MESSAGES
+        model=MODEL, max_tokens=100, messages=STREAMING_MESSAGES
     )
 
 
 def _beta_create_stream(client):
     return client.beta.messages.create(
-        model=MODEL, max_tokens=100, messages=MESSAGES, stream=True
+        model=MODEL, max_tokens=100, messages=STREAMING_MESSAGES, stream=True
     )
 
 
 @pytest.mark.parametrize(
     "start_stream, cassette",
     [
-        (_create_stream, "test_sync_messages_create_streaming.yaml"),
-        (_messages_stream, "test_sync_messages_stream.yaml"),
-        (_beta_create_stream, "test_sync_beta_messages_create_streaming.yaml"),
+        (_create_stream, "test_sync_messages_create_streaming_iteration.yaml"),
+        (
+            _messages_stream,
+            "test_sync_messages_stream_delegates_response_attribute.yaml",
+        ),
+        (
+            _beta_create_stream,
+            "test_sync_messages_create_streaming_iteration.yaml",
+        ),
     ],
     ids=["create_stream", "messages_stream", "beta_create_stream"],
 )

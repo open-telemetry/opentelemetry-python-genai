@@ -28,7 +28,6 @@ class InferenceStreamingScenario(Scenario):
         "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.client.inference.usage.reasoning.output_tokens",
         "gen_ai.client.inference.time_to_first_chunk",
-        "gen_ai.client.inference.time_per_output_chunk",
     )
 
     def run(

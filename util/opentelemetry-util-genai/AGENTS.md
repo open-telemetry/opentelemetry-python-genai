@@ -94,6 +94,10 @@ invocation-backed wrappers don't override it.
 
 - `_process_chunk(chunk)` — accumulate per-chunk state (e.g. response model, finish reasons,
   token usage, streamed content) onto the invocation.
+- `_is_output_chunk(chunk)` — optional predicate (defaults to `True`) returning whether `chunk`
+  carries new, non-empty model output. Override for inference streams to return `False` for
+  metadata-only events (empty starts, usage, roles, IDs, signatures, keep-alive events, status updates,
+  end markers, synthetic SDK events) so they are excluded from TTFC and TPOC.
 - `_on_stream_end()` — finalize on success; set the accumulated response attributes and call
   `invocation.stop()`.
 - `_on_stream_error(error)` — finalize on failure; call `invocation.fail(error)`.

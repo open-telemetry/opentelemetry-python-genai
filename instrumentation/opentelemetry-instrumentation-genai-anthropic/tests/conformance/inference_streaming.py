@@ -77,14 +77,16 @@ class InferenceStreamingScenario(Scenario):
                 meter_provider=meter_provider,
                 content_capture="SPAN_ONLY",
             ):
-                with vcr.use_cassette("inference_streaming_conformance.yaml"):
+                with vcr.use_cassette(
+                    "test_sync_messages_create_streaming_iteration.yaml"
+                ):
                     with Anthropic().messages.create(
                         model="claude-sonnet-5-5",
                         max_tokens=100,
                         messages=[
                             {
                                 "role": "user",
-                                "content": "Say hello in one word.",
+                                "content": "Say hi.",
                             }
                         ],
                         stream=True,
