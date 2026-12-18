@@ -57,7 +57,6 @@ from opentelemetry.metrics import Meter, MeterProvider, get_meter
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace import (
     TracerProvider,
     get_tracer,
@@ -112,6 +111,8 @@ from opentelemetry.util.genai.types import (
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
 
+_SCHEMA_URL = "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
+
 
 class TelemetryHandler:
     """
@@ -143,7 +144,6 @@ class TelemetryHandler:
                 content-capturing mode. When None, the value is read from
                 OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT.
         """
-        schema_url = Schemas.V1_37_0.value
         # The scope name and version must describe the same library, so a
         # version passed without a name is dropped rather than pinned onto the
         # util's own scope name.
@@ -155,20 +155,20 @@ class TelemetryHandler:
             instrumentation_scope_name,
             version,
             tracer_provider,
-            schema_url=schema_url,
+            schema_url=_SCHEMA_URL,
         )
         meter: Meter = get_meter(
             instrumentation_scope_name,
             version,
             meter_provider=meter_provider,
-            schema_url=schema_url,
+            schema_url=_SCHEMA_URL,
         )
         self._instruments = _Instruments(meter)
         self._logger = get_logger(
             instrumentation_scope_name,
             version=version,
             logger_provider=logger_provider,
-            schema_url=schema_url,
+            schema_url=_SCHEMA_URL,
         )
         self._content_capturing_mode = (
             get_content_capturing_mode()

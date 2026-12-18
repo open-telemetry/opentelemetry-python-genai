@@ -15,6 +15,66 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add support for configuring content capture modes programmatically
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Record file-backed base64 image and document sources as `BlobPart` without
+  `content` (without reading the file or stream) instead of dropping the part.
+  ([#1201](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1201))
+
+### Changed
+
+- Require `opentelemetry-util-genai` from the same minor release, e.g. `>=
+  1.4b0, <1.5`.
+  ([#1159](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1159))
+- Require `opentelemetry-api ~= 1.46`.
+  ([#1175](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1175))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for inference operations.
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+
+### Removed
+
+- Remove ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable.
+  ``gen_ai.client.inference.operation.details`` events are now emitted by
+  default whenever the logger is enabled and can be disabled via logger
+  configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+
+### Fixed
+
+- Report caller-abandoned Anthropic streams as incomplete instead of finalizing
+  placeholder tool use data.
+  ([#838](https://github.com/open-telemetry/opentelemetry-python-genai/pull/838))
+- Fix beta message tests against anthropic 2.3.0, which no longer sends the
+  `beta` query parameter.
+  ([#890](https://github.com/open-telemetry/opentelemetry-python-genai/pull/890),
+  [#991](https://github.com/open-telemetry/opentelemetry-python-genai/pull/991))
+- Run `MessageStream` text and final-message helpers and raw-response body
+  iteration inside the inference span, restoring the caller's context between
+  chunks.
+  ([#943](https://github.com/open-telemetry/opentelemetry-python-genai/pull/943))
+- Fix `NOT_GIVEN` / `omit` sentinels being recorded as request attribute
+  values.
+  ([#1057](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1057))
+- End the `messages.stream()` inference span once `text_stream`,
+  `until_done()`, `get_final_message()` or `get_final_text()` has read the full
+  response, so a later caller exception no longer marks it as failed.
+  ([#1188](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1188))
+- Stop tracing `with_raw_response` and `with_streaming_response` calls after
+  `uninstrument()`, and trace them with the current providers after a later
+  `instrument()`.
+  ([#1220](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1220))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added
