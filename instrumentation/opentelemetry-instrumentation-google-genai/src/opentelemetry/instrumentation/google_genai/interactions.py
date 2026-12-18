@@ -144,6 +144,9 @@ from wrapt import wrap_function_wrapper
 from opentelemetry.instrumentation.google_genai._error_type import (
     resolve_error_type,
 )
+from opentelemetry.instrumentation.google_genai._raw_response import (
+    wrap_raw_response,
+)
 from opentelemetry.instrumentation.google_genai.client_info import (
     get_client_info as _get_client_info,
 )
@@ -1695,6 +1698,143 @@ def _record_interrupted_hops(
         invocation.output_messages = _streamed_output_messages(parts)
 
 
+def _interaction_from_read_body(http_response: object) -> Interaction | None:
+    """Deserialize an already-read HTTP response body into an ``Interaction``.
+
+    Reads directly from ``http_response`` instead of calling ``parse()`` so the
+    caller's deferred parse cache and custom ``to=`` target remain untouched.
+    """
+    if http_response is None or not _HAS_INTERACTIONS:
+        return None
+    headers = getattr(http_response, "headers", None)
+    if headers is not None:
+        content_type = str(headers.get("content-type", "")).lower()
+        if "text/event-stream" in content_type:
+            return None
+    try:
+        json_fn = getattr(http_response, "json", None)
+        if not callable(json_fn):
+            return None
+        body = json_fn()
+        if not isinstance(body, dict) or not any(
+            key in body for key in ("id", "status", "outputs", "steps")
+        ):
+            return None
+        if _USES_LEGACY_INTERACTIONS:
+            from google.genai._interactions._models import construct_type
+
+            return cast(
+                "Interaction",
+                construct_type(type_=Interaction, value=body),
+            )
+        if hasattr(http_response, "text"):
+            from google.genai._gaos.utils.unmarshal_json_response import (
+                unmarshal_json_response,
+            )
+
+            return cast(
+                "Interaction",
+                unmarshal_json_response(
+                    Interaction,
+                    cast(Any, http_response),
+                    validate=False,
+                ),
+            )
+        return cast("Interaction", Interaction.model_validate(body))
+    except Exception:  # pylint: disable=broad-exception-caught
+        _logger.debug(
+            "Could not deserialize raw-response body into Interaction",
+            exc_info=True,
+        )
+        return None
+
+
+def _is_non_collection_iterable(value: object, attr: str) -> bool:
+    return hasattr(value, attr) and not isinstance(
+        value, (str, bytes, bytearray, Mapping)
+    )
+
+
+def _wrap_create_raw_response(
+    response: object,
+    invocation: InferenceInvocation | RemoteAgentInvocation,
+    telemetry_handler: TelemetryHandler,
+    request: Mapping[str, object],
+) -> Any:
+    def _apply_interaction(parsed: object) -> bool:
+        if isinstance(parsed, Interaction) or _is_fetched_interaction(parsed):
+            _apply_interaction_response_attributes(
+                cast("Interaction", parsed), invocation, telemetry_handler
+            )
+            return True
+        return False
+
+    def _wrap_stream(parsed: object) -> object | None:
+        if isinstance(parsed, AsyncStream) or _is_non_collection_iterable(
+            parsed, "__aiter__"
+        ):
+            return AsyncInteractionsStreamWrapper(
+                cast("AsyncIterable[InteractionSSEEvent]", parsed),
+                invocation,
+                telemetry_handler,
+            )
+        if isinstance(parsed, Stream) or (
+            _is_non_collection_iterable(parsed, "__iter__")
+            and _is_interaction_stream(parsed, request)
+        ):
+            return InteractionsStreamWrapper(
+                cast("Iterable[InteractionSSEEvent]", parsed),
+                invocation,
+                telemetry_handler,
+            )
+        return None
+
+    return wrap_raw_response(
+        response,
+        invocation,
+        apply_interaction=_apply_interaction,
+        wrap_stream=_wrap_stream,
+        deserialize_body=_interaction_from_read_body,
+    )
+
+
+def _wrap_fetch_raw_response(
+    result: object,
+    invocation: FetchResponseInvocation,
+    telemetry_handler: TelemetryHandler,
+) -> Any:
+    def _apply_interaction(parsed: object) -> bool:
+        if _is_fetched_interaction(parsed) or isinstance(parsed, Interaction):
+            _apply_fetched_interaction_attributes(
+                cast("Interaction", parsed), invocation, telemetry_handler
+            )
+            return True
+        return False
+
+    def _wrap_stream(parsed: object) -> object | None:
+        if _is_non_collection_iterable(parsed, "__aiter__"):
+            return AsyncFetchInteractionStreamWrapper(
+                cast("AsyncStream[InteractionSSEEvent]", parsed),
+                invocation,
+                telemetry_handler,
+            )
+        if _is_non_collection_iterable(parsed, "__iter__"):
+            return FetchInteractionStreamWrapper(
+                cast("Stream[InteractionSSEEvent]", parsed),
+                invocation,
+                telemetry_handler,
+            )
+        return None
+
+    return wrap_raw_response(
+        result,
+        invocation,
+        apply_interaction=_apply_interaction,
+        wrap_stream=_wrap_stream,
+        deserialize_body=_interaction_from_read_body,
+    )
+
+
 def _create_instrumented_interactions_create(
     telemetry_handler: TelemetryHandler,
 ) -> Callable[
@@ -1727,8 +1867,9 @@ def _create_instrumented_interactions_create(
                     )
                     raise
             if _is_unparsed_response(response):
-                invocation.stop()
-                return response
+                return _wrap_create_raw_response(
+                    response, invocation, telemetry_handler, request
+                )
             if _is_interaction_stream(response, request):
                 return InteractionsStreamWrapper(
                     response,
@@ -1776,8 +1917,9 @@ def _create_instrumented_async_interactions_create(
                     )
                     raise
             if _is_unparsed_response(response):
-                invocation.stop()
-                return response
+                return _wrap_create_raw_response(
+                    response, invocation, telemetry_handler, request
+                )
             if _is_interaction_stream(response, request):
                 return AsyncInteractionsStreamWrapper(
                     response,
@@ -1875,6 +2017,33 @@ def _start_fetch_invocation(
     return invocation
 
 
+def _finalize_fetch_response(
+    result: Any,
+    invocation: FetchResponseInvocation,
+    telemetry_handler: TelemetryHandler,
+    *,
+    is_async: bool,
+) -> Any:
+    if _is_unparsed_response(result):
+        return _wrap_fetch_raw_response(result, invocation, telemetry_handler)
+    if _is_fetched_interaction(result):
+        _apply_fetched_interaction_attributes(
+            cast(Interaction, result), invocation, telemetry_handler
+        )
+        return result
+    if is_async and hasattr(result, "__aiter__"):
+        return AsyncFetchInteractionStreamWrapper(
+            result, invocation, telemetry_handler
+        )
+    if not is_async and hasattr(result, "__iter__"):
+        return FetchInteractionStreamWrapper(
+            cast("Stream[InteractionSSEEvent]", result),
+            invocation,
+            telemetry_handler,
+        )
+    return result
+
+
 def _create_instrumented_interactions_get(
     telemetry_handler: TelemetryHandler,
 ) -> Callable[
@@ -1914,18 +2083,11 @@ def _create_instrumented_interactions_get(
 
         with invocation.activate():
             result = wrapped(*args, **kwargs)
-            if _is_fetched_interaction(result):
-                _apply_fetched_interaction_attributes(
-                    cast(Interaction, result), invocation, telemetry_handler
-                )
-            elif not _is_unparsed_response(result) and hasattr(
-                result, "__iter__"
-            ):
-                return FetchInteractionStreamWrapper(
-                    cast("Stream[InteractionSSEEvent]", result),
-                    invocation,
-                    telemetry_handler,
-                )
+            handled = _finalize_fetch_response(
+                result, invocation, telemetry_handler, is_async=False
+            )
+            if handled is not result:
+                return handled
         invocation.stop()
         return result
 
@@ -1968,16 +2130,11 @@ def _create_instrumented_async_interactions_get(
 
         with invocation.activate():
             result = await wrapped(*args, **kwargs)
-            if _is_fetched_interaction(result):
-                _apply_fetched_interaction_attributes(
-                    cast(Interaction, result), invocation, telemetry_handler
-                )
-            elif not _is_unparsed_response(result) and hasattr(
-                result, "__aiter__"
-            ):
-                return AsyncFetchInteractionStreamWrapper(
-                    result, invocation, telemetry_handler
-                )
+            handled = _finalize_fetch_response(
+                result, invocation, telemetry_handler, is_async=True
+            )
+            if handled is not result:
+                return handled
         invocation.stop()
         return result
 

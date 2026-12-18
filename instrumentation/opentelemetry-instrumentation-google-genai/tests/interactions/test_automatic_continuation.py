@@ -860,7 +860,8 @@ async def test_raw_response_records_request_only_span(
                 ) as response:
                     parsed = response.parse()
 
-    # The raw accessors bypass automatic continuation.
+    # The raw accessors bypass automatic continuation while recording response
+    # telemetry for the single hop.
     assert len(server.requests) == 1
     assert parsed.id == "v1_hop_1"
     span = _only_span(span_exporter)
@@ -868,8 +869,9 @@ async def test_raw_response_records_request_only_span(
     assert attributes is not None
     assert span.name == "chat gemini-2.5-flash"
     assert span.status.status_code == StatusCode.UNSET
-    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in attributes
-    assert GenAIAttributes.GEN_AI_RESPONSE_ID not in attributes
+    assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
 
 
@@ -928,9 +930,9 @@ async def test_raw_response_records_request_stream(
     assert attributes is not None
     if streaming:
         assert attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+        assert GenAIAttributes.GEN_AI_RESPONSE_ID not in attributes
     else:
         assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
-    assert GenAIAttributes.GEN_AI_RESPONSE_ID not in attributes
 
 
 @requires_continuation

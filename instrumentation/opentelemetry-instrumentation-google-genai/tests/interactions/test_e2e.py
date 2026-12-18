@@ -929,28 +929,23 @@ async def test_async_interactions_get(client, otel_mocker: OTelMocker):
 def test_sync_interactions_get_with_raw_response(
     client, otel_mocker: OTelMocker, capture_content
 ):
-    """with_raw_response routes through the patched get, unparsed.
-
-    Instrumentation must not read the body -- the caller has not asked for it
-    yet -- so the span describes the request only.
-    """
+    """with_raw_response routes through the patched get and records telemetry."""
     raw = client.interactions.with_raw_response.get(_INTERACTION_ID)
 
-    # The SDK's own return contract is intact: still unparsed, still parseable.
+    # The SDK's own return contract is intact: still parseable.
     assert type(raw).__name__ == "APIResponse"
     parsed = raw.parse()
     assert parsed.id == _INTERACTION_ID
 
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == _INTERACTION_ID
+    assert span.attributes["gen_ai.response.status"] == "completed"
+    assert span.attributes["gen_ai.response.model"] == parsed.model
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
     assert "error.type" not in span.attributes
-    # Nothing was read, so no response content or status is known.
-    for attribute in (
-        "gen_ai.response.status",
-        "gen_ai.response.model",
-        GenAIAttributes.GEN_AI_OUTPUT_MESSAGES,
-    ):
-        assert attribute not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES in span.attributes
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -966,7 +961,8 @@ async def test_async_interactions_get_with_raw_response(
 
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == _INTERACTION_ID
-    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert span.attributes["gen_ai.response.status"] == "completed"
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES in span.attributes
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -983,7 +979,8 @@ def test_sync_interactions_get_with_streaming_response(
 
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == _INTERACTION_ID
-    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert span.attributes["gen_ai.response.status"] == "completed"
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES in span.attributes
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -1001,7 +998,8 @@ async def test_async_interactions_get_with_streaming_response(
 
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == _INTERACTION_ID
-    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert span.attributes["gen_ai.response.status"] == "completed"
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES in span.attributes
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
