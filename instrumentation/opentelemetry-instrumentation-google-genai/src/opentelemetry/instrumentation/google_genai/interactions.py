@@ -914,7 +914,10 @@ def _interaction_tool_arguments_have_output(
         return False
     if call_type == "code_execution_call":
         code = _get_field(arguments, "code")
-        return isinstance(code, str) and bool(code)
+        language = _get_field(arguments, "language")
+        return (isinstance(code, str) and bool(code)) or (
+            isinstance(language, str) and bool(language)
+        )
     if call_type in (
         "google_search_call",
         "google_maps_call",

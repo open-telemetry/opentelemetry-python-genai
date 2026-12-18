@@ -665,9 +665,9 @@ class TestCase(CommonTestCaseBase):
             },
         ]
         self.configure_sse_response(events)
-        # start=100.0; 16 events at +0.1 each -> qualifying outputs at idx 6
-        # (100.7), idx 8 (100.9), idx 11 (101.2), and idx 13 (101.4);
-        # stop=102.0.
+        # start=100.0; 16 events at +0.1 each -> qualifying outputs at idx 5
+        # (100.6, code_execution language), idx 6 (100.7, code), idx 8 (100.9),
+        # idx 11 (101.2), and idx 13 (101.4); stop=102.0.
         clock = iter([100.0 + 0.1 * i for i in range(17)] + [102.0])
         with patch("timeit.default_timer", side_effect=clock):
             received = self.run_streaming_interaction(
@@ -679,20 +679,21 @@ class TestCase(CommonTestCaseBase):
         self.assertIs(span.attributes["gen_ai.request.stream"], True)
         self.assertAlmostEqual(
             span.attributes["gen_ai.response.time_to_first_chunk"],
-            0.7,
+            0.6,
             places=6,
         )
         (ttfc,) = self.otel.get_metrics_data_named(
             "gen_ai.client.inference.time_to_first_chunk"
         )[0].data.data_points
         self.assertEqual(ttfc.count, 1)
-        self.assertAlmostEqual(ttfc.sum, 0.7, places=6)
+        self.assertAlmostEqual(ttfc.sum, 0.6, places=6)
         (tpoc,) = self.otel.get_metrics_data_named(
             "gen_ai.client.inference.time_per_output_chunk"
         )[0].data.data_points
-        # Gaps: 0.2 (100.9 - 100.7), 0.3 (101.2 - 100.9), 0.2 (101.4 - 101.2).
-        self.assertEqual(tpoc.count, 3)
-        self.assertAlmostEqual(tpoc.sum, 0.7, places=6)
+        # Gaps: 0.1 (100.7 - 100.6), 0.2 (100.9 - 100.7), 0.3 (101.2 - 100.9),
+        # 0.2 (101.4 - 101.2).
+        self.assertEqual(tpoc.count, 4)
+        self.assertAlmostEqual(tpoc.sum, 0.8, places=6)
 
     def test_streaming_metadata_only_omits_ttfc_and_tpoc(self) -> None:
         events: list[dict[str, Any]] = [
