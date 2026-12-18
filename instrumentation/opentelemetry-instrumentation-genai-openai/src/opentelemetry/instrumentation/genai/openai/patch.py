@@ -36,6 +36,7 @@ from .completion_wrappers import (
     AsyncCompletionStreamWrapper,
     CompletionStreamWrapper,
 )
+from .response_extractors import _parse_raw_response
 from .utils import (
     _prepare_input_messages,
     _prepare_output_messages,
@@ -273,7 +274,9 @@ def embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, kwargs
+            )
         return result
 
     return traced_method
@@ -287,7 +290,9 @@ def async_embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = await wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, kwargs
+            )
         return result
 
     return traced_method
@@ -393,7 +398,8 @@ def _set_embeddings_response_properties(
 
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
-    result: CreateEmbeddingResponse,
+    result: CreateEmbeddingResponse | ParsableResponse,
+    request_kwargs: dict[str, Any],
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 
@@ -402,7 +408,14 @@ def _safe_set_embeddings_response_properties(
     rather than propagated.
     """
     try:
-        _set_embeddings_response_properties(invocation, result)
+        # with_raw_response: read the buffered body without calling parse().
+        # with_streaming_response is returned unchanged, so nothing is recorded.
+        parsed = _parse_raw_response(
+            result, request_kwargs, CreateEmbeddingResponse
+        )
+        _set_embeddings_response_properties(
+            invocation, cast(CreateEmbeddingResponse, parsed)
+        )
     except Exception:  # pylint: disable=broad-except
         _logger.debug(
             "Failed to extract embeddings response properties",

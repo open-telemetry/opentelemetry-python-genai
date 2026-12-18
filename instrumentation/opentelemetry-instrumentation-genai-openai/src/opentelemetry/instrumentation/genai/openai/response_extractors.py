@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -954,8 +954,14 @@ def is_streamed_raw_response(
 def _parse_raw_response(
     response: object,
     request_kwargs: dict[str, object] | None,
+    response_type: Any = None,
 ) -> object:
-    """Return the payload of a non-streaming ``with_raw_response`` result."""
+    """Return the payload of a non-streaming ``with_raw_response`` result.
+
+    Builds ``response_type`` (the Responses API ``Response`` by default) from
+    the buffered body instead of calling ``parse()``, which runs user
+    validators.
+    """
     if is_streamed_raw_response(request_kwargs) or not isinstance(
         response, RawResponseLike
     ):
@@ -964,10 +970,11 @@ def _parse_raw_response(
         payload = json.loads(response.http_response.content)
     except (TypeError, ValueError, AttributeError):
         return None
-    if Response is None:
+    response_type = response_type or Response
+    if response_type is None:
         return None
     try:
-        return Response.model_construct(**payload)
+        return response_type.model_construct(**payload)
     except Exception:  # pylint: disable=broad-exception-caught
         return None
 
