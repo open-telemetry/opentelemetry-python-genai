@@ -5,6 +5,9 @@ import unittest
 from unittest.mock import patch
 
 from google.genai.types import (
+    Candidate,
+    Content,
+    FinishReason,
     GenerateContentConfig,
     GenerateContentResponseUsageMetadata,
     MediaModality,
@@ -33,6 +36,11 @@ class StreamingTestCase(TestCase):
 
     def generate_content(self, *args, **kwargs):
         raise NotImplementedError("Must implement 'generate_content'.")
+
+    def generate_content_stream_closed_early(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Must implement 'generate_content_stream_closed_early'."
+        )
 
     @property
     def expected_function_name(self):
@@ -368,3 +376,88 @@ class StreamingTestCase(TestCase):
             )
         finally:
             context_api.detach(tok)
+
+    def _configure_mixed_early_close_responses(self):
+        self.configure_valid_response(
+            candidates=[
+                Candidate(
+                    index=0,
+                    content=Content(parts=[Part(text="done")], role="model"),
+                    finish_reason=FinishReason.STOP,
+                ),
+                Candidate(
+                    index=1,
+                    content=Content(
+                        parts=[Part(text="partial")], role="model"
+                    ),
+                ),
+            ]
+        )
+        self.configure_valid_response(
+            candidates=[
+                Candidate(
+                    index=1,
+                    content=Content(parts=[Part(text=" rest")], role="model"),
+                    finish_reason=FinishReason.STOP,
+                ),
+            ]
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_early_close_records_interrupted_with_content_capture(self):
+        self._configure_mixed_early_close_responses()
+        self.generate_content_stream_closed_early(
+            model="gemini-2.0-flash", contents="Hi"
+        )
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertNotIn("error.type", span.attributes)
+        self.assertEqual(
+            span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS],
+            ("stop", "interrupted"),
+        )
+        self.assertEqual(
+            span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "done", "type": "text"},),
+                    "finish_reason": "stop",
+                },
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "partial", "type": "text"},),
+                    "finish_reason": "",
+                },
+            ),
+        )
+
+    @patch.dict(
+        "os.environ",
+        {
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "NO_CONTENT",
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
+    )
+    def test_early_close_records_interrupted_without_content_capture(self):
+        self._configure_mixed_early_close_responses()
+        with patch(
+            "opentelemetry.instrumentation.google_genai.generate_content._merge_streamed_candidates",
+            side_effect=AssertionError(
+                "must not merge candidate content when capture is disabled"
+            ),
+        ):
+            self.generate_content_stream_closed_early(
+                model="gemini-2.0-flash", contents="Hi"
+            )
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertNotIn("error.type", span.attributes)
+        self.assertEqual(
+            span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS],
+            ("stop", "interrupted"),
+        )
+        self.assertNotIn(
+            gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
+        )

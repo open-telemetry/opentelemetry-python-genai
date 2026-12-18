@@ -1856,7 +1856,7 @@ def test_response_extractors_ignore_invalid_shapes_without_validation(
     [
         ({"status": "completed"}, ["stop"]),
         ({"status": "failed"}, ["error"]),
-        ({"status": "cancelled"}, ["error"]),
+        ({"status": "cancelled"}, ["interrupted"]),
         (
             {
                 "status": "incomplete",

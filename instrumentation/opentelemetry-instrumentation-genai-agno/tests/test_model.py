@@ -32,8 +32,11 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
     ERROR_TYPE,
 )
+from opentelemetry.test_util_genai.content import get_content_attribute
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 
 class _SyncModel(MockModel):
@@ -587,8 +590,11 @@ def test_model_stream_error_caller_side(
 
 
 def test_model_response_stream_early_close(
-    instrument_agno,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
     span_exporter,
+    content_capture,
 ) -> None:
     """Test that closing a sync response stream before it is drained finalizes the span once."""
     import gc
@@ -599,24 +605,48 @@ def test_model_response_stream_early_close(
             yield ModelResponse(content="chunk 2")
             yield ModelResponse(content="chunk 3")
 
-    model = MultiChunkStreamModel(id="early-close-model", provider="OpenAI")
-    stream = model.response_stream(
-        messages=[Message(role="user", content="Hi")],
-    )
-    first = next(c for c in stream if c.content is not None)
-    assert first.content == "chunk 1"
-    stream.close()
-    del stream
-    gc.collect()
+    with instrument(
+        AgnoInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        model = MultiChunkStreamModel(
+            id="early-close-model", provider="OpenAI"
+        )
+        stream = model.response_stream(
+            messages=[Message(role="user", content="Hi")],
+        )
+        first = next(c for c in stream if c.content is not None)
+        assert first.content == "chunk 1"
+        stream.close()
+        del stream
+        gc.collect()
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "chat early-close-model"
     assert span.status.status_code != StatusCode.ERROR
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+        ) == [{"role": "user", "parts": [{"type": "text", "content": "Hi"}]}]
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ) == [
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "chunk 1"}],
+            }
+        ]
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 def test_model_response_stream_early_close_keeps_finish_reason(
@@ -727,8 +757,11 @@ def test_model_aresponse_stream_error_caller_side(
 
 
 def test_model_aresponse_stream_early_close(
-    instrument_agno,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
     span_exporter,
+    content_capture,
 ) -> None:
     """Test that closing an async response stream early finalizes the span once."""
     import gc
@@ -738,32 +771,54 @@ def test_model_aresponse_stream_early_close(
             yield ModelResponse(content="async chunk 1")
             yield ModelResponse(content="async chunk 2")
 
-    model = AsyncMultiChunkStreamModel(
-        id="async-early-close-model", provider="Anthropic"
-    )
-
-    async def _run() -> None:
-        stream = model.aresponse_stream(
-            messages=[Message(role="user", content="Hi")],
+    with instrument(
+        AgnoInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        model = AsyncMultiChunkStreamModel(
+            id="async-early-close-model", provider="Anthropic"
         )
-        first = await stream.__anext__()
-        while first.content is None:
-            first = await stream.__anext__()
-        assert first.content == "async chunk 1"
-        await stream.aclose()
-        del stream
-        gc.collect()
 
-    asyncio.run(_run())
+        async def _run() -> None:
+            stream = model.aresponse_stream(
+                messages=[Message(role="user", content="Hi")],
+            )
+            first = await stream.__anext__()
+            while first.content is None:
+                first = await stream.__anext__()
+            assert first.content == "async chunk 1"
+            await stream.aclose()
+            del stream
+            gc.collect()
+
+        asyncio.run(_run())
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "chat async-early-close-model"
     assert span.status.status_code != StatusCode.ERROR
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
     )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+        ) == [{"role": "user", "parts": [{"type": "text", "content": "Hi"}]}]
+        assert get_content_attribute(
+            span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ) == [
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "async chunk 1"}],
+            }
+        ]
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 def test_model_tool_call_arguments_json_decoding_and_fallback(

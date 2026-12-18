@@ -19,6 +19,14 @@ class StreamingMixin:
             result.append(response)
         return result
 
+    def generate_content_stream_closed_early(self, *args, **kwargs):
+        stream = self.client.models.generate_content_stream(  # pylint: disable=missing-kwoa
+            *args, **kwargs
+        )
+        first = next(iter(stream))
+        stream.close()
+        return first
+
 
 class TestGenerateContentStreamingWithSingleResult(
     StreamingMixin, NonStreamingTestCase

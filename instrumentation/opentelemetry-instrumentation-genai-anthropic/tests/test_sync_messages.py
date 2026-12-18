@@ -1243,7 +1243,7 @@ def test_sync_messages_stream_interrupted_mid_iteration(
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
     if fail_after:
         # A snapshot was adopted before the error, so the response counts as
-        # an incomplete early exit, the same as a caller-closed stream.
+        # an incomplete failed exit.
         assert span.attributes[
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
         ] == ("error",)
@@ -1267,7 +1267,6 @@ def test_sync_messages_stream_interrupted_mid_iteration(
             {
                 "role": "assistant",
                 "parts": [{"type": "text", "content": "Hello!"}],
-                "finish_reason": "error",
             }
         ]
     else:
@@ -1288,7 +1287,7 @@ def test_sync_messages_stream_closed_early_by_caller(
     model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
     output_tokens = 6
-    finish_reason = "stop" if stop_at == "message_delta" else "error"
+    finish_reason = "stop" if stop_at == "message_delta" else "interrupted"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -1322,15 +1321,15 @@ def test_sync_messages_stream_closed_early_by_caller(
         capture_fixture == "instrument_with_content"
         and stop_at != "message_start"
     ):
+        expected_message: dict[str, object] = {
+            "role": "assistant",
+            "parts": [{"type": "text", "content": "Hello!"}],
+        }
+        if stop_at == "message_delta":
+            expected_message["finish_reason"] = finish_reason
         assert _load_span_messages(
             span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
-        ) == [
-            {
-                "role": "assistant",
-                "parts": [{"type": "text", "content": "Hello!"}],
-                "finish_reason": finish_reason,
-            }
-        ]
+        ) == [expected_message]
     else:
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
@@ -1386,12 +1385,11 @@ def test_sync_messages_create_streaming_early_exit_preserves_usage(
     attrs = spans[0].attributes
     if consume_start:
         assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
-        assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-            "error",
-        )
     else:
         assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in attrs
-        assert GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 @pytest.mark.vcr()
@@ -1595,7 +1593,7 @@ def test_sync_messages_stream_early_exit_marks_incomplete_tool_use(
     assert received == '{"city": "Chica'
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     assert _load_span_messages(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
@@ -1610,7 +1608,6 @@ def test_sync_messages_stream_early_exit_marks_incomplete_tool_use(
                     "type": "tool_call",
                 }
             ],
-            "finish_reason": "error",
         }
     ]
 
@@ -1815,7 +1812,7 @@ def test_sync_messages_stream_text_stream_preserves_web_search_result(
     span = spans[0]
 
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     parts = _load_span_messages(span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)[
         0
@@ -1932,7 +1929,6 @@ def test_sync_messages_stream_truncated_server_tool_use_preserves_type(
                     },
                 }
             ],
-            "finish_reason": "error",
         }
     ]
 
@@ -2131,7 +2127,6 @@ def test_sync_messages_stream_direct_iteration_preserves_redacted_thinking(
             "parts": [
                 {"type": "reasoning", "content": "opaque-encrypted-blob"}
             ],
-            "finish_reason": "error",
         }
     ]
 
@@ -2281,7 +2276,6 @@ def test_sync_messages_stream_text_stream_preserves_completed_tool_use(
                 },
                 {"type": "text", "content": ""},
             ],
-            "finish_reason": "error",
         }
     ]
 
@@ -2625,7 +2619,7 @@ def test_sync_messages_create_stream_propagation_error(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
     # A snapshot was adopted before the error, so the response counts as an
-    # incomplete early exit, the same as a caller-closed stream.
+    # incomplete failed exit.
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "error",
     )
@@ -2636,7 +2630,6 @@ def test_sync_messages_create_stream_propagation_error(
             {
                 "role": "assistant",
                 "parts": [{"type": "text", "content": "Hello!"}],
-                "finish_reason": "error",
             }
         ]
     else:
@@ -2815,7 +2808,11 @@ def test_sync_messages_create_streaming_with_raw_response_never_parsed(
     # Caller drains/closes the body without ever parsing it.
     raw_response.http_response.close()
 
-    assert len(span_exporter.get_finished_spans()) == 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("interrupted",)
 
     # A second close must not finalize the span again.
     raw_response.http_response.close()
@@ -3690,7 +3687,6 @@ def test_sync_messages_text_stream_early_exit_captures_partial_text(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": "Hello!"}],
-            "finish_reason": "error",
         }
     ]
 
@@ -3750,7 +3746,6 @@ def test_sync_messages_text_stream_early_exit_preserves_thinking(
                 {"type": "reasoning", "content": thinking},
                 {"type": "text", "content": text},
             ],
-            "finish_reason": "error",
         }
     ]
 
@@ -3829,7 +3824,7 @@ def test_sync_messages_text_stream_early_exit_preserves_snapshot_and_content(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "error",
+        "interrupted",
     )
     assert _load_span_messages(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
@@ -3837,7 +3832,6 @@ def test_sync_messages_text_stream_early_exit_preserves_snapshot_and_content(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": text}],
-            "finish_reason": "error",
         }
     ]
 
@@ -3876,7 +3870,6 @@ def test_sync_messages_stream_accessor_transition_preserves_text(
         {
             "role": "assistant",
             "parts": [{"type": "text", "content": text}],
-            "finish_reason": "error",
         }
     ]
     assert snapshot.usage.output_tokens == output_tokens == 0
@@ -4031,7 +4024,7 @@ def test_sync_messages_stream_text_stream_user_exception(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
     # A snapshot was adopted before the error, so the response counts as an
-    # incomplete early exit, the same as a caller-closed stream.
+    # incomplete failed exit.
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "error",
     )
@@ -4042,7 +4035,6 @@ def test_sync_messages_stream_text_stream_user_exception(
             {
                 "role": "assistant",
                 "parts": [{"type": "text", "content": "Hello!"}],
-                "finish_reason": "error",
             }
         ]
     else:
@@ -4574,6 +4566,9 @@ def test_sync_beta_messages_stream_closed_early_by_caller(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 _stream_params = set(inspect.signature(_Messages.stream).parameters)
@@ -4755,3 +4750,140 @@ def test_sync_raw_response_close_after_parse_runs_in_caller_context(
 
     assert closes
     assert set(closes) == {trace.INVALID_SPAN_ID}
+
+
+@pytest.mark.parametrize(
+    ("streaming_response", "stream", "read_mode", "expect_interrupted"),
+    [
+        pytest.param(False, True, "unread", True, id="raw-stream-unread"),
+        pytest.param(
+            True, True, "unread", True, id="streaming-response-stream-unread"
+        ),
+        pytest.param(
+            True,
+            True,
+            "full_raw",
+            False,
+            id="streaming-response-stream-full-raw",
+        ),
+        pytest.param(
+            True, True, "read", False, id="streaming-response-stream-read"
+        ),
+        pytest.param(
+            True,
+            False,
+            "unread",
+            False,
+            id="streaming-response-nonstream-unread",
+        ),
+    ],
+)
+def test_sync_raw_response_unparsed_close_finish_reasons(
+    span_exporter,
+    instrument_no_content,
+    streaming_response,
+    stream,
+    read_mode,
+    expect_interrupted,
+):
+    body = (
+        incomplete_text_stream_sse_body("hi")
+        if stream
+        else json.dumps(_RAW_MESSAGE).encode()
+    )
+    content_type = "text/event-stream" if stream else "application/json"
+
+    class _SyncBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": content_type},
+                    stream=_SyncBody(),
+                )
+            )
+        ),
+    )
+    kwargs = {**_UNSET_BASE_KWARGS, **({"stream": True} if stream else {})}
+
+    def _consume(raw):
+        if read_mode == "full_raw":
+            assert b"".join(raw.http_response.iter_raw())
+        elif read_mode == "read":
+            assert raw.http_response.read()
+
+    if streaming_response:
+        with client.messages.with_streaming_response.create(**kwargs) as raw:
+            _consume(raw)
+    else:
+        raw = client.messages.with_raw_response.create(**kwargs)
+        _consume(raw)
+        raw.http_response.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    if expect_interrupted:
+        assert not raw.http_response.is_stream_consumed
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
+    else:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+
+
+def test_sync_messages_stream_response_close_during_pending_read_preserves_terminal_event(
+    span_exporter, instrument_no_content
+):
+    """Closing ``stream.response`` during a read defers to the read's event."""
+    terminal_events = (
+        b"event: message_delta\n"
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}\n\n'
+        b"event: message_stop\n"
+        b'data: {"type":"message_stop"}\n\n'
+    )
+    first_part = incomplete_text_stream_sse_body("hi")
+
+    class _CloseDuringReadStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.stream_wrapper = None
+
+        def __iter__(self):
+            yield first_part
+            assert self.stream_wrapper is not None
+            self.stream_wrapper.response.close()
+            assert not span_exporter.get_finished_spans()
+            yield terminal_events
+
+    byte_stream = _CloseDuringReadStream()
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=byte_stream,
+                )
+            )
+        ),
+    )
+    stream = client.messages.create(**_UNSET_BASE_KWARGS, stream=True)
+    byte_stream.stream_wrapper = stream
+    events = list(stream)
+
+    assert any(getattr(e, "type", None) == "message_delta" for e in events)
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )

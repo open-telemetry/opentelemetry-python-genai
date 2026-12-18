@@ -737,8 +737,10 @@ def _assert_closed_early_span(
     assert span is not None
     assert span.status.status_code == StatusCode.UNSET
     assert "error.type" not in span.attributes
-    # Closing before the completion event leaves no status to report.
-    assert "gen_ai.response.finish_reasons" not in span.attributes
+    # Closing before the completion event reports an interrupted finish reason.
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
     assert "gen_ai.response.id" not in span.attributes
     if content_mode == "no_content_capture":
         assert "gen_ai.output.messages" not in span.attributes
@@ -1023,6 +1025,47 @@ def test_sync_interactions_get_failed_status(client, otel_mocker: OTelMocker):
     assert "error.type" not in span.attributes
 
 
+def _assert_cancelled_fetch_span(
+    otel_mocker: OTelMocker, response: Any
+) -> None:
+    assert response.status == "cancelled"
+
+    span = _fetch_span(otel_mocker)
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes["gen_ai.response.id"] == response.id
+    assert span.attributes["gen_ai.response.model"] == response.model
+    assert span.attributes["gen_ai.response.status"] == "cancelled"
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
+    assert "error.type" not in span.attributes
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_interactions_get_cancelled_status")
+def test_sync_interactions_get_cancelled_status(
+    client, otel_mocker: OTelMocker
+):
+    """A cancelled generation reports ``interrupted`` without failing the fetch.
+
+    The cassette is synthetic; exclude it from record runs
+    (``-k "interactions_get and not cancelled_status"``).
+    """
+    response = client.interactions.get(_INTERACTION_ID)
+    _assert_cancelled_fetch_span(otel_mocker, response)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_interactions_get_cancelled_status")
+@pytest.mark.asyncio
+async def test_async_interactions_get_cancelled_status(
+    client, otel_mocker: OTelMocker
+):
+    """Async counterpart of ``test_sync_interactions_get_cancelled_status``."""
+    response = await client.aio.interactions.get(id=_INTERACTION_ID)
+    _assert_cancelled_fetch_span(otel_mocker, response)
+
+
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
 def test_sync_interactions_get_invalid_id(client, otel_mocker: OTelMocker):
     # A malformed id is rejected as a bad request rather than a missing one.
@@ -1102,10 +1145,13 @@ def _assert_fetch_closed_early_span(
         for span in otel_mocker.get_finished_spans()
         if span.attributes.get("gen_ai.operation.name") == "fetch_response"
     ]
-    assert span.status.status_code != StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     assert "error.type" not in span.attributes
     # Closing before the completion event leaves no status to report.
     assert "gen_ai.response.status" not in span.attributes
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
     if content_mode == "no_content_capture":
         assert "gen_ai.output.messages" not in span.attributes
         return

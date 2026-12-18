@@ -215,7 +215,10 @@ async def test_stream_close_activates_invocation(
 
     assert underlying.closed_in == [expected]
     assert context.get_current() is before
-    assert len(span_exporter.get_finished_spans()) == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        ("stop",) if read_first else ("interrupted",)
+    )
     assert not [
         r
         for r in caplog.records

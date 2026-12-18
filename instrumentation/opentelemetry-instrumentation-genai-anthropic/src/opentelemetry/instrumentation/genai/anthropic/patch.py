@@ -204,7 +204,11 @@ def messages_create(
             )
         if _is_raw_response(result):
             return wrap_raw_response(
-                result, invocation, capture_content, is_beta=is_beta
+                result,
+                invocation,
+                capture_content,
+                is_beta=is_beta,
+                is_stream=bool(kwargs.get("stream")),
             )
 
         if isinstance(result, (AnthropicMessage, AnthropicBetaMessage)):
@@ -290,7 +294,11 @@ def async_messages_create(
             )
         if _is_raw_response(result):
             return wrap_raw_response(
-                result, invocation, capture_content, is_beta=is_beta
+                result,
+                invocation,
+                capture_content,
+                is_beta=is_beta,
+                is_stream=bool(kwargs.get("stream")),
             )
 
         if isinstance(result, (AnthropicMessage, AnthropicBetaMessage)):

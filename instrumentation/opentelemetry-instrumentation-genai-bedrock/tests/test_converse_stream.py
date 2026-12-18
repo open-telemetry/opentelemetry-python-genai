@@ -285,6 +285,10 @@ def test_converse_stream_close_before_consumption(
     span = spans[0]
     assert span.name == "chat amazon.nova-micro-v1:0"
     assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes["gen_ai.response.finish_reasons"] == (
+        "interrupted",
+    )
+    assert "gen_ai.output.messages" not in span.attributes
 
 
 @pytest.mark.vcr
@@ -604,3 +608,54 @@ def test_converse_stream_prompt_variables(
         }
     else:
         assert "gen_ai.prompt.variables" not in attrs
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+def test_converse_stream_unexpected_eof_records_error_finish_reason(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture: str,
+) -> None:
+    params = {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+    }
+    events = [
+        {"messageStart": {"role": "assistant"}},
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"text": "Partial"},
+            }
+        },
+    ]
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "converse_stream", {"stream": iter(events)}, params
+        )
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture,
+        ):
+            response = bedrock_client.converse_stream(**params)
+            assert list(response["stream"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == ("error",)
+    if content_capture == "SPAN_ONLY":
+        assert attrs[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+            {
+                "role": "assistant",
+                "parts": ({"type": "text", "content": "Partial"},),
+            },
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attrs
