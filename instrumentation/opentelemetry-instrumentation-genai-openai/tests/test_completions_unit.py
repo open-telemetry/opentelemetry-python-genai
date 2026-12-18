@@ -38,7 +38,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import StatusCode
@@ -259,13 +258,22 @@ def test_completion_records_text_completion_span(
     }
     for name in (
         "gen_ai.client.inference.duration",
-        gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE,
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     ):
         for point in metrics[name].data.data_points:
             assert (
                 point.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
                 == TEXT_COMPLETION_OPERATION_NAME
             )
+    for direction, tokens in (("input", 9), ("output", 7)):
+        (point,) = metrics[
+            f"gen_ai.client.inference.operation.{direction}_tokens"
+        ].data.data_points
+        assert point.count == 1
+        assert point.sum == tokens
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

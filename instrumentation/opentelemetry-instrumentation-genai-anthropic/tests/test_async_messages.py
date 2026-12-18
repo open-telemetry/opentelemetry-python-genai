@@ -54,7 +54,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.trace import StatusCode
 
 from .conftest import (
@@ -1769,7 +1768,8 @@ async def test_async_messages_with_streaming_response_nonstreaming(
         for scope in rm.scope_metrics
         for metric in scope.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE in metrics
+    assert "gen_ai.client.inference.usage.input_tokens" in metrics
+    assert "gen_ai.client.inference.usage.output_tokens" in metrics
 
 
 @pytest.mark.cassette("test_async_messages_create_with_raw_response")
