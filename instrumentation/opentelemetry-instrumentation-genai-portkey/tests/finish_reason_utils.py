@@ -20,6 +20,7 @@ FINISH_REASONS = [
     ("stop_sequence", "stop"),
     ("max_tokens", "length"),
     ("MAX_TOKENS", "length"),
+    ("SAFETY", "SAFETY"),
 ]
 
 
@@ -36,4 +37,5 @@ def assert_finish_reason(
     if content_capture is None:
         assert output_messages is None
     else:
-        assert output_messages[0]["finish_reason"] == expected
+        # Deprecated on output messages; only the span attribute reports it.
+        assert output_messages[0].get("finish_reason") is None

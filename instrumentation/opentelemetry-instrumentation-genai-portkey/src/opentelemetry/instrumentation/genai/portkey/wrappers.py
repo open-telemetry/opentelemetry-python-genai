@@ -172,10 +172,6 @@ class _PortkeyStreamMixin:
             output_messages.append(
                 OutputMessage(
                     role=Role.ASSISTANT.value,
-                    finish_reason=map_finish_reason(
-                        choice.finish_reason or "stop",
-                        any(choice.tool_calls_buffers),
-                    ),
                     parts=parts,
                 )
             )

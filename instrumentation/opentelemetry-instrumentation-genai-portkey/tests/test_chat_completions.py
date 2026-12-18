@@ -431,7 +431,6 @@ def test_sync_chat_completions_content_capture(
             output_messages[0]["parts"][0]["content"]
             == "Captured content reply"
         )
-        assert output_messages[0]["finish_reason"] == "stop"
 
 
 def test_sync_chat_completions_tools(
@@ -498,7 +497,6 @@ def test_sync_chat_completions_tools(
             GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         )
         assert len(output_messages) == 1
-        assert output_messages[0]["finish_reason"] == "tool_call"
         parts = output_messages[0]["parts"]
         assert len(parts) == 1
         assert parts[0]["type"] == "tool_call"

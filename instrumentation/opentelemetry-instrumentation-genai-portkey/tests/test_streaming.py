@@ -655,13 +655,12 @@ def test_sync_streaming_tool_calls_multi_chunk(
         assert part["name"] == "get_weather"
         assert part["id"] == "call_abc"
         assert part["arguments"] == {"location": "Paris"}
-        assert output_messages[0]["finish_reason"] == "tool_call"
         assert span.attributes[
             GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
         ] == ("tool_call",)
 
 
-def test_sync_streaming_no_finish_reason_defaults_to_stop(
+def test_sync_streaming_no_finish_reason_is_not_reported(
     tracer_provider, logger_provider, meter_provider, span_exporter
 ):
     with instrument(
@@ -703,7 +702,11 @@ def test_sync_streaming_no_finish_reason_defaults_to_stop(
         output_messages = span.attributes.get(
             GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         )
-        assert output_messages[0]["finish_reason"] == "stop"
+        assert output_messages[0].get("finish_reason") is None
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
 
 
 def test_sync_streaming_request_failure_records_span(

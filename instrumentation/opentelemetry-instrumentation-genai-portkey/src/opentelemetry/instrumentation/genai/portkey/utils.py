@@ -94,8 +94,14 @@ def get_value(value: Any) -> Any:
 # Without strict OpenAI compliance, Portkey forwards the provider's own
 # finish reason, e.g. ``TOOL_CALLS``, Anthropic's ``tool_use`` or Gemini's
 # ``MAX_TOKENS``. Keys are lowercased; the Anthropic entries match the
-# Anthropic instrumentation's ``normalize_finish_reason``.
+# Anthropic instrumentation's ``normalize_finish_reason``. Other values are
+# provider-specific and recorded as they are.
 _FINISH_REASONS = {
+    "stop": "stop",
+    "length": "length",
+    "content_filter": "content_filter",
+    "tool_call": "tool_call",
+    "error": "error",
     "tool_calls": "tool_call",
     "function_call": "tool_call",
     "tool_use": "tool_call",
@@ -113,8 +119,8 @@ def map_finish_reason(
     Gemini can answer ``STOP`` on a turn that requests tool calls, so a
     ``stop`` that comes with tool calls is recorded as ``tool_call``.
     """
-    reason = str(finish_reason).lower()
-    mapped = _FINISH_REASONS.get(reason, reason)
+    raw = str(finish_reason)
+    mapped = _FINISH_REASONS.get(raw.lower(), raw)
     if mapped == "stop" and has_tool_calls:
         return "tool_call"
     return mapped
@@ -339,10 +345,6 @@ def _prepare_output_messages(
         return []
     output_messages: list[OutputMessage] = []
     for choice in choices:
-        finish_reason = map_finish_reason(
-            get_property_value(choice, "finish_reason") or "stop",
-            choice_has_tool_calls(choice),
-        )
         parts: list[MessagePart] = []
         message = get_property_value(choice, "message")
         role = Role.ASSISTANT.value
@@ -366,7 +368,6 @@ def _prepare_output_messages(
             OutputMessage(
                 role=role,
                 parts=parts,
-                finish_reason=finish_reason,
             )
         )
     return output_messages
