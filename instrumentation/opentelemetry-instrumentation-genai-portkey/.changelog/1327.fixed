@@ -1,0 +1,1 @@
+Propagate `ImportError` and `AttributeError` when patching Portkey AI completion methods fails, and roll back any partial patches.
