@@ -541,6 +541,88 @@ def test_stream_wrapper_nova_malformed_event_is_ignored(
     assert output_message["parts"] == ({"type": "text", "content": "Hello"},)
 
 
+def test_stream_wrapper_nova_non_string_stop_reason_is_ignored(
+    tracer_provider,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT"
+    )
+    chunks = [
+        {
+            "contentBlockDelta": {
+                "delta": {"text": "Hello"},
+                "contentBlockIndex": 0,
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": 1}},
+        {"metadata": {"usage": {"inputTokens": 7, "outputTokens": 4}}},
+    ]
+    assert len(_run_nova_invoke_stream(tracer_provider, chunks)) == len(chunks)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 4
+    (output_message,) = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_message["parts"] == ({"type": "text", "content": "Hello"},)
+
+
+def test_stream_wrapper_legacy_claude_completion_chunks(
+    tracer_provider,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT"
+    )
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="anthropic.claude-v2:1",
+    )
+    chunks = [
+        {
+            "type": "completion",
+            "completion": " Hello",
+            "stop_reason": None,
+            "stop": None,
+        },
+        {
+            "type": "completion",
+            "completion": " world!",
+            "stop_reason": "stop_sequence",
+            "stop": "\n\nHuman:",
+            "amazon-bedrock-invocationMetrics": {
+                "inputTokenCount": 12,
+                "outputTokenCount": 3,
+            },
+        },
+    ]
+    events = [
+        {"chunk": {"bytes": json.dumps(chunk).encode("utf-8")}}
+        for chunk in chunks
+    ]
+    wrapper = BedrockInvokeModelStreamWrapper(
+        stream=events,  # type: ignore[arg-type]
+        invocation=invocation,
+        capture_content=True,
+    )
+    list(wrapper)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 3
+    (output_message,) = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_message["parts"] == (
+        {"type": "text", "content": " Hello world!"},
+    )
+
+
 def test_stream_wrapper_llama_and_mistral(
     tracer_provider,
     span_exporter,

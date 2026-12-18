@@ -96,6 +96,15 @@ _CONVERSE_EVENT_KEYS = frozenset(
     )
 )
 
+_ANTHROPIC_EVENT_TYPES = frozenset(
+    (
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "message_delta",
+    )
+)
+
 
 def _process_converse_event(
     stream: _BedrockConverseStreamMixin | _BedrockInvokeModelStreamMixin,
@@ -128,7 +137,7 @@ def _process_converse_event(
             _process_converse_delta(stream, idx, delta)
 
     msg_stop = chunk.get("messageStop")
-    if _is_dict(msg_stop) and "stopReason" in msg_stop:
+    if _is_dict(msg_stop) and isinstance(msg_stop.get("stopReason"), str):
         stream._self_stop_reason = msg_stop["stopReason"]
 
     metadata = chunk.get("metadata")
@@ -369,7 +378,7 @@ class _BedrockInvokeModelStreamMixin:
                 )
 
         msg_type = chunk_data.get("type")
-        if msg_type is not None:
+        if isinstance(msg_type, str) and msg_type in _ANTHROPIC_EVENT_TYPES:
             self._process_anthropic_event(msg_type, chunk_data)
         elif _CONVERSE_EVENT_KEYS.intersection(chunk_data):
             # Amazon Nova streams the Converse event shapes
@@ -512,7 +521,11 @@ class _BedrockInvokeModelStreamMixin:
                     out["stop_reason"], str
                 ):
                     self._self_stop_reason = out["stop_reason"]
-        elif "text" in chunk_data and isinstance(chunk_data["text"], str):
+        elif (
+            "text" in chunk_data
+            and isinstance(chunk_data["text"], str)
+            and chunk_data.get("type") is None
+        ):
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["text"])
             if chunk_data.get("is_finished"):
