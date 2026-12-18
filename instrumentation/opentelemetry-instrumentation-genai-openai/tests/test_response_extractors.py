@@ -902,6 +902,52 @@ def test_extract_input_messages_reasoning_before_parallel_tool_calls(
     assert [p.id for p in messages[1].parts] == ["call_1", "call_2"]
 
 
+@pytest.mark.parametrize(
+    ("item_status", "response_status", "incomplete_details", "expected"),
+    [
+        (None, "completed", None, "stop"),
+        (None, "incomplete", None, "incomplete"),
+        (None, "incomplete", {"reason": "max_output_tokens"}, "length"),
+        (None, "incomplete", {"reason": "content_filter"}, "content_filter"),
+        (None, "failed", None, "error"),
+        (None, "cancelled", None, "error"),
+        (None, "in_progress", None, None),
+        (None, "queued", None, None),
+        ("in_progress", "completed", None, None),
+        ("completed", "incomplete", {"reason": "max_output_tokens"}, "stop"),
+        (
+            "incomplete",
+            "incomplete",
+            {"reason": "max_output_tokens"},
+            "incomplete",
+        ),
+    ],
+)
+def test_extract_output_messages_uses_reasoning_status(
+    loaded_module, item_status, response_status, incomplete_details, expected
+):
+    item = {
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Thought step"}],
+    }
+    if item_status is not None:
+        item["status"] = item_status
+    response = _make_response(
+        output=[item],
+        status=response_status,
+        incomplete_details=incomplete_details,
+    )
+
+    messages = loaded_module.get_output_messages_from_response(response)
+
+    if expected is None:
+        assert messages == []
+    else:
+        (message,) = messages
+        assert message.finish_reason == expected
+
+
 def test_extract_output_messages_maps_parts_and_finish_reasons(loaded_module):
     response = _make_response(
         output=[
