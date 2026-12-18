@@ -1090,6 +1090,31 @@ def test_assistant_run_abandoned_iterator_records_counts(
     }
 
 
+def test_public_agent_run_tool_only_records_zero_inference_calls(
+    span_exporter, metric_reader, instrument_no_content
+):
+    """A public Agent.run() with only a tool call records an inference zero."""
+    agent = _StubAgent.create(name="ToolOnlyBot", llm=_StubLLM())
+    agent.function_map = {
+        "only_tool": MagicMock(
+            description="A tool-only test", call=MagicMock(return_value="ok")
+        )
+    }
+
+    def run_with_tool(self, messages, **kwargs):
+        del messages, kwargs
+        self._call_tool("only_tool", "{}")
+        yield [Message(role="assistant", content="done")]
+
+    with patch.object(_StubAgent, "_run", run_with_tool):
+        responses = list(agent.run([{"role": "user", "content": "Use it."}]))
+
+    assert responses[-1][-1]["content"] == "done"
+    observations = _call_observations(metric_reader)
+    assert observations[INFERENCE_CALLS_METRIC] == {"ToolOnlyBot": (1, 0)}
+    assert observations[TOOL_CALLS_METRIC] == {"ToolOnlyBot": (1, 1)}
+
+
 def test_call_tool_outside_run_is_not_counted(
     span_exporter, metric_reader, instrument_no_content
 ):
