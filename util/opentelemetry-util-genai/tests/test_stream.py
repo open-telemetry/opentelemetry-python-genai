@@ -1407,6 +1407,205 @@ def test_sync_wrapper_skips_chunk_timing_when_process_chunk_finishes_invocation(
     assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
+def _assert_filtering_final_timing(
+    exporter: InMemorySpanExporter,
+    reader: InMemoryMetricReader,
+    expected_ttfc: float | None,
+    *,
+    expect_error: bool,
+) -> None:
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.stream"] is True
+    if expect_error:
+        assert span.status.status_code is StatusCode.ERROR
+    else:
+        assert span.status.status_code is not StatusCode.ERROR
+
+    points = _metric_points(reader)
+    if expected_ttfc is None:
+        assert "gen_ai.response.time_to_first_chunk" not in span.attributes
+        assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    else:
+        assert span.attributes[
+            "gen_ai.response.time_to_first_chunk"
+        ] == pytest.approx(expected_ttfc)
+        (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
+        assert ttfc.count == 1
+        assert ttfc.sum == pytest.approx(expected_ttfc)
+        assert ttfc.attributes["gen_ai.response.model"] == "served-model"
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
+
+
+@pytest.mark.parametrize(
+    ("chunks", "times", "expected_ttfc"),
+    [
+        pytest.param(
+            [{"model": "served-model"}, {"text": ""}],
+            [100.0, 100.1, 100.2, 100.5],
+            None,
+            id="metadata_only",
+        ),
+        pytest.param(
+            [
+                {"model": "served-model"},
+                {"text": "Hello"},
+                {"usage": {"input": 1}},
+            ],
+            [100.0, 100.1, 100.4, 100.6, 100.9],
+            0.4,
+            id="after_one_output",
+        ),
+    ],
+)
+def test_sync_wrapper_filtering_on_failure_preserves_or_omits_ttfc(
+    chunks, times, expected_ttfc
+):
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+    with patch("timeit.default_timer", side_effect=iter(times)):
+        invocation = handler.inference(
+            "prov", request_model="req-model", _attach_to_context=False
+        )
+        wrapper = _FilteringSyncWrapper(
+            _FakeSyncStream(
+                chunks=chunks, error=RuntimeError("stream failed")
+            ),
+            invocation,
+        )
+        with pytest.raises(RuntimeError, match="stream failed"):
+            list(wrapper)
+
+    _assert_filtering_final_timing(
+        exporter, reader, expected_ttfc, expect_error=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "times", "expected_ttfc"),
+    [
+        pytest.param(
+            [{"model": "served-model"}, {"text": ""}],
+            [100.0, 100.1, 100.2, 100.5],
+            None,
+            id="metadata_only",
+        ),
+        pytest.param(
+            [
+                {"model": "served-model"},
+                {"text": "Hello"},
+                {"usage": {"input": 1}},
+            ],
+            [100.0, 100.1, 100.4, 100.6, 100.9],
+            0.4,
+            id="after_one_output",
+        ),
+    ],
+)
+def test_async_wrapper_filtering_on_failure_preserves_or_omits_ttfc(
+    chunks, times, expected_ttfc
+):
+    async def exercise():
+        handler, exporter, reader = _handler_with_span_and_metric_exporters()
+        with patch("timeit.default_timer", side_effect=iter(times)):
+            invocation = handler.inference(
+                "prov", request_model="req-model", _attach_to_context=False
+            )
+            wrapper = _FilteringAsyncWrapper(
+                _FakeAsyncStream(
+                    chunks=chunks, error=RuntimeError("stream failed")
+                ),
+                invocation,
+            )
+            with pytest.raises(RuntimeError, match="stream failed"):
+                _ = [chunk async for chunk in wrapper]
+
+        _assert_filtering_final_timing(
+            exporter, reader, expected_ttfc, expect_error=True
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("chunks", "read_count", "times", "expected_ttfc"),
+    [
+        pytest.param(
+            [{"model": "served-model"}, {"text": "later"}],
+            1,
+            [100.0, 100.1, 100.5],
+            None,
+            id="metadata_only",
+        ),
+        pytest.param(
+            [{"model": "served-model"}, {"text": "Hello"}, {"text": "later"}],
+            2,
+            [100.0, 100.1, 100.4, 100.8],
+            0.4,
+            id="after_one_output",
+        ),
+    ],
+)
+def test_sync_wrapper_filtering_on_early_close_preserves_or_omits_ttfc(
+    chunks, read_count, times, expected_ttfc
+):
+    handler, exporter, reader = _handler_with_span_and_metric_exporters()
+    with patch("timeit.default_timer", side_effect=iter(times)):
+        invocation = handler.inference(
+            "prov", request_model="req-model", _attach_to_context=False
+        )
+        wrapper = _FilteringSyncWrapper(
+            _FakeSyncStream(chunks=chunks), invocation
+        )
+        for _ in range(read_count):
+            next(wrapper)
+        wrapper.close()
+
+    _assert_filtering_final_timing(
+        exporter, reader, expected_ttfc, expect_error=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "read_count", "times", "expected_ttfc"),
+    [
+        pytest.param(
+            [{"model": "served-model"}, {"text": "later"}],
+            1,
+            [100.0, 100.1, 100.5],
+            None,
+            id="metadata_only",
+        ),
+        pytest.param(
+            [{"model": "served-model"}, {"text": "Hello"}, {"text": "later"}],
+            2,
+            [100.0, 100.1, 100.4, 100.8],
+            0.4,
+            id="after_one_output",
+        ),
+    ],
+)
+def test_async_wrapper_filtering_on_early_close_preserves_or_omits_ttfc(
+    chunks, read_count, times, expected_ttfc
+):
+    async def exercise():
+        handler, exporter, reader = _handler_with_span_and_metric_exporters()
+        with patch("timeit.default_timer", side_effect=iter(times)):
+            invocation = handler.inference(
+                "prov", request_model="req-model", _attach_to_context=False
+            )
+            wrapper = _FilteringAsyncWrapper(
+                _FakeAsyncStream(chunks=chunks), invocation
+            )
+            for _ in range(read_count):
+                await anext(wrapper)
+            await wrapper.close()
+
+        _assert_filtering_final_timing(
+            exporter, reader, expected_ttfc, expect_error=False
+        )
+
+    asyncio.run(exercise())
+
+
 def test_async_wrapper_without_invocation_skips_timing():
     async def exercise():
         stream = _FakeAsyncStream(chunks=["a", "b"])
