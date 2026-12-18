@@ -28,6 +28,11 @@ uninstrumented side before instrumenting::
         )
     assert_same_stream_behavior(raw, instrumented)
 
+Pass ``closed`` to also compare whether the resource behind the stream, such
+as the HTTP response, is closed at the end of each scenario. A resource that
+keeps serving buffered data after it is closed hides a wrapper that never
+closes it.
+
 Exceptions are compared by type along their ``__cause__`` / ``__context__``
 chain, not by message: messages of protocol errors name the object's class,
 which differs between a stream and its proxy.
@@ -49,12 +54,13 @@ __all__ = [
     "record_stream_behavior",
 ]
 
-# Upper bound on items read while draining, so a stream that never ends fails
-# the comparison instead of hanging the test.
+# A stream that yields more items fails the check, so a stream that never ends
+# can't hang the test.
 _MAX_ITEMS = 10_000
 
 _Outcome = tuple[Any, ...]
 _Normalize = Callable[[Any], Any]
+_Closed = Callable[[], bool]
 
 
 class _CallerError(Exception):
@@ -102,6 +108,31 @@ def _methods(stream: Any, names: tuple[str, ...]) -> _Outcome:
     return ("methods", tuple(name for name in names if hasattr(stream, name)))
 
 
+def _too_long() -> AssertionError:
+    return AssertionError(f"stream did not end within {_MAX_ITEMS} items")
+
+
+class _Scenarios:
+    def __init__(
+        self,
+        open_stream: Callable[[], Any],
+        normalize: _Normalize,
+        closed: _Closed | None,
+    ):
+        self._open_stream = open_stream
+        self._normalize = normalize
+        self._closed = closed
+        # Held until the scenario is recorded, so ``closed`` sees what the
+        # stream did and not what garbage collection did.
+        self._stream: Any = None
+
+    def recorded(self, outcomes: list[_Outcome]) -> list[_Outcome]:
+        if self._closed is not None:
+            outcomes.append(("closed", self._closed()))
+        self._stream = None
+        return outcomes
+
+
 def _format(behavior: list[_Outcome]) -> str:
     return "\n      ".join(repr(outcome) for outcome in behavior)
 
@@ -130,10 +161,10 @@ def assert_same_stream_behavior(
 # ---------------------------------------------------------------- sync streams
 
 
-class _SyncScenarios:
-    def __init__(self, open_stream: Callable[[], Any], normalize: _Normalize):
-        self._open_stream = open_stream
-        self._normalize = normalize
+class _SyncScenarios(_Scenarios):
+    def _open(self) -> Any:
+        self._stream = self._open_stream()
+        return self._stream
 
     def _read(self, read: Callable[[], Any]) -> _Outcome:
         try:
@@ -145,22 +176,24 @@ class _SyncScenarios:
         return ("item", self._normalize(item))
 
     def drain(self) -> list[_Outcome]:
-        stream = self._open_stream()
+        stream = self._open()
         outcomes = [_methods(stream, ("close", "send", "throw"))]
         try:
             iterator = iter(stream)
         except Exception as error:  # pylint: disable=broad-exception-caught
             return [*outcomes, _error(error)]
-        for _ in range(_MAX_ITEMS):
+        for _ in range(_MAX_ITEMS + 1):
             outcomes.append(self._read(lambda: next(iterator)))
             if outcomes[-1][0] != "item":
                 break
+        else:
+            raise _too_long()
         # Reading past the end must end (or fail) the same way again.
         outcomes.append(self._read(lambda: next(iterator)))
         return outcomes
 
     def close(self) -> list[_Outcome]:
-        stream = self._open_stream()
+        stream = self._open()
         if not hasattr(stream, "close"):
             return [("missing", "close")]
         iterator = iter(stream)
@@ -173,7 +206,7 @@ class _SyncScenarios:
         return outcomes
 
     def with_exit(self, fail: bool) -> list[_Outcome]:
-        stream = self._open_stream()
+        stream = self._open()
         iterator = iter(stream)
         raised = _CallerError()
         outcomes: list[_Outcome] = []
@@ -190,7 +223,7 @@ class _SyncScenarios:
         return outcomes
 
     def send(self) -> list[_Outcome]:
-        stream = self._open_stream()
+        stream = self._open()
         if not hasattr(stream, "send"):
             return [("missing", "send")]
         outcomes = [self._read(lambda: next(stream))]
@@ -198,7 +231,7 @@ class _SyncScenarios:
         return outcomes
 
     def throw(self) -> list[_Outcome]:
-        stream = self._open_stream()
+        stream = self._open()
         if not hasattr(stream, "throw"):
             return [("missing", "throw")]
         raised = _CallerError()
@@ -214,22 +247,30 @@ class _SyncScenarios:
 
 
 def record_stream_behavior(
-    open_stream: Callable[[], Any], *, normalize: _Normalize = _same
+    open_stream: Callable[[], Any],
+    *,
+    normalize: _Normalize = _same,
+    closed: _Closed | None = None,
 ) -> StreamBehavior:
     """Drive fresh synchronous streams from ``open_stream`` through each scenario.
 
     ``normalize`` maps each item to a comparable value; items are compared
-    with ``==`` by default.
+    with ``==`` by default. ``closed``, if given, reports whether the resource
+    behind the last opened stream is closed; it is recorded at the end of each
+    scenario. Raises ``AssertionError`` if a stream does not end within
+    10,000 items.
     """
-    scenarios = _SyncScenarios(open_stream, normalize)
+    scenarios = _SyncScenarios(open_stream, normalize, closed)
     return StreamBehavior(
         {
-            "drain": scenarios.drain(),
-            "close": scenarios.close(),
-            "with": scenarios.with_exit(fail=False),
-            "with, caller raises": scenarios.with_exit(fail=True),
-            "send": scenarios.send(),
-            "throw": scenarios.throw(),
+            "drain": scenarios.recorded(scenarios.drain()),
+            "close": scenarios.recorded(scenarios.close()),
+            "with": scenarios.recorded(scenarios.with_exit(fail=False)),
+            "with, caller raises": scenarios.recorded(
+                scenarios.with_exit(fail=True)
+            ),
+            "send": scenarios.recorded(scenarios.send()),
+            "throw": scenarios.recorded(scenarios.throw()),
         }
     )
 
@@ -239,26 +280,26 @@ def assert_stream_parity(
     instrumented: Callable[[], Any],
     *,
     normalize: _Normalize = _same,
+    closed: _Closed | None = None,
 ) -> None:
     """Assert that streams from both factories behave the same for the application."""
     assert_same_stream_behavior(
-        record_stream_behavior(raw, normalize=normalize),
-        record_stream_behavior(instrumented, normalize=normalize),
+        record_stream_behavior(raw, normalize=normalize, closed=closed),
+        record_stream_behavior(
+            instrumented, normalize=normalize, closed=closed
+        ),
     )
 
 
 # --------------------------------------------------------------- async streams
 
 
-class _AsyncScenarios:
-    def __init__(self, open_stream: Callable[[], Any], normalize: _Normalize):
-        self._open_stream = open_stream
-        self._normalize = normalize
-
+class _AsyncScenarios(_Scenarios):
     async def _open(self) -> Any:
         stream = self._open_stream()
         if inspect.isawaitable(stream):
             stream = await stream
+        self._stream = stream
         return stream
 
     async def _read(self, read: Callable[[], Any]) -> _Outcome:
@@ -279,10 +320,12 @@ class _AsyncScenarios:
             iterator = aiter(stream)
         except Exception as error:  # pylint: disable=broad-exception-caught
             return [*outcomes, _error(error)]
-        for _ in range(_MAX_ITEMS):
+        for _ in range(_MAX_ITEMS + 1):
             outcomes.append(await self._read(lambda: anext(iterator)))
             if outcomes[-1][0] != "item":
                 break
+        else:
+            raise _too_long()
         outcomes.append(await self._read(lambda: anext(iterator)))
         return outcomes
 
@@ -349,23 +392,30 @@ class _AsyncScenarios:
 
 
 async def record_async_stream_behavior(
-    open_stream: Callable[[], Any], *, normalize: _Normalize = _same
+    open_stream: Callable[[], Any],
+    *,
+    normalize: _Normalize = _same,
+    closed: _Closed | None = None,
 ) -> StreamBehavior:
-    """Drive fresh asynchronous streams from ``open_stream`` through each scenario.
+    """Async counterpart of :func:`record_stream_behavior`.
 
     ``open_stream`` may return the stream or an awaitable resolving to it,
     such as the coroutine of an async SDK call.
     """
-    scenarios = _AsyncScenarios(open_stream, normalize)
+    scenarios = _AsyncScenarios(open_stream, normalize, closed)
     return StreamBehavior(
         {
-            "drain": await scenarios.drain(),
-            "aclose": await scenarios.close("aclose"),
-            "close": await scenarios.close("close"),
-            "async with": await scenarios.with_exit(fail=False),
-            "async with, caller raises": await scenarios.with_exit(fail=True),
-            "asend": await scenarios.asend(),
-            "athrow": await scenarios.athrow(),
+            "drain": scenarios.recorded(await scenarios.drain()),
+            "aclose": scenarios.recorded(await scenarios.close("aclose")),
+            "close": scenarios.recorded(await scenarios.close("close")),
+            "async with": scenarios.recorded(
+                await scenarios.with_exit(fail=False)
+            ),
+            "async with, caller raises": scenarios.recorded(
+                await scenarios.with_exit(fail=True)
+            ),
+            "asend": scenarios.recorded(await scenarios.asend()),
+            "athrow": scenarios.recorded(await scenarios.athrow()),
         }
     )
 
@@ -375,9 +425,14 @@ async def assert_async_stream_parity(
     instrumented: Callable[[], Any],
     *,
     normalize: _Normalize = _same,
+    closed: _Closed | None = None,
 ) -> None:
     """Async counterpart of :func:`assert_stream_parity`."""
     assert_same_stream_behavior(
-        await record_async_stream_behavior(raw, normalize=normalize),
-        await record_async_stream_behavior(instrumented, normalize=normalize),
+        await record_async_stream_behavior(
+            raw, normalize=normalize, closed=closed
+        ),
+        await record_async_stream_behavior(
+            instrumented, normalize=normalize, closed=closed
+        ),
     )

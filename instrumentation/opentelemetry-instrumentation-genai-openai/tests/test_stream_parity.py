@@ -118,16 +118,45 @@ _CASES = [
 ]
 
 
-def _transport(case):
-    body = b"".join(
-        f"data: {json.dumps(event)}\n\n".encode() for event in _EVENTS[case]
-    )
+class _Body(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """SSE body sent one event per chunk that stops once closed.
 
+    A body passed as ``content=`` is read up front and keeps serving events
+    after the response is closed, which would hide a missing close.
+    """
+
+    def __init__(self, events):
+        self._chunks = [
+            f"data: {json.dumps(event)}\n\n".encode() for event in events
+        ] + [b"data: [DONE]\n\n"]
+        self.closed = False
+
+    def __iter__(self):
+        for chunk in self._chunks:
+            if self.closed:
+                return
+            yield chunk
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            if self.closed:
+                return
+            yield chunk
+
+    def close(self):
+        self.closed = True
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _transport(case, bodies):
     def respond(_request):
+        bodies.append(_Body(_EVENTS[case]))
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=body + b"data: [DONE]\n\n",
+            stream=bodies[-1],
         )
 
     return httpx.MockTransport(respond)
@@ -151,22 +180,26 @@ def _open_stream(client, case):
 def test_stream_behaves_like_uninstrumented(
     case, span_exporter, tracer_provider, logger_provider, meter_provider
 ):
+    bodies = []
     client = openai.OpenAI(
         api_key="x",
         base_url="http://mock/v1",
         max_retries=0,
-        http_client=httpx.Client(transport=_transport(case)),
+        http_client=httpx.Client(transport=_transport(case, bodies)),
     )
     open_stream = _open_stream(client, case)
 
-    raw = record_stream_behavior(open_stream)
+    def closed():
+        return bodies[-1].closed
+
+    raw = record_stream_behavior(open_stream, closed=closed)
     with instrument(
         OpenAIInstrumentor(),
         tracer_provider=tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        instrumented = record_stream_behavior(open_stream)
+        instrumented = record_stream_behavior(open_stream, closed=closed)
 
     assert span_exporter.get_finished_spans()
     assert_same_stream_behavior(raw, instrumented)
@@ -176,22 +209,28 @@ def test_stream_behaves_like_uninstrumented(
 def test_async_stream_behaves_like_uninstrumented(
     case, span_exporter, tracer_provider, logger_provider, meter_provider
 ):
+    bodies = []
     client = openai.AsyncOpenAI(
         api_key="x",
         base_url="http://mock/v1",
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=_transport(case)),
+        http_client=httpx.AsyncClient(transport=_transport(case, bodies)),
     )
     open_stream = _open_stream(client, case)
 
-    raw = asyncio.run(record_async_stream_behavior(open_stream))
+    def closed():
+        return bodies[-1].closed
+
+    raw = asyncio.run(record_async_stream_behavior(open_stream, closed=closed))
     with instrument(
         OpenAIInstrumentor(),
         tracer_provider=tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        instrumented = asyncio.run(record_async_stream_behavior(open_stream))
+        instrumented = asyncio.run(
+            record_async_stream_behavior(open_stream, closed=closed)
+        )
 
     assert span_exporter.get_finished_spans()
     assert_same_stream_behavior(raw, instrumented)

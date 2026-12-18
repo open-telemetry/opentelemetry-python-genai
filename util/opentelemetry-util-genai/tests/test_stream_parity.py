@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import AsyncGenerator, Generator
 from typing import Any
 
@@ -31,13 +32,13 @@ class _SdkStream:
     def __init__(self, error: BaseException | None = None):
         self._items = ["a", "b"]
         self._error = error
-        self._closed = False
+        self.closed = False
 
     def __iter__(self) -> _SdkStream:
         return self
 
     def __next__(self) -> str:
-        if self._closed:
+        if self.closed:
             raise RuntimeError("stream is closed")
         if self._items:
             return self._items.pop(0)
@@ -46,7 +47,7 @@ class _SdkStream:
         raise StopIteration
 
     def close(self) -> None:
-        self._closed = True
+        self.closed = True
 
     def __enter__(self) -> _SdkStream:
         return self
@@ -59,13 +60,13 @@ class _AsyncSdkStream:
     def __init__(self, error: BaseException | None = None):
         self._items = ["a", "b"]
         self._error = error
-        self._closed = False
+        self.closed = False
 
     def __aiter__(self) -> _AsyncSdkStream:
         return self
 
     async def __anext__(self) -> str:
-        if self._closed:
+        if self.closed:
             raise RuntimeError("stream is closed")
         if self._items:
             return self._items.pop(0)
@@ -74,7 +75,7 @@ class _AsyncSdkStream:
         raise StopAsyncIteration
 
     async def close(self) -> None:
-        self._closed = True
+        self.closed = True
 
     async def __aenter__(self) -> _AsyncSdkStream:
         return self
@@ -124,24 +125,86 @@ async def _async_generator(
 
 @pytest.mark.parametrize("fails", [False, True], ids=["ends", "fails"])
 def test_stream_wrapper_behaves_like_sdk_stream(fails: bool):
+    streams: list[_SdkStream] = []
+
     def open_stream() -> _SdkStream:
-        return _SdkStream(_stream_error() if fails else None)
+        streams.append(_SdkStream(_stream_error() if fails else None))
+        return streams[-1]
 
     assert_stream_parity(
-        raw=open_stream, instrumented=lambda: _Wrapper(open_stream())
+        raw=open_stream,
+        instrumented=lambda: _Wrapper(open_stream()),
+        closed=lambda: streams[-1].closed,
     )
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["ends", "fails"])
 def test_async_stream_wrapper_behaves_like_sdk_stream(fails: bool):
+    streams: list[_AsyncSdkStream] = []
+
     def open_stream() -> _AsyncSdkStream:
-        return _AsyncSdkStream(_stream_error() if fails else None)
+        streams.append(_AsyncSdkStream(_stream_error() if fails else None))
+        return streams[-1]
 
     asyncio.run(
         assert_async_stream_parity(
-            raw=open_stream, instrumented=lambda: _AsyncWrapper(open_stream())
+            raw=open_stream,
+            instrumented=lambda: _AsyncWrapper(open_stream()),
+            closed=lambda: streams[-1].closed,
         )
     )
+
+
+class _BufferedStream(_SdkStream):
+    """Keeps serving buffered items after close, like a preloaded HTTP body."""
+
+    def __next__(self) -> str:
+        if self._items:
+            return self._items.pop(0)
+        raise StopIteration
+
+
+class _SkipsClose(_Wrapper):
+    def close(self) -> None:
+        pass
+
+
+def test_detects_stream_left_open():
+    streams: list[_BufferedStream] = []
+
+    def open_stream() -> _BufferedStream:
+        streams.append(_BufferedStream())
+        return streams[-1]
+
+    with pytest.raises(AssertionError, match="  close:"):
+        assert_stream_parity(
+            raw=open_stream,
+            instrumented=lambda: _SkipsClose(open_stream()),
+            closed=lambda: streams[-1].closed,
+        )
+
+
+def test_stream_must_end_within_item_budget():
+    assert_stream_parity(
+        raw=lambda: iter(range(10_000)),
+        instrumented=lambda: iter(range(10_000)),
+    )
+    with pytest.raises(AssertionError, match="did not end within 10000 items"):
+        assert_stream_parity(
+            raw=lambda: iter(range(10_001)), instrumented=itertools.count
+        )
+
+
+async def _endless() -> AsyncGenerator[int, None]:
+    for item in itertools.count():
+        yield item
+
+
+def test_async_stream_must_end_within_item_budget():
+    with pytest.raises(AssertionError, match="did not end within 10000 items"):
+        asyncio.run(
+            assert_async_stream_parity(raw=_endless, instrumented=_endless)
+        )
 
 
 def test_parity_holds_for_identical_generators():
