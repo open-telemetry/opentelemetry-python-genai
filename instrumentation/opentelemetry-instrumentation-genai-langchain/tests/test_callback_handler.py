@@ -3613,15 +3613,28 @@ async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
 
     data = metric_reader.get_metrics_data()
     assert data is not None
-    output_sums = [
-        point.sum
+    metrics_by_name = {
+        metric.name: metric
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name == "gen_ai.client.token.usage"
-        for point in metric.data.data_points
-        if isinstance(point, HistogramDataPoint)
-        and point.attributes is not None
-        and point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
-    ]
+    }
+    if "gen_ai.client.inference.operation.output_tokens" in metrics_by_name:
+        output_sums = [
+            point.sum
+            for point in metrics_by_name[
+                "gen_ai.client.inference.operation.output_tokens"
+            ].data.data_points
+            if isinstance(point, HistogramDataPoint)
+        ]
+    else:
+        output_sums = [
+            point.sum
+            for point in metrics_by_name[
+                "gen_ai.client.token.usage"
+            ].data.data_points
+            if isinstance(point, HistogramDataPoint)
+            and point.attributes is not None
+            and point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
+        ]
     assert output_sums == [35]
