@@ -59,7 +59,7 @@ _META_LANGCHAIN_AGENT_NAME = "lc_agent_name"
 _META_LANGCHAIN_INTEGRATION = "ls_integration"
 _META_OTEL_TRACE = "otel_trace"
 # deepagents builds on create_agent and replaces its integration marker.
-CREATE_AGENT_INTEGRATIONS = frozenset({"langchain_create_agent", "deepagents"})
+CREATE_AGENT_INTEGRATIONS = ("langchain_create_agent", "deepagents")
 
 
 # ---------------------------------------------------------------------------
