@@ -21,7 +21,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
@@ -699,15 +698,11 @@ def test_converse_stream_excludes_metadata_events_from_ttfc_and_tpoc(
     ] == pytest.approx(0.4)
 
     points = _metric_points(metric_reader)
-    (ttfc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    ]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
 
-    (tpoc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     assert tpoc.count == 2
     assert tpoc.sum == pytest.approx(0.4)
     assert tpoc.min == pytest.approx(0.1)
@@ -752,11 +747,5 @@ def test_converse_stream_metadata_only_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     points = _metric_points(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in points
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in points
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points

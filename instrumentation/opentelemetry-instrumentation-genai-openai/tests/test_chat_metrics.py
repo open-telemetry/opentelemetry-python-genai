@@ -377,7 +377,7 @@ def test_chat_streaming_excludes_metadata_chunks_from_ttfc_and_tpoc(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.6)
@@ -387,7 +387,7 @@ def test_chat_streaming_excludes_metadata_chunks_from_ttfc_and_tpoc(
     )
 
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.2, 0.2, 0.1 -> count=3, sum=0.5.
     assert tpoc.count == 3
@@ -429,14 +429,8 @@ async def test_async_chat_streaming_metadata_only_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_legacy_completion_streaming_excludes_metadata_from_ttfc_and_tpoc(
@@ -497,14 +491,11 @@ def test_legacy_completion_streaming_excludes_metadata_from_ttfc_and_tpoc(
     ] == pytest.approx(0.3)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.3)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
@@ -670,7 +661,7 @@ def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.5)
@@ -679,7 +670,7 @@ def test_responses_streaming_excludes_metadata_events_from_ttfc_and_tpoc(
         == "gpt-4o-mini-2024-07-18"
     )
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.4 (100.9 - 100.5) and 0.1 (101.0 - 100.9) -> count=2, sum=0.5.
     assert tpoc.count == 2
@@ -748,14 +739,8 @@ async def test_async_responses_streaming_metadata_only_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def _base_responses_payload(response_id: str = "resp_1") -> dict[str, object]:
@@ -892,12 +877,12 @@ def test_responses_streaming_shell_call_command_delta_counts_as_output(
     ] == pytest.approx(0.4)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gap: 100.6 - 100.4 = 0.2; repeated output_item.done is excluded.
     assert tpoc.count == 1
@@ -1030,12 +1015,12 @@ def test_responses_streaming_builtin_tool_calls_count_payload_only(
     ] == pytest.approx(0.5)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.5)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.3 (100.8 - 100.5) and 0.1 (100.9 - 100.8) -> count=2, sum=0.4.
     assert tpoc.count == 2
@@ -1153,12 +1138,12 @@ def test_responses_streaming_reasoning_summary_then_encrypted_content_done(
     ] == pytest.approx(0.3)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.3)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.2 (100.5 - 100.3) and 0.2 (100.7 - 100.5) -> count=2, sum=0.4.
     assert tpoc.count == 2
@@ -1272,12 +1257,12 @@ def test_responses_streaming_image_generation_partial_then_final_result(
     ] == pytest.approx(0.4)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.2 (100.6 - 100.4) and 0.1 (100.7 - 100.6) -> count=2, sum=0.3.
     assert tpoc.count == 2
@@ -1368,14 +1353,11 @@ def test_responses_streaming_image_generation_identical_partial_and_final_omits_
     ] == pytest.approx(0.4)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_responses_streaming_changed_final_item_payload_counts_tpoc(
@@ -1494,12 +1476,12 @@ def test_responses_streaming_changed_final_item_payload_counts_tpoc(
     ] == pytest.approx(0.2)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.2)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.2 (100.4 - 100.2), 0.1 (100.5 - 100.4), 0.1 (100.6 - 100.5),
     # 0.1 (100.7 - 100.6) -> count=4, sum=0.5.

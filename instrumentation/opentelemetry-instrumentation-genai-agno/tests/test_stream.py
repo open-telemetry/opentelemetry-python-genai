@@ -1395,8 +1395,6 @@ def test_model_stream_excludes_metadata_chunks_from_ttfc_and_tpoc(
     except ImportError:
         from agno.models.message import Metrics as MessageMetrics
 
-    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
-
     model = MockModel(id="mock-model")
     responses = [
         ModelResponse(content="", role="assistant"),
@@ -1451,14 +1449,10 @@ def test_model_stream_excludes_metadata_chunks_from_ttfc_and_tpoc(
     ] == pytest.approx(0.5)
 
     points = _agno_metric_points(metric_reader)
-    (ttfc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    ]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.5)
-    (tpoc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     # Gaps: 0.2 (100.7 - 100.5) and 0.1 (100.8 - 100.7) -> count=2, sum=0.3.
     assert tpoc.count == 2
     assert tpoc.sum == pytest.approx(0.3)
@@ -1474,8 +1468,6 @@ def test_async_model_stream_metadata_only_omits_ttfc_and_tpoc(
         from agno.models.message import MessageMetrics
     except ImportError:
         from agno.models.message import Metrics as MessageMetrics
-
-    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
     model = MockModel(id="mock-model")
     responses = [
@@ -1511,14 +1503,8 @@ def test_async_model_stream_metadata_only_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     points = _agno_metric_points(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in points
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in points
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
 def test_model_stream_counts_reference_backed_media_and_excludes_bare_ids(
@@ -1529,8 +1515,6 @@ def test_model_stream_counts_reference_backed_media_and_excludes_bare_ids(
     from agno.media import File, Image
     from agno.models.base import MessageData
     from agno.models.message import Message
-
-    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
     responses = [
         ModelResponse(files=[File.model_construct(id="file-bare")]),
@@ -1608,13 +1592,9 @@ def test_model_stream_counts_reference_backed_media_and_excludes_bare_ids(
     ] == pytest.approx(0.4)
 
     points = _agno_metric_points(metric_reader)
-    (ttfc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    ]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
-    (tpoc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     assert tpoc.count == expected_tpoc_count
     assert tpoc.sum == pytest.approx(expected_tpoc_sum)

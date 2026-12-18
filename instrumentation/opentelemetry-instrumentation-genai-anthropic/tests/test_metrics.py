@@ -276,13 +276,13 @@ def test_sync_messages_create_stream_excludes_metadata_from_ttfc_and_tpoc(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
 
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Gaps: 0.2, 0.3, 0.2, 0.1 -> count=4, sum=0.8.
     assert tpoc.count == 4
@@ -341,11 +341,11 @@ def test_sync_messages_stream_manager_excludes_synthetic_sdk_events(
     assert any(event.type == "text" for event in events)
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     # Exactly 1 gap for the 2 text_delta events (synthetic TextEvents ignored).
     assert tpoc.count == 1
@@ -372,14 +372,8 @@ async def test_async_messages_stream_metadata_only_omits_ttfc_and_tpoc(
     )
 
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_beta_messages_stream_compaction_counts_non_empty_content(
@@ -476,13 +470,13 @@ def test_beta_messages_stream_compaction_counts_non_empty_content(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.5)
 
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.2)
@@ -542,14 +536,8 @@ def test_beta_messages_stream_empty_compaction_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_sync_beta_messages_single_output_chunk_omits_tpoc(
@@ -577,13 +565,10 @@ def test_sync_beta_messages_single_output_chunk_omits_tpoc(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_sync_beta_messages_raw_response_single_output_chunk_omits_tpoc(
@@ -613,10 +598,7 @@ def test_sync_beta_messages_raw_response_single_output_chunk_omits_tpoc(
 
     metrics = _metrics_by_name(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics

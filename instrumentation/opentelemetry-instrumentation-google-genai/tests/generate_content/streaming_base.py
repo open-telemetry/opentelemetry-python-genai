@@ -372,12 +372,12 @@ class StreamingTestCase(TestCase):
             places=6,
         )
         (ttfc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )[0].data.data_points
         self.assertEqual(ttfc.count, 1)
         self.assertAlmostEqual(ttfc.sum, 0.3, places=6)
         (tpoc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )[0].data.data_points
         self.assertEqual(tpoc.count, 1)
         self.assertAlmostEqual(tpoc.sum, 0.2, places=6)
@@ -400,13 +400,13 @@ class StreamingTestCase(TestCase):
         )
         self.assertEqual(
             self.otel.get_metrics_data_named(
-                "gen_ai.client.operation.time_to_first_chunk"
+                "gen_ai.client.inference.time_to_first_chunk"
             ),
             [],
         )
         self.assertEqual(
             self.otel.get_metrics_data_named(
-                "gen_ai.client.operation.time_per_output_chunk"
+                "gen_ai.client.inference.time_per_output_chunk"
             ),
             [],
         )
@@ -450,12 +450,12 @@ class StreamingTestCase(TestCase):
             places=6,
         )
         (ttfc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )[0].data.data_points
         self.assertEqual(ttfc.count, 1)
         self.assertAlmostEqual(ttfc.sum, 0.3, places=6)
         (tpoc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )[0].data.data_points
         self.assertEqual(tpoc.count, 1)
         self.assertAlmostEqual(tpoc.sum, 0.1, places=6)

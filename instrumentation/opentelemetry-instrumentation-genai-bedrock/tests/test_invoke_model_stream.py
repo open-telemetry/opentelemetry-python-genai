@@ -24,7 +24,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
@@ -883,14 +882,10 @@ def test_invoke_model_stream_excludes_metadata_events_from_ttfc_and_tpoc(
     ] == pytest.approx(0.4)
 
     points = _invoke_metric_points(metric_reader)
-    (ttfc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    ]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.4)
-    (tpoc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.3)
 
@@ -933,14 +928,8 @@ def test_invoke_model_stream_metadata_only_omits_ttfc_and_tpoc(
         not in span.attributes
     )
     points = _invoke_metric_points(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in points
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in points
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
 def test_invoke_model_stream_anthropic_compaction_summary_timing(
@@ -1039,13 +1028,9 @@ def test_invoke_model_stream_anthropic_compaction_summary_timing(
     ] == pytest.approx(0.3)
 
     points = _invoke_metric_points(metric_reader)
-    (ttfc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    ]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.3)
-    (tpoc,) = points[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.3)

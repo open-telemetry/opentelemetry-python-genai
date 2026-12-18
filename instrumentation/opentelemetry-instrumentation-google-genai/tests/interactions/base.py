@@ -683,12 +683,12 @@ class TestCase(CommonTestCaseBase):
             places=6,
         )
         (ttfc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )[0].data.data_points
         self.assertEqual(ttfc.count, 1)
         self.assertAlmostEqual(ttfc.sum, 0.7, places=6)
         (tpoc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )[0].data.data_points
         # Gaps: 0.2 (100.9 - 100.7), 0.3 (101.2 - 100.9), 0.2 (101.4 - 101.2).
         self.assertEqual(tpoc.count, 3)
@@ -768,13 +768,13 @@ class TestCase(CommonTestCaseBase):
         )
         self.assertEqual(
             self.otel.get_metrics_data_named(
-                "gen_ai.client.operation.time_to_first_chunk"
+                "gen_ai.client.inference.time_to_first_chunk"
             ),
             [],
         )
         self.assertEqual(
             self.otel.get_metrics_data_named(
-                "gen_ai.client.operation.time_per_output_chunk"
+                "gen_ai.client.inference.time_per_output_chunk"
             ),
             [],
         )
@@ -957,12 +957,12 @@ class TestCase(CommonTestCaseBase):
             places=6,
         )
         (ttfc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )[0].data.data_points
         self.assertEqual(ttfc.count, 1)
         self.assertAlmostEqual(ttfc.sum, 0.4, places=6)
         (tpoc,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )[0].data.data_points
         self.assertEqual(tpoc.count, 1)
         self.assertAlmostEqual(tpoc.sum, 0.2, places=6)

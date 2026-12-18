@@ -245,12 +245,12 @@ def test_chat_stream_excludes_metadata_chunks_from_ttfc_and_tpoc(
 
     metrics = _metrics(metric_reader)
     (ttfc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+        "gen_ai.client.inference.time_to_first_chunk"
     ].data.data_points
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.2)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.2)
@@ -302,7 +302,7 @@ def test_chat_stream_counts_thinking_chunks_as_output(
     ] == pytest.approx(0.2)
     metrics = _metrics(metric_reader)
     (tpoc,) = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+        "gen_ai.client.inference.time_per_output_chunk"
     ].data.data_points
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.3)
@@ -342,11 +342,5 @@ async def test_async_chat_stream_metadata_only_omits_ttfc_and_tpoc(
     assert GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK not in span.attributes
 
     metrics = _metrics(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics

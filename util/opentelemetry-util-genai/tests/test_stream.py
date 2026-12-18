@@ -1266,12 +1266,12 @@ def test_sync_wrapper_excludes_metadata_chunks_from_ttfc_and_tpoc():
     ] == pytest.approx(0.5)
 
     points = _metric_points(reader)
-    (ttfc,) = points["gen_ai.client.operation.time_to_first_chunk"]
+    (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
     assert ttfc.count == 1
     assert ttfc.sum == pytest.approx(0.5)
     assert ttfc.attributes["gen_ai.response.model"] == "served-model"
 
-    (tpoc,) = points["gen_ai.client.operation.time_per_output_chunk"]
+    (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
     assert tpoc.count == 1
     assert tpoc.sum == pytest.approx(0.7)
 
@@ -1303,12 +1303,12 @@ def test_async_wrapper_excludes_metadata_chunks_from_ttfc_and_tpoc():
         ] == pytest.approx(0.4)
 
         points = _metric_points(reader)
-        (ttfc,) = points["gen_ai.client.operation.time_to_first_chunk"]
+        (ttfc,) = points["gen_ai.client.inference.time_to_first_chunk"]
         assert ttfc.count == 1
         assert ttfc.sum == pytest.approx(0.4)
         assert ttfc.attributes["gen_ai.response.model"] == "served-model"
 
-        (tpoc,) = points["gen_ai.client.operation.time_per_output_chunk"]
+        (tpoc,) = points["gen_ai.client.inference.time_per_output_chunk"]
         assert tpoc.count == 1
         assert tpoc.sum == pytest.approx(0.6)
 
@@ -1333,8 +1333,8 @@ def test_sync_wrapper_omits_ttfc_and_tpoc_when_only_metadata_chunks_arrive():
     assert "gen_ai.response.time_to_first_chunk" not in span.attributes
 
     points = _metric_points(reader)
-    assert "gen_ai.client.operation.time_to_first_chunk" not in points
-    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+    assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
 def test_async_wrapper_omits_ttfc_and_tpoc_when_only_metadata_chunks_arrive():
@@ -1354,8 +1354,8 @@ def test_async_wrapper_omits_ttfc_and_tpoc_when_only_metadata_chunks_arrive():
         assert "gen_ai.response.time_to_first_chunk" not in span.attributes
 
         points = _metric_points(reader)
-        assert "gen_ai.client.operation.time_to_first_chunk" not in points
-        assert "gen_ai.client.operation.time_per_output_chunk" not in points
+        assert "gen_ai.client.inference.time_to_first_chunk" not in points
+        assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
     asyncio.run(exercise())
 
@@ -1377,8 +1377,8 @@ def test_sync_wrapper_single_output_chunk_with_metadata_omits_tpoc():
     assert "gen_ai.response.time_to_first_chunk" in span.attributes
 
     points = _metric_points(reader)
-    assert "gen_ai.client.operation.time_to_first_chunk" in points
-    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+    assert "gen_ai.client.inference.time_to_first_chunk" in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
 def test_sync_wrapper_skips_chunk_timing_when_process_chunk_finishes_invocation():
@@ -1403,8 +1403,8 @@ def test_sync_wrapper_skips_chunk_timing_when_process_chunk_finishes_invocation(
     (span,) = exporter.get_finished_spans()
     assert "gen_ai.response.time_to_first_chunk" not in span.attributes
     points = _metric_points(reader)
-    assert "gen_ai.client.operation.time_to_first_chunk" not in points
-    assert "gen_ai.client.operation.time_per_output_chunk" not in points
+    assert "gen_ai.client.inference.time_to_first_chunk" not in points
+    assert "gen_ai.client.inference.time_per_output_chunk" not in points
 
 
 def test_async_wrapper_without_invocation_skips_timing():
