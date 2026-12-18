@@ -510,10 +510,10 @@ class TestCase(CommonTestCaseBase):
         self.assertEqual(span.attributes["gen_ai.usage.input_tokens"], 5)
         self.assertEqual(span.attributes["gen_ai.usage.output_tokens"], 8)
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )
 
     def configure_sse_response(self, events: list[dict[str, Any]]) -> None:

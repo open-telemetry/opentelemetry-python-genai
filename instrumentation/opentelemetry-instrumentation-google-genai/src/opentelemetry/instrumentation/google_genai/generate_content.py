@@ -553,11 +553,10 @@ def _create_instrumented_generate_content(
                 invocation.attributes.update(
                     _get_extra_generate_content_attributes()
                 )
-                invocation.tool_definitions = _maybe_get_tool_definitions(
-                    wrapped_config
-                )
-
                 if telemetry_handler.should_capture_content():
+                    invocation.tool_definitions = _maybe_get_tool_definitions(
+                        wrapped_config
+                    )
                     invocation.input_messages = _to_input_messages(contents)
                     if wrapped_config.system_instruction:
                         invocation.system_instruction = to_system_instructions(
@@ -790,11 +789,10 @@ def _create_instrumented_generate_content_stream(
             invocation.attributes.update(
                 _get_extra_generate_content_attributes()
             )
-            invocation.tool_definitions = _maybe_get_tool_definitions(
-                wrapped_config
-            )
-
             if telemetry_handler.should_capture_content():
+                invocation.tool_definitions = _maybe_get_tool_definitions(
+                    wrapped_config
+                )
                 invocation.input_messages = _to_input_messages(contents)
                 if wrapped_config.system_instruction:
                     invocation.system_instruction = to_system_instructions(
@@ -863,11 +861,10 @@ def _create_instrumented_async_generate_content(
                     generate_content_config_key_allowlist,
                     invocation,
                 )
-                invocation.tool_definitions = (
-                    await _maybe_get_tool_definitions_async(wrapped_config)
-                )
-
                 if telemetry_handler.should_capture_content():
+                    invocation.tool_definitions = (
+                        await _maybe_get_tool_definitions_async(wrapped_config)
+                    )
                     invocation.input_messages = _to_input_messages(contents)
                     if wrapped_config.system_instruction:
                         invocation.system_instruction = to_system_instructions(
@@ -933,8 +930,10 @@ def _create_instrumented_async_generate_content_stream(  # type: ignore
             _, server_address = _get_client_info(instance)
             # Awaited before the invocation starts: nothing would end its span
             # if the caller cancels here.
-            tool_definitions = await _maybe_get_tool_definitions_async(
-                wrapped_config
+            tool_definitions = (
+                await _maybe_get_tool_definitions_async(wrapped_config)
+                if telemetry_handler.should_capture_content()
+                else None
             )
             invocation = telemetry_handler.inference(
                 provider=_determine_genai_system(instance),
@@ -952,9 +951,9 @@ def _create_instrumented_async_generate_content_stream(  # type: ignore
                 generate_content_config_key_allowlist,
                 invocation,
             )
-            invocation.tool_definitions = tool_definitions
 
             if telemetry_handler.should_capture_content():
+                invocation.tool_definitions = tool_definitions
                 invocation.input_messages = _to_input_messages(contents)
                 if wrapped_config.system_instruction:
                     invocation.system_instruction = to_system_instructions(

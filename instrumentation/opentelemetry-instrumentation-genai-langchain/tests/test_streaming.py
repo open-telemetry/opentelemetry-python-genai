@@ -22,7 +22,6 @@ from langchain_core.outputs import (
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 _CHUNKS = ("Paris", " is", " the", " capital")
 
@@ -82,13 +81,11 @@ def _assert_stream_span(span):
 def _assert_stream_metrics(metric_reader):
     metrics = _metrics_by_name(metric_reader)
 
-    ttfc = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK]
+    ttfc = metrics["gen_ai.client.inference.time_to_first_chunk"]
     (ttfc_point,) = ttfc.data.data_points
     assert ttfc_point.count == 1
 
-    per_chunk = metrics[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    ]
+    per_chunk = metrics["gen_ai.client.inference.time_per_output_chunk"]
     (per_chunk_point,) = per_chunk.data.data_points
     # One gap per chunk after the first. LangChain follows the provider's last
     # chunk with a contentless end-of-stream marker, which must not be counted.
@@ -172,14 +169,8 @@ def test_non_streamed_call_omits_stream_telemetry(
     )
 
     metrics = _metrics_by_name(metric_reader)
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_end_of_stream_marker_omits_timing_metrics(

@@ -26,14 +26,19 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from ._service_tier import assert_service_tier
+
 
 class InferenceStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:
@@ -49,6 +54,7 @@ class InferenceStreamingScenario(Scenario):
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
         )
+        assert_service_tier(report, request="auto", response="standard")
 
     def run(
         self,
@@ -84,6 +90,7 @@ class InferenceStreamingScenario(Scenario):
                             }
                         ],
                         stream=True,
+                        service_tier="auto",
                     ) as stream:
                         for _ in stream:
                             pass

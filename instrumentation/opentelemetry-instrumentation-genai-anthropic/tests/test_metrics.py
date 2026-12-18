@@ -11,7 +11,6 @@ from anthropic import Anthropic, AsyncAnthropic
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 from ._sse_transport import MESSAGE_START, _http_lib, sse, sse_response
 
@@ -39,9 +38,7 @@ def _assert_streaming_timing_metrics(metric_reader):
     """
     metrics = _metrics_by_name(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     assert ttfc_point.count == 1
@@ -52,9 +49,7 @@ def _assert_streaming_timing_metrics(metric_reader):
     )
     assert ttfc_point.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == MODEL
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     # One record per inter-chunk gap; the streaming cassette has several events.

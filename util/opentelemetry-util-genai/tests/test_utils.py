@@ -34,9 +34,8 @@ from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace.status import StatusCode
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import (
     Blob,
     BlobPart,
@@ -1004,10 +1003,7 @@ class TestTelemetryHandler(unittest.TestCase):
             instrumentation = getattr(span, "instrumentation_info", None)
 
         assert instrumentation is not None
-        assert (
-            getattr(instrumentation, "schema_url", None)
-            == Schemas.V1_37_0.value
-        )
+        assert getattr(instrumentation, "schema_url", None) == _SCHEMA_URL
 
     @patch.dict(
         os.environ,
@@ -1028,9 +1024,7 @@ class TestTelemetryHandler(unittest.TestCase):
 
         logs = self.log_exporter.get_finished_logs()
         self.assertEqual(len(logs), 1)
-        self.assertEqual(
-            logs[0].instrumentation_scope.schema_url, Schemas.V1_37_0.value
-        )
+        self.assertEqual(logs[0].instrumentation_scope.schema_url, _SCHEMA_URL)
 
     @patch.dict(
         os.environ,
