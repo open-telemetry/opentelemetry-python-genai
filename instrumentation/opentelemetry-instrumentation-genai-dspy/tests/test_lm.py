@@ -2355,7 +2355,7 @@ async def test_lm_native_multi_candidate_usage_breakdown(
         assert span.attributes[key] == value
         assert type(span.attributes[key]) is int
 
-    # Cached repeat must not emit leaked provider_data modality breakdowns.
+    # Cached repeat skips inference span emission altogether.
     span_exporter.clear()
     if use_async:
         cached_res = await lm.acall(prompt, n=2)
@@ -2364,9 +2364,7 @@ async def test_lm_native_multi_candidate_usage_breakdown(
     assert cached_res == ["Paris", "Lyon"]
     assert idx == 2
 
-    (cached_span,) = span_exporter.get_finished_spans()
-    for key in expected_attrs:
-        assert key not in cached_span.attributes
+    assert span_exporter.get_finished_spans() == ()
 
 
 @pytest.mark.skipif(
