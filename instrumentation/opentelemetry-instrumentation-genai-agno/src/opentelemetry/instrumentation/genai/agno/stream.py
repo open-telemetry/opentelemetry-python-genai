@@ -643,11 +643,12 @@ class AgnoOuterSyncStreamWrapper(_OuterStreamMixin, SyncStreamWrapper[Any]):
         inner = self._self_inner_stream
         if inner is not None and not inner._self_finalized:
             # The outer generator won't resume the inner one, and this wrapper
-            # keeps it alive, so close it here, while its span is still active.
+            # keeps it alive, so close it here. Activating first keeps the inner
+            # span current during cleanup, after it's been failed.
             with inner._execution_context():
-                with contextlib.suppress(Exception):
-                    inner.__wrapped__.close()
                 super()._on_stream_error(error)
+                with contextlib.suppress(Exception):
+                    inner.close()
 
 
 class AsyncAgnoOuterStreamWrapper(_OuterStreamMixin, AsyncStreamWrapper[Any]):
