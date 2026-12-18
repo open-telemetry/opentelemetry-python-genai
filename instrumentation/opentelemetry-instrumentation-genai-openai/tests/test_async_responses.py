@@ -56,6 +56,10 @@ from .test_responses import (
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
 )
+from .test_responses import (
+    _assert_statusless_reasoning_content,
+    _statusless_reasoning_transport,
+)
 from .test_utils import (
     COMPACTED_INPUT,
     COMPACTION_CONTEXT_MANAGEMENT,
@@ -155,6 +159,39 @@ def _skip_if_not_latest():
         pytest.skip(
             "Responses create instrumentation only supports the latest experimental semconv path"
         )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("capture_content", [False, True])
+async def test_async_responses_create_with_statusless_reasoning(
+    request, span_exporter, log_exporter, content_mode, stream, capture_content
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_content
+        else "instrument_no_content"
+    )
+    async with AsyncOpenAI(
+        api_key="test_openai_api_key",
+        http_client=httpx.AsyncClient(
+            transport=_statusless_reasoning_transport(stream)
+        ),
+    ) as client:
+        if stream:
+            await _collect_completed_response(
+                await client.responses.create(
+                    model=DEFAULT_MODEL, input="Think", stream=True
+                )
+            )
+        else:
+            await client.responses.create(model=DEFAULT_MODEL, input="Think")
+
+    _assert_statusless_reasoning_content(
+        span_exporter,
+        log_exporter,
+        content_mode[1] if capture_content else "disabled",
+    )
 
 
 async def _collect_completed_response(stream):

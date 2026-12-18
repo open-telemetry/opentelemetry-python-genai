@@ -945,6 +945,10 @@ def test_extract_output_messages_uses_reasoning_status(
         assert messages == []
     else:
         (message,) = messages
+        assert message.role == "assistant"
+        assert [(part.type, part.content) for part in message.parts] == [
+            ("reasoning", "Thought step"),
+        ]
         assert message.finish_reason == expected
 
 
