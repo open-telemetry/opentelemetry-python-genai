@@ -35,6 +35,32 @@ from opentelemetry.util.types import AnyValue
 logger = logging.getLogger(__name__)
 
 
+def _resolve_envvar(
+    name: str,
+    deprecated_name: str,
+    *,
+    log: logging.Logger = logger,
+) -> tuple[str, str] | None:
+    """Resolve an environment variable with a deprecated fallback.
+
+    Returns ``(selected_name, value)`` with whitespace stripped, or ``None`` if
+    neither variable is set to a non-empty value. Logs a deprecation warning on
+    ``log`` when falling back to ``deprecated_name``.
+    """
+    value = os.environ.get(name, "").strip()
+    if value:
+        return name, value
+    legacy = os.environ.get(deprecated_name, "").strip()
+    if not legacy:
+        return None
+    log.warning(
+        "`%s` is deprecated; use `%s` instead.",
+        deprecated_name,
+        name,
+    )
+    return deprecated_name, legacy
+
+
 def get_content_capturing_mode() -> ContentCapturingMode:
     """Gets ContentCapturingMode from associated envvar, defaulting to NO_CONTENT if unset.
 
@@ -43,21 +69,14 @@ def get_content_capturing_mode() -> ContentCapturingMode:
     :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` when unset or
     empty.
     """
-    envvar_name = OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT
-    envvar = os.environ.get(envvar_name, "").strip()
-    if not envvar:
-        legacy = os.environ.get(
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, ""
-        ).strip()
-        if not legacy:
-            return ContentCapturingMode.NO_CONTENT
-        logger.warning(
-            "`%s` is deprecated; use `%s` instead.",
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
-        )
-        envvar_name = OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
-        envvar = legacy
+    resolved = _resolve_envvar(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+        log=logger,
+    )
+    if resolved is None:
+        return ContentCapturingMode.NO_CONTENT
+    envvar_name, envvar = resolved
     try:
         return ContentCapturingMode[envvar.upper()]
     except KeyError:

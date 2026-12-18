@@ -13,7 +13,6 @@ This module defines the `CompletionHook` type that custom implementations should
 from __future__ import annotations
 
 import logging
-from os import environ
 from typing import Any, Protocol, runtime_checkable
 
 from opentelemetry.logs import LogRecord
@@ -31,6 +30,7 @@ from opentelemetry.util.genai.types import (
     OutputMessage,
     ToolDefinition,
 )
+from opentelemetry.util.genai.utils import _resolve_envvar
 
 _logger = logging.getLogger(__name__)
 
@@ -123,21 +123,14 @@ def load_completion_hook() -> CompletionHook:
     The returned hook wraps the user-provided implementation so any exception
     raised by ``on_completion`` is logged and swallowed.
     """
-    envvar_name = OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK
-    hook_name = environ.get(envvar_name, "").strip()
-    if not hook_name:
-        legacy_hook_name = environ.get(
-            OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK, ""
-        ).strip()
-        if not legacy_hook_name:
-            return _NoOpCompletionHook()
-        _logger.warning(
-            "%s is deprecated; use %s instead.",
-            OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
-            OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK,
-        )
-        envvar_name = OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK
-        hook_name = legacy_hook_name
+    resolved = _resolve_envvar(
+        OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK,
+        OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+        log=_logger,
+    )
+    if resolved is None:
+        return _NoOpCompletionHook()
+    envvar_name, hook_name = resolved
 
     hook_names: list[str] = []
     for entry_point in entry_points(
