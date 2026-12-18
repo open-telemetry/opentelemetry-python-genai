@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
-from contextlib import nullcontext
+from contextlib import aclosing, closing, nullcontext
 from functools import wraps
 
 import pytest
@@ -69,6 +69,44 @@ pytestmark = [
 ]
 
 
+class _SdkStream:
+    """Like the SDK's interactions ``Stream``, which closes on exit."""
+
+    def __init__(self, source: Iterator[object]) -> None:
+        self._source = source
+
+    def __iter__(self) -> Iterator[object]:
+        return self._source
+
+    def close(self) -> None:
+        self._source.close()
+
+    def __enter__(self) -> _SdkStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class _AsyncSdkStream:
+    """Like the SDK's interactions ``AsyncStream``, which closes on exit."""
+
+    def __init__(self, source: AsyncIterator[object]) -> None:
+        self._source = source
+
+    def __aiter__(self) -> AsyncIterator[object]:
+        return self._source
+
+    async def close(self) -> None:
+        await self._source.aclose()
+
+    async def __aenter__(self) -> _AsyncSdkStream:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+
 def _assert_finished_spans(
     span_exporter: InMemorySpanExporter,
     sdk_span: Span,
@@ -85,7 +123,11 @@ def _assert_finished_spans(
         invocation_span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == expected_operation
     )
-    failed = ending in ("caller_error", "stream_error")
+    # ``generate_content_stream`` returns a plain generator: a caller error
+    # only reaches it as ``close()``, which ends the span successfully.
+    failed = ending == "stream_error" or (
+        ending == "caller_error" and expected_operation != "generate_content"
+    )
     assert invocation_span.status.status_code == (
         StatusCode.ERROR if failed else StatusCode.UNSET
     )
@@ -137,7 +179,11 @@ def test_sync_stream_context(
         else "create"
     )
     original = getattr(resource_type, method_name)
-    source = produce()
+    source = (
+        produce()
+        if expected_operation == "generate_content"
+        else _SdkStream(produce())
+    )
 
     @wraps(original)
     def call(*args: object, **kwargs: object) -> Iterator[object]:
@@ -182,7 +228,11 @@ def test_sync_stream_context(
             if ending in ("caller_error", "stream_error")
             else nullcontext()
         ) as raised:
-            with stream:
+            with (
+                closing(stream)
+                if expected_operation == "generate_content"
+                else stream
+            ):
                 for item in stream:
                     assert item is chunk
                     assert context.get_current() is before
@@ -248,7 +298,11 @@ async def test_async_stream_context(
         else "create"
     )
     original = getattr(resource_type, method_name)
-    source = produce()
+    source = (
+        produce()
+        if expected_operation == "generate_content"
+        else _AsyncSdkStream(produce())
+    )
 
     @wraps(original)
     async def call(*args: object, **kwargs: object) -> AsyncIterator[object]:
@@ -292,7 +346,11 @@ async def test_async_stream_context(
 
         async def consume() -> None:
             try:
-                async with stream:
+                async with (
+                    aclosing(stream)
+                    if expected_operation == "generate_content"
+                    else stream
+                ):
                     async for item in stream:
                         assert item is chunk
                         assert context.get_current() is before

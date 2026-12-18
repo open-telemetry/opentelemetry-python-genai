@@ -178,6 +178,12 @@ Follow [Streaming responses](../util/opentelemetry-util-genai/AGENTS.md#streamin
 `SyncStreamWrapper` / `AsyncStreamWrapper`, create the invocation with `_attach_to_context=False`,
 and don't call `invocation.stop()` when the SDK returns the stream.
 
+An instrumented stream must behave exactly like the uninstrumented one. Don't add protocols the
+SDK stream lacks (e.g. `with` on a generator), don't close a stream the application didn't close,
+and don't change what iteration, `close()`, or errors do. Detect the end of a stream only through
+what the application does without instrumentation: draining it, a stream error, `close()` /
+`aclose()`, `throw()` / `athrow()`, or garbage collection.
+
 ### Context propagation
 
 - When the instrumented call returns, its span must not be current in the caller's context, on
@@ -303,9 +309,15 @@ Instrumentation runs on every call of the instrumented library.
 - For every public API instrumented, cover sync/async variants when both exist.
 - Cover happy path and error scenarios.
 - For streamed responses, cover two exception paths — a stream-side error raised by the SDK
-  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised inside the
-  `with …stream(…) as stream:` block before the stream is drained. Assert both re-raise unchanged
-  and still finalize the span with the matching `error.type`.
+  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised before the
+  stream is drained. Assert both re-raise unchanged.
+  - If the SDK stream supports `with`, raise the caller error inside `with …stream(…) as stream:`
+    and assert the span gets its `error.type`.
+  - If it doesn't (generators, botocore event streams), use the patterns an uninstrumented caller
+    would: `contextlib.closing` / `aclosing`, `close()`, or dropping the stream. The wrapper can't
+    see the caller's error there, so the span ends without `error.type`.
+- Use test fakes that match the real SDK stream's protocols: add `__enter__` / `__exit__` only
+  when the SDK stream has them.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
 - Tests that accompany a fix or behavior change should fail without it. Tests that only add
   coverage are fine. Assert exact values when the value is the contract; use presence, absence,

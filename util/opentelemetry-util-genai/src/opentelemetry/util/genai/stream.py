@@ -23,7 +23,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
-    Literal,
     Protocol,
     TypeVar,
     cast,
@@ -199,6 +198,16 @@ class _StreamTelemetry(Generic[ChunkT], metaclass=ABCMeta):
         self._self_finalized = True
         self._on_stream_error(error)
 
+    def _finalize_exit(
+        self, error: BaseException | None, suppressed: bool
+    ) -> None:
+        # A suppressed error ended the stream successfully as far as
+        # telemetry is concerned.
+        if error is not None and not suppressed:
+            self._finalize_failure(error)
+        else:
+            self._finalize_success()
+
     def __del__(self) -> None:
         """Finalize a stream that was never drained, closed, or exited.
 
@@ -248,8 +257,9 @@ class SyncStreamWrapper(
     ``_execution_context`` scopes each read and cleanup; by default it makes an
     unattached invocation current and can be overridden.
 
-    Users should consume subclasses as normal streams, for example with
-    ``for chunk in wrapper`` or ``with wrapper``. The hook methods are called
+    Users consume subclasses exactly as they would the wrapped stream: ``with
+    wrapper`` works only if the wrapped stream supports it, and the wrapper
+    never closes a stream the caller didn't close. The hook methods are called
     internally by the wrapper lifecycle and are not part of the public API.
     """
 
@@ -285,6 +295,20 @@ class SyncStreamWrapper(
         self._bind_stream(stream)
 
     def __enter__(self):
+        # Only offer ``with`` when the stream does, so instrumentation doesn't
+        # change what the caller's code can do with it.
+        stream_enter = getattr(self._self_stream, "__enter__", None)
+        if stream_enter is None or not hasattr(self._self_stream, "__exit__"):
+            raise TypeError(
+                f"{type(self._self_stream).__name__!r} object does not "
+                "support the context manager protocol"
+            )
+        with self._execution_context():
+            try:
+                stream_enter()
+            except BaseException as error:
+                self._finalize_failure(error)
+                raise
         return self
 
     def __exit__(
@@ -292,25 +316,24 @@ class SyncStreamWrapper(
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> Literal[False]:
+    ) -> bool:
         with self._execution_context():
-            if exc_val is not None:
-                self._finalize_failure(exc_val)
+            # Called directly on a stream that isn't a context manager, this
+            # only finalizes: closing the stream is the caller's decision.
+            stream_exit = getattr(self._self_stream, "__exit__", None)
+            suppressed = False
+            if stream_exit is not None:
                 try:
-                    self._self_stream.close()
-                except Exception:  # pylint: disable=broad-exception-caught
-                    # A stream that isn't a context manager (e.g. a generator)
-                    # would never be closed here without instrumentation.
-                    if hasattr(self._self_stream, "__exit__"):
-                        raise
-                    _logger.debug(
-                        "GenAI stream close error after user exception",
-                        exc_info=True,
+                    result = stream_exit(exc_type, exc_val, exc_tb)
+                    # Python ignores the result on a clean exit.
+                    suppressed = exc_type is not None and bool(result)
+                except BaseException as error:
+                    self._finalize_failure(
+                        exc_val if exc_val is not None else error
                     )
-                return False
-
-            self.close()
-            return False
+                    raise
+            self._finalize_exit(exc_val, suppressed)
+            return suppressed
 
     def _finalize_on_close(self, wrapped: WrappedT) -> WrappedT:
         """Proxy ``wrapped`` so closing it closes this wrapper."""
@@ -380,8 +403,8 @@ class AsyncStreamWrapper(
     ``_execution_context`` scopes each read and cleanup; by default it makes an
     unattached invocation current and can be overridden.
 
-    Users should consume subclasses as normal async streams, for example with
-    ``async for chunk in wrapper`` or ``async with wrapper``. The hook methods
+    Users consume subclasses exactly as they would the wrapped stream; see
+    ``SyncStreamWrapper``. The hook methods
     remain synchronous telemetry hooks; async stream reads and close handling
     are owned by this base class.
     """
@@ -417,6 +440,19 @@ class AsyncStreamWrapper(
         self._bind_stream(stream)
 
     async def __aenter__(self):
+        # See SyncStreamWrapper.__enter__.
+        stream_enter = getattr(self._self_stream, "__aenter__", None)
+        if stream_enter is None or not hasattr(self._self_stream, "__aexit__"):
+            raise TypeError(
+                f"{type(self._self_stream).__name__!r} object does not "
+                "support the asynchronous context manager protocol"
+            )
+        with self._execution_context():
+            try:
+                await stream_enter()
+            except BaseException as error:
+                self._finalize_failure(error)
+                raise
         return self
 
     async def __aexit__(
@@ -424,24 +460,22 @@ class AsyncStreamWrapper(
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> Literal[False]:
+    ) -> bool:
         with self._execution_context():
-            if exc_val is not None:
-                self._finalize_failure(exc_val)
+            # See SyncStreamWrapper.__exit__.
+            stream_exit = getattr(self._self_stream, "__aexit__", None)
+            suppressed = False
+            if stream_exit is not None:
                 try:
-                    await self._close_stream()
-                except Exception:  # pylint: disable=broad-exception-caught
-                    # See SyncStreamWrapper.__exit__.
-                    if hasattr(self._self_stream, "__aexit__"):
-                        raise
-                    _logger.debug(
-                        "GenAI stream close error after user exception",
-                        exc_info=True,
+                    result = await stream_exit(exc_type, exc_val, exc_tb)
+                    suppressed = exc_type is not None and bool(result)
+                except BaseException as error:
+                    self._finalize_failure(
+                        exc_val if exc_val is not None else error
                     )
-                return False
-
-            await self._close()
-            return False
+                    raise
+            self._finalize_exit(exc_val, suppressed)
+            return suppressed
 
     async def _close_stream(self) -> None:
         """Close the wrapped stream, whichever close method it exposes.
@@ -610,14 +644,6 @@ class SyncToolStreamWrapper(SyncStreamWrapper[ChunkT]):
         invocation._detach()
         self._self_chunks: list[Any] = []
 
-    def __del__(self) -> None:
-        try:
-            self._finalize_failure(
-                GeneratorExit("Stream garbage collected before completion")
-            )
-        except BaseException:  # pylint: disable=broad-exception-caught
-            pass
-
     def _process_chunk(self, chunk: ChunkT) -> None:
         if self._self_tool_invocation.should_capture_content:
             self._self_chunks.append(chunk)
@@ -654,14 +680,6 @@ class AsyncToolStreamWrapper(AsyncStreamWrapper[ChunkT]):
         self._self_tool_invocation = invocation
         invocation._detach()
         self._self_chunks: list[Any] = []
-
-    def __del__(self) -> None:
-        try:
-            self._finalize_failure(
-                GeneratorExit("Stream garbage collected before completion")
-            )
-        except BaseException:  # pylint: disable=broad-exception-caught
-            pass
 
     def _process_chunk(self, chunk: ChunkT) -> None:
         if self._self_tool_invocation.should_capture_content:

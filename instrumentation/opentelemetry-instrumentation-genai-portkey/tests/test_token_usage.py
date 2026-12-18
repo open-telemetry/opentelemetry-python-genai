@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import portkey_ai
 import pytest
+from portkey_ai.api_resources.streaming import Stream as _PortkeyStream
 
 from opentelemetry.instrumentation.genai.portkey.utils import (
     set_usage_properties,
@@ -335,6 +337,10 @@ async def test_sdk_detailed_usage(
     )
 
 
+# portkey-ai 1.x sync streams have neither ``with`` nor ``close()``.
+_SYNC_STREAM_SUPPORTS_WITH = hasattr(_PortkeyStream, "__enter__")
+
+
 @pytest.mark.parametrize("error_source", ["sdk", "caller"])
 @pytest.mark.parametrize(
     "usage,expected",
@@ -390,17 +396,29 @@ async def test_stream_errors_preserve_detailed_usage(
                 async for _ in stream:
                     if error_source == "caller":
                         raise error
-        else:
+        elif _SYNC_STREAM_SUPPORTS_WITH:
             with stream:
                 for _ in stream:
                     if error_source == "caller":
                         raise error
+        else:
+            for _ in stream:
+                if error_source == "caller":
+                    raise error
 
     assert raised.value is error
+    abandoned = error_source == "caller" and not (
+        asynchronous or _SYNC_STREAM_SUPPORTS_WITH
+    )
+    if abandoned:
+        del stream
+        gc.collect()
     assert _usage_attributes(span_exporter) == expected
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[ERROR_TYPE] == (
+        "_OTHER" if abandoned else "ConnectionError"
+    )
 
 
 @pytest.mark.parametrize("invalid", [None, -1, True, False, "12", 1.5, {}, []])
