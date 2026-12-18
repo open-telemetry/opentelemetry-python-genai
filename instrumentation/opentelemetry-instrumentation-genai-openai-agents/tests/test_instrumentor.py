@@ -1100,49 +1100,55 @@ def test_function_span_inherits_trace_group_id_as_conversation_id(
 def test_runner_records_tool_call_id(
     runner: str,
     capture_mode: str,
+    vcr: Any,
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
 ) -> None:
-    tool_call = {
-        "type": "function_call",
-        "id": "fc_weather",
-        "call_id": "call_weather",
-        "name": _get_weather.name,
-        "arguments": '{"city":"Barcelona"}',
-    }
+    cassette = (
+        "test_runner_streamed_records_tool_call_id.yaml"
+        if runner == "run_streamed"
+        else "test_runner_records_tool_call_arguments.yaml"
+    )
     agent = agents.Agent(
         name="test_agent",
-        model=_mock_model([tool_call], [_FINAL_MESSAGE]),
+        model="gpt-4o-mini",
         tools=[_get_weather],
     )
-    with instrument(
-        OpenAIAgentsInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-        content_capture=capture_mode,
-    ):
-        if runner == "run_sync":
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                agents.Runner.run_sync(agent, "hello")
-            finally:
-                loop.close()
-                asyncio.set_event_loop(None)
-        else:
+    with vcr.use_cassette(cassette):
+        with instrument(
+            OpenAIAgentsInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=capture_mode,
+        ):
+            if runner == "run_sync":
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    agents.Runner.run_sync(
+                        agent, "what is the weather in Barcelona?"
+                    )
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
+            else:
 
-            async def _run() -> None:
-                if runner == "run":
-                    await agents.Runner.run(agent, "hello")
-                else:
-                    result = agents.Runner.run_streamed(agent, "hello")
-                    async for _ in result.stream_events():
-                        pass
+                async def _run() -> None:
+                    if runner == "run":
+                        await agents.Runner.run(
+                            agent, "what is the weather in Barcelona?"
+                        )
+                    else:
+                        result = agents.Runner.run_streamed(
+                            agent, "what is the weather in Barcelona?"
+                        )
+                        async for _ in result.stream_events():
+                            pass
 
-            asyncio.run(_run())
+                asyncio.run(_run())
 
     tool_span = next(
         s
@@ -1152,7 +1158,8 @@ def test_runner_records_tool_call_id(
     assert tool_span.attributes is not None
     if _SUPPORTS_TOOL_CALL_ID:
         assert (
-            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID] == "call_weather"
+            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID]
+            == "call_47t9aH50qU357sccNgrzt01I"
         )
         assert isinstance(tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID], str)
     else:

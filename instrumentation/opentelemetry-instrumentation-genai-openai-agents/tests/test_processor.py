@@ -306,38 +306,12 @@ def test_function_span_creates_tool_invocation() -> None:
     # Input and output both get populated on the agents library span_data
     # while the tool runs, i.e. after on_span_start; our on_span_end reads
     # them.
-    processor.on_function_tool_call_id(span, "call_weather_1")
     span.span_data.input = '{"city":"BCN"}'
     span.span_data.output = "sunny"
     processor.on_span_end(span)
-    assert tool_invocation.tool_call_id == "call_weather_1"
     assert tool_invocation.arguments == {"city": "BCN"}
     assert tool_invocation.tool_result == "sunny"
     tool_invocation.stop.assert_called_once_with()
-
-
-def test_on_function_tool_call_id_ignores_unknown_span_and_empty_id() -> None:
-    handler = _build_handler()
-    tool_invocation = MagicMock(
-        spec=ToolInvocation,
-        metric_attributes={},
-        should_capture_content=False,
-        tool_call_id=None,
-    )
-    handler.tool.return_value = tool_invocation
-    processor = GenAITracingProcessor(handler, provider="openai")
-    known_span = _Span(
-        FunctionSpanData(name="get_weather", input=None, output=None)
-    )
-    unknown_span = _Span(
-        FunctionSpanData(name="other", input=None, output=None)
-    )
-
-    processor.on_span_start(known_span)
-    processor.on_function_tool_call_id(known_span, "")
-    processor.on_function_tool_call_id(unknown_span, "call_unknown")
-
-    assert tool_invocation.tool_call_id is None
 
 
 def test_function_span_skips_content_when_capture_disabled() -> None:
