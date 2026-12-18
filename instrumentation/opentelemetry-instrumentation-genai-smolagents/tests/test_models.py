@@ -21,6 +21,9 @@ import pytest
 from smolagents.models import ChatMessage, MessageRole
 
 from opentelemetry.instrumentation.genai.smolagents import (
+    SmolagentsInstrumentor,
+)
+from opentelemetry.instrumentation.genai.smolagents import (
     patch as patch_module,
 )
 from opentelemetry.instrumentation.genai.smolagents._messages import (
@@ -43,8 +46,14 @@ from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
-from opentelemetry.util.genai.types import BlobPart, TextPart, UriPart
+from opentelemetry.util.genai.types import (
+    BlobPart,
+    ContentCapturingMode,
+    TextPart,
+    UriPart,
+)
 
 from .test_utils import (
     MESSAGES,
@@ -750,18 +759,77 @@ def test_generate_stream_error_mid_iteration_is_recorded_and_reraised(
 
 
 def test_generate_stream_close_before_drain_finalizes_once(
-    instrument_with_content, span_exporter
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
 ) -> None:
-    model = transformers_model(stream_chunks=["In Paris"])
+    with instrument(
+        SmolagentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        model = transformers_model(stream_chunks=["In Paris"])
 
-    stream = model.generate_stream(messages=MESSAGES)
-    stream.close()
-    stream.close()  # idempotent
+        stream = model.generate_stream(messages=MESSAGES)
+        stream.close()
+        stream.close()  # idempotent
 
     (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
     assert span.status.status_code == StatusCode.UNSET
     assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
     assert attr(span, GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == ("interrupted",)
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+        assert inputs[0]["parts"] == [
+            {"type": "text", "content": "Where is the Louvre?"}
+        ]
+    else:
+        assert attr(span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+
+
+def test_generate_stream_close_after_partial_read_retains_usage(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+) -> None:
+    with instrument(
+        SmolagentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        model = transformers_model(
+            prompt_ids=[1, 2, 3], stream_chunks=["In ", "Paris"]
+        )
+
+        stream = model.generate_stream(messages=MESSAGES)
+        first = next(stream)
+        assert first.content == "In "
+        stream.close()
+        stream.close()  # idempotent
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert span.status.status_code == StatusCode.UNSET
+    assert attr(span, GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == ("interrupted",)
+    assert attr(span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+    assert attr(span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+        assert inputs[0]["parts"] == [
+            {"type": "text", "content": "Where is the Louvre?"}
+        ]
+        outputs = parse_messages(span, GenAI.GEN_AI_OUTPUT_MESSAGES)
+        assert outputs[0]["parts"] == [{"type": "text", "content": "In "}]
+    else:
+        assert attr(span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+        assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
 
 
 def test_generate_stream_records_chunk_metrics(
