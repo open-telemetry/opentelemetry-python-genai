@@ -50,15 +50,13 @@ from .test_responses import (
     SERVER_COMPACTION_STREAM_CASSETTE,
     ComputerCallOutput,
     ResponseComputerToolCall,
+    _assert_statusless_reasoning_content,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
+    _statusless_reasoning_transport,
     _supports_computer_call_response_output,
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
-)
-from .test_responses import (
-    _assert_statusless_reasoning_content,
-    _statusless_reasoning_transport,
 )
 from .test_utils import (
     COMPACTED_INPUT,
