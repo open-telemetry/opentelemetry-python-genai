@@ -106,14 +106,25 @@ class RawResponseProxy(_ObjectProxy):
             yield
             return
         ctx = getattr(self._self_invocation, "context", None)
-        if ctx is None:
-            yield
-            return
-        token = attach(ctx)
+        token = attach(ctx) if ctx is not None else None
         try:
             yield
+        except BaseException as exc:
+            self._fail(exc)
+            raise
         finally:
-            detach(token)
+            if token is not None:
+                detach(token)
+
+    def _fail(self, error: BaseException) -> None:
+        """Finalize this response or its wrapped stream with a failure once."""
+        if self._self_stream_wrapper is not None:
+            self._self_stream_wrapper._finalize_failure(error)
+            return
+        if self._self_span_open:
+            self._self_span_open = False
+            self._self_dispatched = True
+            self._self_invocation.fail(error)
 
     def _install_hooks(self, raw_response: Any) -> None:
         http_response = getattr(raw_response, "http_response", None)
@@ -312,16 +323,18 @@ class RawResponseProxy(_ObjectProxy):
             self._self_invocation.stop()
 
     def parse(self, *args: Any, **kwargs: Any) -> object:
-        if args or kwargs:
-            parsed = self._sdk_parse(*args, **kwargs)
-            if inspect.iscoroutine(parsed):
-                return self._await_and_settle(parsed, self._settle_cast_parse)
-            return self._settle_cast_parse(parsed)
-        if self._self_stream_wrapper is not None:
+        cast_target = bool(args or kwargs)
+        if not cast_target and self._self_stream_wrapper is not None:
             return self._replay(self._self_stream_wrapper)
-        parsed = self._sdk_parse()
+        parsed = self._sdk_parse(cast_target, args, kwargs)
         if inspect.iscoroutine(parsed):
-            return self._await_and_settle(parsed, self._dispatch)
+            return self._await_and_settle(
+                parsed,
+                self._settle_cast_parse if cast_target else self._dispatch,
+                cast_target=cast_target,
+            )
+        if cast_target:
+            return self._settle_cast_parse(parsed)
         return self._dispatch(parsed)
 
     def _settle_cast_parse(self, parsed: Any) -> object:
@@ -329,19 +342,40 @@ class RawResponseProxy(_ObjectProxy):
             self._finalize_read_fallback()
         return parsed
 
-    def _sdk_parse(self, *args: Any, **kwargs: Any) -> Any:
+    def _sdk_parse(
+        self,
+        cast_target: bool,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
         self._self_parsing = True
         try:
             return self.__wrapped__.parse(*args, **kwargs)
-        except Exception:
-            self._finalize_failed_parse()
+        except BaseException as exc:
+            self._self_parsing = False
+            self._handle_parse_error(exc, cast_target=cast_target)
             raise
         finally:
             self._self_parsing = False
 
-    def _finalize_failed_parse(self) -> None:
-        self._self_dispatched = True
-        self._finalize_once()
+    def _handle_parse_error(
+        self, error: BaseException, *, cast_target: bool
+    ) -> None:
+        if not self._self_span_open:
+            return
+        # When a caller-selected ``parse(to=...)`` cast fails after the HTTP
+        # body was already read cleanly, settle the HTTP telemetry rather than
+        # failing the provider span. Transport errors in read/aread already
+        # failed in _current(), and non-Exception BaseExceptions (e.g.
+        # asyncio.CancelledError) always fail the span.
+        if (
+            cast_target
+            and isinstance(error, Exception)
+            and _body_was_read(getattr(self.__wrapped__, "http_response", None))
+        ):
+            self._finalize_read_fallback()
+            return
+        self._fail(error)
 
     def _replay(self, value: object) -> object:
         if inspect.iscoroutinefunction(
@@ -357,12 +391,15 @@ class RawResponseProxy(_ObjectProxy):
         self,
         awaitable: Awaitable[Any],
         settle: Callable[[Any], object],
+        *,
+        cast_target: bool = False,
     ) -> object:
         self._self_parsing = True
         try:
             parsed = await awaitable
-        except Exception:
-            self._finalize_failed_parse()
+        except BaseException as exc:
+            self._self_parsing = False
+            self._handle_parse_error(exc, cast_target=cast_target)
             raise
         finally:
             self._self_parsing = False

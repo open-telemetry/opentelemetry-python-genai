@@ -26,9 +26,11 @@ are generated.
 ``interactions.get`` emits a ``fetch_response`` span. A fetch performs no inference, so the token
 counts carried by the fetched interaction describe its original generation and are not recorded.
 
-``with_raw_response.create`` and ``with_streaming_response.create`` emit request-only spans.
-Reading or parsing the returned response does not add response attributes, output content or
-token usage to those spans.
+``with_raw_response`` and ``with_streaming_response`` for both ``interactions.create`` and
+``interactions.get`` defer span finalization until the response is parsed, read directly, or closed.
+Parsing or reading a non-streaming response records response attributes, output content, and (for
+``create``) token usage before ending the span, while parsing a streaming response wraps the
+returned stream so telemetry and chunk timings finalize when the stream finishes or closes.
 
 An ``interactions.create`` call that the SDK automatically continues across several requests emits
 one span. Its token counts are summed across those requests, so ``gen_ai.usage.input_tokens``

@@ -1952,8 +1952,7 @@ def _is_unparsed_response(result: object) -> bool:
 
     ``with_raw_response`` and ``with_streaming_response`` route through the
     same methods but hand back an unparsed response (which exposes ``parse``)
-    or a context manager. Reading either here would consume a body the caller
-    has not asked for yet, so they are recorded as request-only spans.
+    until the caller parses, reads, or closes it.
     """
     return hasattr(result, "parse")
 
@@ -2246,6 +2245,86 @@ def _create_request_capture_hooks() -> tuple[
     )
 
 
+def _fail_context_manager_response(
+    instance: object, error: BaseException
+) -> None:
+    response = getattr(instance, "_response", None)
+    if response is None:
+        response = getattr(instance, "_ResponseContextManager__response", None)
+    if response is None:
+        response = getattr(
+            instance, "_AsyncResponseContextManager__response", None
+        )
+    fail = getattr(response, "_fail", None)
+    if not callable(fail):
+        return
+    try:
+        fail(error)
+    except Exception:  # pylint: disable=broad-exception-caught
+        _logger.debug(
+            "Failed to record an exception from a raw response context manager",
+            exc_info=True,
+        )
+
+
+def _response_context_manager_exit(
+    wrapped: Callable[..., Any],
+    instance: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    error = (
+        args[1]
+        if len(args) > 1
+        else kwargs.get("exc", kwargs.get("exc_val"))
+    )
+    if isinstance(error, BaseException):
+        _fail_context_manager_response(instance, error)
+    return wrapped(*args, **kwargs)
+
+
+async def _async_response_context_manager_exit(
+    wrapped: Callable[..., Any],
+    instance: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    error = (
+        args[1]
+        if len(args) > 1
+        else kwargs.get("exc", kwargs.get("exc_val"))
+    )
+    if isinstance(error, BaseException):
+        _fail_context_manager_response(instance, error)
+    return await wrapped(*args, **kwargs)
+
+
+def _create_context_manager_hooks() -> tuple[
+    tuple[type[object], str, Callable[..., Any]], ...
+]:
+    try:
+        if _USES_LEGACY_INTERACTIONS:
+            from google.genai._interactions._response import (
+                AsyncResponseContextManager,
+                ResponseContextManager,
+            )
+        else:
+            from google.genai._gaos.utils.response_helpers import (
+                AsyncResponseContextManager,
+                ResponseContextManager,
+            )
+    except ImportError:
+        return ()
+    return (
+        (ResponseContextManager, "__exit__", _response_context_manager_exit),
+        (
+            AsyncResponseContextManager,
+            "__aexit__",
+            _async_response_context_manager_exit,
+        ),
+    )
+
+
 def instrument_interactions(
     telemetry_handler: TelemetryHandler,
 ) -> object | None:
@@ -2253,11 +2332,11 @@ def instrument_interactions(
         return None
 
     create_class, async_create_class = _create_resource_classes()
-    request_hooks = _create_request_capture_hooks()
+    extra_hooks = _create_request_capture_hooks() + _create_context_manager_hooks()
     snapshot = _InteractionsMethodsSnapshot(
         create_class,
         async_create_class,
-        extra_methods=[(owner, name) for owner, name, _ in request_hooks],
+        extra_methods=[(owner, name) for owner, name, _ in extra_hooks],
     )
 
     try:
@@ -2297,6 +2376,6 @@ def instrument_interactions(
         _create_instrumented_async_interactions_get(telemetry_handler),
     )
     _set_co_filename(wrapped4)
-    for owner, name, wrapper in request_hooks:
+    for owner, name, wrapper in extra_hooks:
         wrap_function_wrapper(owner, name, wrapper)
     return snapshot

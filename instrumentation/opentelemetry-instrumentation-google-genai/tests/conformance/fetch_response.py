@@ -163,3 +163,94 @@ class FetchResponseStreamingScenario(Scenario):
             ):
                 for _ in client.interactions.get(created.id, stream=True):
                     pass
+
+
+class FetchResponseRawResponseScenario(Scenario):
+    expected_spans = {"fetch_response": 1}
+    expected_metrics = ("gen_ai.client.operation.duration",)
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        _assert_fetch_response_span(report, _INTERACTION_ID)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from opentelemetry.test_util_genai.instrumentor import instrument
+
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            with vcr.use_cassette(
+                "interactions_fetch_response_conformance.yaml"
+            ):
+                client = Client(
+                    api_key=os.getenv(
+                        "GOOGLE_API_KEY", "test_google_genai_api_key"
+                    ),
+                    vertexai=False,
+                )
+                raw = client.interactions.with_raw_response.get(_INTERACTION_ID)
+                raw.parse()
+
+
+class FetchResponseRawResponseStreamingScenario(Scenario):
+    """Streaming fetch via ``with_streaming_response`` defers until drained."""
+
+    expected_spans = {"fetch_response": 1}
+    expected_metrics = ("gen_ai.client.operation.duration",)
+
+    def __init__(self) -> None:
+        self._interaction_id: str | None = None
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_span_only_streaming(report, "raw streaming fetch_response")
+        assert self._interaction_id is not None
+        _assert_fetch_response_span(report, self._interaction_id)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from opentelemetry.test_util_genai.instrumentor import instrument
+
+        self._interaction_id = None
+        with vcr.use_cassette(_STREAM_CASSETTE):
+            client = Client(
+                api_key=os.getenv(
+                    "GOOGLE_API_KEY", "test_google_genai_api_key"
+                ),
+                vertexai=False,
+            )
+            created = client.interactions.create(
+                model=_STREAM_BACKGROUND_MODEL,
+                input="Write a short guide on space exploration.",
+                background=True,
+            )
+            self._interaction_id = created.id
+            with instrument(
+                GoogleGenAiSdkInstrumentor(),
+                tracer_provider=tracer_provider,
+                logger_provider=logger_provider,
+                meter_provider=meter_provider,
+                content_capture="SPAN_ONLY",
+            ):
+                with client.interactions.with_streaming_response.get(
+                    created.id, stream=True
+                ) as raw:
+                    for _ in raw.parse():
+                        pass
