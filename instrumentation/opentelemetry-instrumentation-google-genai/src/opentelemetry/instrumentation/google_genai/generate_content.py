@@ -574,9 +574,9 @@ def _create_turn_invocation(
     # that completed turn before starting the next turn.
     if outer_state.active_stream is not None:
         outer_state.active_stream._flush_output_messages()
-        outer_state.active_stream = None
     if outer_state.active_turn is not None:
         outer_state.active_turn.stop()
+    outer_state.active_stream = None
     _, server_address = _get_client_info(instance)
     invocation = telemetry_handler.inference(
         provider=_determine_genai_system(instance),
@@ -605,8 +605,8 @@ def _populate_request_attributes(
         allow_list,
         invocation,
     )
-    invocation.tool_definitions = tool_definitions
     if telemetry_handler.should_capture_content():
+        invocation.tool_definitions = tool_definitions
         invocation.input_messages = _to_input_messages(contents)
         if wrapped_config.system_instruction:
             invocation.system_instruction = to_system_instructions(
@@ -899,15 +899,14 @@ class _OuterStreamMixin:
 
     def _on_stream_end(self) -> None:
         active_stream = self._self_outer_state.active_stream
-        self._self_outer_state.active_stream = None
         if active_stream is not None:
             active_stream._flush_output_messages()
         active_turn = self._self_outer_state.active_turn
         if active_turn is not None:
             active_turn.stop()
+        self._self_outer_state.active_stream = None
 
     def _on_stream_error(self, error: BaseException) -> None:
-        self._self_outer_state.active_stream = None
         active_turn = self._self_outer_state.active_turn
         if active_turn is not None:
             active_turn.fail(error)
@@ -920,6 +919,7 @@ class _OuterStreamMixin:
                 self._self_contents,
                 error,
             )
+        self._self_outer_state.active_stream = None
 
 
 class _OuterGenerateContentStreamWrapper(
@@ -1027,6 +1027,40 @@ class _OuterAsyncGenerateContentStreamWrapper(
         return await super().__aexit__(exc_type, exc_val, exc_tb)
 
 
+@contextmanager
+def _start_turn(
+    telemetry_handler: TelemetryHandler,
+    allow_list: AllowList,
+    instance: Models | AsyncModels,
+    outer_state: _OuterCallState,
+    model: str,
+    contents: ContentListUnion | ContentListUnionDict | None,
+    *,
+    end_on_exit: bool,
+) -> Iterator[InferenceInvocation]:
+    outer_state.started_model_call = True
+    invocation = _create_turn_invocation(
+        telemetry_handler,
+        instance,
+        outer_state,
+        model,
+    )
+    scope: AbstractContextManager[object] = (
+        invocation if end_on_exit else invocation.activate()
+    )
+    with scope:
+        _populate_request_attributes(
+            telemetry_handler,
+            allow_list,
+            invocation,
+            contents,
+            outer_state.wrapped_config,
+            outer_state.tool_definitions,
+            outer_state.extra_attributes,
+        )
+        yield invocation
+
+
 def _create_instrumented_inner_generate_content(
     telemetry_handler: TelemetryHandler,
     generate_content_config_key_allowlist: AllowList,
@@ -1048,22 +1082,15 @@ def _create_instrumented_inner_generate_content(
             *_args: Any,
             **_kwargs: Any,
         ) -> GenerateContentResponse:
-            outer_state.started_model_call = True
-            with _create_turn_invocation(
+            with _start_turn(
                 telemetry_handler,
+                generate_content_config_key_allowlist,
                 instance,
                 outer_state,
                 model,
+                contents,
+                end_on_exit=True,
             ) as invocation:
-                _populate_request_attributes(
-                    telemetry_handler,
-                    generate_content_config_key_allowlist,
-                    invocation,
-                    contents,
-                    outer_state.wrapped_config,
-                    outer_state.tool_definitions,
-                    outer_state.extra_attributes,
-                )
                 response = wrapped(
                     model=model,
                     contents=contents,
@@ -1110,23 +1137,15 @@ def _create_instrumented_inner_generate_content_stream(
             *_args: Any,
             **_kwargs: Any,
         ) -> GenerateContentStreamWrapper:
-            outer_state.started_model_call = True
-            invocation = _create_turn_invocation(
+            with _start_turn(
                 telemetry_handler,
+                generate_content_config_key_allowlist,
                 instance,
                 outer_state,
                 model,
-            )
-            with invocation.activate():
-                _populate_request_attributes(
-                    telemetry_handler,
-                    generate_content_config_key_allowlist,
-                    invocation,
-                    contents,
-                    outer_state.wrapped_config,
-                    outer_state.tool_definitions,
-                    outer_state.extra_attributes,
-                )
+                contents,
+                end_on_exit=False,
+            ) as invocation:
                 stream = wrapped(
                     model=model,
                     contents=contents,
@@ -1166,22 +1185,15 @@ def _create_instrumented_inner_async_generate_content(
             *_args: Any,
             **_kwargs: Any,
         ) -> GenerateContentResponse:
-            outer_state.started_model_call = True
-            with _create_turn_invocation(
+            with _start_turn(
                 telemetry_handler,
+                generate_content_config_key_allowlist,
                 instance,
                 outer_state,
                 model,
+                contents,
+                end_on_exit=True,
             ) as invocation:
-                _populate_request_attributes(
-                    telemetry_handler,
-                    generate_content_config_key_allowlist,
-                    invocation,
-                    contents,
-                    outer_state.wrapped_config,
-                    outer_state.tool_definitions,
-                    outer_state.extra_attributes,
-                )
                 response = await wrapped(
                     model=model,
                     contents=contents,
@@ -1239,23 +1251,15 @@ def _create_instrumented_inner_async_generate_content_stream(
                 *_args: Any,
                 **_kwargs: Any,
             ) -> AsyncGenerateContentStreamWrapper:
-                outer_state.started_model_call = True
-                invocation = _create_turn_invocation(
+                with _start_turn(
                     telemetry_handler,
+                    generate_content_config_key_allowlist,
                     instance,
                     outer_state,
                     model,
-                )
-                with invocation.activate():
-                    _populate_request_attributes(
-                        telemetry_handler,
-                        generate_content_config_key_allowlist,
-                        invocation,
-                        contents,
-                        outer_state.wrapped_config,
-                        outer_state.tool_definitions,
-                        outer_state.extra_attributes,
-                    )
+                    contents,
+                    end_on_exit=False,
+                ) as invocation:
                     stream = await wrapped(
                         model=model,
                         contents=contents,
@@ -1291,23 +1295,15 @@ def _create_instrumented_inner_async_generate_content_stream(
             *_args: Any,
             **_kwargs: Any,
         ) -> AsyncGenerateContentStreamWrapper:
-            outer_state.started_model_call = True
-            invocation = _create_turn_invocation(
+            with _start_turn(
                 telemetry_handler,
+                generate_content_config_key_allowlist,
                 instance,
                 outer_state,
                 model,
-            )
-            with invocation.activate():
-                _populate_request_attributes(
-                    telemetry_handler,
-                    generate_content_config_key_allowlist,
-                    invocation,
-                    contents,
-                    outer_state.wrapped_config,
-                    outer_state.tool_definitions,
-                    outer_state.extra_attributes,
-                )
+                contents,
+                end_on_exit=False,
+            ) as invocation:
                 stream = wrapped(
                     model=model,
                     contents=contents,
@@ -1347,9 +1343,10 @@ def _create_instrumented_generate_content(
                     telemetry_handler, instance, config, extra_attributes
                 )
             )
-            outer_state.tool_definitions = _maybe_get_tool_definitions(
-                wrapped_config
-            )
+            if telemetry_handler.should_capture_content():
+                outer_state.tool_definitions = _maybe_get_tool_definitions(
+                    wrapped_config
+                )
             with outer_state.scope_call(
                 telemetry_handler,
                 generate_content_config_key_allowlist,
@@ -1392,9 +1389,10 @@ def _create_instrumented_generate_content_stream(
                     telemetry_handler, instance, config, extra_attributes
                 )
             )
-            outer_state.tool_definitions = _maybe_get_tool_definitions(
-                wrapped_config
-            )
+            if telemetry_handler.should_capture_content():
+                outer_state.tool_definitions = _maybe_get_tool_definitions(
+                    wrapped_config
+                )
             with outer_state.scope_call(
                 telemetry_handler,
                 generate_content_config_key_allowlist,
@@ -1445,9 +1443,10 @@ def _create_instrumented_async_generate_content(
                     telemetry_handler, instance, config, extra_attributes
                 )
             )
-            outer_state.tool_definitions = (
-                await _maybe_get_tool_definitions_async(wrapped_config)
-            )
+            if telemetry_handler.should_capture_content():
+                outer_state.tool_definitions = (
+                    await _maybe_get_tool_definitions_async(wrapped_config)
+                )
             with outer_state.scope_call(
                 telemetry_handler,
                 generate_content_config_key_allowlist,
@@ -1494,9 +1493,10 @@ def _create_instrumented_async_generate_content_stream(
             )
             # Awaited before the invocation starts: nothing would end its span
             # if the caller cancels here.
-            outer_state.tool_definitions = (
-                await _maybe_get_tool_definitions_async(wrapped_config)
-            )
+            if telemetry_handler.should_capture_content():
+                outer_state.tool_definitions = (
+                    await _maybe_get_tool_definitions_async(wrapped_config)
+                )
             with outer_state.scope_call(
                 telemetry_handler,
                 generate_content_config_key_allowlist,

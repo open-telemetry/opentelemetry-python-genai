@@ -39,6 +39,7 @@ class ToolCallingScenario(Scenario):
         "gen_ai.client.inference.operation.output_tokens",
         "gen_ai.client.inference.usage.input_tokens",
         "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.execute_tool.duration",
     )
     expected_violations = (
         # The SDK invokes the tool with its arguments only, and the Gemini API
