@@ -42,6 +42,8 @@ except ImportError:
     get_served_model = None
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from openai.lib.streaming.responses._events import (  # pylint: disable=no-name-in-module
         ResponseStreamEvent,
     )
@@ -62,6 +64,11 @@ if TYPE_CHECKING:
     )
 
     _ResponseInvocation = InferenceInvocation | FetchResponseInvocation
+
+    class _IncrementalHasher(Protocol):
+        def update(self, data: bytes, /) -> None: ...
+        def digest(self) -> bytes: ...
+
 
 _logger = logging.getLogger(__name__)
 
@@ -327,7 +334,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
     # Maps output_index -> {payload_kind: digest_or_none}, where None marks a
     # kind streamed via incremental deltas whose terminal snapshot is a recap.
     _self_output_item_payloads: dict[int, dict[str, bytes | None]]
-    _self_output_item_part_digests: dict[tuple[int, str], list[bytes]]
+    _self_output_item_part_hashers: dict[tuple[int, str], _IncrementalHasher]
     _self_chunk_has_output: bool
 
     def __init__(
@@ -339,7 +346,7 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
         self._self_output_item_payloads = {}
-        self._self_output_item_part_digests = {}
+        self._self_output_item_part_hashers = {}
         self._self_chunk_has_output = False
 
     def _stop(
@@ -398,11 +405,13 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
     ) -> bytes:
         if output_index is None:
             return _digest_sequence((part_digest,))
-        part_digests = self._self_output_item_part_digests.setdefault(
-            (output_index, kind), []
-        )
-        part_digests.append(part_digest)
-        return _digest_sequence(part_digests)
+        key = (output_index, kind)
+        hasher = self._self_output_item_part_hashers.get(key)
+        if hasher is None:
+            hasher = hashlib.sha256()
+            self._self_output_item_part_hashers[key] = hasher
+        hasher.update(part_digest)
+        return hasher.digest()
 
     def _track_chunk_output(
         self, chunk: ResponseStreamEvent[TextFormatT]
