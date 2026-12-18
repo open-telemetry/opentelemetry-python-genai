@@ -289,8 +289,11 @@ def create_agent_invocation(
 ) -> LocalAgentInvocation:
     """Create and start an AgentInvocation for Agent.run()."""
     llm_instance = getattr(agent_instance, "llm", None)
+    raw_agent_name = getattr(agent_instance, "name", None)
     agent_name = (
-        getattr(agent_instance, "name", None) or type(agent_instance).__name__
+        raw_agent_name
+        if isinstance(raw_agent_name, str) and raw_agent_name
+        else None
     )
 
     # invoke_local_agent() intentionally takes no provider: the INTERNAL

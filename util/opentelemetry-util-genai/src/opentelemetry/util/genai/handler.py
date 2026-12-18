@@ -529,6 +529,10 @@ class TelemetryHandler:
             ``invocation.tool_description`` on the returned invocation instead.
 
         Args:
+            agent_name: Name of the agent executing the tool. Defaults to the
+                name of the enclosing agent or workflow invocation in ``context``
+                (or the current context). Pass ``""`` to suppress inheritance
+                and omit ``gen_ai.agent.name``.
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
