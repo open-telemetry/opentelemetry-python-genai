@@ -672,11 +672,10 @@ async def test_async_invoke_model_read_in_task_restores_context(
             assert trace.get_current_span() is caller_span
 
     assert "Failed to detach context" not in caplog.text
-    chat_span = next(
-        s
-        for s in span_exporter.get_finished_spans()
-        if s.name == f"chat {MODEL_ID}"
-    )
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    (chat_span,) = spans
+    assert chat_span.name == f"chat {MODEL_ID}"
     assert content.seen
     assert set(content.seen) == {chat_span.context.span_id}
 
