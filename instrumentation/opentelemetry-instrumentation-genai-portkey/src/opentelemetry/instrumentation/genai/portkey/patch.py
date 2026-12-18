@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from wrapt import wrap_function_wrapper
 
@@ -26,66 +25,78 @@ from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from portkey_ai.api_resources.apis import (
+        chat_complete,
+        generation,
+    )
 
-_CHAT_COMPLETE_MODULE = "portkey_ai.api_resources.apis.chat_complete"
-_GENERATION_MODULE = "portkey_ai.api_resources.apis.generation"
-_COMPLETIONS_CLASS = "Completions"
-_ASYNC_COMPLETIONS_CLASS = "AsyncCompletions"
+    _CompletionsClass = type[
+        chat_complete.Completions
+        | chat_complete.AsyncCompletions
+        | generation.Completions
+        | generation.AsyncCompletions
+    ]
+
+_patched_targets: list[tuple[_CompletionsClass, str]] = []
 
 
 def patch_portkey(handler: TelemetryHandler) -> None:
     """Apply patches to Portkey AI completion methods."""
-    try:
-        wrap_function_wrapper(
-            _CHAT_COMPLETE_MODULE,
-            f"{_COMPLETIONS_CLASS}.create",
-            _sync_completions_create(handler, is_prompt=False),
-        )
-        wrap_function_wrapper(
-            _CHAT_COMPLETE_MODULE,
-            f"{_ASYNC_COMPLETIONS_CLASS}.create",
-            _async_completions_create(handler, is_prompt=False),
-        )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Failed to patch Portkey chat completions: %s", exc)
+    if _patched_targets:
+        return
 
-    try:
-        wrap_function_wrapper(
-            _GENERATION_MODULE,
-            f"{_COMPLETIONS_CLASS}.create",
+    from portkey_ai.api_resources.apis import chat_complete, generation
+
+    targets: list[tuple[_CompletionsClass, str, Callable[..., Any]]] = [
+        (
+            chat_complete.Completions,
+            "create",
+            _sync_completions_create(handler, is_prompt=False),
+        ),
+    ]
+    # AsyncCompletions was added after portkey-ai 1.0.0.
+    if hasattr(chat_complete, "AsyncCompletions"):
+        targets.append(
+            (
+                chat_complete.AsyncCompletions,
+                "create",
+                _async_completions_create(handler, is_prompt=False),
+            )
+        )
+    targets.append(
+        (
+            generation.Completions,
+            "create",
             _sync_completions_create(handler, is_prompt=True),
         )
-        wrap_function_wrapper(
-            _GENERATION_MODULE,
-            f"{_ASYNC_COMPLETIONS_CLASS}.create",
-            _async_completions_create(handler, is_prompt=True),
+    )
+    if hasattr(generation, "AsyncCompletions"):
+        targets.append(
+            (
+                generation.AsyncCompletions,
+                "create",
+                _async_completions_create(handler, is_prompt=True),
+            )
         )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Failed to patch Portkey prompt completions: %s", exc)
+
+    applied: list[tuple[_CompletionsClass, str]] = []
+    try:
+        for cls, method, wrapper in targets:
+            wrap_function_wrapper(cls, method, wrapper)
+            applied.append((cls, method))
+    except BaseException:
+        for cls, method in reversed(applied):
+            unwrap(cls, method)
+        raise
+    _patched_targets.extend(applied)
 
 
 def unpatch_portkey() -> None:
     """Remove patches from Portkey AI completion methods."""
-    try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            chat_complete,
-        )
-
-        unwrap(chat_complete.Completions, "create")
-        unwrap(chat_complete.AsyncCompletions, "create")
-    except (ImportError, AttributeError):
-        pass
-
-    try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            generation,
-        )
-
-        unwrap(generation.Completions, "create")
-        unwrap(generation.AsyncCompletions, "create")
-    except (ImportError, AttributeError):
-        pass
+    while _patched_targets:
+        cls, method = _patched_targets.pop()
+        unwrap(cls, method)
 
 
 def _sync_completions_create(
