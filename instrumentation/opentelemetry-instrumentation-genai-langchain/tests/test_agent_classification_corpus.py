@@ -206,6 +206,24 @@ def test_deepagents_stream_root(span_exporter, start_instrumentation) -> None:
     assert agent_context._pending.get() == ()
 
 
+@pytest.mark.asyncio
+async def test_deepagents_astream_root(
+    span_exporter, start_instrumentation
+) -> None:
+    stream = _deep_agent(
+        "researcher", FakeModel(responses=[AIMessage(content="done")]), [noop]
+    ).astream({"messages": [("user", "hi")]})
+
+    async for _ in stream:
+        pass
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["invoke_agent researcher"]
+    assert spans[0].parent is None
+    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+    assert agent_context._pending.get() == ()
+
+
 def test_deepagents_root_with_nested_deepagents_subagent(
     span_exporter, start_instrumentation
 ) -> None:
