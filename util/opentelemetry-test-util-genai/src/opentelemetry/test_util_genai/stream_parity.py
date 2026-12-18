@@ -1,0 +1,383 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check that an instrumented stream behaves like the stream it wraps.
+
+A stream wrapper sits between the application and an SDK stream, a generator
+or an async generator. Whatever it records, the application must see the same
+stream: the same items, the same exceptions with the same chaining, the same
+close methods, and the same state after ``close()`` or after leaving a
+``with`` block.
+
+Each scenario opens a fresh stream from a factory, drives it the way an
+application would, and records what the application observes. Run the
+scenarios on the uninstrumented and the instrumented stream and compare::
+
+    assert_stream_parity(
+        raw=lambda: make_stream(),
+        instrumented=lambda: MyStreamWrapper(make_stream(), invocation),
+    )
+
+When the instrumented stream comes from a patched SDK call, record the
+uninstrumented side before instrumenting::
+
+    raw = record_stream_behavior(lambda: client.chat.completions.create(**kw))
+    with instrument(OpenAIInstrumentor(), ...):
+        instrumented = record_stream_behavior(
+            lambda: client.chat.completions.create(**kw)
+        )
+    assert_same_stream_behavior(raw, instrumented)
+
+Exceptions are compared by type along their ``__cause__`` / ``__context__``
+chain, not by message: messages of protocol errors name the object's class,
+which differs between a stream and its proxy.
+"""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+__all__ = [
+    "StreamBehavior",
+    "assert_async_stream_parity",
+    "assert_same_stream_behavior",
+    "assert_stream_parity",
+    "record_async_stream_behavior",
+    "record_stream_behavior",
+]
+
+# Upper bound on items read while draining, so a stream that never ends fails
+# the comparison instead of hanging the test.
+_MAX_ITEMS = 10_000
+
+_Outcome = tuple[Any, ...]
+_Normalize = Callable[[Any], Any]
+
+
+class _CallerError(Exception):
+    """Raised by the application inside ``with`` blocks and thrown into streams."""
+
+
+@dataclass
+class StreamBehavior:
+    """What the application observed, per scenario."""
+
+    scenarios: dict[str, list[_Outcome]] = field(default_factory=dict)
+
+
+def _same(item: Any) -> Any:
+    return item
+
+
+def _error(
+    error: BaseException, raised: BaseException | None = None
+) -> _Outcome:
+    chain: list[type[BaseException]] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(type(current))
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__suppress_context__:
+            current = None
+        else:
+            current = current.__context__
+    if raised is None:
+        return ("raise", tuple(chain))
+    return ("raise", tuple(chain), error is raised)
+
+
+def _returned(result: Any, stream: Any) -> _Outcome:
+    if result is None:
+        return ("return", None)
+    return ("return", "stream" if result is stream else "other")
+
+
+def _methods(stream: Any, names: tuple[str, ...]) -> _Outcome:
+    return ("methods", tuple(name for name in names if hasattr(stream, name)))
+
+
+def _format(behavior: list[_Outcome]) -> str:
+    return "\n      ".join(repr(outcome) for outcome in behavior)
+
+
+def assert_same_stream_behavior(
+    raw: StreamBehavior, instrumented: StreamBehavior
+) -> None:
+    """Fail with every scenario where the two streams behaved differently."""
+    differences: list[str] = []
+    for name in sorted(raw.scenarios.keys() | instrumented.scenarios.keys()):
+        expected = raw.scenarios.get(name, [])
+        actual = instrumented.scenarios.get(name, [])
+        if expected != actual:
+            differences.append(
+                f"  {name}:\n"
+                f"    uninstrumented:\n      {_format(expected)}\n"
+                f"    instrumented:\n      {_format(actual)}"
+            )
+    if differences:
+        raise AssertionError(
+            "instrumented stream behaves differently from the uninstrumented one\n"
+            + "\n".join(differences)
+        )
+
+
+# ---------------------------------------------------------------- sync streams
+
+
+class _SyncScenarios:
+    def __init__(self, open_stream: Callable[[], Any], normalize: _Normalize):
+        self._open_stream = open_stream
+        self._normalize = normalize
+
+    def _read(self, read: Callable[[], Any]) -> _Outcome:
+        try:
+            item = read()
+        except StopIteration:
+            return ("stop",)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return _error(error)
+        return ("item", self._normalize(item))
+
+    def drain(self) -> list[_Outcome]:
+        stream = self._open_stream()
+        outcomes = [_methods(stream, ("close", "send", "throw"))]
+        try:
+            iterator = iter(stream)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return [*outcomes, _error(error)]
+        for _ in range(_MAX_ITEMS):
+            outcomes.append(self._read(lambda: next(iterator)))
+            if outcomes[-1][0] != "item":
+                break
+        # Reading past the end must end (or fail) the same way again.
+        outcomes.append(self._read(lambda: next(iterator)))
+        return outcomes
+
+    def close(self) -> list[_Outcome]:
+        stream = self._open_stream()
+        if not hasattr(stream, "close"):
+            return [("missing", "close")]
+        iterator = iter(stream)
+        outcomes = [self._read(lambda: next(iterator))]
+        try:
+            outcomes.append(_returned(stream.close(), stream))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error))
+        outcomes.append(self._read(lambda: next(iterator)))
+        return outcomes
+
+    def with_exit(self, fail: bool) -> list[_Outcome]:
+        stream = self._open_stream()
+        iterator = iter(stream)
+        raised = _CallerError()
+        outcomes: list[_Outcome] = []
+        try:
+            with stream as entered:
+                outcomes.append(_returned(entered, stream))
+                outcomes.append(self._read(lambda: next(iterator)))
+                if fail:
+                    raise raised
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error, raised))
+        # Leaving the block closes the stream only if the stream itself does.
+        outcomes.append(self._read(lambda: next(iterator)))
+        return outcomes
+
+    def send(self) -> list[_Outcome]:
+        stream = self._open_stream()
+        if not hasattr(stream, "send"):
+            return [("missing", "send")]
+        outcomes = [self._read(lambda: next(stream))]
+        outcomes.append(self._read(lambda: stream.send(None)))
+        return outcomes
+
+    def throw(self) -> list[_Outcome]:
+        stream = self._open_stream()
+        if not hasattr(stream, "throw"):
+            return [("missing", "throw")]
+        raised = _CallerError()
+        outcomes = [self._read(lambda: next(stream))]
+        try:
+            outcomes.append(("item", self._normalize(stream.throw(raised))))
+        except StopIteration:
+            outcomes.append(("stop",))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error, raised))
+        outcomes.append(self._read(lambda: next(stream)))
+        return outcomes
+
+
+def record_stream_behavior(
+    open_stream: Callable[[], Any], *, normalize: _Normalize = _same
+) -> StreamBehavior:
+    """Drive fresh synchronous streams from ``open_stream`` through each scenario.
+
+    ``normalize`` maps each item to a comparable value; items are compared
+    with ``==`` by default.
+    """
+    scenarios = _SyncScenarios(open_stream, normalize)
+    return StreamBehavior(
+        {
+            "drain": scenarios.drain(),
+            "close": scenarios.close(),
+            "with": scenarios.with_exit(fail=False),
+            "with, caller raises": scenarios.with_exit(fail=True),
+            "send": scenarios.send(),
+            "throw": scenarios.throw(),
+        }
+    )
+
+
+def assert_stream_parity(
+    raw: Callable[[], Any],
+    instrumented: Callable[[], Any],
+    *,
+    normalize: _Normalize = _same,
+) -> None:
+    """Assert that streams from both factories behave the same for the application."""
+    assert_same_stream_behavior(
+        record_stream_behavior(raw, normalize=normalize),
+        record_stream_behavior(instrumented, normalize=normalize),
+    )
+
+
+# --------------------------------------------------------------- async streams
+
+
+class _AsyncScenarios:
+    def __init__(self, open_stream: Callable[[], Any], normalize: _Normalize):
+        self._open_stream = open_stream
+        self._normalize = normalize
+
+    async def _open(self) -> Any:
+        stream = self._open_stream()
+        if inspect.isawaitable(stream):
+            stream = await stream
+        return stream
+
+    async def _read(self, read: Callable[[], Any]) -> _Outcome:
+        try:
+            item = await read()
+        except StopAsyncIteration:
+            return ("stop",)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return _error(error)
+        return ("item", self._normalize(item))
+
+    async def drain(self) -> list[_Outcome]:
+        stream = await self._open()
+        outcomes = [
+            _methods(stream, ("aclose", "close", "asend", "athrow")),
+        ]
+        try:
+            iterator = aiter(stream)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return [*outcomes, _error(error)]
+        for _ in range(_MAX_ITEMS):
+            outcomes.append(await self._read(lambda: anext(iterator)))
+            if outcomes[-1][0] != "item":
+                break
+        outcomes.append(await self._read(lambda: anext(iterator)))
+        return outcomes
+
+    async def close(self, name: str) -> list[_Outcome]:
+        stream = await self._open()
+        if not hasattr(stream, name):
+            return [("missing", name)]
+        iterator = aiter(stream)
+        outcomes = [await self._read(lambda: anext(iterator))]
+        try:
+            result = getattr(stream, name)()
+            # Async streams disagree on whether ``close`` is a coroutine;
+            # the application sees which one it got.
+            awaitable = inspect.isawaitable(result)
+            if awaitable:
+                result = await result
+            outcomes.append(("awaitable", awaitable))
+            outcomes.append(_returned(result, stream))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error))
+        outcomes.append(await self._read(lambda: anext(iterator)))
+        return outcomes
+
+    async def with_exit(self, fail: bool) -> list[_Outcome]:
+        stream = await self._open()
+        iterator = aiter(stream)
+        raised = _CallerError()
+        outcomes: list[_Outcome] = []
+        try:
+            async with stream as entered:
+                outcomes.append(_returned(entered, stream))
+                outcomes.append(await self._read(lambda: anext(iterator)))
+                if fail:
+                    raise raised
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error, raised))
+        outcomes.append(await self._read(lambda: anext(iterator)))
+        return outcomes
+
+    async def asend(self) -> list[_Outcome]:
+        stream = await self._open()
+        if not hasattr(stream, "asend"):
+            return [("missing", "asend")]
+        outcomes = [await self._read(lambda: anext(stream))]
+        outcomes.append(await self._read(lambda: stream.asend(None)))
+        return outcomes
+
+    async def athrow(self) -> list[_Outcome]:
+        stream = await self._open()
+        if not hasattr(stream, "athrow"):
+            return [("missing", "athrow")]
+        raised = _CallerError()
+        outcomes = [await self._read(lambda: anext(stream))]
+        try:
+            outcomes.append(
+                ("item", self._normalize(await stream.athrow(raised)))
+            )
+        except StopAsyncIteration:
+            outcomes.append(("stop",))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            outcomes.append(_error(error, raised))
+        outcomes.append(await self._read(lambda: anext(stream)))
+        return outcomes
+
+
+async def record_async_stream_behavior(
+    open_stream: Callable[[], Any], *, normalize: _Normalize = _same
+) -> StreamBehavior:
+    """Drive fresh asynchronous streams from ``open_stream`` through each scenario.
+
+    ``open_stream`` may return the stream or an awaitable resolving to it,
+    such as the coroutine of an async SDK call.
+    """
+    scenarios = _AsyncScenarios(open_stream, normalize)
+    return StreamBehavior(
+        {
+            "drain": await scenarios.drain(),
+            "aclose": await scenarios.close("aclose"),
+            "close": await scenarios.close("close"),
+            "async with": await scenarios.with_exit(fail=False),
+            "async with, caller raises": await scenarios.with_exit(fail=True),
+            "asend": await scenarios.asend(),
+            "athrow": await scenarios.athrow(),
+        }
+    )
+
+
+async def assert_async_stream_parity(
+    raw: Callable[[], Any],
+    instrumented: Callable[[], Any],
+    *,
+    normalize: _Normalize = _same,
+) -> None:
+    """Async counterpart of :func:`assert_stream_parity`."""
+    assert_same_stream_behavior(
+        await record_async_stream_behavior(raw, normalize=normalize),
+        await record_async_stream_behavior(instrumented, normalize=normalize),
+    )

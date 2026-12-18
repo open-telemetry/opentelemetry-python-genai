@@ -1,0 +1,269 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Generator
+from typing import Any
+
+import pytest
+
+from opentelemetry.test_util_genai.stream_parity import (
+    assert_async_stream_parity,
+    assert_stream_parity,
+)
+from opentelemetry.util.genai.stream import (
+    AsyncStreamWrapper,
+    SyncStreamWrapper,
+)
+
+
+def _stream_error() -> ConnectionError:
+    error = ConnectionError("connection reset")
+    error.__cause__ = OSError("socket closed")
+    return error
+
+
+class _SdkStream:
+    """Shaped like an SDK stream: an iterator whose ``with`` block closes it."""
+
+    def __init__(self, error: BaseException | None = None):
+        self._items = ["a", "b"]
+        self._error = error
+        self._closed = False
+
+    def __iter__(self) -> _SdkStream:
+        return self
+
+    def __next__(self) -> str:
+        if self._closed:
+            raise RuntimeError("stream is closed")
+        if self._items:
+            return self._items.pop(0)
+        if self._error is not None:
+            raise self._error
+        raise StopIteration
+
+    def close(self) -> None:
+        self._closed = True
+
+    def __enter__(self) -> _SdkStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class _AsyncSdkStream:
+    def __init__(self, error: BaseException | None = None):
+        self._items = ["a", "b"]
+        self._error = error
+        self._closed = False
+
+    def __aiter__(self) -> _AsyncSdkStream:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._closed:
+            raise RuntimeError("stream is closed")
+        if self._items:
+            return self._items.pop(0)
+        if self._error is not None:
+            raise self._error
+        raise StopAsyncIteration
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def __aenter__(self) -> _AsyncSdkStream:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+
+class _Wrapper(SyncStreamWrapper[Any]):
+    def _process_chunk(self, chunk: Any) -> None:
+        pass
+
+    def _on_stream_end(self) -> None:
+        pass
+
+    def _on_stream_error(self, error: BaseException) -> None:
+        pass
+
+
+class _AsyncWrapper(AsyncStreamWrapper[Any]):
+    def _process_chunk(self, chunk: Any) -> None:
+        pass
+
+    def _on_stream_end(self) -> None:
+        pass
+
+    def _on_stream_error(self, error: BaseException) -> None:
+        pass
+
+
+def _generator(
+    error: BaseException | None = None,
+) -> Generator[str, None, None]:
+    yield "a"
+    yield "b"
+    if error is not None:
+        raise error
+
+
+async def _async_generator(
+    error: BaseException | None = None,
+) -> AsyncGenerator[str, None]:
+    for item in _generator(error):
+        await asyncio.sleep(0)
+        yield item
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["ends", "fails"])
+def test_stream_wrapper_behaves_like_sdk_stream(fails: bool):
+    def open_stream() -> _SdkStream:
+        return _SdkStream(_stream_error() if fails else None)
+
+    assert_stream_parity(
+        raw=open_stream, instrumented=lambda: _Wrapper(open_stream())
+    )
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["ends", "fails"])
+def test_async_stream_wrapper_behaves_like_sdk_stream(fails: bool):
+    def open_stream() -> _AsyncSdkStream:
+        return _AsyncSdkStream(_stream_error() if fails else None)
+
+    asyncio.run(
+        assert_async_stream_parity(
+            raw=open_stream, instrumented=lambda: _AsyncWrapper(open_stream())
+        )
+    )
+
+
+def test_parity_holds_for_identical_generators():
+    assert_stream_parity(raw=_generator, instrumented=_generator)
+    asyncio.run(
+        assert_async_stream_parity(
+            raw=_async_generator, instrumented=_async_generator
+        )
+    )
+
+
+class _Proxy:
+    """A hand-written generator proxy; subclasses break it on purpose."""
+
+    def __init__(self, stream: Generator[str, None, None]):
+        self._stream = stream
+
+    def __iter__(self) -> _Proxy:
+        return self
+
+    def __next__(self) -> str:
+        return next(self._stream)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def send(self, value: None) -> str:
+        return self._stream.send(value)
+
+    def throw(self, error: BaseException) -> str:
+        return self._stream.throw(error)
+
+
+def test_plain_proxy_behaves_like_generator():
+    assert_stream_parity(
+        raw=_generator, instrumented=lambda: _Proxy(_generator())
+    )
+
+
+class _AddsWith(_Proxy):
+    def __enter__(self) -> _AddsWith:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def test_detects_with_added_to_generator():
+    with pytest.raises(AssertionError, match="  with:"):
+        assert_stream_parity(
+            raw=_generator, instrumented=lambda: _AddsWith(_generator())
+        )
+
+
+class _DropsFirstItem(_Proxy):
+    def __init__(self, stream: Generator[str, None, None]):
+        super().__init__(stream)
+        next(stream)
+
+
+def test_detects_changed_items():
+    with pytest.raises(AssertionError, match="  drain:"):
+        assert_stream_parity(
+            raw=_generator, instrumented=lambda: _DropsFirstItem(_generator())
+        )
+
+
+class _RewrapsErrors(_Proxy):
+    def __next__(self) -> str:
+        try:
+            return super().__next__()
+        except ConnectionError as error:
+            raise RuntimeError("stream failed") from error
+
+
+def test_detects_rewrapped_stream_error():
+    def open_stream() -> Generator[str, None, None]:
+        return _generator(_stream_error())
+
+    with pytest.raises(AssertionError, match="  drain:"):
+        assert_stream_parity(
+            raw=open_stream, instrumented=lambda: _RewrapsErrors(open_stream())
+        )
+
+
+class _ReplacesCallerError(_SdkStream):
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+        if exc_info[0] is not None:
+            raise RuntimeError("cleanup failed")
+
+
+def test_detects_replaced_caller_error():
+    with pytest.raises(AssertionError, match="  with, caller raises:"):
+        assert_stream_parity(raw=_SdkStream, instrumented=_ReplacesCallerError)
+
+
+class _AsyncProxy:
+    def __init__(self, stream: AsyncGenerator[str, None]):
+        self._stream = stream
+
+    def __aiter__(self) -> _AsyncProxy:
+        return self
+
+    async def __anext__(self) -> str:
+        return await anext(self._stream)
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def __aenter__(self) -> _AsyncProxy:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+
+def test_detects_async_with_added_to_async_generator():
+    with pytest.raises(AssertionError, match="  async with:"):
+        asyncio.run(
+            assert_async_stream_parity(
+                raw=_async_generator,
+                instrumented=lambda: _AsyncProxy(_async_generator()),
+            )
+        )
