@@ -144,6 +144,106 @@ def test_create_agent_root(
         assert "gen_ai.agent.name" not in agent_span.attributes
 
 
+def _deep_agent(name: str | None, model: FakeModel, tools: list[Any]) -> Any:
+    # create_deep_agent returns a create_agent graph rebound with this metadata.
+    return create_agent(model, tools, name=name).with_config(
+        {
+            "metadata": {
+                "ls_integration": "deepagents",
+                "lc_agent_name": name,
+            }
+        }
+    )
+
+
+def test_deepagents_root(span_exporter, start_instrumentation) -> None:
+    _deep_agent(
+        "researcher", FakeModel(responses=[AIMessage(content="done")]), [noop]
+    ).invoke({"messages": [("user", "hi")]})
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["invoke_agent researcher"]
+    assert spans[0].parent is None
+    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+
+
+def test_unnamed_deepagents_root(span_exporter, start_instrumentation) -> None:
+    _deep_agent(
+        None, FakeModel(responses=[AIMessage(content="done")]), [noop]
+    ).invoke({"messages": [("user", "hi")]})
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["invoke_agent"]
+    assert spans[0].parent is None
+    assert "gen_ai.agent.name" not in spans[0].attributes
+
+
+@pytest.mark.asyncio
+async def test_async_deepagents_root(
+    span_exporter, start_instrumentation
+) -> None:
+    await _deep_agent(
+        "researcher", FakeModel(responses=[AIMessage(content="done")]), [noop]
+    ).ainvoke({"messages": [("user", "hi")]})
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["invoke_agent researcher"]
+    assert spans[0].parent is None
+    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+
+
+def test_deepagents_stream_root(span_exporter, start_instrumentation) -> None:
+    stream = _deep_agent(
+        "researcher", FakeModel(responses=[AIMessage(content="done")]), [noop]
+    ).stream({"messages": [("user", "hi")]})
+
+    for _ in stream:
+        pass
+
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["invoke_agent researcher"]
+    assert spans[0].parent is None
+    assert agent_context._pending.get() == ()
+
+
+def test_deepagents_root_with_nested_deepagents_subagent(
+    span_exporter, start_instrumentation
+) -> None:
+    subagent = _deep_agent(
+        "city_researcher",
+        FakeModel(responses=[AIMessage(content="sub done")]),
+        [noop],
+    )
+
+    @tool
+    def task(config: RunnableConfig) -> str:
+        """Hand work to the subagent."""
+        result = subagent.invoke({"messages": [("user", "work")]}, config)
+        return str(result["messages"][-1].content)
+
+    _deep_agent(
+        "planner",
+        FakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "task", "args": {}, "id": "1"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        ),
+        [task],
+    ).invoke({"messages": [("user", "start")]})
+
+    spans = span_exporter.get_finished_spans()
+    root_span = _root_span_named(spans, "invoke_agent planner")
+    tool_span = _span_named(spans, "execute_tool task")
+    subagent_span = _span_named(spans, "invoke_agent city_researcher")
+    _assert_parent(tool_span, root_span)
+    _assert_parent(subagent_span, tool_span)
+    assert tool_span.attributes["gen_ai.agent.name"] == "planner"
+
+
 def test_create_agent_stream_root(
     span_exporter, start_instrumentation
 ) -> None:

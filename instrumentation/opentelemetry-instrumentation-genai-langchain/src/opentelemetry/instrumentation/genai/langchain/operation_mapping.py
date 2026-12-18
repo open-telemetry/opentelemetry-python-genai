@@ -58,7 +58,8 @@ _META_AGENT_TYPE = "agent_type"
 _META_LANGCHAIN_AGENT_NAME = "lc_agent_name"
 _META_LANGCHAIN_INTEGRATION = "ls_integration"
 _META_OTEL_TRACE = "otel_trace"
-_LANGCHAIN_CREATE_AGENT = "langchain_create_agent"
+# deepagents builds on create_agent and replaces its integration marker.
+CREATE_AGENT_INTEGRATIONS = frozenset({"langchain_create_agent", "deepagents"})
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +81,7 @@ def create_agent_graph_name(config: Any) -> str | None:
     typed_metadata = cast("Mapping[str, Any]", metadata)
     if (
         typed_metadata.get(_META_LANGCHAIN_INTEGRATION)
-        != _LANGCHAIN_CREATE_AGENT
+        not in CREATE_AGENT_INTEGRATIONS
     ):
         return None
     name = typed_metadata.get(_META_LANGCHAIN_AGENT_NAME)
