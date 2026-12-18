@@ -882,6 +882,41 @@ def test_async_stream_wrapper_clean_exit_ignores_exit_result():
     asyncio.run(exercise())
 
 
+def test_sync_stream_wrapper_exit_result_truth_test_failure_finalizes():
+    class _Stream(_FakeSyncContextStream):
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            super().__exit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    wrapper = _TestSyncStreamWrapper(_Stream(chunks=["chunk"]))
+    user_error = ValueError("user failure")
+
+    with pytest.raises(AssertionError, match="truth-tested"):
+        with wrapper:
+            raise user_error
+
+    assert wrapper._self_failures == [user_error]
+
+
+def test_async_stream_wrapper_exit_result_truth_test_failure_finalizes():
+    class _Stream(_FakeAsyncContextStream):
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            await super().__aexit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    async def exercise():
+        wrapper = _TestAsyncStreamWrapper(_Stream(chunks=["chunk"]))
+        user_error = ValueError("user failure")
+
+        with pytest.raises(AssertionError, match="truth-tested"):
+            async with wrapper:
+                raise user_error
+
+        assert wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
 class _FalsyError(Exception):
     def __bool__(self):
         return False
