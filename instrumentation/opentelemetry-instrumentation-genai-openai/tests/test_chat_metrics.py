@@ -1489,6 +1489,196 @@ def test_responses_streaming_changed_final_item_payload_counts_tpoc(
     assert tpoc.sum == pytest.approx(0.5)
 
 
+def _populated_part_added_events() -> list[dict[str, object]]:
+    base_response = _base_responses_payload("resp_part_added")
+    return [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_part.added",
+            "sequence_number": 2,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": "Step 1"},
+        },
+        {
+            "type": "response.reasoning_summary_part.added",
+            "sequence_number": 3,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 1,
+            "part": {"type": "summary_text", "text": "Step 2"},
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "Step 1"},
+                    {"type": "summary_text", "text": "Step 2"},
+                ],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            },
+        },
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 6,
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 0,
+            "part": {
+                "type": "output_text",
+                "text": "Hello",
+                "annotations": [],
+            },
+        },
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 7,
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 1,
+            "part": {
+                "type": "output_text",
+                "text": " world",
+                "annotations": [],
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 8,
+            "output_index": 1,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Hello",
+                        "annotations": [],
+                    },
+                    {
+                        "type": "output_text",
+                        "text": " world",
+                        "annotations": [],
+                    },
+                ],
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 9,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+
+
+def _assert_populated_part_added_timing(span_exporter, metric_reader):
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.3)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        "gen_ai.client.inference.time_to_first_chunk"
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.3)
+    (tpoc,) = metrics[
+        "gen_ai.client.inference.time_per_output_chunk"
+    ].data.data_points
+    # Gaps: 0.1 (100.4 - 100.3), 0.3 (100.7 - 100.4), 0.1 (100.8 - 100.7);
+    # matching terminal recaps at idx 4 and idx 8 must not add intervals.
+    assert tpoc.count == 3
+    assert tpoc.sum == pytest.approx(0.5)
+
+
+def test_responses_streaming_populated_part_added_recaps_excluded(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _populated_part_added_events()
+    # start=100.0; 10 events at +0.1 each -> qualifying outputs at idx 2
+    # (100.3), idx 3 (100.4), idx 6 (100.7), and idx 7 (100.8); idx 4 and
+    # idx 8 recap the added parts and are excluded.
+    clock = iter([100.0 + 0.1 * i for i in range(11)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    _assert_populated_part_added_timing(span_exporter, metric_reader)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_streaming_populated_part_added_recaps_excluded(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.AsyncOpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _populated_part_added_events()
+    clock = iter([100.0 + 0.1 * i for i in range(11)] + [102.0])
+    async with openai.AsyncOpenAI(
+        api_key="test-key",
+        http_client=_httpx.AsyncClient(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = await client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len([event async for event in stream]) == len(events)
+
+    _assert_populated_part_added_timing(span_exporter, metric_reader)
+
+
 _REASONING_STREAM_KWARGS = {
     "messages": REASONING_PROMPT,
     "model": REASONING_MODEL,
