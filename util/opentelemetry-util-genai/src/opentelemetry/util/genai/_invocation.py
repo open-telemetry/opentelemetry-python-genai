@@ -404,9 +404,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
 
-    def _get_metric_token_counts(self) -> dict[str, int]:  # pylint: disable=no-self-use
-        """Return {token_type: count} for token histogram recording."""
-        return {}
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        """Record token metrics for operations with token instruments."""
 
     def record_stream_chunk(self) -> None:
         """Record one output chunk arriving.
@@ -422,7 +423,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         return self._instruments.operation_duration
 
     def _record_client_metrics(self) -> None:
-        """Record the operation's duration histogram and token usage metrics."""
+        """Record duration and operation-specific token metrics."""
         attributes = self._get_metric_attributes()
         duration_seconds = max(
             timeit.default_timer() - self._monotonic_start_s,
@@ -434,15 +435,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             context=self._span_context,
         )
 
-        token_counts = self._get_metric_token_counts()
-        if token_counts:
-            for token_type, token_count in token_counts.items():
-                self._instruments.token_usage.record(
-                    token_count,
-                    attributes=attributes
-                    | {GenAI.GEN_AI_TOKEN_TYPE: token_type},
-                    context=self._span_context,
-                )
+        self._record_token_metrics(attributes)
 
     def _apply_error_attributes(self, error: Error) -> None:
         """Apply error status and error.type attribute to the span, events, and metrics."""

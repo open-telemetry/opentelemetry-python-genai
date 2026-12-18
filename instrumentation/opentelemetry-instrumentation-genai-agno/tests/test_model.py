@@ -3174,7 +3174,10 @@ def test_model_injected_client_endpoint_overrides_adapter_base_url(
                                 dp.attributes.get("server.port"),
                             )
                         )
-                elif metric.name == "gen_ai.client.token.usage":
+                elif metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
                         token_endpoints.add(
                             (
@@ -4439,7 +4442,10 @@ def test_model_stream_retry_refreshes_response_metadata(
                                 GenAIAttributes.GEN_AI_RESPONSE_MODEL
                             )
                         )
-                elif metric.name == "gen_ai.client.token.usage":
+                elif metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
                         token_models.add(
                             dp.attributes.get(
@@ -4551,7 +4557,10 @@ def test_gemini_provider_resolved_from_effective_client_settings(
                                     GenAIAttributes.GEN_AI_PROVIDER_NAME
                                 )
                             )
-                    elif m.name == "gen_ai.client.token.usage":
+                    elif m.name in (
+                        "gen_ai.client.inference.operation.input_tokens",
+                        "gen_ai.client.inference.operation.output_tokens",
+                    ):
                         for dp in m.data.data_points:
                             token_p.add(
                                 dp.attributes.get(
@@ -5886,10 +5895,13 @@ def test_recorded_gemini_stream_generate_content(
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
                 metric_names.add(metric.name)
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        tok_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
+                        tok_type = metric.name.rsplit(".", 1)[-1].removesuffix(
+                            "_tokens"
                         )
                         prev_count, prev_sum = token_sums_by_type.get(
                             tok_type, (0, 0.0)
@@ -5898,8 +5910,8 @@ def test_recorded_gemini_stream_generate_content(
                             prev_count + dp.count,
                             prev_sum + dp.sum,
                         )
-    assert "gen_ai.client.operation.time_to_first_chunk" in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" in metric_names
     assert token_sums_by_type == {
         "input": (2, 32.0),
         "output": (2, 1740.0),
@@ -6004,10 +6016,13 @@ def test_gemini_stream_preserves_final_usage_across_chunks_and_usage_only_tail(
     for rm in metric_reader.get_metrics_data().resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        tok_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
+                        tok_type = metric.name.rsplit(".", 1)[-1].removesuffix(
+                            "_tokens"
                         )
                         prev_count, prev_sum = token_sums_by_type.get(
                             tok_type, (0, 0.0)
@@ -6924,11 +6939,14 @@ def test_litellm_openai_routed_usage_does_not_double_count_cache_or_reasoning_to
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        token_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
-                        )
+                        token_type = metric.name.rsplit(".", 1)[
+                            -1
+                        ].removesuffix("_tokens")
                         if token_type == "input":
                             assert dp.sum == 100
                         elif token_type == "output":

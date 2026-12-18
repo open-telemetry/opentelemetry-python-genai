@@ -1,1 +1,0 @@
-Trace legacy completions (`client.completions.create`), sync, async and streamed, as `text_completion` operations.

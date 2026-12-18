@@ -15,6 +15,197 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add agent call count metrics on LocalAgentInvocation.
+  ([#634](https://github.com/open-telemetry/opentelemetry-python-genai/pull/634))
+- Check if logger is enabled before emitting inference details event, and set
+  event severity to DEBUG per GenAI semantic conventions.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Add support for configuring content capture modes programmatically in
+  `TelemetryHandler`
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Emit GenAI exception events when an operation fails with an exception.
+  ([#1015](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1015))
+- Expose `ContextData` in `opentelemetry.util.genai.invocation` as the base
+  class for invocation context data containers.
+  ([#1041](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1041))
+- Add `realtime_inference` and `user_speech` invocations, realtime session
+  started/ended events, and `TranscriptionPart` message part.
+  ([#1087](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1087))
+- Invocations created with ``_attach_to_context=False`` are made current by
+  ``with invocation:``, ``invocation.activate()``, and stream wrappers around
+  each read and close.
+  ([#1094](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1094))
+- Workflow invocations record `inference_calls` and `tool_calls` and emit the
+  `gen_ai.invoke_agent.exception` event on failure, like local agent
+  invocations.
+  ([#1103](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1103))
+- Emit `gen_ai.conversation.id` on `execute_tool` spans when passed via
+  `TelemetryHandler.tool(..., conversation_id=...)`, set on
+  `ToolInvocation.conversation_id`, or inherited from ambient OpenTelemetry
+  Context.
+  ([#1197](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1197))
+- Emit `gen_ai.request.stream` on streaming `fetch_response` and client
+  `invoke_agent` spans, and add `request_stream` support to
+  `TelemetryHandler.invoke_remote_agent()` and `RemoteAgentInvocation`.
+  ([#1198](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1198))
+- Emit `gen_ai.agent.invocation.root` on outermost in-process agent and
+  workflow runs, and add `has_active_agent_invocation` and
+  `with_active_agent_invocation` helpers.
+  ([#1207](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1207))
+- Add `request_service_tier` and `response_service_tier` to
+  `InferenceInvocation`, recorded as `gen_ai.request.service_tier` and
+  `gen_ai.response.service_tier`, and `response_service_tier` to
+  `FetchResponseInvocation`.
+  ([#1271](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1271))
+
+### Changed
+
+- BREAKING: Record structured GenAI content attributes (input/output messages,
+  system instructions, tool definitions, tool call arguments and result,
+  retrieval documents) as structured values instead of JSON strings.
+  ([#1013](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1013))
+- Move `wrapt` to an optional `opentelemetry-util-genai[wrapt]` extra (used by
+  `opentelemetry.util.genai.stream` and
+  `opentelemetry.util.genai.iterator_capture`) and remove the unused
+  `opentelemetry-instrumentation` dependency from `opentelemetry-util-genai`.
+  ([#1052](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1052))
+- ``invocation.activate()`` fails the invocation when an exception escapes the
+  block, and the completion hook runs with the invocation span current.
+  ([#1094](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1094))
+- Record workflow names as `gen_ai.agent.name` and workflow durations in
+  `gen_ai.invoke_agent.duration`, replacing `gen_ai.workflow.name` and
+  `gen_ai.invoke_workflow.duration`; `gen_ai.invoke_agent.*` metrics now
+  include `gen_ai.operation.name`, and `gen_ai.invoke_agent.duration` uses the
+  semconv bucket boundaries (up to 24h).
+  ([#1103](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1103))
+- BREAKING: Replace `gen_ai.prompt.variable.<key>` attributes with the
+  structured `gen_ai.prompt.variables` object attribute on inference spans and
+  events.
+  ([#1110](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1110))
+- GenAI content models now implement ``Mapping`` and are recorded on spans and
+  events without an extra conversion pass
+  ([#1133](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1133))
+- Use `enum.StrEnum` for `Modality` and `Role`. `str(Role.X)` now returns the
+  value.
+  ([#1167](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1167))
+- Require `opentelemetry-api ~= 1.46` and migrate to the stable
+  `opentelemetry.logs` API.
+  ([#1175](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1175))
+- Make `provider` optional on `TelemetryHandler.invoke_remote_agent()` and
+  `RemoteAgentInvocation`, omitting `gen_ai.provider.name` on spans and metrics
+  when not provided.
+  ([#1199](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1199))
+- Make `BlobPart.content` optional (`bytes | None = None`), omitting `content`
+  when unset during serialization (readers of `part.content` may now receive
+  `None` instead of `bytes`).
+  ([#1201](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1201))
+- Replace the `gen_ai.client.token.usage` histogram with the
+  `gen_ai.client.inference.usage.*` counters and the
+  `gen_ai.client.{inference,embeddings}.operation.*_tokens` histograms, and
+  rename the streaming timing metrics to
+  `gen_ai.client.inference.time_to_first_chunk` and
+  `gen_ai.client.inference.time_per_output_chunk`.
+  ([#1255](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1255))
+- Use decimal explicit bucket boundaries `[0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+  1, 2.5, 5, 10, 30, 60]` for client operation, streaming chunk, and tool
+  execution duration histograms.
+  ([#1263](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1263))
+- Emit `gen_ai.client.embeddings.duration` instead of
+  `gen_ai.client.operation.duration` for `EmbeddingInvocation`.
+  ([#1264](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1264))
+- Emit `gen_ai.client.invoke_agent.duration` (with agent duration buckets up to
+  24h and `gen_ai.agent.name`) instead of `gen_ai.client.operation.duration`,
+  and stop emitting `gen_ai.client.token.usage`, for `RemoteAgentInvocation`.
+  ([#1265](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1265))
+- Emit `gen_ai.retrieval.duration` (with `gen_ai.operation.name` and
+  `error.type` attributes only) instead of `gen_ai.client.operation.duration`
+  for `RetrievalInvocation`.
+  ([#1266](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1266))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for `InferenceInvocation`, leaving
+  `gen_ai.client.operation.duration` for operations without a dedicated
+  duration metric (such as `FetchResponseInvocation`).
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+- Report the `semconv-genai` v0.1.0 schema URL on telemetry emitted via
+  `TelemetryHandler`.
+  ([#1300](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1300))
+
+### Deprecated
+
+- Deprecate ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable; it
+  is now ignored. ``gen_ai.client.inference.operation.details`` events are now
+  emitted by default whenever the logger is enabled and can be disabled via
+  logger configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Deprecate `record_stream_chunk()` on invocation types other than
+  `InferenceInvocation`, where it is now a no-op.
+  ([#880](https://github.com/open-telemetry/opentelemetry-python-genai/pull/880))
+- Deprecate ``invocation.suspend()``; create invocations with
+  ``_attach_to_context=False`` and scope work with ``with invocation:`` or
+  ``invocation.activate()``.
+  ([#1094](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1094))
+- Deprecate `WorkflowInvocation.workflow_name`; use
+  `WorkflowInvocation.agent_name` instead.
+  ([#1103](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1103))
+- Deprecate `finalize_on_close` and `finalize_on_aclose` in
+  `opentelemetry.util.genai.stream`; use the `_finalize_on_close` /
+  `_finalize_on_aclose` methods on the stream wrappers instead.
+  ([#1246](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1246))
+
+### Removed
+
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Remove `enrich_from_context` from `InferenceInvocation`,
+  `EmbeddingInvocation`, `RetrievalInvocation`, and `FetchResponseInvocation`.
+  ([#1041](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1041))
+
+### Fixed
+
+- Record the `gen_ai.client.operation.time_to_first_chunk` and
+  `gen_ai.client.operation.time_per_output_chunk` metrics only for streamed
+  inference invocations; streamed agent, workflow and fetch_response
+  invocations no longer emit them.
+  ([#880](https://github.com/open-telemetry/opentelemetry-python-genai/pull/880))
+- Preserve outer invocation typed attributes over colliding entries in
+  `attributes` and `metric_attributes` dictionaries when enriching from
+  context.
+  ([#1041](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1041))
+- Omit unset optional fields of GenAI message types when converting them with
+  `object_to_any_value`, instead of emitting `None`.
+  ([#1075](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1075))
+- Omit unset optional fields from the files written by the upload completion
+  hook, instead of writing `null`.
+  ([#1082](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1082))
+- Finishing an invocation inside a still-active nested scope no longer replaces
+  that scope's context with the caller's.
+  ([#1094](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1094))
+- `activate()` now fails the invocation when `GeneratorExit` escapes the block,
+  such as an async call whose coroutine is closed mid-await, instead of leaving
+  its span open.
+  ([#1096](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1096))
+- Stream wrappers no longer swallow errors from the wrapped stream's
+  ``close()`` when the caller's ``with`` block raises, matching uninstrumented
+  SDK streams.
+  ([#1115](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1115))
+- Omit zero `gen_ai.usage.cache_read.input_tokens` and
+  `gen_ai.usage.cache_write.input_tokens` on remote agent invocation spans.
+  ([#1141](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1141))
+- Record stream read errors when the provider closes its response while raising
+  the error.
+  ([#1192](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1192))
+- Fix `KeyError` and dropped uploads when `UploadCompletionHook` is called
+  concurrently.
+  ([#1293](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1293))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added

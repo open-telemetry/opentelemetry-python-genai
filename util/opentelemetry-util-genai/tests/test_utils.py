@@ -34,9 +34,8 @@ from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace.status import StatusCode
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import (
     Blob,
     BlobPart,
@@ -1004,10 +1003,7 @@ class TestTelemetryHandler(unittest.TestCase):
             instrumentation = getattr(span, "instrumentation_info", None)
 
         assert instrumentation is not None
-        assert (
-            getattr(instrumentation, "schema_url", None)
-            == Schemas.V1_37_0.value
-        )
+        assert getattr(instrumentation, "schema_url", None) == _SCHEMA_URL
 
     @patch.dict(
         os.environ,
@@ -1028,9 +1024,7 @@ class TestTelemetryHandler(unittest.TestCase):
 
         logs = self.log_exporter.get_finished_logs()
         self.assertEqual(len(logs), 1)
-        self.assertEqual(
-            logs[0].instrumentation_scope.schema_url, Schemas.V1_37_0.value
-        )
+        self.assertEqual(logs[0].instrumentation_scope.schema_url, _SCHEMA_URL)
 
     @patch.dict(
         os.environ,
@@ -1736,6 +1730,27 @@ class TestTelemetryHandler(unittest.TestCase):
         assert attrs["gen_ai.request.reasoning.level"] == "high"
         assert attrs["gen_ai.request.previous_response.id"] == "resp_123"
         assert attrs["gen_ai.conversation.compacted"] is True
+
+    def test_inference_service_tier(self):
+        invocation = self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        )
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs["gen_ai.request.service_tier"] == "auto"
+        assert attrs["gen_ai.response.service_tier"] == "default"
+
+    def test_inference_service_tier_omitted_when_unset(self):
+        self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        ).stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert "gen_ai.request.service_tier" not in attrs
+        assert "gen_ai.response.service_tier" not in attrs
 
     def test_inference_prompt_template_attributes(self):
         invocation = self.telemetry_handler.inference(
