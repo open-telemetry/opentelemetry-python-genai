@@ -11,23 +11,22 @@ dependencies = [
   "opentelemetry-test-utils",
   "opentelemetry-test-util-genai",
   "opentelemetry-util-genai",
-  "opentelemetry-instrumentation-genai-agno[instruments]",
-  "opentelemetry-instrumentation-genai-anthropic[instruments]",
-  "opentelemetry-instrumentation-genai-bedrock[instruments]",
-  "opentelemetry-instrumentation-genai-claude-agent-sdk[instruments]",
-  # crewai pulls in onnxruntime (via chromadb), which has no Python 3.15 wheels.
-  "opentelemetry-instrumentation-genai-crewai[instruments]; python_version < '3.15'",
-  "opentelemetry-instrumentation-genai-dspy[instruments]",
-  "opentelemetry-instrumentation-google-genai[instruments]",
-  "opentelemetry-instrumentation-genai-langchain[instruments]",
-  "opentelemetry-instrumentation-genai-llama-index[instruments]",
-  "opentelemetry-instrumentation-genai-ollama[instruments]",
-  "opentelemetry-instrumentation-genai-openai[instruments]",
-  "opentelemetry-instrumentation-genai-openai-agents[instruments]",
-  "opentelemetry-instrumentation-genai-qwen-agent[instruments]",
-  "opentelemetry-instrumentation-genai-qwenpaw[instruments]",
-  "opentelemetry-instrumentation-genai-smolagents[instruments]",
-  "opentelemetry-instrumentation-genai-weaviate-client[instruments]",
+  "opentelemetry-instrumentation-genai-agno",
+  "opentelemetry-instrumentation-genai-anthropic",
+  "opentelemetry-instrumentation-genai-bedrock",
+  "opentelemetry-instrumentation-genai-claude-agent-sdk",
+  "opentelemetry-instrumentation-genai-crewai",
+  "opentelemetry-instrumentation-genai-dspy",
+  "opentelemetry-instrumentation-google-genai",
+  "opentelemetry-instrumentation-genai-langchain",
+  "opentelemetry-instrumentation-genai-llama-index",
+  "opentelemetry-instrumentation-genai-ollama",
+  "opentelemetry-instrumentation-genai-openai",
+  "opentelemetry-instrumentation-genai-openai-agents",
+  "opentelemetry-instrumentation-genai-qwen-agent",
+  "opentelemetry-instrumentation-genai-qwenpaw",
+  "opentelemetry-instrumentation-genai-smolagents",
+  "opentelemetry-instrumentation-genai-weaviate-client",
 ]
 
 
@@ -35,20 +34,18 @@ dependencies = [
 [tool.uv]
 package = false # https://docs.astral.sh/uv/reference/settings/#package
 required-version = ">=0.6.0"
-# crewai hard-pins the OpenTelemetry core stack to a narrow window
-# (opentelemetry-api/-sdk >=1.42,<1.43) that can't coexist with this
-# workspace's ~=1.46 floor. Override crewai's caps so the workspace lock
-# resolves against the versions the util packages require. This is the
-# lock-time analog of the conformance-only UV_OVERRIDE wired in tox.ini.
+# crewai (<3) and qwenpaw (<=2.33) cap openai below 3, while openai-agents >=0.28
+# requires openai >=3.48; resolve their instruments extras in separate lock forks.
+conflicts = [
+  [
+    { package = "opentelemetry-instrumentation-genai-crewai", extra = "instruments" },
+    { package = "opentelemetry-instrumentation-genai-qwenpaw", extra = "instruments" },
+    { package = "opentelemetry-instrumentation-genai-openai-agents", extra = "instruments" },
+  ],
+]
 override-dependencies = [
-  "opentelemetry-api ~= 1.46",
-  "opentelemetry-sdk ~= 1.46",
   # qwenpaw caps anyio<4.13, which is affected by GHSA-82r6-8w77-94w6.
   "anyio >= 4.14.2, < 5",
-  # qwenpaw caps onnxruntime<1.24, which has no cp314 wheels. As a constraint this
-  # breaks fresh resolves (`uv lock --upgrade`), so override it per Python version.
-  "onnxruntime >= 1.24; python_version >= '3.14'",
-  "onnxruntime < 1.24; python_version < '3.14'",
 ]
 
 # https://docs.astral.sh/uv/reference/settings/#sources

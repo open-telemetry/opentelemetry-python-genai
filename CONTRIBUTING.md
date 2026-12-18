@@ -51,10 +51,16 @@ suffix during development (`1.0b0.dev`); the release workflow drops it.
 
 ### 1. Set up the environment
 
-Install all packages and dev tools into a single workspace virtual environment:
+Install all workspace packages and dev tools into a single workspace virtual environment:
 
 ```sh
 uv sync --frozen --all-packages
+```
+
+To sync the workspace environment to a single instrumentation package and its target library instead (outside `tox`), pass `--package` and `--extra instruments`:
+
+```sh
+uv sync --frozen --package opentelemetry-instrumentation-genai-openai-agents --extra instruments
 ```
 
 ### 2. Lint
