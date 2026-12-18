@@ -2980,12 +2980,15 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
     """Test that stream.throw() and stream.athrow() on response_stream/aresponse_stream finalize and close the inner stream."""
     import gc
 
+    from opentelemetry.trace import get_current_span
+
     sync_closed = False
     async_closed = False
+    sync_cleanup_span = None
 
     class _ThrowStreamModel(MockModel):
         def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
-            nonlocal sync_closed
+            nonlocal sync_closed, sync_cleanup_span
             try:
                 yield ModelResponse(
                     content="chunk 1",
@@ -2997,6 +3000,7 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
                 yield ModelResponse(content="chunk 2")
             finally:
                 sync_closed = True
+                sync_cleanup_span = get_current_span()
 
         async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
             nonlocal async_closed
@@ -3031,6 +3035,10 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
 
     (sync_span,) = span_exporter.get_finished_spans()
     assert sync_span.status.status_code == StatusCode.ERROR
+    assert (
+        sync_cleanup_span.get_span_context().span_id
+        == sync_span.context.span_id
+    )
     assert sync_span.attributes.get(ERROR_TYPE) == "ValueError"
     assert sync_span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
