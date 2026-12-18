@@ -325,13 +325,13 @@ class SyncStreamWrapper(
             if stream_exit is not None:
                 try:
                     result = stream_exit(exc_type, exc_val, exc_tb)
+                    # Python ignores the result on a clean exit.
+                    suppressed = exc_type is not None and bool(result)
                 except BaseException as error:
                     self._finalize_failure(
                         exc_val if exc_val is not None else error
                     )
                     raise
-                # Python ignores the result on a clean exit.
-                suppressed = exc_type is not None and bool(result)
             self._finalize_exit(exc_val, suppressed)
             return suppressed
 
@@ -468,12 +468,12 @@ class AsyncStreamWrapper(
             if stream_exit is not None:
                 try:
                     result = await stream_exit(exc_type, exc_val, exc_tb)
+                    suppressed = exc_type is not None and bool(result)
                 except BaseException as error:
                     self._finalize_failure(
                         exc_val if exc_val is not None else error
                     )
                     raise
-                suppressed = exc_type is not None and bool(result)
             self._finalize_exit(exc_val, suppressed)
             return suppressed
 
