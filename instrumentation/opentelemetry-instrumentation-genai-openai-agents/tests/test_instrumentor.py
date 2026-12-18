@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, NonCallableMock
 import agents
 import agents.tracing
 import pytest
+from agents.tracing.provider import TraceProvider
 from openai.types.responses import Response, ResponseCompletedEvent
 
 from opentelemetry import trace
@@ -23,6 +24,8 @@ from opentelemetry.instrumentation.genai.openai_agents.package import (
 from opentelemetry.instrumentation.genai.openai_agents.processor import (
     GenAITracingProcessor,
 )
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -34,8 +37,15 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
+_SUPPORTS_TOOL_CALL_ID = hasattr(
+    agents.tracing.TracingProcessor, "on_function_tool_call_id"
+)
+
 
 def _registered_processors() -> tuple:
+    get_processors = getattr(agents.tracing, "get_trace_processors", None)
+    if get_processors is not None:
+        return get_processors()
     provider = agents.tracing.get_trace_provider()
     multi = getattr(provider, "_multi_processor", None)
     return tuple(getattr(multi, "_processors", ()))
@@ -344,6 +354,14 @@ async def test_runner_records_tool_call_arguments(
     assert "execute_tool _get_weather" in spans
     tool_span = spans["execute_tool _get_weather"]
     assert tool_span.attributes is not None
+    if _SUPPORTS_TOOL_CALL_ID:
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID]
+            == "call_47t9aH50qU357sccNgrzt01I"
+        )
+        assert isinstance(tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID], str)
+    else:
+        assert GenAI.GEN_AI_TOOL_CALL_ID not in tool_span.attributes
     assert tool_span.attributes["gen_ai.tool.call.arguments"] == {
         "city": "Barcelona"
     }
@@ -390,6 +408,14 @@ async def test_runner_failing_tool_records_span_error(
     assert tool_span.status.status_code is StatusCode.ERROR
     assert tool_span.status.description
     assert tool_span.attributes is not None
+    if _SUPPORTS_TOOL_CALL_ID:
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID]
+            == "call_kgILf35ue3wMpYu9kIkCnpRT"
+        )
+        assert isinstance(tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID], str)
+    else:
+        assert GenAI.GEN_AI_TOOL_CALL_ID not in tool_span.attributes
     assert tool_span.attributes["error.type"] == "_OTHER"
     assert tool_span.attributes["gen_ai.tool.call.result"] == tool_outputs[0]
     _assert_agent_call_metrics(metric_reader, span_exporter)
@@ -1066,3 +1092,207 @@ def test_function_span_inherits_trace_group_id_as_conversation_id(
         tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "chat-thread-42"
     )
     assert isinstance(tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str)
+    assert GenAI.GEN_AI_TOOL_CALL_ID not in tool_span.attributes
+
+
+@pytest.mark.parametrize("runner", ["run", "run_sync", "run_streamed"])
+@pytest.mark.parametrize("capture_mode", ["NO_CONTENT", "SPAN_ONLY"])
+def test_runner_records_tool_call_id(
+    runner: str,
+    capture_mode: str,
+    vcr: Any,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    cassette = (
+        "test_runner_streamed_records_tool_call_id.yaml"
+        if runner == "run_streamed"
+        else "test_runner_records_tool_call_arguments.yaml"
+    )
+    agent = agents.Agent(
+        name="test_agent",
+        model="gpt-4o-mini",
+        tools=[_get_weather],
+    )
+    with vcr.use_cassette(cassette):
+        with instrument(
+            OpenAIAgentsInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=capture_mode,
+        ):
+            if runner == "run_sync":
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    agents.Runner.run_sync(
+                        agent, "what is the weather in Barcelona?"
+                    )
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
+            else:
+
+                async def _run() -> None:
+                    if runner == "run":
+                        await agents.Runner.run(
+                            agent, "what is the weather in Barcelona?"
+                        )
+                    else:
+                        result = agents.Runner.run_streamed(
+                            agent, "what is the weather in Barcelona?"
+                        )
+                        async for _ in result.stream_events():
+                            pass
+
+                asyncio.run(_run())
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == f"execute_tool {_get_weather.name}"
+    )
+    assert tool_span.attributes is not None
+    if _SUPPORTS_TOOL_CALL_ID:
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID]
+            == "call_47t9aH50qU357sccNgrzt01I"
+        )
+        assert isinstance(tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ID], str)
+    else:
+        assert GenAI.GEN_AI_TOOL_CALL_ID not in tool_span.attributes
+    if capture_mode == "NO_CONTENT":
+        assert GenAI.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_span.attributes
+        assert GenAI.GEN_AI_TOOL_CALL_RESULT not in tool_span.attributes
+    else:
+        assert tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_ARGUMENTS] == {
+            "city": "Barcelona"
+        }
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_TOOL_CALL_RESULT]
+            == "The forecast for Barcelona is sunny."
+        )
+
+
+class _MinimalTraceProvider(TraceProvider):
+    """Custom provider with no ``_multi_processor`` attribute."""
+
+    def __init__(self, processors: list[Any]) -> None:
+        self.processors = list(processors)
+
+    def register_processor(self, tracing_processor: Any) -> None:
+        self.processors.append(tracing_processor)
+
+    def set_processors(self, processors: list[Any]) -> None:
+        self.processors = list(processors)
+
+    def get_current_trace(self) -> Any:
+        return None
+
+    def get_current_span(self) -> Any:
+        return None
+
+    def set_disabled(self, disabled: bool) -> None:
+        pass
+
+    def time_iso(self) -> str:
+        return ""
+
+    def gen_trace_id(self) -> str:
+        return "trace_1"
+
+    def gen_span_id(self) -> str:
+        return "span_1"
+
+    def gen_group_id(self) -> str:
+        return "group_1"
+
+    def create_trace(self, *args: Any, **kwargs: Any) -> Any:
+        return MagicMock()
+
+    def create_span(self, *args: Any, **kwargs: Any) -> Any:
+        return MagicMock()
+
+    def shutdown(self) -> None:
+        pass
+
+
+class _InspectableTraceProvider(_MinimalTraceProvider):
+    """Custom provider implementing the 0.28.0 public processor APIs."""
+
+    def __init__(self, processors: list[Any]) -> None:
+        super().__init__(processors)
+        self.removed: list[Any] = []
+
+    def get_processors(self) -> tuple[Any, ...]:
+        return tuple(self.processors)
+
+    def remove_processor(self, processor: Any) -> None:
+        self.removed.append(processor)
+        self.processors = [p for p in self.processors if p is not processor]
+
+
+@pytest.mark.skipif(
+    not hasattr(agents.tracing, "get_trace_processors"),
+    reason="Public processor lookup/removal requires openai-agents >= 0.28.0",
+)
+@pytest.mark.parametrize("disable_openai_trace_export", [False, True])
+def test_custom_trace_provider_uses_public_processor_apis(
+    disable_openai_trace_export: bool,
+) -> None:
+    original_provider = agents.tracing.get_trace_provider()
+    existing = MagicMock(spec=agents.tracing.TracingProcessor)
+    provider = _InspectableTraceProvider([existing])
+    agents.tracing.set_trace_provider(provider)
+    instrumentor = OpenAIAgentsInstrumentor()
+    try:
+        instrumentor.instrument(
+            disable_openai_trace_export=disable_openai_trace_export
+        )
+        if disable_openai_trace_export:
+            assert len(provider.processors) == 1
+            assert isinstance(provider.processors[0], GenAITracingProcessor)
+        else:
+            assert len(provider.processors) == 2
+            assert provider.processors[0] is existing
+            assert isinstance(provider.processors[1], GenAITracingProcessor)
+    finally:
+        instrumentor.uninstrument()
+        agents.tracing.set_trace_provider(original_provider)
+
+    assert provider.processors == [existing]
+    if not disable_openai_trace_export:
+        assert len(provider.removed) == 1
+        assert isinstance(provider.removed[0], GenAITracingProcessor)
+
+
+@pytest.mark.parametrize("disable_openai_trace_export", [False, True])
+def test_custom_trace_provider_without_inspection_falls_back_cleanly(
+    disable_openai_trace_export: bool,
+) -> None:
+    original_provider = agents.tracing.get_trace_provider()
+    runner_methods = {
+        name: agents.Runner.__dict__[name]
+        for name in ("run", "run_sync", "run_streamed")
+    }
+    provider = _MinimalTraceProvider([])
+    agents.tracing.set_trace_provider(provider)
+    instrumentor = OpenAIAgentsInstrumentor()
+    try:
+        instrumentor.instrument(
+            disable_openai_trace_export=disable_openai_trace_export
+        )
+        assert len(provider.processors) == 1
+        assert isinstance(provider.processors[0], GenAITracingProcessor)
+    finally:
+        instrumentor.uninstrument()
+        agents.tracing.set_trace_provider(original_provider)
+
+    assert provider.processors == []
+    assert all(
+        agents.Runner.__dict__[name] is method
+        for name, method in runner_methods.items()
+    )

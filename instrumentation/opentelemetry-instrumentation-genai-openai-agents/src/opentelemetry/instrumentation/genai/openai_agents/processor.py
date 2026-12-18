@@ -127,6 +127,13 @@ class GenAITracingProcessor(TracingProcessor):
         # are intentionally ignored. LLM-level spans come from the openai
         # instrumentation; the rest have no semconv yet.
 
+    def on_function_tool_call_id(
+        self, span: Span[FunctionSpanData], call_id: str
+    ) -> None:
+        invocation = self._invocations.get(span)
+        if call_id and isinstance(invocation, ToolInvocation):
+            invocation.tool_call_id = call_id
+
     def on_span_end(self, span: Span[Any]) -> None:
         self._agent_spans.pop(span.span_id, None)
         invocation = self._invocations.pop(span, None)
