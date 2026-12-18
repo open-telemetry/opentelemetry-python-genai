@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Exercise the latest supported CrewAI release with workspace instrumentation.
-crewai~=1.15.52
+# crewai 1.15.53 moved instructor (jinja2) to an extra while importing jinja2 at import time.
+crewai~=1.15.52,!=1.15.53
 
 -e util/opentelemetry-util-genai
 -e instrumentation/opentelemetry-instrumentation-genai-crewai
