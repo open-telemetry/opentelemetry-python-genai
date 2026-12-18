@@ -12,7 +12,7 @@ import pytest
 from opentelemetry.instrumentation.genai.smolagents import (
     SmolagentsInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -37,7 +37,13 @@ class MultimodalScenario(Scenario):
     """
 
     expected_spans = {"chat": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = (
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+    )
     expected_violations = IN_PROCESS_GAPS
 
     def run(

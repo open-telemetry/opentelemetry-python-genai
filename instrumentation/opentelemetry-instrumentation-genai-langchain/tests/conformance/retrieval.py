@@ -12,7 +12,7 @@ from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -50,7 +50,7 @@ class _FakeRetriever(BaseRetriever):
 
 class RetrievalScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
     expected_violations = (
         # _FakeRetriever is in-memory and has no backing server.
         ExpectedViolation(

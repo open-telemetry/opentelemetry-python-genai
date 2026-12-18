@@ -13,7 +13,7 @@ from google.genai import Client
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -26,8 +26,11 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class ToolCallingScenario(Scenario):
     expected_spans = {"generate_content": 1, "execute_tool": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         # The SDK invokes the tool with its arguments only, and the Gemini API

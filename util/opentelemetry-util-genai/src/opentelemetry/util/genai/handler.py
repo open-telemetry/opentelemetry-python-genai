@@ -48,13 +48,15 @@ Usage:
 
 from __future__ import annotations
 
-from opentelemetry._logs import (
+from opentelemetry.context import Context, get_value
+from opentelemetry.logs import (
     LoggerProvider,
     get_logger,
 )
-from opentelemetry.context import Context, get_value
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
-from opentelemetry.semconv.schemas import Schemas
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.trace import (
     TracerProvider,
     get_tracer,
@@ -69,6 +71,10 @@ from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._realtime_invocation import (
+    emit_realtime_session_ended_event,
+    emit_realtime_session_started_event,
+)
 from opentelemetry.util.genai._retrieval_invocation import (
     SuppressedRetrievalInvocation,
 )
@@ -84,15 +90,18 @@ from opentelemetry.util.genai.invocation import (
     CLIENT_RETRIEVAL_CONTEXT_KEY,
     EmbeddingData,
     EmbeddingInvocation,
+    Error,
     FetchResponseData,
     FetchResponseInvocation,
     InferenceData,
     InferenceInvocation,
     LocalAgentInvocation,
+    RealtimeInferenceInvocation,
     RemoteAgentInvocation,
     RetrievalData,
     RetrievalInvocation,
     ToolInvocation,
+    UserSpeechInvocation,
     WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import (
@@ -101,6 +110,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
+
+_SCHEMA_URL = "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
 
 
 class TelemetryHandler:
@@ -133,7 +144,6 @@ class TelemetryHandler:
                 content-capturing mode. When None, the value is read from
                 OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT.
         """
-        schema_url = Schemas.V1_37_0.value
         # The scope name and version must describe the same library, so a
         # version passed without a name is dropped rather than pinned onto the
         # util's own scope name.
@@ -145,20 +155,20 @@ class TelemetryHandler:
             instrumentation_scope_name,
             version,
             tracer_provider,
-            schema_url=schema_url,
+            schema_url=_SCHEMA_URL,
         )
         meter: Meter = get_meter(
             instrumentation_scope_name,
             version,
             meter_provider=meter_provider,
-            schema_url=schema_url,
+            schema_url=_SCHEMA_URL,
         )
         self._instruments = _Instruments(meter)
         self._logger = get_logger(
             instrumentation_scope_name,
-            version,
-            logger_provider,
-            schema_url=schema_url,
+            version=version,
+            logger_provider=logger_provider,
+            schema_url=_SCHEMA_URL,
         )
         self._content_capturing_mode = (
             get_content_capturing_mode()
@@ -296,6 +306,113 @@ class TelemetryHandler:
             conversation_id=conversation_id,
         )
 
+    def realtime_inference(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        realtime_session_id: str | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+        _attach_to_context: bool = False,
+        conversation_id: str | None = None,
+    ) -> RealtimeInferenceInvocation:
+        """Returns a ``realtime_inference`` invocation. Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
+        return RealtimeInferenceInvocation(
+            self._tracer,
+            self._instruments,
+            self._logger,
+            self._completion_hook,
+            provider=provider,
+            request_model=request_model,
+            server_address=server_address,
+            server_port=server_port,
+            realtime_session_id=realtime_session_id,
+            error_type_resolver=error_type_resolver,
+            content_capturing_mode=self._content_capturing_mode,
+            context=context,
+            _attach_to_context=_attach_to_context,
+            conversation_id=conversation_id,
+        )
+
+    def user_speech(
+        self,
+        *,
+        provider: str | None = None,
+        realtime_session_id: str | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+        _attach_to_context: bool = False,
+    ) -> UserSpeechInvocation:
+        """Returns a ``user_speech`` invocation (INTERNAL span kind). Starts span when called.
+
+        Does not attach the span to the current context on creation; use
+        ``with invocation:`` or ``invocation.activate()`` to make it current.
+        """
+        return UserSpeechInvocation(
+            self._tracer,
+            self._instruments,
+            self._logger,
+            provider=provider,
+            realtime_session_id=realtime_session_id,
+            error_type_resolver=error_type_resolver,
+            content_capturing_mode=self._content_capturing_mode,
+            context=context,
+            _attach_to_context=_attach_to_context,
+        )
+
+    def emit_realtime_session_started(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        realtime_session_id: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        context: Context | None = None,
+    ) -> None:
+        """Emit a ``gen_ai.client.realtime_session.started`` event."""
+        emit_realtime_session_started_event(
+            self._logger,
+            provider,
+            request_model=request_model,
+            realtime_session_id=realtime_session_id,
+            server_address=server_address,
+            server_port=server_port,
+            context=context,
+        )
+
+    def emit_realtime_session_ended(
+        self,
+        provider: str,
+        *,
+        request_model: str | None = None,
+        realtime_session_id: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        error: Error | BaseException | None = None,
+        error_type_resolver: ErrorTypeResolver | None = None,
+        context: Context | None = None,
+    ) -> None:
+        """Emit a ``gen_ai.client.realtime_session.ended`` event."""
+        emit_realtime_session_ended_event(
+            self._logger,
+            provider,
+            request_model=request_model,
+            realtime_session_id=realtime_session_id,
+            server_address=server_address,
+            server_port=server_port,
+            error=error,
+            error_type_resolver=error_type_resolver,
+            context=context,
+        )
+
     def embedding(
         self,
         provider: str,
@@ -357,6 +474,9 @@ class TelemetryHandler:
         the fetched response's token counts must not be recorded here.
 
         Args:
+            request_stream: Set to ``True`` when the fetch request is made in
+                streaming mode (recorded as ``gen_ai.request.stream`` on the
+                span only when ``True``).
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
@@ -399,6 +519,7 @@ class TelemetryHandler:
         tool_description: str | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
+        conversation_id: str | None = None,
     ) -> ToolInvocation:
         """Returns a Tool invocation. Starts span when called.
 
@@ -413,6 +534,9 @@ class TelemetryHandler:
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
+
+        ``context`` parents the span and becomes the base of the invocation's
+        own context. ``conversation_id`` overrides the one inherited from it.
 
         Only set data attributes on the invocation object, do not modify the span or context.
         Recommended to set ``invocation.arguments`` and ``invocation.tool_result`` on the
@@ -430,6 +554,7 @@ class TelemetryHandler:
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,
+            conversation_id=conversation_id,
         )
 
     def invoke_local_agent(
@@ -452,6 +577,9 @@ class TelemetryHandler:
 
         Use for agents running within the same process (e.g. LangChain, CrewAI).
 
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
+
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
 
@@ -472,12 +600,13 @@ class TelemetryHandler:
 
     def invoke_remote_agent(
         self,
-        provider: str,
+        provider: str | None = None,
         *,
         request_model: str | None = None,
         server_address: str | None = None,
         server_port: int | None = None,
         agent_name: str | None = None,
+        request_stream: bool | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
         conversation_id: str | None = None,
@@ -485,13 +614,22 @@ class TelemetryHandler:
         """Returns an agent invocation (CLIENT span kind). Starts span when called.
 
         Args:
+            provider: Optional GenAI provider name of the remote agent service
+                (e.g. ``"openai"``, ``"aws.bedrock"``). Omit when the provider
+                is unknown (such as self-hosted A2A endpoints); do not set it
+                to a protocol or framework name. Recorded as
+                ``gen_ai.provider.name`` on the span and metrics only when
+                provided.
+            request_stream: Set to ``True`` when the remote agent request is
+                made in streaming mode (recorded as ``gen_ai.request.stream``
+                on the span only when ``True``).
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
 
-        Use for agents invoked over a remote service (e.g. OpenAI Assistants, AWS Bedrock).
+        Use for agents invoked over a remote service (e.g. OpenAI Assistants, AWS Bedrock, A2A).
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
@@ -506,6 +644,7 @@ class TelemetryHandler:
             provider=provider,
             request_model=request_model,
             agent_name=agent_name,
+            request_stream=request_stream,
             server_address=server_address,
             server_port=server_port,
             content_capturing_mode=self._content_capturing_mode,
@@ -525,11 +664,17 @@ class TelemetryHandler:
         """Returns a Workflow invocation. Starts a span when called.
 
         Args:
+            name: The workflow name, recorded as ``gen_ai.agent.name``. It must
+                have low cardinality; leave it unset rather than passing a
+                framework default or type name.
             context: An optional OpenTelemetry Context to parent the span.
 
         Returned object can be used as a ContextManager which automatically calls `stop` or `fail`
         to finalize the span upon exiting. If not used as a ContextManager, the caller is
         responsible for calling `stop` or `fail` to finalize the span.
+
+        Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+        or workflow invocation.
 
         ``context`` parents the span and becomes the base of the invocation's
         own context. ``conversation_id`` overrides the one inherited from it.
@@ -541,7 +686,8 @@ class TelemetryHandler:
             self._instruments,
             self._logger,
             self._completion_hook,
-            name,
+            operation_name=GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value,
+            agent_name=name,
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,

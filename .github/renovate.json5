@@ -7,6 +7,7 @@
   // Wait 3 days before proposing updates to allow PyPI / upstream registries
   // to quarantine compromised releases (e.g. LiteLLM v1.107.0).
   "minimumReleaseAge": "3 days",
+  "rebaseWhen": "behind-base-branch",
   // requirements.oldest.txt pins exist to test against the oldest
   // supported versions and must not be auto-updated. The openai
   // requirements.v1.txt pins the last 1.x release before `custom_tool_call`
@@ -34,8 +35,7 @@
       "customType": "regex",
       "managerFilePatterns": ["/^versions\\.env$/"],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) versioning=(?<versioning>\\S+)\\s+WEAVER_VERSION=(?<currentValue>\\S+)",
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) packageName=(?<packageName>\\S+) versioning=(?<versioning>\\S+)\\s+SEMCONV_GENAI_REF=(?<currentValue>\\S+)"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) versioning=(?<versioning>\\S+)\\s+(?:WEAVER_VERSION|SEMCONV_GENAI_REF)=(?<currentValue>\\S+)"
       ]
     },
     {
@@ -65,8 +65,8 @@
       "schedule": ["before 8am every weekday"]
     },
     {
-      // typecheck-py314 and docs stay on 3.14: crewai and weaviate-client
-      // deps have no Python 3.15 wheels yet (see tox.ini).
+      // typecheck-py314 stays on 3.14: crewai deps have no Python 3.15
+      // wheels yet (see tox.ini).
       "matchManagers": ["github-actions"],
       "matchDepNames": ["python"],
       "matchCurrentValue": "3.14",
@@ -89,6 +89,14 @@
       "allowedVersions": "<2.9"
     },
     {
+      // Keep coverage on DSPy 3.4's standalone ReActV2.forward/aforward methods.
+      "matchFileNames": [
+        "instrumentation/opentelemetry-instrumentation-genai-dspy/tests/requirements.v3.4.txt"
+      ],
+      "matchPackageNames": ["dspy"],
+      "allowedVersions": "<3.5"
+    },
+    {
       "matchUpdateTypes": ["minor", "major"],
       "schedule": ["before 8am on Monday"]
     },
@@ -102,6 +110,32 @@
       "schedule": [
         "before 8am on Tuesday"
       ]
+    },
+    // Library families whose versions depend on each other (e.g. langchain-aws
+    // requires a newer boto3) are bumped together so each PR resolves.
+    {
+      "groupName": "aws",
+      "matchPackageNames": ["boto3", "botocore", "aiobotocore", "langchain-aws"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "schedule": ["before 8am on Monday"]
+    },
+    {
+      "groupName": "openai",
+      "matchPackageNames": ["openai", "openai-agents", "langchain-openai"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "schedule": ["before 8am on Monday"]
+    },
+    {
+      "groupName": "anthropic",
+      "matchPackageNames": ["anthropic", "langchain-anthropic", "claude-agent-sdk"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "schedule": ["before 8am on Monday"]
+    },
+    {
+      "groupName": "google genai",
+      "matchPackageNames": ["google-genai", "google-auth", "langchain-google-genai"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "schedule": ["before 8am on Monday"]
     }
   ],
   "labels": [

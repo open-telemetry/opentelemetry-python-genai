@@ -8,47 +8,23 @@
 
 set -ev
 
-if [[ -z $PRIOR_VERSION_WHEN_PATCH ]]; then
-    # this was not a patch release, so the version exists already in the CHANGELOG.md
+# patch releases come from backport branches, so the version is not in main's CHANGELOG.md yet
 
-    # update the release date
-    date=$(gh release view $RELEASE_TAG --json publishedAt --jq .publishedAt | sed 's/T.*//')
-    sed -Ei "s/## Version ${VERSION}.*/## Version ${VERSION} ($date)/" ${CHANGELOG}
+# copy the portion above the top-most release, not including the heading
+sed -n "0,/^## Version /{ /^## Version /!p }" ${CHANGELOG} > /tmp/CHANGELOG.md
 
-    # the entries are copied over from the release branch to support workflows
-    # where change log entries may be updated after preparing the release branch
+# add the heading
+date=$(gh release view $RELEASE_TAG --json publishedAt --jq .publishedAt | sed 's/T.*//')
+echo "## Version ${VERSION} ($date)" >> /tmp/CHANGELOG.md
 
-    # copy the portion above the release, up to and including the heading
-    sed -n "0,/^## Version ${VERSION} ($date)/p" ${CHANGELOG} > /tmp/CHANGELOG.md
+# copy the release notes
+cat /tmp/CHANGELOG_SECTION.md >> /tmp/CHANGELOG.md
 
-    # copy the release notes
-    cat /tmp/CHANGELOG_SECTION.md >> /tmp/CHANGELOG.md
+# copy the portion starting from the top-most release
+sed -n "/^## Version /,\$p" ${CHANGELOG} >> /tmp/CHANGELOG.md
 
-    # copy the portion below the release
-    sed -n "0,/^## Version ${VERSION} /d;0,/^## Version /{/^## Version/!d};p" ${CHANGELOG} \
-        >> /tmp/CHANGELOG.md
-
-    # update the real CHANGELOG.md
-    cp /tmp/CHANGELOG.md ${CHANGELOG}
-else
-    # this was a patch release, so the version does not exist already in the CHANGELOG.md
-
-    # copy the portion above the top-most release, not including the heading
-    sed -n "0,/^## Version /{ /^## Version /!p }" ${CHANGELOG} > /tmp/CHANGELOG.md
-
-    # add the heading
-    date=$(gh release view $RELEASE_TAG --json publishedAt --jq .publishedAt | sed 's/T.*//')
-    echo "## Version ${VERSION} ($date)" >> /tmp/CHANGELOG.md
-
-    # copy the release notes
-    cat /tmp/CHANGELOG_SECTION.md >> /tmp/CHANGELOG.md
-
-    # copy the portion starting from the top-most release
-    sed -n "/^## Version /,\$p" ${CHANGELOG} >> /tmp/CHANGELOG.md
-
-    # update the real CHANGELOG.md
-    cp /tmp/CHANGELOG.md ${CHANGELOG}
-fi
+# update the real CHANGELOG.md
+cp /tmp/CHANGELOG.md ${CHANGELOG}
 
 # remove any changelog fragments on main that were included in this release section
 changelog_dir="$(dirname "${CHANGELOG}")/.changelog"

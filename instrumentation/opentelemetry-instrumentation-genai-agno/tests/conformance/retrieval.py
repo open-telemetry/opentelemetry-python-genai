@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 from agno.knowledge.knowledge import Document, Knowledge
 
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -23,7 +23,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 class RetrievalScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",

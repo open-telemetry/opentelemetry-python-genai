@@ -122,7 +122,7 @@ already-configured `vcr`, so a cassette-based scenario just calls
 from typing import Any
 
 from opentelemetry.instrumentation.genai.<lib> import <Lib>Instrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
@@ -132,7 +132,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 
@@ -228,7 +228,7 @@ from opentelemetry.test_util_genai.conformance import Scenario
 
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 2}  # initial turn + follow-up with tool results
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.inference.duration",)
 
     def run(
         self, *, tracer_provider, meter_provider, logger_provider, vcr

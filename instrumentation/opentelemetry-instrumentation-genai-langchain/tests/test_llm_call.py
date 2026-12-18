@@ -37,7 +37,6 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -318,7 +317,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metric_names
+    assert "gen_ai.client.inference.duration" in metric_names
 
 
 @pytest.mark.skipif(
@@ -371,6 +370,110 @@ def test_chat_openai_chat_prompt_template(
     assert not any(
         k.startswith("gen_ai.prompt.variable.") for k in chat_span.attributes
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+@pytest.mark.parametrize(
+    "token_usage",
+    [
+        pytest.param(None, id="provider-usage"),
+        pytest.param(
+            {"prompt_tokens": 0, "completion_tokens": 0},
+            id="zero",
+        ),
+        pytest.param({"prompt_tokens": 11}, id="input-only"),
+        pytest.param({"completion_tokens": 7}, id="output-only"),
+        pytest.param({}, id="missing"),
+    ],
+)
+async def test_chat_openai_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    token_usage,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_openai_gpt_3_5_turbo_model,
+    vcr,
+    monkeypatch,
+):
+    create_chat_result = ChatOpenAI._create_chat_result
+
+    def without_message_usage(self, response, generation_info=None):
+        result = create_chat_result(self, response, generation_info)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        if token_usage is not None:
+            result.llm_output["token_usage"] = token_usage
+        return result
+
+    monkeypatch.setattr(
+        ChatOpenAI, "_create_chat_result", without_message_usage
+    )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        with vcr.use_cassette(
+            _openai_cassette_name(
+                chat_openai_gpt_3_5_turbo_model,
+                "test_chat_openai_gpt_3_5_turbo_model_llm_call",
+            )
+        ):
+            response = (
+                await chat_openai_gpt_3_5_turbo_model.ainvoke(messages)
+                if asynchronous
+                else chat_openai_gpt_3_5_turbo_model.invoke(messages)
+            )
+    assert response.content == "The capital of France is Paris."
+    assert response.usage_metadata is None
+
+    usage = response.response_metadata["token_usage"]
+    expected = {
+        "input": usage.get("prompt_tokens"),
+        "output": usage.get("completion_tokens"),
+    }
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, count in (
+        (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, expected["input"]),
+        (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, expected["output"]),
+    ):
+        if count is None:
+            assert attribute not in span.attributes
+        else:
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    expected_metrics = {
+        f"gen_ai.client.inference.operation.{direction}_tokens": (
+            1,
+            0 if count is None else count,
+        )
+        for direction, count in expected.items()
+    }
+    points = [
+        (metric.name, (point.count, point.sum))
+        for resource in metrics_data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
+    ]
+    assert sorted(points) == sorted(expected_metrics.items())
 
 
 # span_exporter, metric_reader, log_exporter, start_instrumentation, chat_openai_gpt_3_5_turbo_model are coming from fixtures defined in conftest.py
@@ -430,11 +533,20 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     assert len(resource_metrics) == 1
 
     metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 2
+    assert {metric.name for metric in metrics} == {
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+    }
     for metric in metrics:
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION:
+        if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
+        if metric.name in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        ):
             assert_token_usage_metric(metric, spans[0])
 
     # verify logs
@@ -516,10 +628,26 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert metrics_data is not None
     resource_metrics = metrics_data.resource_metrics
     assert len(resource_metrics) == 1
-    metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 1
-    assert metrics[0].name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
-    assert_duration_metric_when_error(metrics[0], spans[0])
+    metrics = {
+        metric.name: metric
+        for metric in resource_metrics[0].scope_metrics[0].metrics
+    }
+    token_histograms = (
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    )
+    assert set(metrics) == {
+        "gen_ai.client.inference.duration",
+        *token_histograms,
+    }
+    assert_duration_metric_when_error(
+        metrics["gen_ai.client.inference.duration"], spans[0]
+    )
+    for name in token_histograms:
+        (point,) = metrics[name].data.data_points
+        assert point.count == 1
+        assert point.sum == 0
+        assert point.attributes[error_attributes.ERROR_TYPE] == error_type
 
     # verify logs: the operation details event and the exception event
     logs = log_exporter.get_finished_logs()
@@ -1574,11 +1702,11 @@ def assert_duration_metric_attributes_when_error(attributes, parent_span):
 
 def assert_token_usage_metric(metric, parent_span):
     assert metric is not None
-    assert len(metric.data.data_points) == 2
+    assert len(metric.data.data_points) == 1
 
     assert metric.data.data_points[0].sum > 0
     assert_token_usage_metric_attributes(
-        metric.data.data_points[0].attributes, parent_span, "input"
+        metric.data.data_points[0].attributes, parent_span
     )
     assert_exemplars(
         metric.data.data_points[0].exemplars,
@@ -1586,19 +1714,9 @@ def assert_token_usage_metric(metric, parent_span):
         parent_span,
     )
 
-    assert metric.data.data_points[1].sum > 0
-    assert_token_usage_metric_attributes(
-        metric.data.data_points[1].attributes, parent_span, "output"
-    )
-    assert_exemplars(
-        metric.data.data_points[1].exemplars,
-        metric.data.data_points[1].sum,
-        parent_span,
-    )
 
-
-def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
-    assert len(attributes) == 5
+def assert_token_usage_metric_attributes(attributes, parent_span):
+    assert len(attributes) == 4
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1612,7 +1730,8 @@ def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
         attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == parent_span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
     )
-    assert attributes.get(gen_ai_attributes.GEN_AI_TOKEN_TYPE) == token_type
+    assert "gen_ai.token.type" not in attributes
+    assert "gen_ai.token.modality" not in attributes
 
 
 def assert_exemplars(exemplars, datapoint_sum, parent_span):
@@ -1962,6 +2081,88 @@ def test_chat_anthropic_claude_sonnet_cache_token_details(
         )
 
 
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_chat_anthropic_claude_sonnet_cache_token_details")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_chat_anthropic_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_anthropic_claude_sonnet,
+    monkeypatch,
+):
+    format_output = ChatAnthropic._format_output
+
+    def without_message_usage(self, data, **kwargs):
+        result = format_output(self, data, **kwargs)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        return result
+
+    monkeypatch.setattr(ChatAnthropic, "_format_output", without_message_usage)
+
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model": "claude-sonnet-5-5", "temperature": None}
+    )
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(
+                content=[
+                    {
+                        "type": "text",
+                        "text": "You are a helpful assistant! " * 500,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            ),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        for _ in range(2):
+            response = (
+                await llm.ainvoke(messages)
+                if asynchronous
+                else llm.invoke(messages)
+            )
+            assert response.usage_metadata is None
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        for attribute, count in (
+            (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, 5017),
+            (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, 14),
+        ):
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metrics = metrics_data.resource_metrics[0].scope_metrics[0].metrics
+    expected_metrics = {
+        "gen_ai.client.inference.operation.input_tokens": (2, 10034),
+        "gen_ai.client.inference.operation.output_tokens": (2, 28),
+    }
+    token_points = [
+        (metric.name, (point.count, point.sum))
+        for metric in metrics
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
+    ]
+    assert sorted(token_points) == sorted(expected_metrics.items())
+
+
 def test_chat_openai_streamed_response_model(
     span_exporter,
     start_instrumentation,
@@ -2046,4 +2247,30 @@ def test_chat_openai_astreamed_response_model(
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == "gpt-3.5-turbo-0125"
+    )
+
+
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
+def test_mistral_provider_name(
+    span_exporter,
+    start_instrumentation,
+    ls_provider,
+):
+    class _FakeMistralChatModel(FakeMessagesListChatModel):
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {
+                "ls_provider": ls_provider,
+                "ls_model_name": "mistral-large-latest",
+                "ls_model_type": "chat",
+            }
+
+    model = _FakeMistralChatModel(responses=[AIMessage(content="Paris")])
+    response = model.invoke([HumanMessage(content="Capital of France?")])
+    assert response.content == "Paris"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert (
+        span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
+        == "mistral"
     )

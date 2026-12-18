@@ -16,8 +16,8 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
@@ -34,9 +34,8 @@ from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
 )
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.trace.status import StatusCode
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import (
     Blob,
     BlobPart,
@@ -62,6 +61,7 @@ from opentelemetry.util.genai.types import (
     TextPart,
     ToolCallRequestPart,
     ToolCallResponsePart,
+    TranscriptionPart,
     Uri,
     UriPart,
 )
@@ -420,6 +420,10 @@ class TestTelemetryHandler(unittest.TestCase):
         )
         factories = (
             ("inference", lambda: handler.inference("test-provider")),
+            (
+                "realtime_inference",
+                lambda: handler.realtime_inference("test-provider"),
+            ),
             ("local_agent", handler.invoke_local_agent),
             (
                 "remote_agent",
@@ -511,11 +515,14 @@ class TestTelemetryHandler(unittest.TestCase):
         parts = [
             TextPart(content=""),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             CompactionPart(id="", content=""),
             BlobPart(
                 mime_type=None, modality=Modality.IMAGE, content=b"\x00\xff"
             ),
+            BlobPart(mime_type="video/mp4", modality=Modality.VIDEO),
+            BlobPart(mime_type=None, modality=Modality.IMAGE),
             FilePart(
                 mime_type="application/pdf", modality="document", file_id=""
             ),
@@ -535,9 +542,16 @@ class TestTelemetryHandler(unittest.TestCase):
         expected = (
             {"content": "", "type": "text"},
             {"content": "thinking", "type": "reasoning"},
+            {"content": "spoken", "type": "transcription"},
             {"type": "compaction"},
             {"id": "", "content": "", "type": "compaction"},
             {"modality": "image", "content": b"\x00\xff", "type": "blob"},
+            {
+                "mime_type": "video/mp4",
+                "modality": "video",
+                "type": "blob",
+            },
+            {"modality": "image", "type": "blob"},
             {
                 "mime_type": "application/pdf",
                 "modality": "document",
@@ -989,10 +1003,7 @@ class TestTelemetryHandler(unittest.TestCase):
             instrumentation = getattr(span, "instrumentation_info", None)
 
         assert instrumentation is not None
-        assert (
-            getattr(instrumentation, "schema_url", None)
-            == Schemas.V1_37_0.value
-        )
+        assert getattr(instrumentation, "schema_url", None) == _SCHEMA_URL
 
     @patch.dict(
         os.environ,
@@ -1013,9 +1024,7 @@ class TestTelemetryHandler(unittest.TestCase):
 
         logs = self.log_exporter.get_finished_logs()
         self.assertEqual(len(logs), 1)
-        self.assertEqual(
-            logs[0].instrumentation_scope.schema_url, Schemas.V1_37_0.value
-        )
+        self.assertEqual(logs[0].instrumentation_scope.schema_url, _SCHEMA_URL)
 
     @patch.dict(
         os.environ,
@@ -1722,6 +1731,27 @@ class TestTelemetryHandler(unittest.TestCase):
         assert attrs["gen_ai.request.previous_response.id"] == "resp_123"
         assert attrs["gen_ai.conversation.compacted"] is True
 
+    def test_inference_service_tier(self):
+        invocation = self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        )
+        invocation.request_service_tier = "auto"
+        invocation.response_service_tier = "default"
+        invocation.stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs["gen_ai.request.service_tier"] == "auto"
+        assert attrs["gen_ai.response.service_tier"] == "default"
+
+    def test_inference_service_tier_omitted_when_unset(self):
+        self.telemetry_handler.inference(
+            "test-provider", request_model="test-model"
+        ).stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert "gen_ai.request.service_tier" not in attrs
+        assert "gen_ai.response.service_tier" not in attrs
+
     def test_inference_prompt_template_attributes(self):
         invocation = self.telemetry_handler.inference(
             "test-provider", request_model="test-model"
@@ -1965,6 +1995,12 @@ class TestRole(unittest.TestCase):
 
         self.assertEqual(serialized["role"], "assistant")
 
+    def test_str_and_format_return_the_value(self) -> None:
+        for role in Role:
+            with self.subTest(role=role):
+                self.assertEqual(str(role), role.value)
+                self.assertEqual(f"{role}", role.value)
+
 
 class TestModality(unittest.TestCase):
     def test_values(self) -> None:
@@ -2002,8 +2038,10 @@ class TestMessageModels(unittest.TestCase):
             RetrievalDocument(),
             TextPart(content="hello"),
             ReasoningPart(content="thinking"),
+            TranscriptionPart(content="spoken"),
             CompactionPart(),
             BlobPart(mime_type=None, modality="image", content=b"data"),
+            BlobPart(mime_type=None, modality="image"),
             FilePart(mime_type=None, modality="document", file_id="file"),
             UriPart(
                 mime_type=None, modality="image", uri="https://example.test"
@@ -2666,6 +2704,48 @@ class TestObjectToAnyValue(unittest.TestCase):
             {"id": "", "score": 0.0},
         )
         self.assertEqual(object_to_any_value(RetrievalDocument()), {})
+        empty_blob = BlobPart(
+            mime_type="image/png", modality="image", content=b""
+        )
+        self.assertEqual(
+            dict(empty_blob),
+            {
+                "mime_type": "image/png",
+                "modality": "image",
+                "content": b"",
+                "type": "blob",
+            },
+        )
+        self.assertEqual(
+            object_to_any_value(empty_blob),
+            {
+                "mime_type": "image/png",
+                "modality": "image",
+                "content": b"",
+                "type": "blob",
+            },
+        )
+
+    def test_blob_part_optional_content(self):
+        video_blob = BlobPart(mime_type="video/mp4", modality=Modality.VIDEO)
+        self.assertIsNone(video_blob.content)
+        self.assertEqual(
+            dict(video_blob),
+            {"mime_type": "video/mp4", "modality": "video", "type": "blob"},
+        )
+        self.assertEqual(
+            object_to_any_value(video_blob),
+            {"mime_type": "video/mp4", "modality": "video", "type": "blob"},
+        )
+
+        minimal_blob = BlobPart(mime_type=None, modality="image", content=None)
+        self.assertEqual(
+            dict(minimal_blob), {"modality": "image", "type": "blob"}
+        )
+        self.assertEqual(
+            object_to_any_value(minimal_blob),
+            {"modality": "image", "type": "blob"},
+        )
 
     def test_genai_types_omit_unset_tool_definition_parameters(self):
         self.assertEqual(
