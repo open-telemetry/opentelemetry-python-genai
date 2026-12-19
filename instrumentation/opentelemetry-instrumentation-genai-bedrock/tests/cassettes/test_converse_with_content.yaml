@@ -19,14 +19,11 @@ interactions:
           "stopSequences": [
             "|"
           ]
-        },
-        "serviceTier": {
-          "type": "priority"
         }
       }
     headers:
       Content-Length:
-      - '207'
+      - '170'
       Content-Type:
       - !!binary |
         YXBwbGljYXRpb24vanNvbg==
@@ -80,7 +77,7 @@ interactions:
       Connection:
       - keep-alive
       Content-Length:
-      - '250'
+      - '283'
       Content-Type:
       - application/json
       Date:

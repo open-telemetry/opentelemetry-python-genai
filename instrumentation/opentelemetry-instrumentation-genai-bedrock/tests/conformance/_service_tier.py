@@ -14,7 +14,7 @@ _TIMING_METRICS = (
 def assert_service_tier(
     report: LiveCheckReport,
     *,
-    request: str,
+    request: str | None,
     response: str,
     timing_response: str | None = None,
 ) -> None:
@@ -28,7 +28,7 @@ def assert_service_tier(
         for entry in report["samples"]
         if "span" in entry
     ]
-    assert span_attrs["gen_ai.request.service_tier"] == request
+    assert span_attrs.get("gen_ai.request.service_tier") == request
     assert span_attrs["gen_ai.response.service_tier"] == response
 
     for entry in report["samples"]:

@@ -9,6 +9,7 @@ from typing import Any
 
 import botocore.session
 import pytest
+from aiobotocore.response import StreamingBody as AioStreamingBody
 from botocore.exceptions import IncompleteReadError
 from botocore.response import StreamingBody
 
@@ -16,6 +17,8 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+
+from .test_async import _FakeHTTPResponse
 
 GEN_AI_REQUEST_SERVICE_TIER = "gen_ai.request.service_tier"
 GEN_AI_RESPONSE_SERVICE_TIER = "gen_ai.response.service_tier"
@@ -29,7 +32,7 @@ NON_TIMING_METRICS = (
     "gen_ai.client.inference.operation.output_tokens",
 )
 
-NOVA_MODEL_ID = "amazon.nova-micro-v1:0"
+NOVA_MODEL_ID = "us.amazon.nova-2-lite-v1:0"
 NOVA_MESSAGES = [{"role": "user", "content": [{"text": "Say this is a test"}]}]
 NOVA_INFERENCE_CONFIG = {
     "maxTokens": 10,
@@ -37,6 +40,13 @@ NOVA_INFERENCE_CONFIG = {
     "topP": 1,
     "stopSequences": ["|"],
 }
+NOVA_INVOKE_BODY = json.dumps(
+    {
+        "schemaVersion": "messages-v1",
+        "messages": NOVA_MESSAGES,
+        "inferenceConfig": {"maxTokens": 10, "temperature": 0.8, "topP": 0.9},
+    }
+)
 LLAMA_MODEL_ID = "meta.llama3-8b-instruct-v1:0"
 LLAMA_BODY = json.dumps(
     {
@@ -88,7 +98,7 @@ def _assert_metrics_tier(
 
 @requires_service_tier
 @pytest.mark.vcr
-@pytest.mark.cassette("test_converse_with_content")
+@pytest.mark.cassette("test_converse_service_tier")
 def test_converse_service_tier(
     bedrock_client: Any,
     instrument_no_content: Any,
@@ -105,32 +115,13 @@ def test_converse_service_tier(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
     assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "priority"
-    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
-    _assert_metrics_tier(metric_reader, NON_TIMING_METRICS, "default")
-
-
-@pytest.mark.vcr
-@pytest.mark.cassette("test_converse_no_content")
-def test_converse_without_service_tier(
-    bedrock_client: Any,
-    instrument_no_content: Any,
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    bedrock_client.converse(
-        modelId=NOVA_MODEL_ID,
-        messages=NOVA_MESSAGES,
-        inferenceConfig=NOVA_INFERENCE_CONFIG,
-    )
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert GEN_AI_REQUEST_SERVICE_TIER not in span.attributes
-    assert GEN_AI_RESPONSE_SERVICE_TIER not in span.attributes
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "priority"
+    _assert_metrics_tier(metric_reader, NON_TIMING_METRICS, "priority")
 
 
 @requires_service_tier
 @pytest.mark.vcr
-@pytest.mark.cassette("test_converse_stream_with_content")
+@pytest.mark.cassette("test_converse_stream_service_tier")
 def test_converse_stream_service_tier_in_last_event(
     bedrock_client: Any,
     instrument_no_content: Any,
@@ -156,7 +147,7 @@ def test_converse_stream_service_tier_in_last_event(
 
 @requires_service_tier
 @pytest.mark.vcr
-@pytest.mark.cassette("test_invoke_model_llama_conformance")
+@pytest.mark.cassette("test_invoke_model_service_tier")
 def test_invoke_model_service_tier(
     bedrock_client: Any,
     instrument_no_content: Any,
@@ -164,7 +155,7 @@ def test_invoke_model_service_tier(
     metric_reader: InMemoryMetricReader,
 ) -> None:
     response = bedrock_client.invoke_model(
-        modelId=LLAMA_MODEL_ID, body=LLAMA_BODY, serviceTier="flex"
+        modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
     )
     response["body"].read()
 
@@ -194,9 +185,9 @@ def test_invoke_model_stream_service_tier_on_first_chunk(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
     assert GEN_AI_REQUEST_SERVICE_TIER not in span.attributes
-    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "priority"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
     _assert_metrics_tier(
-        metric_reader, NON_TIMING_METRICS + TIMING_METRICS, "priority"
+        metric_reader, NON_TIMING_METRICS + TIMING_METRICS, "default"
     )
 
 
@@ -206,7 +197,7 @@ def _truncate_body(parsed: dict[str, Any], **_: Any) -> None:
 
 @requires_service_tier
 @pytest.mark.vcr
-@pytest.mark.cassette("test_invoke_model_llama_conformance")
+@pytest.mark.cassette("test_invoke_model_service_tier")
 def test_invoke_model_body_read_failure_keeps_service_tier(
     bedrock_client: Any,
     instrument_no_content: Any,
@@ -218,8 +209,65 @@ def test_invoke_model_body_read_failure_keeps_service_tier(
     )
     with pytest.raises(IncompleteReadError):
         bedrock_client.invoke_model(
-            modelId=LLAMA_MODEL_ID, body=LLAMA_BODY, serviceTier="flex"
+            modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
         )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert (
+        span.attributes["error.type"]
+        == "botocore.exceptions.IncompleteReadError"
+    )
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "flex"
+    _assert_metrics_tier(
+        metric_reader, ("gen_ai.client.inference.duration",), "flex"
+    )
+
+
+@requires_service_tier
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_service_tier")
+async def test_async_invoke_model_service_tier(
+    async_bedrock_client: Any,
+    instrument_no_content: Any,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    response = await async_bedrock_client.invoke_model(
+        modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
+    )
+    await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "flex"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "flex"
+    _assert_metrics_tier(metric_reader, NON_TIMING_METRICS, "flex")
+
+
+def _truncate_async_body(parsed: dict[str, Any], **_: Any) -> None:
+    parsed["body"] = AioStreamingBody(_FakeHTTPResponse(b"{}"), 1000)
+
+
+@requires_service_tier
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_service_tier")
+async def test_async_invoke_model_body_read_failure_keeps_service_tier(
+    async_bedrock_client: Any,
+    instrument_no_content: Any,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    async_bedrock_client.meta.events.register(
+        "after-call.bedrock-runtime.InvokeModel", _truncate_async_body
+    )
+    response = await async_bedrock_client.invoke_model(
+        modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
+    )
+    with pytest.raises(IncompleteReadError):
+        await response["body"].read()
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None

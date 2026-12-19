@@ -61,8 +61,8 @@ class InferenceStreamingScenario(Scenario):
         # ConverseStream reports the tier only in the final metadata event.
         assert_service_tier(
             report,
-            request="priority",
-            response="priority",
+            request=None,
+            response="default",
             timing_response=None,
         )
 
@@ -99,7 +99,6 @@ class InferenceStreamingScenario(Scenario):
                         "topP": 1,
                         "stopSequences": ["|"],
                     },
-                    serviceTier={"type": "priority"},
                 )
                 stream = response.get("stream")
                 if stream:

@@ -4,10 +4,13 @@
 """Test configuration for Amazon Bedrock instrumentation."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
 
+import aiobotocore.session
 import boto3
 import pytest
+import pytest_asyncio
 
 from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -50,6 +53,17 @@ def bedrock_client():
     if endpoint_url:
         kwargs["endpoint_url"] = endpoint_url
     return session.client("bedrock-runtime", **kwargs)
+
+
+@pytest_asyncio.fixture
+async def async_bedrock_client() -> AsyncIterator[Any]:
+    """A real aiobotocore Bedrock runtime client."""
+    session = aiobotocore.session.AioSession()
+    async with session.create_client(
+        "bedrock-runtime",
+        region_name=os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+    ) as client:
+        yield client
 
 
 @pytest.fixture(scope="module")

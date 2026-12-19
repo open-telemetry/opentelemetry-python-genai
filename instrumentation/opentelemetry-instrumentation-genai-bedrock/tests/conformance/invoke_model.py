@@ -46,7 +46,7 @@ class InvokeModelScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_service_tier(report, request="flex", response="flex")
+        assert_service_tier(report, request="default", response="default")
 
     def run(
         self,
@@ -77,6 +77,6 @@ class InvokeModelScenario(Scenario):
                             "top_p": 0.9,
                         }
                     ),
-                    serviceTier="flex",
+                    serviceTier="default",
                 )
                 response["body"].read()

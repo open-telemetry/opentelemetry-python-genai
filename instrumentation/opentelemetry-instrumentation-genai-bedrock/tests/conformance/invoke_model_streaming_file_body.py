@@ -58,7 +58,6 @@ class InvokeModelStreamingFileBodyScenario(InvokeModelStreamingScenario):
                 response = client.invoke_model_with_response_stream(
                     modelId="meta.llama3-8b-instruct-v1:0",
                     body=io.BytesIO(json.dumps(_REQUEST).encode()),
-                    serviceTier="priority",
                 )
                 body = response.get("body")
                 if body:

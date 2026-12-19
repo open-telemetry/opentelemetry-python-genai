@@ -45,7 +45,7 @@ class InferenceScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_service_tier(report, request="priority", response="default")
+        assert_service_tier(report, request=None, response="default")
 
     def run(
         self,
@@ -80,5 +80,4 @@ class InferenceScenario(Scenario):
                         "topP": 1,
                         "stopSequences": ["|"],
                     },
-                    serviceTier={"type": "priority"},
                 )

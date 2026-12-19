@@ -61,9 +61,9 @@ class InvokeModelStreamingScenario(Scenario):
         )
         assert_service_tier(
             report,
-            request="priority",
-            response="priority",
-            timing_response="priority",
+            request=None,
+            response="default",
+            timing_response="default",
         )
 
     def run(
@@ -97,7 +97,6 @@ class InvokeModelStreamingScenario(Scenario):
                             "top_p": 0.9,
                         }
                     ),
-                    serviceTier="priority",
                 )
                 body = response.get("body")
                 if body:
