@@ -358,9 +358,9 @@ def _get_request_service_tier(
         extra_body = client_http_options.extra_body
     if extra_body is not None:
         for key in ("serviceTier", "service_tier"):
-            tier = extra_body.get(key)
-            if isinstance(tier, str):
-                return tier
+            if key in extra_body:
+                tier = extra_body[key]
+                return tier if isinstance(tier, str) else None
     if _CONFIG_HAS_SERVICE_TIER and config.service_tier is not None:
         return config.service_tier.value
     return None

@@ -311,6 +311,13 @@ if "service_tier" in types.GenerateContentConfig.model_fields:
             "priority",
             id="config-extra-body-overrides-config-tier",
         ),
+        pytest.param(
+            "flex",
+            types.HttpOptions(extra_body={"serviceTier": None}),
+            None,
+            None,
+            id="config-extra-body-null-overrides-config-tier",
+        ),
     ]
 
 
