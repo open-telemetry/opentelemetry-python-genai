@@ -17,6 +17,10 @@ from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
 from opentelemetry.instrumentation.google_genai.allowlist_util import AllowList
+from opentelemetry.instrumentation.google_genai.generate_content import (
+    _get_client_http_options,
+    _get_request_service_tier,
+)
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
 )
@@ -79,14 +83,16 @@ def _client(
     body: dict[str, object] | list[dict[str, object]],
     *,
     vertexai: bool = False,
+    headers: dict[str, str] | None = None,
+    extra_body: dict[str, object] | None = None,
 ) -> Client:
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(json.loads(request.content))
         if isinstance(body, dict):
-            return httpx.Response(200, json=body)
+            return httpx.Response(200, headers=headers, json=body)
         return httpx.Response(
             200,
-            headers={"content-type": "text/event-stream"},
+            headers={"content-type": "text/event-stream", **(headers or {})},
             content=_sse(body),
         )
 
@@ -94,7 +100,8 @@ def _client(
         api_key="test-key",
         vertexai=vertexai,
         http_options=types.HttpOptions(
-            httpx_client=httpx.Client(transport=httpx.MockTransport(respond))
+            httpx_client=httpx.Client(transport=httpx.MockTransport(respond)),
+            extra_body=extra_body,
         ),
     )
 
@@ -239,6 +246,189 @@ def test_generate_content_vertex_traffic_type(
 
     assert _span_tiers(span_exporter) == (None, "ON_DEMAND")
     _assert_metric_tiers(metric_reader, tier="ON_DEMAND")
+
+
+def test_generate_content_vertex_unspecified_traffic_type(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    usage = {**_gemini_usage(None), "trafficType": "TRAFFIC_TYPE_UNSPECIFIED"}
+    client = _client(
+        requests, _gemini_response("This is a test.", usage), vertexai=True
+    )
+    client.models.generate_content(model=_MODEL, contents="Say this is a test")
+
+    assert _span_tiers(span_exporter) == (None, None)
+
+
+_EXTRA_BODY_CASES = [
+    pytest.param(
+        None, None, {"serviceTier": "priority"}, "priority", id="client"
+    ),
+    pytest.param(
+        None,
+        types.HttpOptions(extra_body={"service_tier": "priority"}),
+        None,
+        "priority",
+        id="config-snake-case",
+    ),
+    pytest.param(
+        None,
+        types.HttpOptions(extra_body={"serviceTier": "standard"}),
+        {"serviceTier": "priority"},
+        "standard",
+        id="config-replaces-client",
+    ),
+    pytest.param(
+        None,
+        types.HttpOptions(headers={"x-test": "1"}),
+        {"serviceTier": "priority"},
+        "priority",
+        id="config-without-extra-body",
+    ),
+    pytest.param(
+        None,
+        types.HttpOptions(extra_body={"thinking": True}),
+        {"serviceTier": "priority"},
+        None,
+        id="config-extra-body-drops-client",
+    ),
+]
+if "service_tier" in types.GenerateContentConfig.model_fields:
+    _EXTRA_BODY_CASES += [
+        pytest.param(
+            "flex",
+            None,
+            {"serviceTier": "priority"},
+            "priority",
+            id="client-overrides-config-tier",
+        ),
+        pytest.param(
+            "flex",
+            types.HttpOptions(extra_body={"service_tier": "priority"}),
+            None,
+            "priority",
+            id="config-extra-body-overrides-config-tier",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "config_tier,config_http_options,client_extra_body,expected",
+    _EXTRA_BODY_CASES,
+)
+def test_generate_content_extra_body_service_tier(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+    config_tier: str | None,
+    config_http_options: types.HttpOptions | None,
+    client_extra_body: dict[str, object] | None,
+    expected: str | None,
+) -> None:
+    client = _client(
+        requests,
+        _gemini_response("This is a test.", _gemini_usage(None)),
+        extra_body=client_extra_body,
+    )
+    config: dict[str, object] = {"http_options": config_http_options}
+    if config_tier is not None:
+        config["service_tier"] = config_tier
+    client.models.generate_content(
+        model=_MODEL,
+        contents="Say this is a test",
+        config=types.GenerateContentConfig.model_validate(config),
+    )
+
+    sent = requests[0].get("serviceTier", requests[0].get("service_tier"))
+    assert sent == expected
+    assert _span_tiers(span_exporter) == (expected, None)
+
+
+def test_client_http_options_tolerates_missing_private_fields() -> None:
+    client = Client(api_key="test")
+    del client.models._api_client._http_options
+    assert _get_client_http_options(client.models) is None
+    assert (
+        _get_request_service_tier(
+            types.GenerateContentConfig(
+                http_options=types.HttpOptions(
+                    extra_body={"serviceTier": "flex"}
+                )
+            ),
+            None,
+        )
+        == "flex"
+    )
+
+
+@pytest.mark.parametrize(
+    "header_name", ["x-gemini-service-tier", "X-Gemini-Service-Tier"]
+)
+def test_generate_content_service_tier_header(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    header_name: str,
+) -> None:
+    client = _client(
+        requests,
+        _gemini_response("This is a test.", _gemini_usage(None)),
+        headers={header_name: "flex"},
+    )
+    client.models.generate_content(model=_MODEL, contents="Say this is a test")
+
+    assert _span_tiers(span_exporter) == (None, "flex")
+    _assert_metric_tiers(metric_reader, tier="flex")
+
+
+@pytest.mark.skipif(
+    not _HAS_GEMINI_SERVICE_TIER, reason="SDK predates service_tier"
+)
+def test_generate_content_usage_service_tier_wins_over_header(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    client = _client(
+        requests,
+        _gemini_response("This is a test.", _gemini_usage("flex")),
+        headers={"x-gemini-service-tier": "standard"},
+    )
+    client.models.generate_content(model=_MODEL, contents="Say this is a test")
+
+    assert _span_tiers(span_exporter) == (None, "flex")
+
+
+def test_generate_content_stream_service_tier_header(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    texts = ("This", " is a", " test.")
+    chunks = [
+        _gemini_response(
+            text,
+            _gemini_usage(None),
+            finish_reason="STOP" if index == len(texts) - 1 else None,
+        )
+        for index, text in enumerate(texts)
+    ]
+    client = _client(
+        requests, chunks, headers={"x-gemini-service-tier": "flex"}
+    )
+    for _ in client.models.generate_content_stream(
+        model=_MODEL, contents="Say this is a test"
+    ):
+        pass
+
+    assert _span_tiers(span_exporter) == (None, "flex")
+    _assert_metric_tiers(
+        metric_reader, tier="flex", timing_tier="flex", streaming=True
+    )
 
 
 @pytest.mark.skipif(
