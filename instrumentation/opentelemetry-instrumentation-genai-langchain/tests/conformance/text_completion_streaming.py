@@ -14,8 +14,6 @@ import os
 from typing import Any
 from unittest import mock
 
-from langchain_openai import OpenAI
-
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
@@ -26,6 +24,8 @@ from opentelemetry.test_util_genai.conformance import (
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+from .text_completion import completion_llm
 
 
 class TextCompletionStreamingScenario(Scenario):
@@ -88,20 +88,10 @@ class TextCompletionStreamingScenario(Scenario):
                 meter_provider=meter_provider,
                 content_capture="SPAN_ONLY",
             ):
-                llm = OpenAI(
-                    model="gpt-3.5-turbo-instruct",
-                    temperature=0.1,
-                    max_tokens=20,
-                    top_p=0.9,
-                    frequency_penalty=0.5,
-                    presence_penalty=0.5,
-                    seed=100,
-                    # Older langchain-openai always sends logit_bias; setting
-                    # it keeps the request body the same across versions.
-                    logit_bias={},
-                )
                 with vcr.use_cassette(
                     "text_completion_streaming_conformance.yaml"
                 ):
-                    for _ in llm.stream("What is the capital of France?"):
+                    for _ in completion_llm().stream(
+                        "What is the capital of France?"
+                    ):
                         pass

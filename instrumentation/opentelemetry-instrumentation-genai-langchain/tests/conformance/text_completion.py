@@ -22,6 +22,23 @@ from opentelemetry.test_util_genai.conformance import (
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
+def completion_llm(*, max_retries: int = 2) -> OpenAI:
+    """Build the OpenAI completion LLM whose requests the cassettes record."""
+    return OpenAI(
+        model="gpt-3.5-turbo-instruct",
+        temperature=0.1,
+        max_tokens=20,
+        top_p=0.9,
+        frequency_penalty=0.5,
+        presence_penalty=0.5,
+        seed=100,
+        # Older langchain-openai always sends logit_bias; setting it keeps the
+        # request body the same across versions.
+        logit_bias={},
+        max_retries=max_retries,
+    )
+
+
 class TextCompletionScenario(Scenario):
     expected_spans = {"text_completion": 1}
     expected_metrics = (
@@ -65,17 +82,5 @@ class TextCompletionScenario(Scenario):
                 meter_provider=meter_provider,
                 content_capture="SPAN_ONLY",
             ):
-                llm = OpenAI(
-                    model="gpt-3.5-turbo-instruct",
-                    temperature=0.1,
-                    max_tokens=20,
-                    top_p=0.9,
-                    frequency_penalty=0.5,
-                    presence_penalty=0.5,
-                    seed=100,
-                    # Older langchain-openai always sends logit_bias; setting
-                    # it keeps the request body the same across versions.
-                    logit_bias={},
-                )
                 with vcr.use_cassette("text_completion_conformance.yaml"):
-                    llm.invoke("What is the capital of France?")
+                    completion_llm().invoke("What is the capital of France?")

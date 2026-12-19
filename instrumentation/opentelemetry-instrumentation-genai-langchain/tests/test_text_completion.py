@@ -12,8 +12,13 @@ from langchain_core.language_models.llms import LLM
 from langchain_core.outputs import GenerationChunk
 from langchain_openai import OpenAI
 from openai import AuthenticationError
+from tests.conformance.text_completion import completion_llm
 
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.util.genai.types import ContentCapturingMode
@@ -27,19 +32,7 @@ _TEXT_COMPLETION = (
 
 @pytest.fixture(name="openai_llm")
 def fixture_openai_llm() -> OpenAI:
-    return OpenAI(
-        model="gpt-3.5-turbo-instruct",
-        temperature=0.1,
-        max_tokens=20,
-        top_p=0.9,
-        frequency_penalty=0.5,
-        presence_penalty=0.5,
-        seed=100,
-        # Older langchain-openai always sends logit_bias; setting it keeps
-        # the request body the same across versions.
-        logit_bias={},
-        max_retries=0,
-    )
+    return completion_llm(max_retries=0)
 
 
 class _StopListLLM(LLM):
@@ -53,11 +46,13 @@ class _StopListLLM(LLM):
     def _identifying_params(self) -> dict[str, Any]:
         return {"model_name": "stop-list-model"}
 
-    def _call(self, prompt: str, stop: Any = None, **kwargs: Any) -> str:
+    def _call(
+        self, prompt: str, stop: list[str] | None = None, **kwargs: Any
+    ) -> str:
         return "Paris."
 
     def _stream(
-        self, prompt: str, stop: Any = None, **kwargs: Any
+        self, prompt: str, stop: list[str] | None = None, **kwargs: Any
     ) -> Iterator[GenerationChunk]:
         for text, info in (
             ("Par", {"finish_reason": ["END"]}),
@@ -73,7 +68,7 @@ def _captures_on_span(content_capture: ContentCapturingMode) -> bool:
     )
 
 
-def _completion_span(span_exporter: Any) -> ReadableSpan:
+def _completion_span(span_exporter: InMemorySpanExporter) -> ReadableSpan:
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "text_completion gpt-3.5-turbo-instruct"
     return span
@@ -122,7 +117,9 @@ def _assert_content(
         )
 
 
-def _token_usage_points(metric_reader: Any) -> dict[str, Any]:
+def _token_usage_points(
+    metric_reader: InMemoryMetricReader,
+) -> dict[str, Any]:
     metrics_data = metric_reader.get_metrics_data()
     return {
         metric.name: point
