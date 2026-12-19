@@ -8,8 +8,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from langchain_core.language_models.llms import LLM
-from langchain_core.outputs import GenerationChunk
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.llms import LLM, BaseLLM
+from langchain_core.outputs import GenerationChunk, LLMResult
 from langchain_openai import OpenAI
 from openai import AuthenticationError
 from tests.conformance.text_completion import completion_llm
@@ -59,6 +60,32 @@ class _StopListLLM(LLM):
             ("is.", {"finish_reason": ["END"], "done_reason": "stop"}),
         ):
             yield GenerationChunk(text=text, generation_info=info)
+
+
+class _NoChoicesLLM(BaseLLM):
+    """Reports token usage but returns no generations."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "no-choices"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model_name": "no-choices-model"}
+
+    def _generate(
+        self,
+        prompts: list[str],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> LLMResult:
+        return LLMResult(
+            generations=[[] for _ in prompts],
+            llm_output={
+                "token_usage": {"prompt_tokens": 7, "completion_tokens": 0}
+            },
+        )
 
 
 def _captures_on_span(content_capture: ContentCapturingMode) -> bool:
@@ -294,3 +321,19 @@ def test_text_completion_without_finish_reason(
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
     )
     assert error_attributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_text_completion_reported_usage_without_generations(
+    instrument_langchain, span_exporter, asynchronous: bool
+):
+    llm = _NoChoicesLLM()
+    if asynchronous:
+        asyncio.run(llm.agenerate([_QUESTION]))
+    else:
+        llm.generate([_QUESTION])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "text_completion no-choices-model"
+    assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
+    assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0

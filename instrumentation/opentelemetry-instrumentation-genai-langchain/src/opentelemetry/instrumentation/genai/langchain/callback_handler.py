@@ -329,6 +329,7 @@ def _finish_inference(
     if response_id is not None:
         invocation.response_id = response_id
 
+    _record_reported_token_usage(invocation, response, None)
     invocation.stop()
 
 
