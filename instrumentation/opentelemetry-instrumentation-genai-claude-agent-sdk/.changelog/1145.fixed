@@ -1,0 +1,1 @@
+Record the messages of a streaming prompt, and report token usage for the whole run instead of the last turn, when `query()` receives an `AsyncIterable` prompt.

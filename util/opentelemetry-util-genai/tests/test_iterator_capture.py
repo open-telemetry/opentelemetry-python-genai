@@ -3,7 +3,13 @@
 
 import asyncio
 import logging
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
@@ -432,3 +438,174 @@ def test_missing_wrapt_raises_helpful_import_error(
         match=r"opentelemetry\.util\.genai\.iterator_capture requires the 'wrapt' extra",
     ):
         spec.loader.exec_module(fresh_module)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_async_iterator_capture(enabled: bool) -> None:
+    async def source():
+        yield "first"
+        yield "second"
+
+    async def run() -> None:
+        iterator = source()
+        capture = IteratorCapture(iterator, enabled=enabled)
+        if not enabled:
+            assert capture.wrapped is iterator
+        assert capture.snapshot() is (UNCONSUMED if enabled else None)
+        assert await anext(capture.wrapped) == "first"
+        assert capture.snapshot() == (["first"] if enabled else None)
+        assert await anext(capture.wrapped) == "second"
+        with pytest.raises(StopAsyncIteration):
+            await anext(capture.wrapped)
+        assert capture.complete is enabled
+
+    asyncio.run(run())
+
+
+def test_async_iterator_errors_propagate_after_partial_read() -> None:
+    error = ValueError("request failed")
+
+    async def generate():
+        yield {"content": ["first"]}
+        raise error
+
+    async def run() -> None:
+        kwargs = {"messages": generate()}
+        capture = IteratorCapture.from_property(kwargs, "messages")
+        assert await anext(kwargs["messages"]) == {"content": ["first"]}
+        with pytest.raises(ValueError) as caught:
+            await anext(kwargs["messages"])
+        assert caught.value is error
+        assert capture.extract(lambda values: values) == [
+            {"content": ["first"]}
+        ]
+        assert not capture.complete
+
+    asyncio.run(run())
+
+
+def test_async_iterator_nested_in_a_property() -> None:
+    async def source():
+        yield "Hello"
+        yield "Goodbye"
+
+    async def run() -> None:
+        kwargs = {"messages": [{"content": source()}]}
+        capture = IteratorCapture.from_property(kwargs, "messages")
+        collected = [text async for text in kwargs["messages"][0]["content"]]
+        assert collected == ["Hello", "Goodbye"]
+        assert capture.snapshot() == [{"content": ["Hello", "Goodbye"]}]
+        assert capture.complete
+
+    asyncio.run(run())
+
+
+def test_async_generator_send_is_recorded() -> None:
+    async def generate():
+        received = yield "start"
+        yield f"got {received}"
+
+    async def run() -> None:
+        capture = IteratorCapture(generate())
+        assert await anext(capture.wrapped) == "start"
+        assert await capture.wrapped.asend("value") == "got value"
+        assert capture.snapshot() == ["start", "got value"]
+
+    asyncio.run(run())
+
+
+class _AsyncIterableOnly:
+    """Provides ``__aiter__`` only, like the streaming prompt the SDK takes."""
+
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
+
+    def __aiter__(self):
+        async def gen():
+            for item in self.items:
+                yield item
+
+        return gen()
+
+
+def test_async_iterable_is_captured() -> None:
+    async def run() -> None:
+        capture = IteratorCapture(_AsyncIterableOnly(["first", "second"]))
+        assert capture.snapshot() is UNCONSUMED
+        assert not capture.complete
+        # Still an iterable, not an iterator: the shape has to survive.
+        assert not isinstance(capture.wrapped, AsyncIterator)
+        collected = [item async for item in capture.wrapped]
+        assert collected == ["first", "second"]
+        assert capture.snapshot() == ["first", "second"]
+        assert capture.complete
+        # Still re-iterable: a second pass starts over instead of coming back
+        # empty from the exhausted first one.
+        again = [item async for item in capture.wrapped]
+        assert again == ["first", "second"]
+        assert capture.snapshot() == ["first", "second"]
+
+    asyncio.run(run())
+
+
+def test_disabled_async_iterable_is_passed_through() -> None:
+    source = _AsyncIterableOnly([1])
+    capture = IteratorCapture(source, enabled=False)
+    assert capture.wrapped is source
+    assert capture.snapshot() is None
+
+
+def test_plain_async_iterator_has_no_generator_methods() -> None:
+    class Plain:
+        def __init__(self) -> None:
+            self.items = iter([1, 2])
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.items)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+    async def run() -> None:
+        capture = IteratorCapture(Plain())
+        assert not hasattr(capture.wrapped, "asend")
+        assert not hasattr(capture.wrapped, "athrow")
+        assert [item async for item in capture.wrapped] == [1, 2]
+        assert capture.snapshot() == [1, 2]
+
+    asyncio.run(run())
+
+
+def test_athrow_is_recorded_and_propagates() -> None:
+    error = ValueError("stop")
+
+    async def catching():
+        while True:
+            try:
+                yield "next"
+            except ValueError:
+                yield "caught"
+                return
+
+    async def unguarded():
+        yield "next"
+        yield "unreached"
+
+    async def run() -> None:
+        capture = IteratorCapture(catching())
+        assert await anext(capture.wrapped) == "next"
+        assert await capture.wrapped.athrow(ValueError()) == "caught"
+        assert capture.snapshot() == ["next", "caught"]
+
+        other = IteratorCapture(unguarded())
+        assert await anext(other.wrapped) == "next"
+        with pytest.raises(ValueError) as caught:
+            await other.wrapped.athrow(error)
+        assert caught.value is error
+        assert other.snapshot() == ["next"]
+        assert not other.complete
+
+    asyncio.run(run())
