@@ -246,7 +246,10 @@ async def test_chat_stream_failure_and_close(
             assert raised.value is error
     assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
-    if ending != "close":
+    if ending == "close":
+        assert model_span.status.status_code == StatusCode.UNSET
+        assert error_attributes.ERROR_TYPE not in model_span.attributes
+    else:
         assert model_span.status.status_code == StatusCode.ERROR
         assert (
             model_span.attributes[error_attributes.ERROR_TYPE]
