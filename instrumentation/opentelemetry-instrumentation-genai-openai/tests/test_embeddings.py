@@ -429,17 +429,34 @@ def test_embeddings_token_metrics(
     assert input_token_point.sum == response.usage.prompt_tokens
 
 
+@pytest.mark.parametrize(
+    "cassette, extra_kwargs",
+    [
+        ("test_embeddings_no_content.yaml", {}),
+        (
+            "test_embeddings_with_encoding_format.yaml",
+            {"encoding_format": "base64"},
+        ),
+    ],
+    ids=["float", "base64"],
+)
 def test_embeddings_with_raw_response_without_parse(
-    span_exporter, openai_client, instrument_no_content, vcr
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    extra_kwargs,
 ):
     """Recorded when the caller only reads headers, without running parse()."""
     with (
-        vcr.use_cassette("test_embeddings_no_content.yaml"),
+        vcr.use_cassette(cassette),
         mock.patch.object(LegacyAPIResponse, "parse", autospec=True) as parse,
     ):
         raw_response = openai_client.embeddings.with_raw_response.create(
             model=DEFAULT_EMBEDDING_MODEL,
             input="This is a test for embeddings",
+            **extra_kwargs,
         )
         assert raw_response.headers
     parse.assert_not_called()
@@ -453,6 +470,5 @@ def test_embeddings_with_raw_response_without_parse(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS]
         == body["usage"]["prompt_tokens"]
     )
-    assert span.attributes["gen_ai.embeddings.dimension.count"] == len(
-        body["data"][0]["embedding"]
-    )
+    # Both cassettes hold 1536-dimension vectors; base64 decodes to float32.
+    assert span.attributes["gen_ai.embeddings.dimension.count"] == 1536
