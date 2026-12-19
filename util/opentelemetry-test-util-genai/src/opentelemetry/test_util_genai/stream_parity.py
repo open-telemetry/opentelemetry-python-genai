@@ -7,7 +7,8 @@ A stream wrapper sits between the application and an SDK stream, a generator
 or an async generator. Whatever it records, the application must see the same
 stream: the same items, the same exceptions with the same chaining, the same
 close methods, and the same state after ``close()`` or after leaving a
-``with`` block.
+``with`` block. Inside a ``with`` block the scenarios iterate what
+``__enter__`` returned, as the application does.
 
 Each scenario opens a fresh stream from a factory, drives it the way an
 application would, and records what the application observes. Run the
@@ -205,7 +206,10 @@ class _SyncScenarios(_Scenarios):
         stream = self._open()
         if not hasattr(stream, "close"):
             return [("missing", "close")]
-        iterator = iter(stream)
+        try:
+            iterator = iter(stream)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return [_error(error)]
         outcomes = [self._read(lambda: next(iterator))]
         try:
             outcomes.append(_returned(stream.close(), stream))
@@ -216,28 +220,32 @@ class _SyncScenarios(_Scenarios):
 
     def with_exit(self, fail: bool) -> list[_Outcome]:
         stream = self._open()
-        iterator = iter(stream)
         raised = _CallerError()
         outcomes: list[_Outcome] = []
+        iterator: Any = None
         try:
             with stream as entered:
                 outcomes.append(_returned(entered, stream))
+                # Iterate what ``__enter__`` returned, as the application does.
+                iterator = iter(entered)
                 outcomes.append(self._read(lambda: next(iterator)))
                 if fail:
                     raise raised
         except Exception as error:  # pylint: disable=broad-exception-caught
             outcomes.append(_error(error, raised))
+        if iterator is None:
+            return outcomes
         # Leaving the block closes the stream only if the stream itself does.
         outcomes.append(self._read(lambda: next(iterator)))
         return outcomes
 
     def with_drained(self) -> list[_Outcome]:
         stream = self._open()
-        iterator = iter(stream)
         outcomes: list[_Outcome] = []
         try:
             # Stream errors reach ``__exit__``, which must not swallow them.
-            with stream:
+            with stream as entered:
+                iterator = iter(entered)
                 for _ in range(_MAX_ITEMS + 1):
                     try:
                         item = next(iterator)
@@ -365,7 +373,10 @@ class _AsyncScenarios(_Scenarios):
         stream = await self._open()
         if not hasattr(stream, name):
             return [("missing", name)]
-        iterator = aiter(stream)
+        try:
+            iterator = aiter(stream)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            return [_error(error)]
         outcomes = [await self._read(lambda: anext(iterator))]
         try:
             result = getattr(stream, name)()
@@ -383,26 +394,29 @@ class _AsyncScenarios(_Scenarios):
 
     async def with_exit(self, fail: bool) -> list[_Outcome]:
         stream = await self._open()
-        iterator = aiter(stream)
         raised = _CallerError()
         outcomes: list[_Outcome] = []
+        iterator: Any = None
         try:
             async with stream as entered:
                 outcomes.append(_returned(entered, stream))
+                iterator = aiter(entered)
                 outcomes.append(await self._read(lambda: anext(iterator)))
                 if fail:
                     raise raised
         except Exception as error:  # pylint: disable=broad-exception-caught
             outcomes.append(_error(error, raised))
+        if iterator is None:
+            return outcomes
         outcomes.append(await self._read(lambda: anext(iterator)))
         return outcomes
 
     async def with_drained(self) -> list[_Outcome]:
         stream = await self._open()
-        iterator = aiter(stream)
         outcomes: list[_Outcome] = []
         try:
-            async with stream:
+            async with stream as entered:
+                iterator = aiter(entered)
                 for _ in range(_MAX_ITEMS + 1):
                     try:
                         item = await anext(iterator)

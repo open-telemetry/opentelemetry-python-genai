@@ -376,3 +376,96 @@ def test_detects_async_with_added_to_async_generator():
                 instrumented=lambda: _AsyncProxy(_async_generator()),
             )
         )
+
+
+class _View:
+    """What ``__enter__`` returns when it is not the stream itself."""
+
+    def __init__(self, stream: Any, broken: bool):
+        self._stream = stream
+        self._broken = broken
+
+    def __iter__(self) -> _View:
+        return self
+
+    def __next__(self) -> str:
+        if self._broken:
+            raise StopIteration
+        return next(self._stream)
+
+    def __aiter__(self) -> _View:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._broken:
+            raise StopAsyncIteration
+        return await anext(self._stream)
+
+
+class _EntersView(_SdkStream):
+    broken = False
+
+    def __enter__(self) -> Any:
+        return _View(self, self.broken)
+
+
+class _EntersBrokenView(_EntersView):
+    broken = True
+
+
+def test_detects_broken_iterator_returned_by_enter():
+    # Both streams return another object from ``__enter__``; only what the
+    # application iterates inside the block differs.
+    with pytest.raises(AssertionError, match="  with:"):
+        assert_stream_parity(raw=_EntersView, instrumented=_EntersBrokenView)
+
+
+class _AsyncEntersView(_AsyncSdkStream):
+    broken = False
+
+    async def __aenter__(self) -> Any:
+        return _View(self, self.broken)
+
+
+class _AsyncEntersBrokenView(_AsyncEntersView):
+    broken = True
+
+
+def test_detects_broken_iterator_returned_by_async_enter():
+    with pytest.raises(AssertionError, match="  async with:"):
+        asyncio.run(
+            assert_async_stream_parity(
+                raw=_AsyncEntersView, instrumented=_AsyncEntersBrokenView
+            )
+        )
+
+
+class _IterFails(_SdkStream):
+    def __iter__(self) -> _SdkStream:
+        raise RuntimeError("stream already consumed")
+
+
+def test_iter_failures_are_recorded_as_behavior():
+    # The same failure on both sides is the same behavior, not a crash.
+    assert_stream_parity(raw=_IterFails, instrumented=_IterFails)
+    with pytest.raises(AssertionError, match="  close:"):
+        assert_stream_parity(raw=_SdkStream, instrumented=_IterFails)
+
+
+class _AsyncIterFails(_AsyncSdkStream):
+    def __aiter__(self) -> _AsyncSdkStream:
+        raise RuntimeError("stream already consumed")
+
+
+def test_aiter_failures_are_recorded_as_behavior():
+    asyncio.run(
+        assert_async_stream_parity(
+            raw=_AsyncIterFails, instrumented=_AsyncIterFails
+        )
+    )
+    with pytest.raises(AssertionError, match="  close:"):
+        asyncio.run(
+            assert_async_stream_parity(
+                raw=_AsyncSdkStream, instrumented=_AsyncIterFails
+            )
+        )
