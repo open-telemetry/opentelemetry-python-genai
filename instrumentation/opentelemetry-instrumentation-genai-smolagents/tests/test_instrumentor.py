@@ -70,6 +70,7 @@ def test_instrument_uninstrument_restores_originals(
     original_generate = smolagents.TransformersModel.generate
     original_mlx_generate = smolagents.MLXModel.generate
     original_generate_stream = smolagents.TransformersModel.generate_stream
+    original_finalize_step = smolagents.MultiStepAgent._finalize_step
     original_run = smolagents.MultiStepAgent.run
 
     instrumentor = SmolagentsInstrumentor()
@@ -85,6 +86,9 @@ def test_instrument_uninstrument_restores_originals(
         smolagents.TransformersModel.generate_stream
         is not original_generate_stream
     )
+    assert (
+        smolagents.MultiStepAgent._finalize_step is not original_finalize_step
+    )
     assert smolagents.MultiStepAgent.run is not original_run
 
     instrumentor.uninstrument()
@@ -95,6 +99,7 @@ def test_instrument_uninstrument_restores_originals(
         smolagents.TransformersModel.generate_stream
         is original_generate_stream
     )
+    assert smolagents.MultiStepAgent._finalize_step is original_finalize_step
     assert smolagents.MultiStepAgent.run is original_run
 
 
@@ -245,9 +250,10 @@ def _originals() -> dict[tuple[type, str], Any]:
             for model_cls in _model_classes_defining("generate_stream")
         }
     )
-    patched[(smolagents.MultiStepAgent, "run")] = (
-        smolagents.MultiStepAgent.__dict__["run"]
-    )
+    for name in ("_finalize_step", "run"):
+        patched[(smolagents.MultiStepAgent, name)] = (
+            smolagents.MultiStepAgent.__dict__[name]
+        )
     return patched
 
 
