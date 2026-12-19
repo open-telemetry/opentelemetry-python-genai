@@ -1398,6 +1398,122 @@ async def test_chat_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        ({"service_tier": "flex"}, "flex"),
+        ({"extra_body": {"service_tier": "priority"}}, "priority"),
+        (
+            {
+                "service_tier": "flex",
+                "extra_body": {"service_tier": "priority"},
+            },
+            "priority",
+        ),
+        ({"service_tier": "flex", "extra_body": {"seed": 1}}, "flex"),
+        ({"service_tier": "flex", "extra_body": {"service_tier": None}}, None),
+        ({}, None),
+    ],
+)
+async def test_chat_request_service_tier(
+    bound: dict[str, object],
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="hello")])
+    await invoke(model.bind(**bound), "Hello", False)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get("gen_ai.request.service_tier") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "llm_output", "expected"),
+    [
+        ({"service_tier": "default"}, None, "default"),
+        ({}, {"usage": {"service_tier": "standard"}}, "standard"),
+        ({"usage": {"service_tier": "priority"}}, None, "priority"),
+        ({"serviceTier": {"type": "flex"}}, None, "flex"),
+        ({"usage": {"input_tokens": 1}}, {"usage": {}}, None),
+    ],
+)
+async def test_chat_response_service_tier(
+    metadata: dict[str, object],
+    llm_output: dict[str, object] | None,
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="hello", response_metadata=metadata)],
+        llm_output=llm_output,
+    )
+    await invoke(model, "Hello", False)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get("gen_ai.response.service_tier") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_stream_error_records_partial_response(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    error = ConnectionError("stream dropped")
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="Hi ",
+                    response_metadata={
+                        "model_name": "served-model",
+                        "id": "resp_123",
+                        "service_tier": "default",
+                    },
+                    usage_metadata={
+                        "input_tokens": 5,
+                        "output_tokens": 2,
+                        "total_tokens": 7,
+                    },
+                ),
+                generation_info={"finish_reason": "length"},
+            ),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+        ],
+        stream_error=error,
+    )
+    with pytest.raises(ConnectionError) as raised:
+        if asynchronous:
+            async for _ in model.astream("Hello"):
+                pass
+        else:
+            list(model.stream("Hello"))
+    assert raised.value is error
+
+    span = finished_span(span_exporter, "chat test-model")
+    assert span.status.status_code == StatusCode.ERROR
+    attrs = span.attributes
+    assert attrs[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert attrs["gen_ai.response.service_tier"] == "default"
+    assert attrs[GenAI.GEN_AI_RESPONSE_MODEL] == "served-model"
+    assert attrs[GenAI.GEN_AI_RESPONSE_ID] == "resp_123"
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("length",)
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 5
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert list(output["parts"]) == [
+            {"type": "text", "content": "Hi there"}
+        ]
+    else:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     "metadata",

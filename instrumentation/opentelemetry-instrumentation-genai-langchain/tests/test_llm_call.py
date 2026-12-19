@@ -7,6 +7,7 @@ import os
 from importlib.metadata import version as _pkg_version
 from typing import Optional
 
+import botocore.session
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -72,6 +73,14 @@ def _langchain_openai_version() -> tuple:
 # cannot hold on those versions.
 _supports_reasoning_token_details = _langchain_openai_version() >= (0, 2, 1)
 _supports_responses_api = _langchain_openai_version() >= (1, 3, 0)
+# Older botocore drops serviceTier from the parsed Converse response.
+_botocore_parses_service_tier = (
+    "serviceTier"
+    in botocore.session.get_session()
+    .get_service_model("bedrock-runtime")
+    .operation_model("Converse")
+    .output_shape.members
+)
 # langchain-openai prefixes token detail keys with the service tier (e.g.
 # ``flex_reasoning``) from 1.0.0 onward.
 _supports_service_tier_token_details = _langchain_openai_version() >= (1, 0, 0)
@@ -830,6 +839,9 @@ def test_us_amazon_nova_lite_v1_0_bedrock_llm_call(
         print(f"span: {span}")
         print(f"span attributes: {span.attributes}")
     assert_bedrock_completion_attributes(spans[0], result)
+    assert spans[0].attributes.get("gen_ai.response.service_tier") == (
+        "default" if _botocore_parses_service_tier else None
+    )
 
 
 @pytest.mark.vcr()
@@ -878,6 +890,7 @@ def test_chat_anthropic_claude_sonnet_llm_call(
         span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS)
         == 1024
     )
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
 
 
 @pytest.mark.vcr()
@@ -1652,7 +1665,10 @@ def assert_duration_metric(metric, parent_span):
 
 
 def assert_duration_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    # Older langchain-openai doesn't surface the response service tier.
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1716,7 +1732,9 @@ def assert_token_usage_metric(metric, parent_span):
 
 
 def assert_token_usage_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1986,17 +2004,9 @@ def test_chat_openai_reasoning_token_details(
     )
 
 
-@pytest.mark.skipif(
-    not _supports_service_tier_token_details,
-    reason="langchain-openai does not prefix token details with the service tier",
-)
-@pytest.mark.vcr()
-def test_chat_openai_flex_tier_token_details(
-    span_exporter, start_instrumentation, chat_openai_reasoning
-):
+def _flex_tier_messages():
     # OpenAI only caches prompts of at least 1024 tokens.
-    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
-    messages = [
+    return [
         SystemMessage(
             content="You are a careful mathematical reasoner. " * 200
         ),
@@ -2009,7 +2019,18 @@ def test_chat_openai_flex_tier_token_details(
         ),
     ]
 
-    llm.invoke(messages)
+
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="langchain-openai does not prefix token details with the service tier",
+)
+@pytest.mark.vcr()
+def test_chat_openai_flex_tier_token_details(
+    span_exporter, metric_reader, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
+
+    llm.invoke(_flex_tier_messages())
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2027,6 +2048,48 @@ def test_chat_openai_flex_tier_token_details(
         )
         == 512
     )
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
+
+    metrics = {
+        metric.name: metric
+        for metric in metric_reader.get_metrics_data()
+        .resource_metrics[0]
+        .scope_metrics[0]
+        .metrics
+    }
+    assert "gen_ai.client.inference.duration" in metrics
+    assert "gen_ai.client.inference.operation.input_tokens" in metrics
+    for name, metric in metrics.items():
+        for point in metric.data.data_points:
+            assert (
+                point.attributes["gen_ai.response.service_tier"] == "flex"
+            ), name
+            assert "gen_ai.request.service_tier" not in point.attributes
+
+
+# The OpenAI SDK merges extra_body over the body, so the request sends "flex".
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="older langchain-openai sends a different request body",
+)
+@pytest.mark.cassette("test_chat_openai_flex_tier_token_details")
+@pytest.mark.vcr()
+def test_chat_openai_extra_body_service_tier_wins(
+    span_exporter, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(
+        update={
+            "service_tier": "default",
+            "extra_body": {"service_tier": "flex"},
+        }
+    )
+
+    llm.invoke(_flex_tier_messages())
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
 
 
 @pytest.mark.vcr()
