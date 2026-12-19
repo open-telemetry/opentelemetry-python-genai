@@ -412,6 +412,7 @@ def _wrapped_config_with_tools(
             return GenerateContentConfig(), False
     if not config.tools:
         return config, False
+    config = config.model_copy()
     config.tools = [
         wrapped_tool(tool, telemetry_handler) for tool in config.tools
     ]
