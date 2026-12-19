@@ -892,6 +892,7 @@ def test_sync_interactions_get(
     assert span.attributes["gen_ai.response.model"] == response.model
     assert span.attributes["gen_ai.response.status"] == response.status
     assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
     assert "gen_ai.request.stream" not in span.attributes
     # The model output round-trips from the real parsed interaction.
     expected_output = "".join(
