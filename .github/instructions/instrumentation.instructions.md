@@ -160,12 +160,13 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   in `pyproject.toml`). Flag hand-rolled stream wrappers, and
   invocation-backed wrappers that do not pass the invocation to `super().__init__(stream, invocation)`
   or do not `invocation.suspend()` before the stream is returned. Flag an `_execution_context()`
-  override on an invocation-backed wrapper: the base wrapper already activates a suspended
-  invocation during reads, and an override bypasses that guard.
+  override on an invocation-backed wrapper that does not enter `super()._execution_context()`: the
+  base wrapper activates a suspended invocation during reads, and skipping it bypasses that guard.
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
   Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
-  `_finalize_on_close`, `_finalize_on_aclose`, `_self_*` attributes, `_attach_to_context`
+  `_finalize_on_close`, `_finalize_on_aclose`, `_execution_context` (overrides that enter `super()`),
+  `_self_*` attributes, `_attach_to_context`
   ([#1105](https://github.com/open-telemetry/opentelemetry-python-genai/issues/1105)). See
   [private APIs](../../instrumentation/AGENTS.md#private-apis).
 - Instrumentation should not change what a call returns or when its work happens. Flag: work the SDK

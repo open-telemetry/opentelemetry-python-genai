@@ -295,7 +295,8 @@ class SyncStreamWrapper(
     ) -> Literal[False]:
         with self._execution_context():
             if exc_val is not None:
-                self._finalize_failure(exc_val)
+                # Close before failing: the stream's cleanup can still report
+                # work that belongs to this invocation.
                 try:
                     self._self_stream.close()
                 except Exception:  # pylint: disable=broad-exception-caught
@@ -307,6 +308,8 @@ class SyncStreamWrapper(
                         "GenAI stream close error after user exception",
                         exc_info=True,
                     )
+                finally:
+                    self._finalize_failure(exc_val)
                 return False
 
             self.close()
@@ -427,17 +430,18 @@ class AsyncStreamWrapper(
     ) -> Literal[False]:
         with self._execution_context():
             if exc_val is not None:
-                self._finalize_failure(exc_val)
+                # See SyncStreamWrapper.__exit__.
                 try:
                     await self._close_stream()
                 except Exception:  # pylint: disable=broad-exception-caught
-                    # See SyncStreamWrapper.__exit__.
                     if hasattr(self._self_stream, "__aexit__"):
                         raise
                     _logger.debug(
                         "GenAI stream close error after user exception",
                         exc_info=True,
                     )
+                finally:
+                    self._finalize_failure(exc_val)
                 return False
 
             await self._close()
