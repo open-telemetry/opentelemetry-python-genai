@@ -1467,7 +1467,7 @@ async def test_stream_error_records_partial_response(
         chunks=[
             ChatGenerationChunk(
                 message=AIMessageChunk(
-                    content="Hel",
+                    content="Hi ",
                     response_metadata={
                         "model_name": "served-model",
                         "id": "resp_123",
@@ -1481,7 +1481,7 @@ async def test_stream_error_records_partial_response(
                 ),
                 generation_info={"finish_reason": "length"},
             ),
-            ChatGenerationChunk(message=AIMessageChunk(content="lo")),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
         ],
         stream_error=error,
     )
@@ -1505,7 +1505,9 @@ async def test_stream_error_records_partial_response(
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
-        assert list(output["parts"]) == [{"type": "text", "content": "Hello"}]
+        assert list(output["parts"]) == [
+            {"type": "text", "content": "Hi there"}
+        ]
     else:
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
 
