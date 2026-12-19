@@ -1,0 +1,1 @@
+Do not buffer streamed chat response text, refusals or tool-call arguments when content capture is off; response metadata (id, model, service tier, finish reasons and usage) is still recorded.
