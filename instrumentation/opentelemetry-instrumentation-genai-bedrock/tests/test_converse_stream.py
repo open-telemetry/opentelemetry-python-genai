@@ -28,6 +28,8 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+from .sdk_support import requires_output_config
+
 
 @pytest.mark.vcr
 def test_converse_stream_with_content(
@@ -604,3 +606,89 @@ def test_converse_stream_prompt_variables(
         }
     else:
         assert "gen_ai.prompt.variables" not in attrs
+
+
+_JSON_SCHEMA_OUTPUT_CONFIG = {
+    "textFormat": {
+        "type": "json_schema",
+        "structure": {
+            "jsonSchema": {"schema": '{"type": "object"}', "name": "answer"}
+        },
+    }
+}
+
+
+def _json_schema_stream_params() -> dict:
+    return {
+        "modelId": "amazon.nova-micro-v1:0",
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "outputConfig": _JSON_SCHEMA_OUTPUT_CONFIG,
+    }
+
+
+_JSON_SCHEMA_STREAM_EVENTS = [
+    {"messageStart": {"role": "assistant"}},
+    {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "{}"}}},
+    {"messageStop": {"stopReason": "end_turn"}},
+    {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 1}}},
+]
+
+
+@requires_output_config
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+@pytest.mark.parametrize("consume", [True, False])
+def test_converse_stream_records_output_type_for_json_schema_text_format(
+    content_capture: str,
+    consume: bool,
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+) -> None:
+    params = _json_schema_stream_params()
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "converse_stream",
+            {"stream": (e for e in _JSON_SCHEMA_STREAM_EVENTS)},
+            params,
+        )
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture,
+        ):
+            response = bedrock_client.converse_stream(**params)
+            if consume:
+                list(response["stream"])
+            else:
+                response["stream"].close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
+
+
+@requires_output_config
+def test_converse_stream_records_output_type_when_request_fails(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    params = _json_schema_stream_params()
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_client_error(
+            "converse_stream",
+            service_error_code="ValidationException",
+            service_message="Invalid input",
+            expected_params=params,
+        )
+        with pytest.raises(ClientError) as exc_info:
+            bedrock_client.converse_stream(**params)
+
+    assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
