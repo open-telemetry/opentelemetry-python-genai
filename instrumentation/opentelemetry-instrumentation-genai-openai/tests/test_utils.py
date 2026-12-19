@@ -471,12 +471,81 @@ def assert_all_attributes(
     )
 
 
+def with_fetch_usage_details(response: dict[str, Any]) -> dict[str, Any]:
+    """Vary the recorded zero counts on replay, keeping the original totals."""
+    body = response["body"]
+    payload = json.loads(body["string"])
+    usage = payload["usage"]
+    usage["input_tokens_details"].update(cached_tokens=8, cache_write_tokens=2)
+    usage["output_tokens_details"]["reasoning_tokens"] = 3
+    body["string"] = json.dumps(payload).encode()
+    return response
+
+
+def with_pending_fetch(response: dict[str, Any]) -> dict[str, Any]:
+    """Replay the retrieval before generation has finished."""
+    body = response["body"]
+    payload = json.loads(body["string"])
+    payload.update(
+        status="in_progress",
+        usage=None,
+        output=[],
+        completed_at=None,
+        background=True,
+    )
+    body["string"] = json.dumps(payload).encode()
+    return response
+
+
+def assert_pending_fetch(span_exporter, metric_reader) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+        == FETCH_RESPONSE_OPERATION_NAME
+    )
+    assert not any(key.startswith("gen_ai.usage.") for key in span.attributes)
+    (duration,) = (
+        metric
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    )
+    assert duration.name == "gen_ai.client.operation.duration"
+    (point,) = duration.data.data_points
+    assert (
+        point.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+        == FETCH_RESPONSE_OPERATION_NAME
+    )
+    assert point.count == 1
+
+
+def assert_fetch_usage_details(
+    attributes,
+    *,
+    cache_read: int | None = None,
+    cache_write: int | None = None,
+    reasoning: int | None = None,
+) -> None:
+    for key, expected in (
+        (GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read),
+        ("gen_ai.usage.cache_write.input_tokens", cache_write),
+        (GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, reasoning),
+    ):
+        if expected is None:
+            assert key not in attributes
+        else:
+            assert type(attributes[key]) is int
+            assert attributes[key] == expected
+
+
 def assert_fetch_response_attributes(
     span: ReadableSpan,
     *,
     response_id: str,
     response_model: str | None = None,
     response_status: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
     finish_reasons: tuple | None = None,
     request_stream: bool | None = None,
     stream_cursor: str | None = None,
@@ -485,9 +554,8 @@ def assert_fetch_response_attributes(
 ):
     """Assert a ``gen_ai.fetch_response.client`` span matches the semconv.
 
-    Fetching a stored response performs no inference, so the span must carry
-    neither inference-only request attributes nor any token usage from the
-    fetched response — those counts belong to the original generation.
+    Usage describes the original generation. Inference request attributes
+    do not apply to a fetch.
     """
     # The response id is high cardinality, so it stays out of the span name.
     assert span.name == FETCH_RESPONSE_OPERATION_NAME
@@ -507,8 +575,12 @@ def assert_fetch_response_attributes(
     )
     assert span.attributes[ServerAttributes.SERVER_ADDRESS] == server_address
 
-    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
-    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+    _assert_optional_attribute(
+        span, GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, input_tokens
+    )
+    _assert_optional_attribute(
+        span, GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens
+    )
     assert GenAIAttributes.GEN_AI_REQUEST_MODEL not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
