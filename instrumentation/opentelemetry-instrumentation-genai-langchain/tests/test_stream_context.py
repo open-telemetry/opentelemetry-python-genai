@@ -283,37 +283,46 @@ async def test_text_completion_stream_ending(
         before = context.get_current()
         stream = llm.astream("hello") if asynchronous else llm.stream("hello")
         if ending == "complete":
+            chunks = []
             if asynchronous:
-                chunks = [chunk async for chunk in stream]
+                async for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
             else:
-                chunks = list(stream)
+                for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
             assert "".join(chunks) == "answer"
         elif ending == "caller_error":
             with pytest.raises(ConnectionError) as raised:
                 if asynchronous:
                     async with contextlib.aclosing(stream):
                         await anext(stream)
+                        assert context.get_current() is before
                         raise error
                 else:
                     with contextlib.closing(stream):
                         next(stream)
+                        assert context.get_current() is before
                         raise error
             assert raised.value is error
         elif ending == "close":
             if asynchronous:
                 await anext(stream)
+                assert context.get_current() is before
                 await stream.aclose()
             else:
                 next(stream)
+                assert context.get_current() is before
                 stream.close()
         else:
             with pytest.raises(ConnectionError) as raised:
                 if asynchronous:
                     async for _ in stream:
-                        pass
+                        assert context.get_current() is before
                 else:
                     for _ in stream:
-                        pass
+                        assert context.get_current() is before
             assert raised.value is error
         assert context.get_current() is before
 

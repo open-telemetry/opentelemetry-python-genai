@@ -961,8 +961,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
+        generation_count = 0
         for generations in response.generations:
             for generation in generations:
+                generation_count += 1
                 generation_info = generation.generation_info
                 if generation_info is not None:
                     # Some LLMs (e.g. OllamaLLM) put the configured stop list
@@ -987,6 +989,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     invocation, response, generation_info
                 )
 
+        # A partial list would misalign reasons with their generations.
+        if len(finish_reasons) != generation_count:
+            finish_reasons = []
         _finish_inference(
             invocation,
             response,

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.llms import LLM, BaseLLM
-from langchain_core.outputs import GenerationChunk, LLMResult
+from langchain_core.outputs import Generation, GenerationChunk, LLMResult
 from langchain_openai import OpenAI
 from openai import AuthenticationError
 from tests.conformance.text_completion import completion_llm
@@ -85,6 +85,42 @@ class _NoChoicesLLM(BaseLLM):
             llm_output={
                 "token_usage": {"prompt_tokens": 7, "completion_tokens": 0}
             },
+        )
+
+
+class _MultiGenerationLLM(BaseLLM):
+    """Returns one generation per configured finish reason."""
+
+    finish_reasons: list[str | None]
+
+    @property
+    def _llm_type(self) -> str:
+        return "multi-generation"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model_name": "multi-generation-model"}
+
+    def _generate(
+        self,
+        prompts: list[str],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> LLMResult:
+        return LLMResult(
+            generations=[
+                [
+                    Generation(
+                        text="Paris.",
+                        generation_info=None
+                        if reason is None
+                        else {"finish_reason": reason},
+                    )
+                    for reason in self.finish_reasons
+                ]
+                for _ in prompts
+            ]
         )
 
 
@@ -337,3 +373,33 @@ def test_text_completion_reported_usage_without_generations(
     assert span.name == "text_completion no-choices-model"
     assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
     assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+
+
+@pytest.mark.parametrize(
+    "finish_reasons, expected",
+    [
+        (["stop", "length"], ("stop", "length")),
+        (["stop", None], None),
+        ([None, "length"], None),
+    ],
+)
+def test_text_completion_finish_reasons_follow_generation_order(
+    instrument_langchain,
+    span_exporter,
+    finish_reasons: list[str | None],
+    expected: tuple[str, ...] | None,
+):
+    _MultiGenerationLLM(finish_reasons=finish_reasons).generate([_QUESTION])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "text_completion multi-generation-model"
+    if expected is None:
+        assert (
+            gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    else:
+        assert (
+            span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS]
+            == expected
+        )
