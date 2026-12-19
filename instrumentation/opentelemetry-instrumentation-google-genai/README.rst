@@ -82,7 +82,7 @@ Limitations
 
 When using the Google GenAI SDK with automatic function calling enabled for ``generate_content``,
 the OpenTelemetry instrumentation emits a separate ``generate_content`` span for each model call
-and an ``execute_tool`` span for each tool call the SDK executes between model calls.
+and an ``execute_tool`` span for each tool call the SDK executes.
 
 Only tool calls that the SDK executes are traced, if you disable the automatic function calling and instead
 do the function calling in your application, our instrumentation cannot trace them.

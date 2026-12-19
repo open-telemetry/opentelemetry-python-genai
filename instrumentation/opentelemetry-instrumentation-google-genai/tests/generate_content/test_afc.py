@@ -19,9 +19,6 @@ from opentelemetry import context
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
-from opentelemetry.instrumentation.google_genai.generate_content import (
-    _ACTIVE_OUTER_CALL,
-)
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -791,7 +788,6 @@ async def test_afc_tool_exception_and_cancellation_restore_context_and_fail_tool
             )
             assert resp.text == "The expert says 42."
         assert context.get_current() is before
-        assert _ACTIVE_OUTER_CALL.get() is None
 
     spans = list(span_exporter.get_finished_spans())
     turn1 = _span_with_response_id(spans, "outer-turn-1")
