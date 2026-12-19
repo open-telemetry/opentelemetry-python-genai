@@ -12,7 +12,6 @@ from typing import Any
 import aiobotocore
 import aiobotocore.session
 import pytest
-import pytest_asyncio
 from aiobotocore.response import StreamingBody as AioStreamingBody
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
@@ -151,17 +150,6 @@ class _FailingAsyncEventStream:
             return val
         except StopIteration:
             raise StopAsyncIteration
-
-
-@pytest_asyncio.fixture
-async def async_bedrock_client():
-    """A real aiobotocore Bedrock runtime client."""
-    session = aiobotocore.session.AioSession()
-    async with session.create_client(
-        "bedrock-runtime",
-        region_name=os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
-    ) as client:
-        yield client
 
 
 def _stub(

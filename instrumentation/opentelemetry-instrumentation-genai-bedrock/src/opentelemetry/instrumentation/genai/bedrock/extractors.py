@@ -317,6 +317,12 @@ def _extract_guardrail_id(
         )
 
 
+def extract_service_tier_type(service_tier: Any) -> str | None:
+    if _is_dict(service_tier) and isinstance(service_tier.get("type"), str):
+        return service_tier["type"]
+    return None
+
+
 def extract_converse_request(
     kwargs: dict[str, Any],
     invocation: InferenceInvocation,
@@ -324,6 +330,9 @@ def extract_converse_request(
     capture_content: bool = True,
 ) -> None:
     """Populate request attributes from converse kwargs onto the invocation."""
+    invocation.request_service_tier = extract_service_tier_type(
+        kwargs.get("serviceTier")
+    )
     inf_config = kwargs.get("inferenceConfig")
     if _is_dict(inf_config):
         invocation.temperature = _safe_float(inf_config.get("temperature"))
@@ -438,6 +447,10 @@ def extract_converse_response(
     if finish_reason:
         invocation.finish_reasons = [finish_reason]
 
+    invocation.response_service_tier = extract_service_tier_type(
+        response.get("serviceTier")
+    )
+
     output = response.get("output")
     if capture_content and _is_dict(output):
         msg = output.get("message")
@@ -489,6 +502,10 @@ def extract_invoke_model_request(
 ) -> None:
     """Populate request attributes from InvokeModel api_params onto the invocation."""
     _extract_guardrail_id(api_params, invocation)
+
+    service_tier = api_params.get("serviceTier")
+    if isinstance(service_tier, str):
+        invocation.request_service_tier = service_tier
 
     body = _parse_body(api_params.get("body"))
     if not _is_dict(body):
@@ -633,6 +650,30 @@ def extract_invoke_model_request(
                 parts=[TextPart(content=body["message"])],
             )
         ]
+
+
+def extract_invoke_model_service_tier(
+    response: dict[str, Any],
+    invocation: InferenceInvocation,
+) -> None:
+    service_tier = response.get("serviceTier")
+    if not isinstance(service_tier, str):
+        # Older botocore versions don't parse the header into the response.
+        resp_meta = response.get("ResponseMetadata")
+        http_headers = (
+            resp_meta.get("HTTPHeaders") if _is_dict(resp_meta) else None
+        )
+        if _is_dict(http_headers):
+            service_tier = next(
+                (
+                    v
+                    for k, v in http_headers.items()
+                    if str(k).lower() == "x-amzn-bedrock-service-tier"
+                ),
+                None,
+            )
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 def extract_invoke_model_response(

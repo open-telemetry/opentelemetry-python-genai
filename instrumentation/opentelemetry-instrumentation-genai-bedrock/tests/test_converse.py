@@ -135,6 +135,8 @@ def test_converse_no_content(
         span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
         is not None
     )
+    assert "gen_ai.request.service_tier" not in span.attributes
+    assert "gen_ai.response.service_tier" not in span.attributes
 
 
 @pytest.mark.vcr

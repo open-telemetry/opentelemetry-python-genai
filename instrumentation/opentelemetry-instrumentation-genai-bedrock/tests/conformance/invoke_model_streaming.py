@@ -21,6 +21,8 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from ._service_tier import assert_service_tier
+
 
 class InvokeModelStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
@@ -56,6 +58,12 @@ class InvokeModelStreamingScenario(Scenario):
         assert stream_values == [True], (
             "streaming messages should set gen_ai.request.stream=true on the "
             f"chat span; saw {stream_values}"
+        )
+        assert_service_tier(
+            report,
+            request=None,
+            response="default",
+            timing_response="default",
         )
 
     def run(
