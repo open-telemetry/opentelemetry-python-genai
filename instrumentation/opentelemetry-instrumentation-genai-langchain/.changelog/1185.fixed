@@ -1,0 +1,1 @@
+Fall back to non-synthetic `message.id` and `response_id` for `gen_ai.response.id`
