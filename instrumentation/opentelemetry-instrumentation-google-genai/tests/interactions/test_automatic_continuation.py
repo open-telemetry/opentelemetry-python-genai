@@ -1227,3 +1227,69 @@ async def test_untyped_content_blocks_are_recorded_as_text(
             ),
         },
     )
+
+
+@requires_continuation
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.usefixtures("instrumented")
+async def test_summed_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    hops: list[dict[str, Any]] = [
+        {
+            "id": "v1_tool_hop_1",
+            "status": "requires_continuation",
+            "continuation_token": "token-tool-1",
+            "text": "Calling tool",
+            "usage": {
+                "total_input_tokens": 10,
+                "total_tool_use_tokens": 7,
+                "total_output_tokens": 5,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 10}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 5}
+                ],
+            },
+        },
+        {
+            "id": "v1_tool_hop_2",
+            "status": "completed",
+            "text": "Done",
+            "usage": {
+                "total_input_tokens": 15,
+                "total_tool_use_tokens": 11,
+                "total_output_tokens": 7,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 15}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 11}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+            },
+        },
+    ]
+    await _create(
+        _Server(hops=hops),
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="run tool",
+        stream=stream,
+    )
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 10 + 15 input tokens plus 7 + 11 tool-use tokens across both hops.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 43
+    assert attrs["gen_ai.usage.text.input_tokens"] == 43
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
