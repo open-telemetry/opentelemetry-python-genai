@@ -278,7 +278,9 @@ def test_converse_stream_close_before_consumption(
         },
     )
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     response["stream"].close()
+    assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -316,7 +318,10 @@ def test_converse_stream_with_invalid_model(
 
 
 @pytest.mark.vcr
+@pytest.mark.cassette("test_converse_stream_handles_event_stream_error")
+@pytest.mark.parametrize("read_first", [False, True])
 def test_converse_stream_handles_event_stream_error(
+    read_first,
     bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -334,6 +339,13 @@ def test_converse_stream_handles_event_stream_error(
         },
     )
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
+
+    events = iter(response["stream"])
+    if read_first:
+        assert next(events)
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
     with mock.patch.object(
         EventStream,
         "_parse_event",
@@ -342,9 +354,9 @@ def test_converse_stream_handles_event_stream_error(
         ),
     ):
         with pytest.raises(EventStreamError):
-            for _event in response["stream"]:
-                pass
+            next(events)
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -375,11 +387,15 @@ def test_converse_stream_caller_side_error(
         },
     )
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
+
     with pytest.raises(RuntimeError, match="caller aborted stream"):
         with response["stream"] as stream:
             for _event in stream:
+                assert trace.get_current_span() is trace.INVALID_SPAN
                 raise RuntimeError("caller aborted stream")
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
