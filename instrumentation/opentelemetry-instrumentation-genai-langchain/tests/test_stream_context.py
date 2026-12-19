@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import sys
 from collections.abc import AsyncIterator, Iterator
 from types import AsyncGeneratorType, GeneratorType
@@ -218,11 +220,11 @@ async def test_chat_stream_failure_and_close(
     if ending == "caller_error":
         with pytest.raises(ConnectionError) as raised:
             if asynchronous:
-                async with stream:
+                async with contextlib.aclosing(stream):
                     await anext(stream)
                     raise error
             else:
-                with stream:
+                with contextlib.closing(stream):
                     next(stream)
                     raise error
         assert raised.value is error
@@ -246,12 +248,47 @@ async def test_chat_stream_failure_and_close(
             assert raised.value is error
     assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
-    if ending != "close":
+    # A caller error inside closing() only reaches the stream as a close.
+    if ending == "provider_error":
         assert model_span.status.status_code == StatusCode.ERROR
         assert (
             model_span.attributes[error_attributes.ERROR_TYPE]
             == "ConnectionError"
         )
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("caller_error", [True, False], ids=["raise", "break"])
+async def test_chat_stream_dropped_mid_iteration_ends_span(
+    clients, span_exporter, asynchronous: bool, caller_error: bool
+) -> None:
+    error = ValueError("boom")
+    model = _model(clients)
+    stream = model.astream("hello") if asynchronous else model.stream("hello")
+    before = context.get_current()
+    with (
+        pytest.raises(ValueError) if caller_error else contextlib.nullcontext()
+    ) as raised:
+        if asynchronous:
+            async for _ in stream:
+                if caller_error:
+                    raise error
+                break
+        else:
+            for _ in stream:
+                if caller_error:
+                    raise error
+                break
+    if caller_error:
+        assert raised.value is error
+    del stream
+    gc.collect()
+    assert context.get_current() is before
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.status.status_code == StatusCode.ERROR
+    assert model_span.attributes[error_attributes.ERROR_TYPE] == "_OTHER"
     _assert_no_runs()
 
 

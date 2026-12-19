@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 from collections.abc import AsyncIterator, Iterator
 from unittest.mock import patch
 
@@ -22,7 +24,34 @@ from opentelemetry.instrumentation.genai.agno.utils import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.util.genai.types import FunctionToolDefinition
+
+
+@contextlib.contextmanager
+def _propagates(error: BaseException | None) -> Iterator[None]:
+    if error is None:
+        yield
+        return
+    with pytest.raises(type(error)) as excinfo:
+        yield
+    assert excinfo.value is error
+
+
+def _assert_abandoned(span_exporter) -> None:
+    from opentelemetry.trace import StatusCode
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "execute_tool streaming_tool"
+    assert span.status.status_code == StatusCode.ERROR
+    # Tool stream wrappers override __del__ and fail with GeneratorExit
+    # instead of the generic abandoned-stream _OTHER.
+    assert span.attributes.get(ERROR_TYPE) == "GeneratorExit"
+
+
+_RAISE_OR_BREAK = pytest.mark.parametrize(
+    "caller_error", [True, False], ids=["raise", "break"]
+)
 
 
 def test_prepare_tool_definitions_returns_none_for_empty() -> None:
@@ -527,7 +556,7 @@ def test_tool_call_execute_streaming_caller_error(
     assert result.status == "success"
 
     with pytest.raises(RuntimeError, match="caller-side failure"):
-        with result.result as stream:
+        with contextlib.closing(result.result) as stream:
             for item in stream:
                 if item == "chunk_a":
                     raise RuntimeError("caller-side failure")
@@ -535,7 +564,11 @@ def test_tool_call_execute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert "error.type" not in span.attributes
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT)
+        == "chunk_a"
+    )
 
 
 def test_tool_call_aexecute_streaming_success(
@@ -622,7 +655,7 @@ def test_tool_call_aexecute_streaming_caller_error(
     async def _test() -> None:
         result = await call.aexecute()
         with pytest.raises(RuntimeError, match="caller async error"):
-            async with result.result as stream:
+            async with contextlib.aclosing(result.result) as stream:
                 async for chunk in stream:
                     if chunk == "a":
                         raise RuntimeError("caller async error")
@@ -632,7 +665,8 @@ def test_tool_call_aexecute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert "error.type" not in span.attributes
+    assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT) == "a"
 
 
 def test_cancelled_tool_finishes(
@@ -930,11 +964,11 @@ def test_async_tool_stream_mid_iteration_error(
     ] * 2
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_tool_stream_early_break(
     instrument_agno_content_capture,
     span_exporter,
-    use_context_manager: bool,
+    use_closing: bool,
 ) -> None:
     from opentelemetry.trace import StatusCode, get_current_span
 
@@ -960,8 +994,8 @@ def test_tool_stream_early_break(
     assert get_current_span() is caller
 
     chunks = []
-    if use_context_manager:
-        with result.result as stream:
+    if use_closing:
+        with contextlib.closing(result.result) as stream:
             for chunk in stream:
                 chunks.append(chunk)
                 assert get_current_span() is caller
@@ -995,11 +1029,46 @@ def test_tool_stream_early_break(
     ]
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@_RAISE_OR_BREAK
+def test_tool_stream_dropped_without_close(
+    instrument_agno_content_capture,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    from opentelemetry.trace import get_current_span
+
+    def streaming_tool(prefix: str) -> Iterator[str]:
+        yield f"{prefix}_1"
+        yield f"{prefix}_2"
+
+    error = RuntimeError("caller abort") if caller_error else None
+    caller = get_current_span()
+    call = FunctionCall(
+        function=Function.from_callable(streaming_tool),
+        arguments={"prefix": "part"},
+        call_id="call_dropped_sync",
+    )
+    result = call.execute()
+    with _propagates(error):
+        for _ in result.result:
+            if error is not None:
+                raise error
+            break
+
+    assert not span_exporter.get_finished_spans()
+    # FunctionCall keeps a reference to the stream as well.
+    del result, call
+    gc.collect()
+
+    _assert_abandoned(span_exporter)
+    assert get_current_span() is caller
+
+
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_async_tool_stream_early_break(
     instrument_agno_content_capture,
     span_exporter,
-    use_context_manager: bool,
+    use_closing: bool,
 ) -> None:
     from opentelemetry.trace import StatusCode, get_current_span
 
@@ -1026,8 +1095,8 @@ def test_async_tool_stream_early_break(
         assert get_current_span() is caller
 
         chunks = []
-        if use_context_manager:
-            async with result.result as stream:
+        if use_closing:
+            async with contextlib.aclosing(result.result) as stream:
                 async for chunk in stream:
                     chunks.append(chunk)
                     assert get_current_span() is caller
@@ -1061,3 +1130,42 @@ def test_async_tool_stream_early_break(
     assert [s.get_span_context().span_id for s in cleanup] == [
         tool_span.context.span_id
     ]
+
+
+@_RAISE_OR_BREAK
+def test_async_tool_stream_dropped_without_close(
+    instrument_agno_content_capture,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    from opentelemetry.trace import get_current_span
+
+    async def streaming_tool(prefix: str) -> AsyncIterator[str]:
+        yield f"{prefix}_1"
+        yield f"{prefix}_2"
+
+    error = RuntimeError("caller abort") if caller_error else None
+
+    async def _test() -> None:
+        caller = get_current_span()
+        call = FunctionCall(
+            function=Function.from_callable(streaming_tool),
+            arguments={"prefix": "part"},
+            call_id="call_dropped_async",
+        )
+        result = await call.aexecute()
+        with _propagates(error):
+            async for _ in result.result:
+                if error is not None:
+                    raise error
+                break
+
+        assert not span_exporter.get_finished_spans()
+        # FunctionCall keeps a reference to the stream as well.
+        del result, call
+        gc.collect()
+        assert get_current_span() is caller
+
+    asyncio.run(_test())
+
+    _assert_abandoned(span_exporter)
