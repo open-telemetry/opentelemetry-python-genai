@@ -1411,6 +1411,7 @@ async def test_chat_error(
             "priority",
         ),
         ({"service_tier": "flex", "extra_body": {"seed": 1}}, "flex"),
+        ({"service_tier": "flex", "extra_body": {"service_tier": None}}, None),
         ({}, None),
     ],
 )

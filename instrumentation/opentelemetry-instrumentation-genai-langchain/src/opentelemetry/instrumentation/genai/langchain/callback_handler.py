@@ -189,9 +189,8 @@ def _service_tier(source: Mapping[str, Any] | None) -> str | None:
 def _request_service_tier(params: Mapping[str, Any]) -> str | None:
     # The OpenAI SDK merges extra_body over the request body, so it wins.
     extra_body = params.get("extra_body")
-    if isinstance(extra_body, Mapping):
-        if tier := _service_tier(cast(Mapping[str, Any], extra_body)):
-            return tier
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return _service_tier(cast(Mapping[str, Any], extra_body))
     return _service_tier(params)
 
 
