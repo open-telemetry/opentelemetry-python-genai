@@ -41,6 +41,11 @@ from .conformance.interactions_media_input import (
 from .conformance.interactions_tool_calling import (
     InteractionsToolCallingScenario,
 )
+from .conformance.live import (
+    LiveMultimodalAndToolsScenario,
+    LiveNoContentScenario,
+    LiveScenario,
+)
 from .conformance.server_tool_calling import (
     GenerateContentServerToolCallingScenario,
     InteractionsServerToolCallingScenario,
@@ -64,6 +69,9 @@ from .conformance.tool_calling import ToolCallingScenario
         InteractionsServerToolCallingScenario(),
         ContinuationScenario(),
         ContinuationStreamingScenario(),
+        LiveScenario(),
+        LiveMultimodalAndToolsScenario(),
+        LiveNoContentScenario(),
     ],
     ids=lambda s: type(s).__name__,
 )

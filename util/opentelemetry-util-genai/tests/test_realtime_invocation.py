@@ -37,7 +37,6 @@ from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
-    _SafeCompletionHook,
 )
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
@@ -738,7 +737,7 @@ def test_realtime_inference_failure_default_and_custom_resolver():
     "mode",
     ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"],
 )
-@pytest.mark.parametrize("hook_kind", ["none", "active", "safe_noop"])
+@pytest.mark.parametrize("hook_kind", ["none", "active", "noop"])
 def test_realtime_invocation_should_capture_content_policy(
     mode: str, hook_kind: str
 ):
@@ -751,16 +750,18 @@ def test_realtime_invocation_should_capture_content_policy(
         if hook_kind == "none"
         else _RecordingHook()
         if hook_kind == "active"
-        else _SafeCompletionHook(_NoOpCompletionHook())
+        else _NoOpCompletionHook()
     )
     with patch.dict(
         os.environ,
         {OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: mode},
     ):
         handler, _, _, _ = _make_handler(completion_hook=hook)
-        expected = mode in ("SPAN_ONLY", "SPAN_AND_EVENT") or (
-            hook_kind == "active"
-        )
+        expected = mode in (
+            "SPAN_ONLY",
+            "EVENT_ONLY",
+            "SPAN_AND_EVENT",
+        ) or (hook_kind == "active")
         with handler.realtime_inference("gcp.gemini") as inv:
             assert inv.should_capture_content is expected
         with handler.user_speech(
