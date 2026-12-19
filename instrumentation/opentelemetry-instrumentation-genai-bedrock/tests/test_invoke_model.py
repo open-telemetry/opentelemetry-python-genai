@@ -1070,6 +1070,62 @@ def test_invoke_model_cohere(
     )
 
 
+def test_invoke_model_cohere_command_r(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    stubber = Stubber(bedrock_client)
+    request_body = {
+        "message": "What is the capital of France?",
+        "max_tokens": 50,
+    }
+    response_body = {
+        "response_id": "r-1",
+        "text": "Paris",
+        "generation_id": "g-1",
+        "finish_reason": "COMPLETE",
+    }
+    raw_response_bytes = json.dumps(response_body).encode("utf-8")
+
+    stubber.add_response(
+        "invoke_model",
+        service_response={
+            "contentType": "application/json",
+            "body": StreamingBody(
+                io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+            ),
+        },
+        expected_params={
+            "modelId": "cohere.command-r-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model(
+            modelId="cohere.command-r-v1:0",
+            body=json.dumps(request_body),
+        )
+        assert response["body"].read() == raw_response_bytes
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.name == "chat cohere.command-r-v1:0"
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "r-1"
+    if content_capture is ContentCapturingMode.NO_CONTENT:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    else:
+        output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+        assert output_msgs[0]["parts"][0]["content"] == "Paris"
+
+
 def test_invoke_model_openai(
     bedrock_client,
     content_capture,
