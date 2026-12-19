@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from collections.abc import AsyncIterator, Iterator
 from types import AsyncGeneratorType, GeneratorType
@@ -290,11 +291,11 @@ async def test_text_completion_stream_ending(
         elif ending == "caller_error":
             with pytest.raises(ConnectionError) as raised:
                 if asynchronous:
-                    async with stream:
+                    async with contextlib.aclosing(stream):
                         await anext(stream)
                         raise error
                 else:
-                    with stream:
+                    with contextlib.closing(stream):
                         next(stream)
                         raise error
             assert raised.value is error
@@ -326,7 +327,7 @@ async def test_text_completion_stream_ending(
         assert model_span.attributes["gen_ai.response.finish_reasons"] == (
             "stop",
         )
-    elif ending == "close":
+    elif ending in ("caller_error", "close"):
         assert model_span.status.status_code == StatusCode.ERROR
         assert (
             model_span.attributes[error_attributes.ERROR_TYPE]
