@@ -67,7 +67,9 @@ def _assert_tiers(
         for metric in scope_metrics.metrics
     }
     assert "gen_ai.client.inference.duration" in tiers
-    assert ("gen_ai.client.inference.time_to_first_chunk" in tiers) is streaming
+    assert (
+        "gen_ai.client.inference.time_to_first_chunk" in tiers
+    ) is streaming
     for name, values in tiers.items():
         assert values == {"flex"}, name
 
