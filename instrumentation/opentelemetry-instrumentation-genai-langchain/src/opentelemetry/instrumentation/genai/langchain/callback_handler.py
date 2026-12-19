@@ -283,22 +283,43 @@ def _record_reported_token_usage(
             return
 
 
+def _generation_response_fields(
+    response: LLMResult,
+) -> tuple[str | None, str | None]:
+    generation_model: str | None = None
+    generation_response_id: str | None = None
+    for generations in response.generations:
+        for generation in generations:
+            gen_model, gen_response_id = response_fields_from_generation(
+                generation
+            )
+            generation_model = generation_model or gen_model
+            generation_response_id = generation_response_id or gen_response_id
+            if (
+                generation_model is not None
+                and generation_response_id is not None
+            ):
+                return generation_model, generation_response_id
+    return generation_model, generation_response_id
+
+
 def _finish_inference(
     invocation: InferenceInvocation,
+    response: LLMResult,
     output_messages: list[OutputMessage],
     finish_reasons: list[str],
     *,
-    llm_output: Mapping[str, Any] | None,
     served_model: str | None,
-    generation_model: str | None,
-    generation_response_id: str | None,
 ) -> None:
     invocation.output_messages = output_messages
     if finish_reasons:
         invocation.finish_reasons = finish_reasons
 
+    generation_model, generation_response_id = _generation_response_fields(
+        response
+    )
     response_model, response_id = resolve_response_model_and_id(
-        llm_output=llm_output,
+        llm_output=response.llm_output,
         served_model=served_model,
         generation_model=generation_model,
         generation_response_id=generation_response_id,
@@ -775,22 +796,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
         served_model: str | None = None
-        generation_model: str | None = None
-        generation_response_id: str | None = None
         for generation in getattr(response, "generations", []):
             for chat_generation in generation:
                 message = chat_generation.message
                 if message is None:
                     continue
-
-                if generation_model is None or generation_response_id is None:
-                    gen_model, gen_response_id = (
-                        response_fields_from_generation(chat_generation)
-                    )
-                    generation_model = generation_model or gen_model
-                    generation_response_id = (
-                        generation_response_id or gen_response_id
-                    )
 
                 # Resolve finish_reason from generation_info or response
                 # metadata. Modern langchain-aws (>= 0.2) emits ``stop_reason``
@@ -937,12 +947,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
         _finish_inference(
             llm_invocation,
+            response,
             output_messages,
             finish_reasons,
-            llm_output=getattr(response, "llm_output", None),
             served_model=served_model,
-            generation_model=generation_model,
-            generation_response_id=generation_response_id,
         )
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
@@ -952,18 +960,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
-        generation_model: str | None = None
-        generation_response_id: str | None = None
         for generations in response.generations:
             for generation in generations:
-                gen_model, gen_response_id = response_fields_from_generation(
-                    generation
-                )
-                generation_model = generation_model or gen_model
-                generation_response_id = (
-                    generation_response_id or gen_response_id
-                )
-
                 generation_info = generation.generation_info
                 if generation_info is not None:
                     # Some LLMs (e.g. OllamaLLM) put the configured stop list
@@ -990,12 +988,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
         _finish_inference(
             invocation,
+            response,
             output_messages,
             finish_reasons,
-            llm_output=response.llm_output,
             served_model=None,
-            generation_model=generation_model,
-            generation_response_id=generation_response_id,
         )
 
     def on_llm_error(

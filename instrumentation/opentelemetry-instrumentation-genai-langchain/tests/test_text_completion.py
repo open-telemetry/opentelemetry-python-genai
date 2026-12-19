@@ -240,7 +240,9 @@ def test_text_completion_with_error(
     span = _completion_span(span_exporter)
     _assert_request_attributes(span)
     attributes = span.attributes
-    assert attributes[error_attributes.ERROR_TYPE] == "openai.AuthenticationError"
+    assert (
+        attributes[error_attributes.ERROR_TYPE] == "openai.AuthenticationError"
+    )
     assert gen_ai_attributes.GEN_AI_RESPONSE_MODEL not in attributes
     assert gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
     assert gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS not in attributes
@@ -292,7 +294,6 @@ def test_text_completion_without_finish_reason(
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "text_completion stop-list-model"
     assert (
-        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
-        not in span.attributes
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
     )
     assert error_attributes.ERROR_TYPE not in span.attributes

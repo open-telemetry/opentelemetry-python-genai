@@ -73,6 +73,8 @@ class TextCompletionScenario(Scenario):
                     frequency_penalty=0.5,
                     presence_penalty=0.5,
                     seed=100,
+                    # Older langchain-openai always sends logit_bias; setting
+                    # it keeps the request body the same across versions.
                     logit_bias={},
                 )
                 with vcr.use_cassette("text_completion_conformance.yaml"):
