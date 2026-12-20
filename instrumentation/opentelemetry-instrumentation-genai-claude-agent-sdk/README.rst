@@ -101,20 +101,10 @@ The Claude Code CLI used by ``claude-agent-sdk`` ships its own
 disabled by default. When it's enabled, this instrumentation doesn't report
 ``query()`` calls to avoid duplicate spans.
 
-Traces stay off until all three switches are set::
-
-    export CLAUDE_CODE_ENABLE_TELEMETRY=1
-    export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
-    export OTEL_TRACES_EXPORTER=otlp
-
-Set ``OTEL_TRACES_EXPORTER`` to ``otlp``. The CLI also accepts ``console``, but
-the SDK uses standard output as its message channel, so do not use ``console``
-with the SDK. Leaving the variable unset or empty, or setting it to ``none``,
-does not enable built-in tracing. Setting it alone is not enough, and neither
-is the beta flag without it.
-
-The three can be set in the process environment or in ``ClaudeAgentOptions.env``.
-A value in ``ClaudeAgentOptions.env`` overrides the process environment.
+This instrumentation detects built-in tracing as enabled when
+``CLAUDE_CODE_ENABLE_TELEMETRY=1``, ``CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`` and
+``OTEL_TRACES_EXPORTER`` (other than ``none``) are all set, in the process
+environment or ``ClaudeAgentOptions.env``.
 
 To use the built-in tracing instead, uninstall this package::
 
@@ -125,11 +115,6 @@ If the package is installed as a dependency of something else, disable it with
 
 The built-in tracing partially follows GenAI semantic conventions, doesn't emit
 GenAI metrics, log events and doesn't support upload hooks.
-
-Tools created with ``create_sdk_mcp_server()`` run in your own process. The
-span the CLI emits for one of them covers the whole control-protocol round
-trip, which includes the tool's own execution time; the span cannot separate
-that time from the protocol overhead. This package emits no span for them.
 
 
 References
