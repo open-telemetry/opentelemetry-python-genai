@@ -6,8 +6,15 @@ from __future__ import annotations
 import array
 import base64
 import inspect
+import json
 import logging
-from collections.abc import Awaitable, Callable, Iterator, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,7 +32,11 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-from ._raw_response import ParsableResponse, wrap_stream_result
+from ._raw_response import (
+    ParsableResponse,
+    RawResponseLike,
+    wrap_stream_result,
+)
 from .chat_wrappers import (
     AsyncChatStreamManagerWrapper,
     AsyncChatStreamWrapper,
@@ -361,31 +372,49 @@ def _stop_completion(
     invocation.stop()
 
 
+def _field(obj: Any, name: str) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _read_embeddings_payload(
+    result: CreateEmbeddingResponse | ParsableResponse,
+) -> Mapping[str, Any] | CreateEmbeddingResponse | None:
+    if isinstance(result, RawResponseLike):
+        http_response = result.http_response
+        if inspect.iscoroutinefunction(result.parse) or not getattr(
+            http_response, "is_stream_consumed", False
+        ):
+            # with_streaming_response: avoid buffering an unread stream.
+            return None
+        try:
+            payload = json.loads(http_response.content)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return payload if isinstance(payload, Mapping) else None
+    if isinstance(result, ParsableResponse):
+        return None
+    return result
+
+
 def _set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
 ) -> None:
-    if isinstance(result, ParsableResponse):
-        http_response = getattr(result, "http_response", None)
-        if inspect.iscoroutinefunction(result.parse) or (
-            http_response is not None
-            and not getattr(http_response, "is_stream_consumed", True)
-        ):
-            # with_streaming_response: the body has not been read yet, so avoid
-            # eagerly calling parse() and buffering the stream.
-            return
-        # with_raw_response: the body is already buffered and parse() memoizes
-        # its result, so the caller's own parse() returns the same object.
-        result = result.parse()
+    payload = _read_embeddings_payload(result)
+    if payload is None:
+        return
 
-    if getattr(result, "model", None):
-        invocation.response_model_name = result.model
+    model = _field(payload, "model")
+    if isinstance(model, str) and model:
+        invocation.response_model_name = model
 
     # Set embeddings dimensions if we can determine it from the response
-    if getattr(result, "data", None) and len(result.data) > 0:
-        first_embedding = result.data[0]
-        if getattr(first_embedding, "embedding", None):
-            embedding = first_embedding.embedding
+    data = _field(payload, "data")
+    if isinstance(data, list) and len(data) > 0:
+        embedding = _field(data[0], "embedding")
+        if embedding:
             if isinstance(embedding, str):
                 try:
                     embedding = array.array("f", base64.b64decode(embedding))
@@ -400,8 +429,10 @@ def _set_embeddings_response_properties(
                 invocation.dimension_count = len(embedding)
 
     # Embeddings only have input tokens; output tokens are not applicable.
-    if getattr(result, "usage", None):
-        invocation.input_tokens = result.usage.prompt_tokens
+    usage = _field(payload, "usage")
+    prompt_tokens = _field(usage, "prompt_tokens") if usage else None
+    if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
+        invocation.input_tokens = prompt_tokens
 
 
 def _safe_set_embeddings_response_properties(

@@ -200,6 +200,7 @@ async def test_async_embeddings_error_handling(
     )
 
 
+@pytest.mark.parametrize("with_raw_response", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.vcr()
 async def test_async_embeddings_token_metrics(
@@ -208,16 +209,26 @@ async def test_async_embeddings_token_metrics(
     async_openai_client,
     instrument_no_content,
     vcr,
+    with_raw_response,
 ):
     """Test that token usage metrics are correctly recorded for async embeddings"""
     latest_experimental_enabled = is_experimental_mode()
     input_text = "This is a test for async embeddings token metrics"
 
     with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
-        response = await async_openai_client.embeddings.create(
-            model=DEFAULT_EMBEDDING_MODEL,
-            input=input_text,
-        )
+        if with_raw_response:
+            raw_response = (
+                await async_openai_client.embeddings.with_raw_response.create(
+                    model=DEFAULT_EMBEDDING_MODEL,
+                    input=input_text,
+                )
+            )
+            response = raw_response.parse()
+        else:
+            response = await async_openai_client.embeddings.create(
+                model=DEFAULT_EMBEDDING_MODEL,
+                input=input_text,
+            )
 
     # Verify spans
     spans = span_exporter.get_finished_spans()
@@ -311,10 +322,19 @@ async def test_async_embeddings_with_raw_response(
                 input=input_text,
             )
         )
-        response = raw_response.parse()
+        # Headers-only caller: instrumentation must not have invoked SDK parse().
+        assert raw_response.headers.get("content-type") is not None
+        assert not getattr(raw_response, "_parsed_by_type", {})
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    if latest_experimental_enabled:
+        assert spans[0].attributes is not None
+        assert (
+            spans[0].attributes.get("gen_ai.embeddings.dimension.count")
+            == 1536
+        )
+    response = raw_response.parse()
     assert_embedding_attributes(
         spans[0],
         DEFAULT_EMBEDDING_MODEL,
