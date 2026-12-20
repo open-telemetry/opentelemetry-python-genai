@@ -1086,6 +1086,60 @@ async def test_async_invoke_model_stream_success(
 
 
 @pytest.mark.asyncio
+async def test_async_invoke_model_stream_response_id(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    events = [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_async_123",
+                            "role": "assistant",
+                        },
+                    }
+                ).encode()
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                    }
+                ).encode()
+            }
+        },
+    ]
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(events)},
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                modelId=MODEL_ID, body="{}"
+            )
+        )
+        chunks = [chunk async for chunk in response["body"]]
+        assert chunks == events
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_123"
+    )
+
+
+@pytest.mark.asyncio
 async def test_async_invoke_model_stream_error(
     async_bedrock_client,
     instrument_with_content,
