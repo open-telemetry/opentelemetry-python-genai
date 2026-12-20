@@ -179,7 +179,9 @@ class NonStreamingTestCase(TestCase):
     def _assert_contents_do_not_fail_the_call(self, contents):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
-            model="gemini-2.0-flash", contents=contents
+            model="gemini-2.0-flash",
+            contents=contents,
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         self.otel.assert_has_span_named("generate_content gemini-2.0-flash")
@@ -204,28 +206,27 @@ class NonStreamingTestCase(TestCase):
         # instrumented wrapper must forward the caller's dict unchanged
         # instead of substituting an empty config. Running from the shared
         # base covers all four instrumented call sites.
+        import pydantic
+
+        from opentelemetry.trace import StatusCode
+
         self.configure_valid_response(text="Yep, it works!")
         config = {"not_a_real_field": 1}
-        self.generate_content(
-            model="gemini-2.0-flash",
-            contents="Some input prompt",
-            config=config,
-        )
-        calls = [
-            engine.call_args
-            for engine in (
-                self.mock_generate_content,
-                self.mock_generate_content_stream,
+        with self.assertRaises(pydantic.ValidationError):
+            self.generate_content(
+                model="gemini-2.0-flash",
+                contents="Some input prompt",
+                config=config,
             )
-            if engine.call_args is not None
-        ]
-        self.assertEqual(len(calls), 1, calls)
-        self.assertEqual(calls[0].kwargs["config"], config)
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertEqual(span.status.status_code, StatusCode.ERROR)
 
     def test_tuple_contents(self):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
-            model="gemini-2.0-flash", contents=("Hello", "world")
+            model="gemini-2.0-flash",
+            contents=("Hello", "world"),
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
@@ -268,6 +269,7 @@ class NonStreamingTestCase(TestCase):
         response = self.generate_content(
             model="gemini-2.0-flash",
             contents=("Hello", Part.from_text(text="world")),
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
@@ -814,9 +816,14 @@ class NonStreamingTestCase(TestCase):
     def test_records_metrics_data(self):
         self.configure_valid_response()
         self.generate_content(model="gemini-2.0-flash", contents="Some input")
-        self.otel.assert_has_metrics_data_named("gen_ai.client.token.usage")
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.duration"
+            "gen_ai.client.inference.operation.input_tokens"
+        )
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.operation.output_tokens"
+        )
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.duration"
         )
 
     def test_output_token_metric_includes_reasoning_tokens(self):
@@ -835,12 +842,8 @@ class NonStreamingTestCase(TestCase):
         )
 
         (token_metric,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.token.usage"
+            "gen_ai.client.inference.operation.output_tokens"
         )
-        output_points = [
-            point
-            for point in token_metric.data.data_points
-            if point.attributes["gen_ai.token.type"] == "output"
-        ]
+        output_points = token_metric.data.data_points
         self.assertEqual(len(output_points), 1)
         self.assertEqual(output_points[0].sum, 456 + 17)

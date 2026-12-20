@@ -12,9 +12,10 @@ tracing processor with the Agents runtime and turns its trace/span callbacks
 into spans that mirror the structure of your agent run:
 
 * **Workflow spans** for an agent run — one per ``Runner.run`` / ``run_sync``
-  invocation, named after the run's ``RunConfig.workflow_name``.
+  invocation, named after the run's ``RunConfig.workflow_name`` when it is
+  set to something other than the SDK default (``"Agent workflow"``).
 * **Agent spans** for each agent invoked within the workflow, including the
-  agent name.
+  agent name and token usage.
 * **Tool spans** for function tool calls, capturing the tool arguments and
   result.
 
@@ -89,6 +90,11 @@ is set) active alongside OpenTelemetry emission. Pass
 .. code-block:: python
 
     OpenAIAgentsInstrumentor().instrument(disable_openai_trace_export=True)
+
+Or set ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT=true``.
+
+This replaces all trace processors registered with the Agents SDK, including
+custom ones, until ``uninstrument()`` restores them.
 
 The workflow span name comes from the Agents SDK's own
 ``Runner.run(..., run_config=RunConfig(workflow_name=...))`` knob. Content

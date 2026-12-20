@@ -20,6 +20,7 @@ from opentelemetry.context import (
     set_value,
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -247,7 +248,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             else get_ambient_conversation_id(context)
         )
         """Emitted as ``gen_ai.conversation.id`` by the operations semconv
-        defines it on: inference, invoke_agent, invoke_workflow."""
+        defines it on: inference, invoke_agent, invoke_workflow, execute_tool."""
         if self.conversation_id:
             context = with_conversation_id(
                 self.conversation_id, context=context
@@ -274,7 +275,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
                     self._dataclass_class_object(),
                     context=ctx,
                 )
-            self._span_context: Context = ctx
+            self._span_context: Context = self._build_span_context(ctx)
             self._context_token: ContextToken | None = (
                 attach(self._span_context) if _attach_to_context else None
             )
@@ -370,6 +371,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             if token is not None:
                 detach(token)
 
+    def _build_span_context(self, context: Context) -> Context:  # pylint: disable=no-self-use
+        """Customize the Context exposed by this invocation after ``start_span``."""
+        return context
+
     def _get_attributes(self) -> dict[str, AttributeValue]:  # pylint: disable=no-self-use
         """Return typed attributes for span/event recording."""
         return {}
@@ -399,9 +404,10 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
 
-    def _get_metric_token_counts(self) -> dict[str, int]:  # pylint: disable=no-self-use
-        """Return {token_type: count} for token histogram recording."""
-        return {}
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        """Record token metrics for operations with token instruments."""
 
     def record_stream_chunk(self) -> None:
         """Record one output chunk arriving.
@@ -412,28 +418,24 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             timing for inference only.
         """
 
+    def _get_duration_histogram(self) -> Histogram:
+        """Return the duration histogram for this invocation."""
+        return self._instruments.operation_duration
+
     def _record_client_metrics(self) -> None:
-        """Record gen_ai.client.operation.duration and gen_ai.client.token.usage."""
+        """Record duration and operation-specific token metrics."""
         attributes = self._get_metric_attributes()
         duration_seconds = max(
             timeit.default_timer() - self._monotonic_start_s,
             0.0,
         )
-        self._instruments.operation_duration.record(
+        self._get_duration_histogram().record(
             duration_seconds,
             attributes=attributes,
             context=self._span_context,
         )
 
-        token_counts = self._get_metric_token_counts()
-        if token_counts:
-            for token_type, token_count in token_counts.items():
-                self._instruments.token_usage.record(
-                    token_count,
-                    attributes=attributes
-                    | {GenAI.GEN_AI_TOKEN_TYPE: token_type},
-                    context=self._span_context,
-                )
+        self._record_token_metrics(attributes)
 
     def _apply_error_attributes(self, error: Error) -> None:
         """Apply error status and error.type attribute to the span, events, and metrics."""
