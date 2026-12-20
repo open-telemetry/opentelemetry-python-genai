@@ -526,7 +526,7 @@ def make_last_output_message(data: Any) -> list[OutputMessage]:
     Called only when content capture is enabled
     (``TelemetryHandler.should_capture_content()``).
     """
-    messages = _output_messages_field(data)
+    messages = _messages_field(data)
     if messages is None:
         return []
     if not isinstance(messages, Sequence):
@@ -538,7 +538,7 @@ def make_last_output_message(data: Any) -> list[OutputMessage]:
     return []
 
 
-def _output_messages_field(
+def _messages_field(
     data: Any,
 ) -> Iterable[MessageLikeRepresentation] | None:
     """Return ``data['messages']`` when it is a non-string iterable."""

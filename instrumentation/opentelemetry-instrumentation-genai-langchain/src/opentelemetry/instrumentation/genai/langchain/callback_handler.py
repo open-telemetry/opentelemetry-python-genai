@@ -35,6 +35,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _ai_message_parts,
     _first_string,
     _message_name,
+    _messages_field,
     _normalize_role,
     extract_token_details,
     extract_token_usage,
@@ -181,14 +182,6 @@ def _extract_prompt_context(
             effective_variables[key] = value
 
     return _PromptContext(name=name, variables=effective_variables)
-
-
-def _can_capture_chain_messages(data: object) -> bool:
-    # Callbacks observe the application's state. Reading a one-shot iterator
-    # here would consume it before the chain or its caller gets to use it.
-    return isinstance(data, dict) and not isinstance(
-        cast(dict[str, Any], data).get("messages"), Iterator
-    )
 
 
 def _conversation_id(metadata: dict[str, Any] | None) -> str | None:
@@ -412,8 +405,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         )
         conversation_id = _conversation_id(metadata)
         capture_content = self._telemetry_handler.should_capture_content()
-        capture_messages = capture_content and _can_capture_chain_messages(
-            inputs
+        # Reading a one-shot iterator would consume the chain's input.
+        capture_messages = capture_content and not isinstance(
+            _messages_field(inputs), Iterator
         )
         if operation == OperationName.INVOKE_WORKFLOW:
             workflow_name = kwargs.get("name") or serialized.get("name")
@@ -547,9 +541,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
-        if (
-            self._telemetry_handler.should_capture_content()
-            and _can_capture_chain_messages(outputs)
+        if self._telemetry_handler.should_capture_content() and not isinstance(
+            _messages_field(outputs), Iterator
         ):
             invocation.output_messages = make_last_output_message(outputs)
 
