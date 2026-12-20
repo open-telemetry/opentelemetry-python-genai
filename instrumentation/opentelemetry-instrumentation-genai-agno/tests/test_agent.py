@@ -3309,6 +3309,57 @@ def test_forked_continuation_records_its_own_usage(
     assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_forked_continuation_by_run_id_records_its_own_usage(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """An explicit fork resumed by id starts fresh metrics, so record its usage."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_id=..., fork=True) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-fork-by-run-id-agent",
+        model=MockModel(id="claude-sonnet-4-5"),
+    )
+    resumed = RunOutput(
+        run_id="run-2",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=9, output_tokens=1, cache_read_tokens=1000
+        ),
+    )
+
+    if use_async:
+        with patch(
+            "agno.agent._run.acontinue_run_dispatch",
+            new=AsyncMock(return_value=resumed),
+        ):
+            asyncio.run(
+                agent.acontinue_run(
+                    run_id="run-1", session_id="sess-1", fork=True
+                )
+            )
+    else:
+        with patch(
+            "agno.agent._run.continue_run_dispatch", return_value=resumed
+        ):
+            agent.continue_run(run_id="run-1", session_id="sess-1", fork=True)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == (
+        1009
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
+
+
 def _run_dict_inputs(
     runs: list[tuple[Any, dict[str, Any]]],
     *,

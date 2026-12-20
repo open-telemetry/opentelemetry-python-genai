@@ -1029,7 +1029,7 @@ def _as_run_response(value: object) -> RunOutput | TeamRunOutput | None:
 
 
 def _continuation_resets_metrics(
-    response: RunOutput | TeamRunOutput,
+    response: RunOutput | TeamRunOutput | None,
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
@@ -1044,7 +1044,7 @@ def _continuation_resets_metrics(
         "regenerate", wrapped, args, kwargs
     ):
         return True
-    if not hasattr(response, "forked_from_session_id"):
+    if response is None or not hasattr(response, "forked_from_session_id"):
         return False
     status = getattr(response.status, "value", response.status)
     return str(status).lower() == "completed" or bool(
@@ -1065,16 +1065,15 @@ def _continuation_usage_baseline(
     reads the run from agno's storage, which this instrumentation does not
     touch, so there is no baseline to subtract and the result would be the
     running total; the caller leaves usage unset rather than bill the paused
-    prompt twice.
+    prompt twice. An explicit fork or regenerate resets the metrics even when
+    the run is loaded from storage, so there is nothing to subtract there.
     """
     run_response = get_argument("run_response", wrapped, args, kwargs)
-    if run_response is None:
-        return UNOBSERVABLE_USAGE
     response = _as_run_response(run_response)
-    if response is None:
-        return None
     if _continuation_resets_metrics(response, wrapped, args, kwargs):
         return None
+    if response is None:
+        return None if run_response is not None else UNOBSERVABLE_USAGE
     return usage_baseline(response.metrics, response=response)
 
 
