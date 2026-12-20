@@ -13,9 +13,11 @@ tests run on every SDK that has the Interactions API.
 from __future__ import annotations
 
 import json
+import os
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 try:
@@ -1294,3 +1296,31 @@ async def test_summed_tool_use_tokens(
     assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 43
     assert attrs["gen_ai.usage.text.input_tokens"] == 43
     assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+
+
+@pytest.mark.usefixtures("instrumented")
+def test_single_hop_server_tool_calling_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    vcr: Any,
+) -> None:
+    cassette = str(
+        Path(__file__).resolve().parents[1]
+        / "cassettes"
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with vcr.use_cassette(cassette):
+        client = Client(
+            api_key=os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key"),
+            vertexai=False,
+        )
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 6 prompt + 65 tool-use tokens in interactions_server_tool_calling_conformance.yaml.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 71
+    assert attrs["gen_ai.usage.text.input_tokens"] == 71

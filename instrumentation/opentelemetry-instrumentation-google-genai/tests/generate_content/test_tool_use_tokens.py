@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,10 +27,6 @@ try:
     import httpx
 except ImportError:
     import httpx2 as httpx
-
-_CONFORMANCE_CASSETTES_DIR = (
-    Path(__file__).resolve().parent.parent / "cassettes"
-)
 
 
 def _generate_content_payload(
@@ -179,41 +173,3 @@ async def test_generate_content_includes_tool_use_prompt_tokens(
     assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 520
     assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 241
     assert attrs["gen_ai.usage.text.input_tokens"] == 520
-
-
-def test_generate_content_server_tool_calling_cassette_tokens(
-    tracer_provider: TracerProvider,
-    meter_provider: MeterProvider,
-    logger_provider: LoggerProvider,
-    span_exporter: InMemorySpanExporter,
-    vcr: Any,
-) -> None:
-    cassette = str(
-        _CONFORMANCE_CASSETTES_DIR
-        / "generate_content_server_tool_calling_conformance.yaml"
-    )
-    with (
-        instrument(
-            GoogleGenAiSdkInstrumentor(),
-            tracer_provider=tracer_provider,
-            meter_provider=meter_provider,
-            logger_provider=logger_provider,
-            content_capture="NO_CONTENT",
-        ),
-        vcr.use_cassette(cassette),
-    ):
-        client = Client(
-            api_key=os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key"),
-            vertexai=False,
-        )
-        client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents="Run Python to print one.",
-            config={"tools": [{"code_execution": {}}]},
-        )
-
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    attrs = dict(spans[0].attributes or {})
-    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 169
-    assert attrs["gen_ai.usage.text.input_tokens"] == 169
