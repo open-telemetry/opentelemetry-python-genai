@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
@@ -32,9 +32,9 @@ from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
     resolve_agent_name,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
-    _ai_message_parts,
     _first_string,
     _message_name,
+    _message_parts,
     _normalize_role,
     extract_token_details,
     extract_token_usage,
@@ -867,14 +867,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
                     name_str = _message_name(chat_generation.message)
 
-                    # Build parts via ``_ai_message_parts`` so text, reasoning
-                    # and tool calls are all preserved. Only decode content when
-                    # capture is enabled; finish reason, usage, model and id are
-                    # collected unconditionally below.
+                    # ChatGeneration accepts any BaseMessage. Only AIMessage
+                    # provides tool calls and usage metadata.
                     if self._telemetry_handler.should_capture_content():
-                        message_parts = _ai_message_parts(
-                            chat_generation.message
-                        )
+                        message_parts = _message_parts(message)
                         # Skip empty messages, consistent with
                         # ``to_output_messages``.
                         if message_parts:
@@ -889,8 +885,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     finish_reasons.append(finish_reason)
 
                     # Get token usage if available
-                    if chat_generation.message.usage_metadata:
-                        usage_metadata = chat_generation.message.usage_metadata
+                    if (
+                        isinstance(message, AIMessage)
+                        and message.usage_metadata
+                    ):
+                        usage_metadata = message.usage_metadata
                         input_tokens = usage_metadata.get("input_tokens", 0)
                         if not isinstance(input_tokens, int) or isinstance(
                             input_tokens, bool

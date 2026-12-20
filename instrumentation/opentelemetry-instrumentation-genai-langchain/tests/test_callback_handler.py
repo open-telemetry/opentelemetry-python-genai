@@ -612,6 +612,57 @@ async def test_prompt_sequence_calls_real_callback_managers(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+async def test_chat_message_response(
+    asynchronous: bool,
+    streaming: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    # ChatGeneration accepts any BaseMessage, including messages with an
+    # explicit role and no tool_calls or usage_metadata fields.
+    info = {
+        "finish_reason": "stop",
+        "usage_metadata": {
+            "prompt_token_count": 11,
+            "candidates_token_count": 7,
+        },
+    }
+    model = FakeChatModel(
+        responses=[ChatMessage(role="custom", content="hi")],
+        generation_info=info,
+        chunks=[
+            ChatGenerationChunk(
+                message=ChatMessageChunk(role="custom", content="hi"),
+                generation_info=info,
+            )
+        ],
+    )
+    if streaming:
+        chunks = (
+            [chunk async for chunk in model.astream("Hello")]
+            if asynchronous
+            else list(model.stream("Hello"))
+        )
+        assert "".join(str(chunk.content) for chunk in chunks) == "hi"
+    else:
+        assert (await invoke(model, "Hello", asynchronous)).content == "hi"
+
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 11
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert output["role"] == "custom"
+        assert list(output["parts"]) == [{"type": "text", "content": "hi"}]
+    else:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("reason_key", "reason", "legacy", "with_text"),
     [
