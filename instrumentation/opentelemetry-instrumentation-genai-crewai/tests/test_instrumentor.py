@@ -4,14 +4,14 @@
 """Tests for the CrewAI instrumentor lifecycle."""
 
 from opentelemetry.instrumentation.genai.crewai import CrewAIInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 
 
 def test_instrumentation_dependencies() -> None:
     assert CrewAIInstrumentor().instrumentation_dependencies() == (
-        "crewai >= 1.10.1, < 2",
+        "crewai >= 1.15.15, < 2",
     )
 
 

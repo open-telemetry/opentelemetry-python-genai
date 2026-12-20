@@ -7,8 +7,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context, get_value
+from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -219,17 +220,14 @@ class RetrievalInvocation(GenAIInvocation):
             self._data.retrieval_query_text = retrieval_query_text
             self._data.retrieval_documents = retrieval_documents
 
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.retrieval_duration
+
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
-        # data_source_id intentionally excluded — high cardinality
-        optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
-            (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
-            (GenAI.GEN_AI_REQUEST_MODEL, self._data.request_model),
-            (server_attributes.SERVER_ADDRESS, self._data.server_address),
-            (server_attributes.SERVER_PORT, self._data.server_port),
-        )
+        # gen_ai.retrieval.duration carries only gen_ai.operation.name and
+        # error.type (via metric_attributes) per semconv #644.
         attrs: dict[str, AttributeValue] = {
             GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
-            **{k: v for k, v in optional_attrs if v is not None},
         }
         attrs.update(self.metric_attributes)
         return attrs

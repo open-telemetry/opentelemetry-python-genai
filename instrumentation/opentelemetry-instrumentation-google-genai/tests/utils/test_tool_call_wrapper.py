@@ -14,8 +14,8 @@ import pytest
 from google.genai import types as genai_types
 from pydantic import BaseModel
 
-from opentelemetry._logs import get_logger_provider
 from opentelemetry.instrumentation.google_genai import tool_call_wrapper
+from opentelemetry.logs import get_logger_provider
 from opentelemetry.metrics import get_meter_provider
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,

@@ -7,13 +7,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context, get_value
+from opentelemetry.logs import Logger
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._inference_invocation import (
+    _GEN_AI_RESPONSE_SERVICE_TIER,
+)
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     ContextData,
@@ -63,6 +66,7 @@ class FetchResponseData(ContextData):
         Sequence[SystemInstructionPart] | Sequence[MessagePart] | None
     ) = None
     tool_definitions: list[ToolDefinition] | None = None
+    response_service_tier: str | None = None
 
 
 class FetchResponseInvocation(GenAIInvocation):
@@ -90,6 +94,8 @@ class FetchResponseInvocation(GenAIInvocation):
     - gen_ai.response.finish_reasons: Outcome of the original generation
       (Recommended)
     - gen_ai.response.model: Set from ``response_model_name`` (Recommended)
+    - gen_ai.response.service_tier: Set from ``response_service_tier`` when
+      the provider returns it (Conditionally Required)
     - gen_ai.response.status: Lifecycle status of the fetched response
       (Recommended)
     - server.address: Set only when ``server_address`` is provided (Recommended)
@@ -131,7 +137,6 @@ class FetchResponseInvocation(GenAIInvocation):
             for k, v in (
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
                 (GenAI.GEN_AI_RESPONSE_ID, response_id),
-                (GenAI.GEN_AI_REQUEST_STREAM, request_stream),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
             )
@@ -220,6 +225,14 @@ class FetchResponseInvocation(GenAIInvocation):
     @response_status.setter
     def response_status(self, value: str | None) -> None:
         self._data.response_status = value
+
+    @property
+    def response_service_tier(self) -> str | None:
+        return self._data.response_service_tier
+
+    @response_service_tier.setter
+    def response_service_tier(self, value: str | None) -> None:
+        self._data.response_service_tier = value
 
     @property
     def finish_reasons(self) -> list[str] | None:
@@ -342,6 +355,10 @@ class FetchResponseInvocation(GenAIInvocation):
             ),
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
+            (
+                GenAI.GEN_AI_REQUEST_STREAM,
+                True if self.request_stream else None,
+            ),
             (_GEN_AI_REQUEST_STREAM_CURSOR, self._data.request_stream_cursor),
             (
                 GenAI.GEN_AI_RESPONSE_FINISH_REASONS,
@@ -349,6 +366,10 @@ class FetchResponseInvocation(GenAIInvocation):
             ),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
             (_GEN_AI_RESPONSE_STATUS, self._data.response_status),
+            (
+                _GEN_AI_RESPONSE_SERVICE_TIER,
+                self._data.response_service_tier,
+            ),
         )
         return {k: v for k, v in optional_attrs if v is not None}
 

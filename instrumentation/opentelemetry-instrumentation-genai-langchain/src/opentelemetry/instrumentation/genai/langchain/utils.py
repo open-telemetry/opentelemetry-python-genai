@@ -55,8 +55,10 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     "google_vertexai": GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value,
     "google_genai": GenAIAttributes.GenAiProviderNameValues.GCP_GEN_AI.value,
     "google_generativeai": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
-    "mistralai": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
-    "mistral": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
+    # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
+    "mistralai": "mistral",
+    "mistral": "mistral",
+    "mistral_ai": "mistral",
 }
 
 
@@ -638,72 +640,35 @@ def _is_int(value: AnyValue) -> TypeGuard[int]:
 
 
 def raw_vertex_thoughts_tokens(
-    usage_metadata: Mapping[str, AnyValue],
     raw_usage: Mapping[str, AnyValue] | None,
-    input_tokens: int | None,
-    output_tokens: int,
+    *,
+    provider: str | None,
 ) -> int | None:
-    """Return raw Vertex ``thoughts_token_count`` when raw counters match."""
-    if not isinstance(raw_usage, Mapping):
-        return None
-    total_tokens = usage_metadata.get("total_tokens")
-    candidates = raw_usage.get("candidates_token_count")
-    thoughts = raw_usage.get("thoughts_token_count")
-    raw_prompt = raw_usage.get("prompt_token_count")
-    raw_total = raw_usage.get("total_token_count")
+    """Return raw Vertex ``thoughts_token_count`` when present for Vertex AI."""
     if (
-        _is_int(candidates)
-        and _is_int(thoughts)
-        and thoughts > 0
-        and candidates == output_tokens
-        and (
-            not _is_int(raw_prompt)
-            or input_tokens is None
-            or raw_prompt == input_tokens
-        )
-        and (
-            not _is_int(raw_total)
-            or not _is_int(total_tokens)
-            or raw_total == total_tokens
-        )
-        and (
-            not _is_int(total_tokens)
-            or (input_tokens or 0) + candidates + thoughts <= total_tokens
-        )
+        provider != GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
+        or raw_usage is None
     ):
-        return thoughts
-    return None
+        return None
+    thoughts = raw_usage.get("thoughts_token_count")
+    return thoughts if _is_int(thoughts) else None
 
 
 def normalize_output_tokens(
-    usage_metadata: Mapping[str, AnyValue],
-    raw_usage: Mapping[str, AnyValue] | None,
-    input_tokens: int | None,
     output_tokens: int,
     reasoning_tokens: int | None,
+    raw_usage: Mapping[str, AnyValue] | None,
     *,
-    provider: str | None = None,
+    provider: str | None,
 ) -> int:
-    """Include excluded Vertex AI thinking tokens in output_tokens without double-counting."""
-    if (
-        raw_thoughts := raw_vertex_thoughts_tokens(
-            usage_metadata, raw_usage, input_tokens, output_tokens
+    """Include excluded Vertex AI thinking tokens in output_tokens."""
+    if provider != GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value:
+        return output_tokens
+    if reasoning_tokens is None:
+        reasoning_tokens = raw_vertex_thoughts_tokens(
+            raw_usage, provider=provider
         )
-    ) is not None:
-        return output_tokens + raw_thoughts
-
-    total_tokens = usage_metadata.get("total_tokens")
-    if (
-        provider == GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
-        and input_tokens is not None
-        and _is_int(reasoning_tokens)
-        and reasoning_tokens > 0
-        and _is_int(total_tokens)
-        and input_tokens + output_tokens + reasoning_tokens <= total_tokens
-    ):
-        return output_tokens + reasoning_tokens
-
-    return output_tokens
+    return output_tokens + (reasoning_tokens or 0)
 
 
 def extract_token_usage(
@@ -743,11 +708,9 @@ def extract_token_usage(
                 else None
             )
             output_tokens = normalize_output_tokens(
-                usage,
-                None,
-                input_tokens,
                 output_tokens,
                 reasoning_tokens if _is_int(reasoning_tokens) else None,
+                None,
                 provider=provider,
             )
     else:

@@ -6,6 +6,7 @@
 import logging
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from platform import python_implementation
 from typing import Any
@@ -14,7 +15,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import fsspec
 
-from opentelemetry._logs import LogRecord
+from opentelemetry.logs import LogRecord
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai import types
 from opentelemetry.util.genai._upload.completion_hook import (
@@ -603,3 +604,116 @@ class TestUploadCompletionHookIntegration(TestBase):
             ref_uri.startswith("memory://"),
             f"{ref_uri=} does not start with final destination uri memory://",
         )
+
+    def test_upload_blob_part_without_content_omits_content_field(
+        self,
+    ) -> None:
+        hook = UploadCompletionHook(base_path=BASE_PATH, upload_format="json")
+        self.addCleanup(hook.shutdown)
+        log_record = LogRecord()
+
+        hook.on_completion(
+            inputs=[
+                types.InputMessage(
+                    role="user",
+                    parts=[
+                        types.BlobPart(
+                            mime_type="video/mp4",
+                            modality=types.Modality.VIDEO,
+                        ),
+                        types.BlobPart(
+                            mime_type=None, modality=types.Modality.IMAGE
+                        ),
+                    ],
+                )
+            ],
+            outputs=[
+                types.OutputMessage(
+                    role="assistant",
+                    parts=[
+                        types.BlobPart(
+                            mime_type="image/png",
+                            modality=types.Modality.IMAGE,
+                        )
+                    ],
+                    finish_reason="stop",
+                )
+            ],
+            system_instruction=[],
+            tool_definitions=[],
+            log_record=log_record,
+        )
+        hook.shutdown()
+
+        self.assert_fsspec_equal(
+            log_record.attributes["gen_ai.input.messages_ref"],
+            '[{"role":"user","parts":[{"mime_type":"video/mp4","modality":"video","type":"blob"},{"modality":"image","type":"blob"}]}]\n',
+        )
+        self.assert_fsspec_equal(
+            log_record.attributes["gen_ai.output.messages_ref"],
+            '[{"role":"assistant","parts":[{"mime_type":"image/png","modality":"image","type":"blob"}],"finish_reason":"stop"}]\n',
+        )
+
+    def test_concurrent_on_completion_lru_thread_safety(self) -> None:
+        class YieldingOrderedDict(OrderedDict[str, bool]):
+            def __contains__(self, key: object) -> bool:
+                result = super().__contains__(key)
+                if result:
+                    time.sleep(0.001)
+                return result
+
+        hook = UploadCompletionHook(
+            base_path=BASE_PATH,
+            max_queue_size=32,
+            lru_cache_max_size=2,
+        )
+        hook.lru_dict = YieldingOrderedDict()
+        self.addCleanup(hook.shutdown)
+
+        instructions = [
+            [types.TextPart(content=f"system prompt {i}")] for i in range(6)
+        ]
+        errors: list[BaseException] = []
+        records: list[LogRecord] = []
+        records_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker(worker_id: int) -> None:
+            try:
+                barrier.wait()
+                for step in range(40):
+                    record = LogRecord()
+                    hook.on_completion(
+                        inputs=[],
+                        outputs=[],
+                        system_instruction=instructions[
+                            (worker_id + step) % len(instructions)
+                        ],
+                        tool_definitions=[],
+                        log_record=record,
+                    )
+                    with records_lock:
+                        records.append(record)
+            except BaseException as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        with self.assertNoLogs(
+            "opentelemetry.util.genai._upload.completion_hook",
+            level=logging.ERROR,
+        ):
+            threads = [
+                threading.Thread(target=worker, args=(i,)) for i in range(8)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            hook.shutdown()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(records), 320)
+        for record in records:
+            self.assertIsNotNone(record.attributes)
+            self.assertIn("gen_ai.system_instructions_ref", record.attributes)
+        self.assertLessEqual(len(hook.lru_dict), hook.lru_cache_max_size)

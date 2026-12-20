@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 from agno.knowledge.embedder.openai import OpenAIEmbedder
 
 from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -24,8 +24,8 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class EmbeddingScenario(Scenario):
     expected_spans = {"embeddings": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.embeddings.duration",
+        "gen_ai.client.embeddings.operation.input_tokens",
     )
     expected_violations = (
         ExpectedViolation(

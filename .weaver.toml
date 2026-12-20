@@ -1,4 +1,4 @@
-#:schema https://raw.githubusercontent.com/open-telemetry/weaver/v0.26.1/schemas/weaver-config.json
+#:schema https://raw.githubusercontent.com/open-telemetry/weaver/v0.29.0/schemas/weaver-config.json
 
 # OTel SDK resource attributes that don't belong to the genai registry — see
 # https://github.com/open-telemetry/weaver/issues/1456.
@@ -11,3 +11,15 @@ exclude_samples = [
   "telemetry.sdk.name",
   "telemetry.sdk.version",
 ]
+
+# Added in open-telemetry/semantic-conventions-genai#689 after the pinned
+# SEMCONV_GENAI_REF (v0.1.0). Remove once SEMCONV_GENAI_REF includes #689.
+[[live-check.finding_filters]]
+sample_names = ["gen_ai.agent.invocation.root"]
+exclude = ["missing_attribute"]
+
+# Added in open-telemetry/semantic-conventions-genai#718 after the pinned
+# SEMCONV_GENAI_REF (v0.1.0). Remove once SEMCONV_GENAI_REF includes #718.
+[[live-check.finding_filters]]
+sample_names = ["gen_ai.request.service_tier", "gen_ai.response.service_tier"]
+exclude = ["missing_attribute"]

@@ -1,10 +1,9 @@
-file_format: "0.4"
+file_format: "1.2"
 logger_provider:
   processors:
     - batch:
         exporter:
-          otlp:
-            protocol: http/protobuf
+          otlp_http: {}
   logger_configurator/development:
     loggers:
       # matches all instrumentations in our repo:

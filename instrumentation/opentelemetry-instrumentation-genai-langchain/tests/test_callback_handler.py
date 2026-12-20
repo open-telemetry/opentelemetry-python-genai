@@ -74,7 +74,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     to_output_messages,
 )
 from opentelemetry.instrumentation.genai.langchain.version import __version__
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import (
     HistogramDataPoint,
@@ -308,6 +308,12 @@ class TestExtractPromptContext:
     ("run_name", "metadata", "expected_name"),
     [
         ("MyLangGraph", {}, "invoke_workflow MyLangGraph"),
+        ("LangGraph", {}, "invoke_workflow"),
+        (
+            "LangGraph",
+            {"workflow_name": "custom_workflow"},
+            "invoke_workflow custom_workflow",
+        ),
         (
             "MyLangGraph",
             {"workflow_name": "custom_workflow"},
@@ -348,7 +354,12 @@ async def test_chain_classification_and_completion(
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
     assert attrs is not None
-    assert attrs[GenAI.GEN_AI_OPERATION_NAME] == expected_name.split()[0]
+    operation_name, _, agent_name = expected_name.partition(" ")
+    assert attrs[GenAI.GEN_AI_OPERATION_NAME] == operation_name
+    if agent_name:
+        assert attrs[GenAI.GEN_AI_AGENT_NAME] == agent_name
+    else:
+        assert GenAI.GEN_AI_AGENT_NAME not in attrs
     if "agent_description" in metadata:
         assert attrs[GenAI.GEN_AI_AGENT_DESCRIPTION] == "does math"
         assert GenAI.GEN_AI_AGENT_ID not in attrs
@@ -1197,6 +1208,33 @@ async def test_chat_token_usage_fallback_details(
     assert attrs[GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 2
     assert attrs["gen_ai.usage.audio.input_tokens"] == 4
     assert attrs["gen_ai.usage.audio.output_tokens"] == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_chat_reported_usage_without_generations(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        generations=[],
+        llm_output={
+            "token_usage": {"prompt_tokens": 11, "completion_tokens": 0}
+        },
+    )
+    messages = [[HumanMessage(content="Hello")]]
+    if asynchronous:
+        await model.agenerate(messages)
+    else:
+        model.generate(messages)
+    span = finished_span(span_exporter, "chat test-model")
+    assert span.status.status_code == StatusCode.UNSET
+    attrs = span.attributes
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 11
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
 
 
 @pytest.mark.asyncio
@@ -3409,7 +3447,7 @@ async def test_fake_chat_model_vertex_thinking_tokens_with_tool_use_prompt(
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
-    model = FakeChatModel(
+    model = _VertexFakeChatModel(
         responses=[
             AIMessage(
                 content="hi",
@@ -3581,7 +3619,7 @@ async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
     metric_reader: InMemoryMetricReader,
     instrument_langchain: None,
 ) -> None:
-    model = FakeChatModel(
+    model = _VertexFakeChatModel(
         responses=[
             AIMessage(
                 content="hi",

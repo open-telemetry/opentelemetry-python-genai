@@ -3,33 +3,22 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from unittest.mock import patch
 
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
-    InMemoryLogRecordExporter,
-    SimpleLogRecordProcessor,
-)
-from opentelemetry.semconv.schemas import Schemas
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import (
+    _SCHEMA_URL,
     TelemetryHandler,
 )
 from opentelemetry.util.genai.version import __version__
 
-_SCHEMA_URL = Schemas.V1_37_0.value
 _UTIL_SCOPE = "opentelemetry.util.genai.handler"
+_VERSIONS_ENV = Path(__file__).parents[3] / "versions.env"
 
 
 class TelemetryHandlerScopeTest(TestBase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.log_exporter = InMemoryLogRecordExporter()
-        self.logger_provider = LoggerProvider()
-        self.logger_provider.add_log_record_processor(
-            SimpleLogRecordProcessor(self.log_exporter)
-        )
-
     def _emit(self, handler: TelemetryHandler) -> None:
         with handler.inference("prov", request_model="model"):
             pass
@@ -70,9 +59,7 @@ class TelemetryHandlerScopeTest(TestBase):
         self.assertEqual(scopes[0].version, "4.2b0")
         self.assertEqual(scopes[0].schema_url, _SCHEMA_URL)
 
-        log_scope = self.log_exporter.get_finished_logs()[
-            0
-        ].instrumentation_scope
+        log_scope = self.get_finished_logs()[0].instrumentation_scope
         self.assertEqual(
             log_scope.name, "opentelemetry.instrumentation.genai.example"
         )
@@ -100,3 +87,16 @@ class TelemetryHandlerScopeTest(TestBase):
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.instrumentation_scope.name, _UTIL_SCOPE)
         self.assertEqual(span.instrumentation_scope.version, __version__)
+
+
+def test_schema_url_matches_pinned_semconv_genai() -> None:
+    # A semconv-genai release vX.Y.Z publishes semconv-genai-dev/X.Y.Z-dev.
+    ref = re.search(
+        r"^SEMCONV_GENAI_REF=v(\S+)$",
+        _VERSIONS_ENV.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert ref is not None
+    assert _SCHEMA_URL == (
+        f"https://opentelemetry.io/schemas/semconv-genai-dev/{ref[1]}-dev"
+    ), "Update _SCHEMA_URL in handler.py to match SEMCONV_GENAI_REF"

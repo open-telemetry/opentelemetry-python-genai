@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import mimetypes
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import openai
@@ -39,6 +39,9 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
 )
 from opentelemetry.util.genai.utils import decode_base64, image_from_url
+
+if TYPE_CHECKING:
+    from openai.resources.completions import AsyncCompletions, Completions
 
 _OpenAIOmit = getattr(openai, "Omit", None)
 
@@ -156,24 +159,25 @@ def _openai_response_format_to_output_type(response_format_type: str) -> str:
     return response_format_type
 
 
-def create_chat_invocation(
+def _create_inference_invocation(
     handler: TelemetryHandler,
-    kwargs,
+    kwargs: Mapping[str, Any],
     client_instance,
-    capture_content: bool,
+    operation_name: str,
 ) -> InferenceInvocation:
-    # pylint: disable=too-many-branches
-
     address, port = get_server_address_and_port(client_instance)
     invocation = handler.inference(
         GenAIAttributes.GenAiProviderNameValues.OPENAI.value,
         request_model=kwargs.get("model", ""),
         server_address=address if address else None,
         server_port=port if port else None,
+        operation_name=operation_name,
         _attach_to_context=False,
     )
-    invocation.temperature = get_value(kwargs.get("temperature"))
-    invocation.top_p = get_value(kwargs.get("p") or kwargs.get("top_p"))
+    invocation.temperature = _get_float(get_value(kwargs.get("temperature")))
+    invocation.top_p = _get_float(
+        get_value(kwargs.get("p") or kwargs.get("top_p"))
+    )
     max_tokens = get_value(kwargs.get("max_completion_tokens"))
     if max_tokens is None:
         max_tokens = get_value(kwargs.get("max_tokens"))
@@ -183,8 +187,12 @@ def create_chat_invocation(
         if isinstance(extra_body, Mapping):
             max_tokens = get_value(extra_body.get("max_completion_tokens"))
     invocation.max_tokens = max_tokens
-    invocation.presence_penalty = get_value(kwargs.get("presence_penalty"))
-    invocation.frequency_penalty = get_value(kwargs.get("frequency_penalty"))
+    invocation.presence_penalty = _get_float(
+        get_value(kwargs.get("presence_penalty"))
+    )
+    invocation.frequency_penalty = _get_float(
+        get_value(kwargs.get("frequency_penalty"))
+    )
     invocation.seed = get_value(kwargs.get("seed"))
     if (stop_sequences := get_value(kwargs.get("stop"))) is not None:
         if isinstance(stop_sequences, str):
@@ -195,6 +203,23 @@ def create_chat_invocation(
         # Only add non default, meaningful values
         if isinstance(choice_count, int) and choice_count != 1:
             invocation.request_choice_count = choice_count
+
+    return invocation
+
+
+def create_chat_invocation(
+    handler: TelemetryHandler,
+    kwargs,
+    client_instance,
+) -> InferenceInvocation:
+    # pylint: disable=too-many-branches
+
+    invocation = _create_inference_invocation(
+        handler,
+        kwargs,
+        client_instance,
+        GenAIAttributes.GenAiOperationNameValues.CHAT.value,
+    )
 
     if (
         response_format := get_value(kwargs.get("response_format"))
@@ -219,31 +244,122 @@ def create_chat_invocation(
                 _openai_response_format_to_output_type(response_format)
             )
 
-    # service_tier can be passed directly or in extra_body (in SDK 1.26.0 it's via extra_body)
-    service_tier = get_value(kwargs.get("service_tier"))
-    if service_tier is None:
-        extra_body = get_value(kwargs.get("extra_body"))
-        if isinstance(extra_body, Mapping):
-            service_tier = get_value(extra_body.get("service_tier"))
-    if service_tier is not None and service_tier != "auto":
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            service_tier
-        )
+    invocation.request_service_tier = get_request_service_tier(
+        kwargs.get("service_tier"), kwargs.get("extra_body")
+    )
 
-    if capture_content:  # optimization
-        invocation.input_messages = _prepare_input_messages(
-            kwargs.get("messages", [])
-        )
-        invocation.tool_definitions = _prepare_tool_definitions(
-            kwargs.get("tools")
+    return invocation
+
+
+def create_completion_invocation(
+    handler: TelemetryHandler,
+    kwargs: Mapping[str, Any],
+    client_instance: Completions | AsyncCompletions,
+) -> InferenceInvocation:
+    invocation = _create_inference_invocation(
+        handler,
+        kwargs,
+        client_instance,
+        GenAIAttributes.GenAiOperationNameValues.TEXT_COMPLETION.value,
+    )
+    if invocation.should_capture_content:
+        invocation.input_messages = _prompt_to_input_messages(
+            kwargs.get("prompt")
         )
     return invocation
+
+
+def _prompt_to_input_messages(
+    prompt: str
+    | Sequence[str]
+    | Iterable[int]
+    | Iterable[Iterable[int]]
+    | None,
+) -> list[InputMessage]:
+    # Token-id prompts carry no text. Only a sequence is walked: the SDK
+    # accepts any iterable and consumes it itself, after this runs.
+    if isinstance(prompt, str):
+        prompts = [prompt]
+    elif isinstance(prompt, Sequence):
+        prompts = [item for item in prompt if isinstance(item, str)]
+    else:
+        return []
+    return [
+        InputMessage(role=Role.USER.value, parts=[TextPart(content=text)])
+        for text in prompts
+    ]
+
+
+def set_completion_response(
+    invocation: InferenceInvocation,
+    *,
+    response_id: str | None,
+    system_fingerprint: str | None,
+    usage: CompletionUsage | None,
+    finish_reasons: Sequence[str],
+    texts: Sequence[str] | None,
+) -> None:
+    """Record a legacy completion's response, streamed or not.
+
+    ``texts`` holds the generated text of each choice, or None when content
+    is not captured.
+    """
+    invocation.response_id = response_id
+    if finish_reasons:
+        invocation.finish_reasons = [
+            map_finish_reason(finish_reason)
+            for finish_reason in finish_reasons
+        ]
+    if usage is not None:
+        set_chat_usage(invocation=invocation, usage=usage)
+    if system_fingerprint is not None:
+        set_system_fingerprint(invocation, system_fingerprint)
+    if texts is not None:
+        invocation.output_messages = [
+            OutputMessage(
+                role=Role.ASSISTANT.value, parts=[TextPart(content=text)]
+            )
+            for text in texts
+        ]
+
+
+def set_system_fingerprint(
+    invocation: InferenceInvocation, system_fingerprint: str
+) -> None:
+    invocation.attributes[
+        OpenAIAttributes.OPENAI_RESPONSE_SYSTEM_FINGERPRINT
+    ] = system_fingerprint
+    invocation.metric_attributes[
+        OpenAIAttributes.OPENAI_RESPONSE_SYSTEM_FINGERPRINT
+    ] = system_fingerprint
+
+
+def _get_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def get_value(v: Any):
     if value_is_set(v):
         return v
     return None
+
+
+def get_request_service_tier(
+    service_tier: object, extra_body: object
+) -> str | None:
+    # The SDK merges extra_body over the request body, so it takes precedence.
+    extra_body = get_value(extra_body)
+    if isinstance(extra_body, Mapping):
+        extra_tier = get_value(extra_body.get("service_tier"))
+        if isinstance(extra_tier, str):
+            return extra_tier
+    service_tier = get_value(service_tier)
+    return service_tier if isinstance(service_tier, str) else None
 
 
 # OpenAI accepts "wav" and "mp3" for input_audio. "audio/mp3" is not a
