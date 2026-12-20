@@ -93,11 +93,27 @@ jobs:
           enable-cache: true
           cache-suffix: ${{ github.job }}
 
+      - name: Read pinned weaver version
+        id: versions
+        run: |
+          # shellcheck disable=SC2002
+          cat versions.env | grep -E '^WEAVER_VERSION=' >> "$GITHUB_OUTPUT"
+
+      - name: Install weaver ${{ steps.versions.outputs.WEAVER_VERSION }}
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: ${{ steps.versions.outputs.WEAVER_VERSION }}
+
       - name: Run generate
         run: uv run --only-group tox tox -e generate
 
       - name: Check generated files are up to date
-        run: git diff --exit-code || (echo 'Generated code is out of date, run "tox -e generate" and commit the changes in this PR.' && exit 1)
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status
+            echo 'Generated code is out of date, run "tox -e generate" and commit the changes in this PR.'
+            exit 1
+          fi
 
   readme:
     name: readme

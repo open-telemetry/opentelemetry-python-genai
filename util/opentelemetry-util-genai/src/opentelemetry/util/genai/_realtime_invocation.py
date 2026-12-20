@@ -10,9 +10,6 @@ from typing import Final
 
 from opentelemetry.context import Context, get_current
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
 from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
@@ -28,6 +25,7 @@ from opentelemetry.util.genai._invocation import (
     _is_active_completion_hook,
     get_content_attributes,
 )
+from opentelemetry.util.genai._semconv import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
@@ -43,18 +41,12 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.types import AttributeValue
 
-# TODO: Migrate to gen_ai_attributes constants once available in the semconv
-# package. Added to the GenAI semantic conventions in
-# https://github.com/open-telemetry/semantic-conventions-genai/pull/394.
-_REALTIME_INFERENCE_OPERATION_NAME: Final = "realtime_inference"
-_USER_SPEECH_OPERATION_NAME: Final = "user_speech"
 _REALTIME_SESSION_STARTED_EVENT_NAME: Final = (
     "gen_ai.client.realtime_session.started"
 )
 _REALTIME_SESSION_ENDED_EVENT_NAME: Final = (
     "gen_ai.client.realtime_session.ended"
 )
-_GEN_AI_REALTIME_SESSION_ID: Final = "gen_ai.realtime_session.id"
 
 
 @dataclass
@@ -136,7 +128,7 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
                 (GenAI.GEN_AI_REQUEST_MODEL, request_model),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
-                (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
+                (GenAI.GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
             )
             if v is not None
         }
@@ -150,15 +142,16 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
             output_messages=[],
             system_instructions=[],
         )
+        op_name = GenAI.GenAiOperationNameValues.REALTIME_INFERENCE.value
         super().__init__(
             tracer,
             instruments,
             logger,
             completion_hook,
-            operation_name=_REALTIME_INFERENCE_OPERATION_NAME,
-            span_name=f"{_REALTIME_INFERENCE_OPERATION_NAME} {request_model}"
+            operation_name=op_name,
+            span_name=f"{op_name} {request_model}"
             if request_model
-            else _REALTIME_INFERENCE_OPERATION_NAME,
+            else op_name,
             span_kind=SpanKind.CLIENT,
             error_type_resolver=error_type_resolver,
             start_attributes=start_attributes,
@@ -208,7 +201,9 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
         if self.conversation_id is not None:
             attrs[GenAI.GEN_AI_CONVERSATION_ID] = self.conversation_id
         if self._data.realtime_session_id is not None:
-            attrs[_GEN_AI_REALTIME_SESSION_ID] = self._data.realtime_session_id
+            attrs[GenAI.GEN_AI_REALTIME_SESSION_ID] = (
+                self._data.realtime_session_id
+            )
         return attrs
 
     def _apply_finish(self, error: Error | None = None) -> None:
@@ -286,7 +281,7 @@ class UserSpeechInvocation(GenAIInvocation):
             k: v
             for k, v in (
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
-                (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
+                (GenAI.GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
             )
             if v is not None
         }
@@ -294,13 +289,14 @@ class UserSpeechInvocation(GenAIInvocation):
             provider_name=provider,
             realtime_session_id=realtime_session_id,
         )
+        op_name = GenAI.GenAiOperationNameValues.USER_SPEECH.value
         super().__init__(
             tracer,
             instruments,
             logger,
             _NoOpCompletionHook(),
-            operation_name=_USER_SPEECH_OPERATION_NAME,
-            span_name=_USER_SPEECH_OPERATION_NAME,
+            operation_name=op_name,
+            span_name=op_name,
             span_kind=SpanKind.INTERNAL,
             error_type_resolver=error_type_resolver,
             start_attributes=start_attributes,
@@ -335,9 +331,9 @@ class UserSpeechInvocation(GenAIInvocation):
         if (
             self._data.realtime_session_id is not None
             and self._data.realtime_session_id
-            != self._start_attributes.get(_GEN_AI_REALTIME_SESSION_ID)
+            != self._start_attributes.get(GenAI.GEN_AI_REALTIME_SESSION_ID)
         ):
-            attributes[_GEN_AI_REALTIME_SESSION_ID] = (
+            attributes[GenAI.GEN_AI_REALTIME_SESSION_ID] = (
                 self._data.realtime_session_id
             )
         attributes.update(self.attributes)
@@ -375,7 +371,7 @@ def _emit_realtime_session_event(
     optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
         (GenAI.GEN_AI_PROVIDER_NAME, provider),
         (GenAI.GEN_AI_REQUEST_MODEL, request_model),
-        (_GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
+        (GenAI.GEN_AI_REALTIME_SESSION_ID, realtime_session_id),
         (server_attributes.SERVER_ADDRESS, server_address),
         (server_attributes.SERVER_PORT, server_port),
         (error_attributes.ERROR_TYPE, resolved_error_type),

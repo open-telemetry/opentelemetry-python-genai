@@ -10,7 +10,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import Token
 from dataclasses import dataclass, field, fields
 from types import TracebackType
-from typing import Any, ClassVar, Final, Self, TypeAlias, cast
+from typing import Any, ClassVar, Self, TypeAlias, cast
 
 from opentelemetry.context import (
     Context,
@@ -21,9 +21,6 @@ from opentelemetry.context import (
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.metrics import Histogram
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import (
     Span,
@@ -38,6 +35,7 @@ from opentelemetry.util.genai._conversation_context import (
     with_conversation_id,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._semconv import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
@@ -59,9 +57,6 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
 )
 from opentelemetry.util.types import AttributeValue
-
-_GEN_AI_PROMPT_VARIABLES: Final = "gen_ai.prompt.variables"
-
 
 ContextToken: TypeAlias = Token[Context]
 
@@ -631,7 +626,7 @@ def get_content_attributes(
             tool_definitions or None,
         ),
         (
-            _GEN_AI_PROMPT_VARIABLES,
+            GenAI.GEN_AI_PROMPT_VARIABLES,
             (object_to_any_value(prompt_variables) or None)
             if prompt_variables
             else None,

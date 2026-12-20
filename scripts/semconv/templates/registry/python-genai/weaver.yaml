@@ -1,0 +1,32 @@
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true
+  keep_trailing_newline: true
+
+templates:
+  - template: __init__.py.j2
+    filter: "{schema_url: .schema_url}"
+    application_mode: single
+    file_name: "__init__.py"
+  - template: attributes.py.j2
+    filter: >
+      {
+        attributes: (
+          semconv_attributes({"v2": true})
+          | unique_by(.key)
+          | sort_by(.key)
+        )
+      }
+    application_mode: single
+    file_name: "attributes.py"
+  - template: metrics.py.j2
+    filter: >
+      {
+        metrics: (
+          semconv_metrics({"v2": true})
+          | unique_by(.name)
+          | sort_by(.name)
+        )
+      }
+    application_mode: single
+    file_name: "metrics.py"

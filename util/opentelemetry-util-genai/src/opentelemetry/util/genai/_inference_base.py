@@ -5,13 +5,11 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Sequence
-from typing import Final, Protocol
+from typing import Protocol
 
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.util.genai._invocation import GenAIInvocation
+from opentelemetry.util.genai._semconv import attributes as GenAI
 from opentelemetry.util.genai.types import (
     InputMessage,
     MessagePart,
@@ -27,26 +25,6 @@ __all__ = [
     "_BaseInferenceInvocation",
     "_InferenceData",
 ]
-
-_GEN_AI_REQUEST_REASONING_LEVEL: Final = "gen_ai.request.reasoning.level"
-_GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: Final = (
-    "gen_ai.usage.cache_write.input_tokens"
-)
-_GEN_AI_USAGE_TEXT_INPUT_TOKENS: Final = "gen_ai.usage.text.input_tokens"
-_GEN_AI_USAGE_IMAGE_INPUT_TOKENS: Final = "gen_ai.usage.image.input_tokens"
-_GEN_AI_USAGE_AUDIO_INPUT_TOKENS: Final = "gen_ai.usage.audio.input_tokens"
-_GEN_AI_USAGE_TEXT_OUTPUT_TOKENS: Final = "gen_ai.usage.text.output_tokens"
-_GEN_AI_USAGE_IMAGE_OUTPUT_TOKENS: Final = "gen_ai.usage.image.output_tokens"
-_GEN_AI_USAGE_AUDIO_OUTPUT_TOKENS: Final = "gen_ai.usage.audio.output_tokens"
-_GEN_AI_USAGE_TEXT_CACHE_READ_INPUT_TOKENS: Final = (
-    "gen_ai.usage.text.cache_read.input_tokens"
-)
-_GEN_AI_USAGE_IMAGE_CACHE_READ_INPUT_TOKENS: Final = (
-    "gen_ai.usage.image.cache_read.input_tokens"
-)
-_GEN_AI_USAGE_AUDIO_CACHE_READ_INPUT_TOKENS: Final = (
-    "gen_ai.usage.audio.cache_read.input_tokens"
-)
 
 
 class _InferenceData(Protocol):
@@ -434,7 +412,7 @@ class _BaseInferenceInvocation(GenAIInvocation):
             (GenAI.GEN_AI_OUTPUT_TYPE, data.output_type),
             (GenAI.GEN_AI_REQUEST_MAX_TOKENS, data.request_max_tokens),
             (
-                _GEN_AI_REQUEST_REASONING_LEVEL,
+                GenAI.GEN_AI_REQUEST_REASONING_LEVEL,
                 data.request_reasoning_level,
             ),
             (GenAI.GEN_AI_RESPONSE_FINISH_REASONS, self._get_finish_reasons()),
@@ -454,7 +432,7 @@ class _BaseInferenceInvocation(GenAIInvocation):
             (GenAI.GEN_AI_USAGE_INPUT_TOKENS, data.usage_input_tokens),
             (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, data.usage_output_tokens),
             (
-                _GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
                 data.usage_cache_write_input_tokens or None,
             ),
             (
@@ -466,39 +444,39 @@ class _BaseInferenceInvocation(GenAIInvocation):
                 data.usage_reasoning_output_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_TEXT_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_TEXT_INPUT_TOKENS,
                 data.usage_text_input_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_IMAGE_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_IMAGE_INPUT_TOKENS,
                 data.usage_image_input_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_AUDIO_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_AUDIO_INPUT_TOKENS,
                 data.usage_audio_input_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_TEXT_OUTPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_TEXT_OUTPUT_TOKENS,
                 data.usage_text_output_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_IMAGE_OUTPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_IMAGE_OUTPUT_TOKENS,
                 data.usage_image_output_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_AUDIO_OUTPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_AUDIO_OUTPUT_TOKENS,
                 data.usage_audio_output_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_TEXT_CACHE_READ_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_TEXT_CACHE_READ_INPUT_TOKENS,
                 data.usage_text_cache_read_input_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_IMAGE_CACHE_READ_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_IMAGE_CACHE_READ_INPUT_TOKENS,
                 data.usage_image_cache_read_input_tokens or None,
             ),
             (
-                _GEN_AI_USAGE_AUDIO_CACHE_READ_INPUT_TOKENS,
+                GenAI.GEN_AI_USAGE_AUDIO_CACHE_READ_INPUT_TOKENS,
                 data.usage_audio_cache_read_input_tokens or None,
             ),
         )

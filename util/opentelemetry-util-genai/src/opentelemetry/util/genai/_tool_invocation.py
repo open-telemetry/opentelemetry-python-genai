@@ -8,15 +8,13 @@ from dataclasses import dataclass, field
 
 from opentelemetry.context import Context
 from opentelemetry.logs import Logger
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
 )
+from opentelemetry.util.genai._semconv import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import _NoOpCompletionHook
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,

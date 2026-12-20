@@ -1,0 +1,37 @@
+{% import "common.py.j2" as common %}
+{{ common.header() }}
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Final
+
+{% for attribute in ctx.attributes %}
+{{ attribute.key | screaming_snake_case }}: Final[str] = "{{ attribute.key }}"
+{% if attribute.brief %}
+"""{{ attribute.brief | trim | replace("\\", "\\\\") | replace('"""', '\\"\\"\\"') }}"""
+{% endif %}
+
+{% endfor %}
+{% for attribute in ctx.attributes %}
+{% if attribute.type is mapping and attribute.type.members %}
+class {{ attribute.key | pascal_case }}Values(str, Enum):
+    """Known values for `{{ attribute.key }}`."""
+
+{% for member in attribute.type.members %}
+    {{ member.id | screaming_snake_case }} = "{{ member.value }}"
+{% if member.brief %}
+    """{{ member.brief | trim | replace("\\", "\\\\") | replace('"""', '\\"\\"\\"') }}"""
+{% endif %}
+{% endfor %}
+
+{% endif %}
+{% endfor %}
+__all__ = [
+{% for attribute in ctx.attributes %}
+    "{{ attribute.key | screaming_snake_case }}",
+{% if attribute.type is mapping and attribute.type.members %}
+    "{{ attribute.key | pascal_case }}Values",
+{% endif %}
+{% endfor %}
+]
