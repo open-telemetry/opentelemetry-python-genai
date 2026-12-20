@@ -53,6 +53,7 @@ from .utils import (
     _prepare_tool_definitions,
     create_chat_invocation,
     create_completion_invocation,
+    get_property_value,
     get_server_address_and_port,
     get_value,
     is_streaming,
@@ -372,12 +373,6 @@ def _stop_completion(
     invocation.stop()
 
 
-def _field(obj: Any, name: str) -> Any:
-    if isinstance(obj, Mapping):
-        return obj.get(name)
-    return getattr(obj, name, None)
-
-
 def _read_embeddings_payload(
     result: CreateEmbeddingResponse | ParsableResponse,
 ) -> Mapping[str, Any] | CreateEmbeddingResponse | None:
@@ -406,14 +401,14 @@ def _set_embeddings_response_properties(
     if payload is None:
         return
 
-    model = _field(payload, "model")
+    model = get_property_value(payload, "model")
     if isinstance(model, str) and model:
         invocation.response_model_name = model
 
     # Set embeddings dimensions if we can determine it from the response
-    data = _field(payload, "data")
+    data = get_property_value(payload, "data")
     if isinstance(data, list) and len(data) > 0:
-        embedding = _field(data[0], "embedding")
+        embedding = get_property_value(data[0], "embedding")
         if embedding:
             if isinstance(embedding, str):
                 try:
@@ -429,8 +424,10 @@ def _set_embeddings_response_properties(
                 invocation.dimension_count = len(embedding)
 
     # Embeddings only have input tokens; output tokens are not applicable.
-    usage = _field(payload, "usage")
-    prompt_tokens = _field(usage, "prompt_tokens") if usage else None
+    usage = get_property_value(payload, "usage")
+    prompt_tokens = (
+        get_property_value(usage, "prompt_tokens") if usage else None
+    )
     if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
         invocation.input_tokens = prompt_tokens
 
