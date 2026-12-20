@@ -889,7 +889,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         isinstance(message, AIMessage)
                         and message.usage_metadata
                     ):
-                        usage_metadata = message.usage_metadata
+                        usage_metadata = cast(
+                            dict[str, Any], message.usage_metadata
+                        )
                         input_tokens = usage_metadata.get("input_tokens", 0)
                         if not isinstance(input_tokens, int) or isinstance(
                             input_tokens, bool
@@ -904,9 +906,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             output_tokens = 0
 
                         # Cache, reasoning, and modality token break-downs
-                        token_details = extract_token_details(
-                            cast(dict[str, Any], usage_metadata)
-                        )
+                        token_details = extract_token_details(usage_metadata)
                         if (
                             cache_write := token_details.get(
                                 "cache_write_input_tokens"
