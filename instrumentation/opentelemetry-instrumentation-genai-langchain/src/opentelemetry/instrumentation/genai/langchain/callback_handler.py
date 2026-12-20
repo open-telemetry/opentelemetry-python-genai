@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, cast
 from uuid import UUID
 
@@ -181,6 +181,14 @@ def _extract_prompt_context(
             effective_variables[key] = value
 
     return _PromptContext(name=name, variables=effective_variables)
+
+
+def _can_capture_chain_messages(data: object) -> bool:
+    # Callbacks observe the application's state. Reading a one-shot iterator
+    # here would consume it before the chain or its caller gets to use it.
+    return isinstance(data, dict) and not isinstance(
+        cast(dict[str, Any], data).get("messages"), Iterator
+    )
 
 
 def _conversation_id(metadata: dict[str, Any] | None) -> str | None:
@@ -404,6 +412,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         )
         conversation_id = _conversation_id(metadata)
         capture_content = self._telemetry_handler.should_capture_content()
+        capture_messages = capture_content and _can_capture_chain_messages(
+            inputs
+        )
         if operation == OperationName.INVOKE_WORKFLOW:
             workflow_name = kwargs.get("name") or serialized.get("name")
             # LangGraph names graphs compiled without a `name` "LangGraph".
@@ -418,7 +429,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                 conversation_id=conversation_id,
                 _attach_to_context=False,
             )
-            if capture_content:
+            if capture_messages:
                 workflow.input_messages = make_input_message(inputs)
             self._invocation_manager.add_invocation_state(
                 run_id, parent_run_id, workflow
@@ -452,7 +463,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         conversation_id=conversation_id,
                         _attach_to_context=False,
                     )
-                    if capture_content:
+                    if capture_messages:
                         agent.input_messages = make_input_message(inputs)
 
                     if metadata:
@@ -480,7 +491,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     conversation_id=conversation_id,
                     _attach_to_context=False,
                 )
-                if capture_content:
+                if capture_messages:
                     agent.input_messages = make_input_message(inputs)
                 self._invocation_manager.add_invocation_state(
                     run_id, parent_run_id, agent
@@ -536,7 +547,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
-        if self._telemetry_handler.should_capture_content():
+        if (
+            self._telemetry_handler.should_capture_content()
+            and _can_capture_chain_messages(outputs)
+        ):
             invocation.output_messages = make_last_output_message(outputs)
 
         invocation.stop()

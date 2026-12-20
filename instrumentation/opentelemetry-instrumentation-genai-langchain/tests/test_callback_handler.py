@@ -444,6 +444,33 @@ async def test_chain_input_and_output_capture(
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("run_name", ["MyLangGraph", "math_agent"])
+async def test_chain_preserves_message_iterators(
+    asynchronous: bool,
+    run_name: str,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    inputs = [HumanMessage(content="hello")]
+    outputs = [AIMessage(content="reply")]
+    replies = iter(outputs)
+    chain = RunnableLambda(
+        lambda state: {"seen": list(state["messages"]), "messages": replies}
+    ).with_config(run_name=run_name)
+
+    result = await invoke(chain, {"messages": iter(inputs)}, asynchronous)
+
+    assert result["seen"] == inputs
+    assert result["messages"] is replies
+    assert list(replies) == outputs
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
 @pytest.mark.skipif(
     not hasattr(langchain.agents, "create_agent"),
     reason="create_agent requires a newer langchain version",
