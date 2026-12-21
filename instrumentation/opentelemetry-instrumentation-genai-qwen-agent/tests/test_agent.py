@@ -13,8 +13,9 @@ import pytest
 from qwen_agent.agent import Agent
 from qwen_agent.agents import Assistant
 from qwen_agent.llm import base as qwen_llm_base
+from qwen_agent.llm.base import BaseChatModel
 from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
-from qwen_agent.tools.base import BaseTool, register_tool
+from qwen_agent.tools.base import BaseTool, ToolServiceError, register_tool
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.qwen_agent.utils import (
@@ -620,16 +621,46 @@ def _agent_metric_points(
     return result
 
 
-def _make_stub_llm() -> MagicMock:
-    return MagicMock(
-        model="qwen-max",
-        model_type="qwen_dashscope",
-        chat=MagicMock(
-            side_effect=lambda *_, **__: iter(
-                [[Message(role="assistant", content="ok")]]
-            )
-        ),
-    )
+class _ScriptedChatModel(BaseChatModel):
+    """Real BaseChatModel subclass for deterministic public-Assistant tests."""
+
+    def __init__(self, handler=None):
+        super().__init__({"model": "qwen-max"})
+        self.model_type = "qwen_dashscope"
+        self._handler = handler
+
+    def _chat_stream(self, messages, delta_stream, generate_cfg):
+        if self._handler is not None:
+            return self._handler(messages, None)
+        return iter([[Message(role="assistant", content="ok")]])
+
+    def _chat_no_stream(self, messages, generate_cfg):
+        last = []
+        for chunk in self._chat_stream(messages, False, generate_cfg):
+            last = chunk
+        return last
+
+    def _chat_with_functions(
+        self,
+        messages,
+        functions,
+        stream,
+        delta_stream,
+        generate_cfg,
+        lang="en",
+    ):
+        if self._handler is not None:
+            return self._handler(messages, functions)
+        return iter([[Message(role="assistant", content="ok")]])
+
+
+class _EchoTool(BaseTool):
+    name = "echo_test"
+    description = "Echo test tool"
+    parameters = []
+
+    def call(self, params, **kwargs):
+        return "ok"
 
 
 @pytest.mark.skipif(
@@ -699,49 +730,108 @@ def test_agent_call_count_metrics_with_tool_call_vcr(
 def test_agent_call_count_metrics_nested_agents_isolated(
     metric_reader, instrument_no_content
 ):
-    """Nested agent runs attribute _call_llm and _call_tool to the innermost agent."""
-    stub_llm = _make_stub_llm()
-    parent = _StubAgent.create(name="ParentCounter", llm=stub_llm)
-    child = _StubAgent.create(name="ChildCounter", llm=stub_llm)
-    tool = MagicMock(
-        description="Test tool", call=MagicMock(return_value="ok")
+    """Nested public Assistants attribute inference and tool calls to the innermost agent."""
+    child_calls = 0
+
+    def child_handler(_messages, _functions):
+        nonlocal child_calls
+        child_calls += 1
+        if child_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content="",
+                            function_call=FunctionCall(
+                                name="child_echo_tool", arguments="{}"
+                            ),
+                            extra={"function_id": "1"},
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="child done")]])
+
+    @register_tool("child_echo_tool", allow_overwrite=True)
+    class _ChildEchoTool(BaseTool):
+        description = "Child echo tool"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            return "child tool ok"
+
+    child = Assistant(
+        llm=_ScriptedChatModel(handler=child_handler),
+        name="ChildCounter",
+        function_list=["child_echo_tool"],
     )
-    parent.function_map = {"parent_tool": tool}
-    child.function_map = {"child_tool": tool}
 
-    def fake_run(self, messages, **kwargs):
-        if self is parent:
-            list(self._call_llm(messages))
-            self._call_tool("parent_tool", "{}")
-            yield from child.run([Message(role="user", content="subtask")])
-            yield [Message(role="assistant", content="parent done")]
-        else:
-            list(self._call_llm(messages))
-            list(self._call_llm(messages))
-            self._call_tool("child_tool", "{}")
-            yield [Message(role="assistant", content="child done")]
+    @register_tool("delegate_to_child_tool", allow_overwrite=True)
+    class _DelegateTool(BaseTool):
+        description = "Delegates subtask to child agent"
+        parameters = []
 
-    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
-        list(parent.run([Message(role="user", content="go")]))
+        def call(self, params, **kwargs):
+            responses = list(
+                child.run([{"role": "user", "content": "subtask"}])
+            )
+            last_msg = responses[-1][-1]
+            return str(
+                last_msg["content"]
+                if isinstance(last_msg, dict)
+                else last_msg.content
+            )
 
-    assert _agent_metric_points(
+    parent_calls = 0
+
+    def parent_handler(_messages, _functions):
+        nonlocal parent_calls
+        parent_calls += 1
+        if parent_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content="",
+                            function_call=FunctionCall(
+                                name="delegate_to_child_tool", arguments="{}"
+                            ),
+                            extra={"function_id": "1"},
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="parent done")]])
+
+    parent = Assistant(
+        llm=_ScriptedChatModel(handler=parent_handler),
+        name="ParentCounter",
+        function_list=["delegate_to_child_tool"],
+    )
+    list(parent.run([{"role": "user", "content": "go"}]))
+
+    inference_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"ParentCounter": (1, 1), "ChildCounter": (1, 2)}
-    assert _agent_metric_points(
+    )
+    tool_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"ParentCounter": (1, 1), "ChildCounter": (1, 1)}
+    )
+    assert inference_pts["ParentCounter"] == (1, 2)
+    assert inference_pts["ChildCounter"] == (1, 2)
+    assert tool_pts["ParentCounter"] == (1, 1)
+    assert tool_pts["ChildCounter"] == (1, 1)
 
 
 def test_agent_call_count_metrics_ignores_other_instance_direct_calls(
     metric_reader, instrument_no_content
 ):
     """Direct _call_llm/_call_tool on another agent instance don't increment the active agent."""
-    stub_llm = _make_stub_llm()
+    stub_llm = _ScriptedChatModel()
     active_agent = _StubAgent.create(name="ActiveAgent", llm=stub_llm)
     other_agent = _StubAgent.create(name="OtherAgent", llm=stub_llm)
-    tool = MagicMock(
-        description="Test tool", call=MagicMock(return_value="ok")
-    )
+    tool = _EchoTool()
     active_agent.function_map = {"t": tool}
     other_agent.function_map = {"t": tool}
 
@@ -766,12 +856,10 @@ def test_agent_call_count_metrics_interleaved_generators(
     metric_reader, instrument_no_content
 ):
     """Interleaved Agent.run() generators attribute calls to their own invocations."""
-    stub_llm = _make_stub_llm()
+    stub_llm = _ScriptedChatModel()
     agent_a = _StubAgent.create(name="AgentA", llm=stub_llm)
     agent_b = _StubAgent.create(name="AgentB", llm=stub_llm)
-    tool = MagicMock(
-        description="Test tool", call=MagicMock(return_value="ok")
-    )
+    tool = _EchoTool()
     agent_a.function_map = {"t": tool}
     agent_b.function_map = {"t": tool}
 
@@ -799,42 +887,135 @@ def test_agent_call_count_metrics_interleaved_generators(
     ) == {"AgentA": (1, 1), "AgentB": (1, 0)}
 
 
-def test_agent_call_count_metrics_on_error_and_early_close(
+def test_agent_call_count_metrics_provider_failure(
     metric_reader, instrument_no_content
 ):
-    """Call counts are still recorded when an agent raises or is closed early."""
-    stub_llm = _make_stub_llm()
-    failing_agent = _StubAgent.create(name="FailingCounter", llm=stub_llm)
-    early_agent = _StubAgent.create(name="EarlyCloseCounter", llm=stub_llm)
-    tool = MagicMock(
-        description="Test tool", call=MagicMock(return_value="ok")
+    """Provider failure records attempted inference_calls and re-raises unchanged."""
+
+    def failing_provider(_messages, _functions):
+        raise ConnectionError("provider down")
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=failing_provider),
+        name="ProviderFailAgent",
     )
-    failing_agent.function_map = {"t": tool}
-    early_agent.function_map = {"t": tool}
+    with pytest.raises(ConnectionError, match="provider down"):
+        list(bot.run([{"role": "user", "content": "hi"}]))
 
-    def fake_run(self, messages, **kwargs):
-        list(self._call_llm(messages))
-        self._call_tool("t", "{}")
-        if self is failing_agent:
-            raise RuntimeError("boom")
-        yield [Message(role="assistant", content="first")]
-        list(self._call_llm(messages))
-        yield [Message(role="assistant", content="second")]
-
-    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
-        with pytest.raises(RuntimeError, match="boom"):
-            list(failing_agent.run([Message(role="user", content="fail")]))
-
-        gen = early_agent.run([Message(role="user", content="early")])
-        next(gen)
-        gen.close()
-
-    assert _agent_metric_points(
+    inference_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"FailingCounter": (1, 1), "EarlyCloseCounter": (1, 1)}
-    assert _agent_metric_points(
+    )
+    tool_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"FailingCounter": (1, 1), "EarlyCloseCounter": (1, 1)}
+    )
+    assert inference_pts["ProviderFailAgent"] == (1, 1)
+    assert tool_pts["ProviderFailAgent"] == (1, 0)
+
+
+def test_agent_call_count_metrics_interrupted_stream(
+    metric_reader, instrument_no_content
+):
+    """Mid-stream provider failure records attempted inference_calls and re-raises unchanged."""
+
+    def interrupted_stream(_messages, _functions):
+        def _gen():
+            yield [Message(role="assistant", content="partial")]
+            raise ConnectionError("stream dropped")
+
+        return _gen()
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=interrupted_stream),
+        name="InterruptedStreamAgent",
+    )
+    with pytest.raises(ConnectionError, match="stream dropped"):
+        list(bot.run([{"role": "user", "content": "hi"}]))
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["InterruptedStreamAgent"] == (1, 1)
+    assert tool_pts["InterruptedStreamAgent"] == (1, 0)
+
+
+def test_agent_call_count_metrics_propagating_tool_failure(
+    metric_reader, instrument_no_content
+):
+    """Propagating tool failure records attempted inference and tool calls and re-raises unchanged."""
+
+    @register_tool("failing_tool_test", allow_overwrite=True)
+    class _FailingTool(BaseTool):
+        description = "Tool that raises ToolServiceError"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            raise ToolServiceError("tool backend unavailable")
+
+    def tool_call_handler(_messages, _functions):
+        return iter(
+            [
+                [
+                    Message(
+                        role="assistant",
+                        content="",
+                        function_call=FunctionCall(
+                            name="failing_tool_test", arguments="{}"
+                        ),
+                        extra={"function_id": "1"},
+                    )
+                ]
+            ]
+        )
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=tool_call_handler),
+        name="ToolFailAgent",
+        function_list=["failing_tool_test"],
+    )
+    with pytest.raises(ToolServiceError, match="tool backend unavailable"):
+        list(bot.run([{"role": "user", "content": "call tool"}]))
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["ToolFailAgent"] == (1, 1)
+    assert tool_pts["ToolFailAgent"] == (1, 1)
+
+
+def test_agent_call_count_metrics_on_early_close(
+    metric_reader, instrument_no_content
+):
+    """Call counts are still recorded when a public Assistant generator is closed early."""
+
+    def multi_chunk(_messages, _functions):
+        def _gen():
+            yield [Message(role="assistant", content="first")]
+            yield [Message(role="assistant", content="second")]
+
+        return _gen()
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=multi_chunk),
+        name="EarlyCloseCounter",
+    )
+    gen = bot.run([{"role": "user", "content": "early"}])
+    next(gen)
+    gen.close()
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["EarlyCloseCounter"] == (1, 1)
+    assert tool_pts["EarlyCloseCounter"] == (1, 0)
 
 
 def test_agent_call_count_metrics_zero_when_no_calls(
@@ -865,7 +1046,7 @@ def test_agent_call_count_metrics_uninstrument_unwraps_call_llm(
         QwenAgentInstrumentor,
     )
 
-    stub_llm = _make_stub_llm()
+    stub_llm = _ScriptedChatModel()
     agent = _StubAgent.create(name="UnwrapAgent", llm=stub_llm)
     instrumentor = QwenAgentInstrumentor()
     instrumentor.instrument(
