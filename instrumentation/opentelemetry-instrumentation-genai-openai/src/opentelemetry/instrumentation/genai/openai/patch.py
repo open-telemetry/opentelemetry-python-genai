@@ -6,6 +6,7 @@ from __future__ import annotations
 import array
 import base64
 import inspect
+import json
 import logging
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
@@ -25,7 +26,11 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-from ._raw_response import ParsableResponse, wrap_stream_result
+from ._raw_response import (
+    ParsableResponse,
+    RawResponseLike,
+    wrap_stream_result,
+)
 from .chat_wrappers import (
     AsyncChatStreamManagerWrapper,
     AsyncChatStreamWrapper,
@@ -36,7 +41,7 @@ from .completion_wrappers import (
     AsyncCompletionStreamWrapper,
     CompletionStreamWrapper,
 )
-from .response_extractors import _parse_raw_response
+from .response_extractors import is_streamed_raw_response
 from .utils import (
     _prepare_input_messages,
     _prepare_output_messages,
@@ -408,13 +413,16 @@ def _safe_set_embeddings_response_properties(
     rather than propagated.
     """
     try:
-        # with_raw_response: read the buffered body without calling parse().
-        # with_streaming_response is returned unchanged, so nothing is recorded.
-        parsed = _parse_raw_response(
-            result, request_kwargs, CreateEmbeddingResponse
-        )
+        # with_raw_response: build only what telemetry reads (model, usage and
+        # the first vector) from the buffered body, without calling parse().
+        if isinstance(
+            result, RawResponseLike
+        ) and not is_streamed_raw_response(request_kwargs):
+            payload = json.loads(result.http_response.content)
+            payload["data"] = payload.get("data", [])[:1]
+            result = CreateEmbeddingResponse.model_construct(**payload)
         _set_embeddings_response_properties(
-            invocation, cast(CreateEmbeddingResponse, parsed)
+            invocation, cast(CreateEmbeddingResponse, result)
         )
     except Exception:  # pylint: disable=broad-except
         _logger.debug(
