@@ -45,7 +45,10 @@ from .conformance.server_tool_calling import (
     GenerateContentServerToolCallingScenario,
     InteractionsServerToolCallingScenario,
 )
-from .conformance.tool_calling import ToolCallingScenario
+from .conformance.tool_calling import (
+    ToolCallingScenario,
+    ToolCallingStreamingScenario,
+)
 
 
 @pytest.mark.parametrize(
@@ -58,6 +61,7 @@ from .conformance.tool_calling import ToolCallingScenario
         EmbeddingScenario(),
         GenerateContentScenario(),
         ToolCallingScenario(),
+        ToolCallingStreamingScenario(),
         FetchResponseScenario(),
         FetchResponseStreamingScenario(),
         GenerateContentServerToolCallingScenario(),
