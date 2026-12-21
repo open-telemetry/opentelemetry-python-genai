@@ -964,6 +964,13 @@ def test_agent_multi_turn_tool_calling_spans(
     assert tool_span.parent is not None
     assert tool_span.parent.span_id == agent_span_id
     assert tool_span.kind == SpanKind.INTERNAL
+    assert (
+        tool_span.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
+        == "math-agent"
+    )
+    assert isinstance(
+        tool_span.attributes[GenAIAttributes.GEN_AI_AGENT_NAME], str
+    )
 
     # Verify finish reasons: first turn is tool_call, second turn is stop
     assert chat_spans[0].attributes.get(
