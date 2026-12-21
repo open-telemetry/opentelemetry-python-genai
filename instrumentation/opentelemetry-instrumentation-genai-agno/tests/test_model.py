@@ -1038,6 +1038,25 @@ def test_resolve_model_provider_prefers_class() -> None:
     assert resolve_model_provider(WatsonX(id="m")) == "ibm.watsonx.ai"
 
 
+@pytest.mark.parametrize("class_name", ["MistralChat", "Mistral"])
+def test_mistral_model_class_provider_span(
+    instrument_agno,
+    span_exporter,
+    class_name: str,
+) -> None:
+    """Test that MistralChat and Mistral model classes emit provider 'mistral'."""
+    model_cls = type(class_name, (_SyncModel,), {})
+    model = model_cls(id="custom-mistral-alias", provider=None)
+    model.response(messages=[Message(role="user", content="ping")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat custom-mistral-alias"
+    assert span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME) == "chat"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "mistral"
+    )
+
+
 def test_resolve_model_provider_openai_like() -> None:
     """Test that OpenAILike with inherited default provider resolves to unknown."""
     from dataclasses import dataclass
@@ -3140,7 +3159,7 @@ def test_model_injected_client_endpoint_overrides_adapter_base_url(
     for resource_metric in metrics_data.resource_metrics:
         for scope_metric in resource_metric.scope_metrics:
             for metric in scope_metric.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         duration_endpoints.add(
                             (
@@ -3148,7 +3167,10 @@ def test_model_injected_client_endpoint_overrides_adapter_base_url(
                                 dp.attributes.get("server.port"),
                             )
                         )
-                elif metric.name == "gen_ai.client.token.usage":
+                elif metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
                         token_endpoints.add(
                             (
@@ -4406,14 +4428,17 @@ def test_model_stream_retry_refreshes_response_metadata(
     for resource_metric in metrics_data.resource_metrics:
         for scope_metric in resource_metric.scope_metrics:
             for metric in scope_metric.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         duration_models.add(
                             dp.attributes.get(
                                 GenAIAttributes.GEN_AI_RESPONSE_MODEL
                             )
                         )
-                elif metric.name == "gen_ai.client.token.usage":
+                elif metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
                         token_models.add(
                             dp.attributes.get(
@@ -4518,14 +4543,17 @@ def test_gemini_provider_resolved_from_effective_client_settings(
         for rm in data.resource_metrics:
             for sm in rm.scope_metrics:
                 for m in sm.metrics:
-                    if m.name == "gen_ai.client.operation.duration":
+                    if m.name == "gen_ai.client.inference.duration":
                         for dp in m.data.data_points:
                             duration_p.add(
                                 dp.attributes.get(
                                     GenAIAttributes.GEN_AI_PROVIDER_NAME
                                 )
                             )
-                    elif m.name == "gen_ai.client.token.usage":
+                    elif m.name in (
+                        "gen_ai.client.inference.operation.input_tokens",
+                        "gen_ai.client.inference.operation.output_tokens",
+                    ):
                         for dp in m.data.data_points:
                             token_p.add(
                                 dp.attributes.get(
@@ -4683,7 +4711,7 @@ def test_model_endpoint_omits_default_scheme_ports(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         addr = str(dp.attributes.get("server.address"))
                         observed_ports_by_addr.setdefault(addr, set()).add(
@@ -4879,7 +4907,7 @@ def test_model_stream_abandoned_after_caller_error_in_bare_iteration(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         err = dp.attributes.get(ERROR_TYPE)
                         duration_counts_by_error_type[err] = (
@@ -5566,7 +5594,7 @@ def test_model_endpoint_honors_client_params_base_url_during_lazy_init(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         key = (
                             dp.attributes.get("server.address"),
@@ -5860,10 +5888,13 @@ def test_recorded_gemini_stream_generate_content(
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
                 metric_names.add(metric.name)
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        tok_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
+                        tok_type = metric.name.rsplit(".", 1)[-1].removesuffix(
+                            "_tokens"
                         )
                         prev_count, prev_sum = token_sums_by_type.get(
                             tok_type, (0, 0.0)
@@ -5872,8 +5903,8 @@ def test_recorded_gemini_stream_generate_content(
                             prev_count + dp.count,
                             prev_sum + dp.sum,
                         )
-    assert "gen_ai.client.operation.time_to_first_chunk" in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" in metric_names
     assert token_sums_by_type == {
         "input": (2, 32.0),
         "output": (2, 1740.0),
@@ -5978,10 +6009,13 @@ def test_gemini_stream_preserves_final_usage_across_chunks_and_usage_only_tail(
     for rm in metric_reader.get_metrics_data().resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        tok_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
+                        tok_type = metric.name.rsplit(".", 1)[-1].removesuffix(
+                            "_tokens"
                         )
                         prev_count, prev_sum = token_sums_by_type.get(
                             tok_type, (0, 0.0)
@@ -6396,7 +6430,7 @@ def test_model_endpoint_omitted_when_base_url_missing(
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         observed_duration_points += dp.count
                         assert "server.address" not in dp.attributes
@@ -6708,7 +6742,9 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         ({"id": "vertex_ai/gemini-2.5-flash"}, "gcp.vertex_ai"),
         ({"id": "litellm_proxy/groq/llama-3.3-70b-versatile"}, "groq"),
         ({"id": "moonshot/kimi-k2.5"}, "moonshot_ai"),
-        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral_ai"),
+        ({"id": "sarvam/sarvam-105b"}, "sarvam"),
+        ({"id": "my-custom-alias", "provider": "Mistral"}, "mistral"),
+        ({"id": "mistral-large-latest"}, "mistral"),
         # Unresolvable alias or non-provider org/model slug falls back to "unknown"
         ({"id": "my-custom-alias"}, "unknown"),
         ({"id": "meta-llama/Llama-3-8B"}, "unknown"),
@@ -6770,7 +6806,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
     for rm in metric_reader.get_metrics_data().resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.operation.duration":
+                if metric.name == "gen_ai.client.inference.duration":
                     for dp in metric.data.data_points:
                         metric_providers.add(
                             dp.attributes.get(
@@ -6785,7 +6821,7 @@ def test_litellm_resolves_routed_provider_instead_of_framework_name(
         "gcp.vertex_ai",
         "groq",
         "cohere",
-        "mistral_ai",
+        "mistral",
         "unknown",
     }.issubset(metric_providers)
 
@@ -6896,11 +6932,14 @@ def test_litellm_openai_routed_usage_does_not_double_count_cache_or_reasoning_to
     for rm in metrics_data.resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "gen_ai.client.token.usage":
+                if metric.name in (
+                    "gen_ai.client.inference.operation.input_tokens",
+                    "gen_ai.client.inference.operation.output_tokens",
+                ):
                     for dp in metric.data.data_points:
-                        token_type = dp.attributes.get(
-                            GenAIAttributes.GEN_AI_TOKEN_TYPE
-                        )
+                        token_type = metric.name.rsplit(".", 1)[
+                            -1
+                        ].removesuffix("_tokens")
                         if token_type == "input":
                             assert dp.sum == 100
                         elif token_type == "output":
@@ -7208,4 +7247,62 @@ def test_model_none_token_usage_fields_do_not_raise(
             GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS
         )
         == 4
+    )
+
+
+def test_sarvam_model_resolves_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Sarvam (Agno 3.3+) resolves gen_ai.provider.name via class mapping."""
+    import httpx
+
+    from opentelemetry.semconv.attributes import (
+        server_attributes as ServerAttributes,
+    )
+
+    sarvam_mod = pytest.importorskip("agno.models.sarvam")
+    payload = {
+        "id": "chatcmpl-sarvam-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "sarvam-105b",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Namaste!"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 6,
+            "total_tokens": 17,
+        },
+    }
+    # Override provider to ensure class-based mapping ("Sarvam" -> "sarvam") wins.
+    model = sarvam_mod.Sarvam(
+        id="sarvam-105b",
+        api_key="test-key",
+        provider="OpenAI",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+
+    model.response(messages=[Message(role="user", content="Hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat sarvam-105b"
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "sarvam"
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
+        == "sarvam-105b"
+    )
+    assert (
+        span.attributes.get(ServerAttributes.SERVER_ADDRESS) == "api.sarvam.ai"
     )

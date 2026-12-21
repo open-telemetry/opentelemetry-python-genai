@@ -23,10 +23,11 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-# Usage summed across both hops in the cassettes.
+# Usage summed across both hops in the cassettes; output includes the
+# 3 + 2 thought tokens.
 _EXPECTED_ATTRIBUTES: dict[str, object] = {
     "gen_ai.usage.input_tokens": 32,
-    "gen_ai.usage.output_tokens": 19,
+    "gen_ai.usage.output_tokens": 24,
     "gen_ai.response.id": "v1_continuation_hop_2",
 }
 
@@ -43,8 +44,12 @@ def _span_attributes(report: LiveCheckReport) -> dict[str, object]:
 class _ContinuationScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
     cassette: str
     stream: bool
@@ -96,8 +101,8 @@ class ContinuationStreamingScenario(_ContinuationScenario):
     stream = True
     expected_metrics = (
         *_ContinuationScenario.expected_metrics,
-        "gen_ai.client.operation.time_to_first_chunk",
-        "gen_ai.client.operation.time_per_output_chunk",
+        "gen_ai.client.inference.time_to_first_chunk",
+        "gen_ai.client.inference.time_per_output_chunk",
     )
 
     def validate(self, report: LiveCheckReport) -> None:
