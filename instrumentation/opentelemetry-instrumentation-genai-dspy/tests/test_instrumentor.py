@@ -13,7 +13,6 @@ from collections.abc import Callable
 from contextvars import Token
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
 
 import cloudpickle
 import dspy
@@ -44,7 +43,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
-from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import RetrievalInvocation
 
 
@@ -58,16 +56,19 @@ def test_instrument_uninstrument_cycle(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
 ) -> None:
-    instrumentor = DSPyInstrumentor()
+    tool = dspy.Tool(add, name="add")
 
     for _ in range(2):
-        instrumentor.instrument(
+        DSPyInstrumentor().instrument(
             tracer_provider=tracer_provider,
             logger_provider=logger_provider,
             meter_provider=meter_provider,
         )
-        instrumentor.uninstrument()
+        DSPyInstrumentor().uninstrument()
+        assert tool(x=1, y=2) == 3
+        assert not span_exporter.get_finished_spans()
 
 
 def test_instrument_with_global_providers() -> None:
@@ -317,11 +318,11 @@ def test_patch_dspy_rolls_back_on_partial_failure(
             )
 
     assert not instrumentor.is_instrumented_by_opentelemetry
-    assert dspy_patch._active_callback is None
+    assert instrumentor._callback is None
     for target, original in original_hooks.items():
         assert getattr(*target) is original, target
 
-    dspy_patch.unpatch_dspy()
+    instrumentor._uninstrument()
 
     with instrument(
         instrumentor,
@@ -338,7 +339,7 @@ def test_patch_dspy_rolls_back_on_partial_failure(
         assert getattr(*target) is original, target
 
 
-def test_patch_and_unpatch_dspy_idempotent_and_unpatch_failure(
+def test_instrument_and_uninstrument_idempotent_and_unpatch_failure(
     monkeypatch: pytest.MonkeyPatch,
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
@@ -347,23 +348,28 @@ def test_patch_and_unpatch_dspy_idempotent_and_unpatch_failure(
     original_hooks = {
         target: getattr(*target) for target in _MODULE_HOOK_TARGETS
     }
-    dspy_patch.unpatch_dspy()
-
     instrumentor = DSPyInstrumentor()
+    instrumentor._uninstrument()
+
     instrumentor.instrument(
         tracer_provider=tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     )
     real_unregister = dspy.utils.unregister_callback
-    callback = dspy_patch._active_callback
+    callback = instrumentor._callback
     assert callback is not None
     try:
+        assert DSPyInstrumentor()._callback is callback
         wrapped_hooks = {
             target: getattr(*target) for target in _MODULE_HOOK_TARGETS
         }
-        dspy_patch.patch_dspy(Mock(spec=TelemetryHandler))
-        assert dspy_patch._active_callback is callback
+        instrumentor._instrument(
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+        )
+        assert instrumentor._callback is callback
         for target, wrapped in wrapped_hooks.items():
             assert getattr(*target) is wrapped, target
 
@@ -374,9 +380,9 @@ def test_patch_and_unpatch_dspy_idempotent_and_unpatch_failure(
 
             mp.setattr(dspy.utils, "unregister_callback", _fail_unregister)
             with pytest.raises(RuntimeError, match="unregister failed"):
-                dspy_patch.unpatch_dspy()
+                DSPyInstrumentor().uninstrument()
 
-        assert dspy_patch._active_callback is None
+        assert instrumentor._callback is None
         for target, original in original_hooks.items():
             assert getattr(*target) is original, target
     finally:

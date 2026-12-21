@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry.instrumentation.genai.dspy.package import _instruments
 from opentelemetry.instrumentation.genai.dspy.patch import (
@@ -18,17 +18,26 @@ from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+if TYPE_CHECKING:
+    from dspy.utils.callback import BaseCallback
+
 __all__ = ["DSPyInstrumentor", "__version__"]
 
 
 class DSPyInstrumentor(BaseInstrumentor):
     """An instrumentor for DSPy."""
 
+    # BaseInstrumentor is a singleton: __init__ re-runs on the existing
+    # instance, so state needed for uninstrumentation lives on the class.
+    _callback: BaseCallback | None = None
+
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
 
     def _instrument(self, **kwargs: Any) -> None:
         """Enable DSPy instrumentation."""
+        if self._callback is not None:
+            return
         completion_hook = (
             kwargs.get("completion_hook") or load_completion_hook()
         )
@@ -41,8 +50,11 @@ class DSPyInstrumentor(BaseInstrumentor):
             instrumentation_scope_version=__version__,
             content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
-        patch_dspy(handler)
+        self._callback = patch_dspy(handler)
 
     def _uninstrument(self, **kwargs: Any) -> None:
         """Disable DSPy instrumentation."""
-        unpatch_dspy()
+        callback, self._callback = self._callback, None
+        if callback is None:
+            return
+        unpatch_dspy(callback)

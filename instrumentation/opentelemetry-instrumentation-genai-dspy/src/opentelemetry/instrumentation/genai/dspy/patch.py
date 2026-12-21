@@ -107,9 +107,6 @@ _current_lm_history_entry: ContextVar[_LMHistoryMetadata | None] = ContextVar(
     "_current_lm_history_entry", default=None
 )
 
-_callback_lock = threading.Lock()
-_active_callback: BaseCallback | None = None
-
 if TYPE_CHECKING:
     from dspy.adapters.types.tool import Tool
     from dspy.clients.base_lm import BaseLM
@@ -405,101 +402,89 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
     return _DSPyCallback()
 
 
-def patch_dspy(handler: TelemetryHandler) -> None:
+def patch_dspy(handler: TelemetryHandler) -> BaseCallback:
     """Register the DSPy callback and wrap remaining module-level hooks."""
-    global _active_callback
+    from dspy.utils import register_callback
 
-    with _callback_lock:
-        if _active_callback is not None:
-            return
+    embedding_mod = import_module(_EMBEDDING_MODULE)
+    execution_mod = import_module(_EXECUTION_MODULE)
+    callback = _create_callback(handler)
 
-        from dspy.utils import register_callback
+    # Wrap metadata hooks before entry hooks and callback registration so
+    # concurrent calls cannot miss response metadata. These hooks remain
+    # until DSPy callbacks expose LM response metadata and per-batch
+    # Embedder events (https://github.com/stanfordnlp/dspy/issues/11068#issuecomment-7920328548).
+    with ExitStack() as rollback:
+        wrap_function_wrapper(
+            embedding_mod,
+            _RESPONSE_EMBEDDINGS,
+            _wrap_response_embeddings(),
+        )
+        rollback.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
 
-        embedding_mod = import_module(_EMBEDDING_MODULE)
-        execution_mod = import_module(_EXECUTION_MODULE)
-        callback = _create_callback(handler)
-
-        # Wrap metadata hooks before entry hooks and callback registration so
-        # concurrent calls cannot miss response metadata. These hooks remain
-        # until DSPy callbacks expose LM response metadata and per-batch
-        # Embedder events (https://github.com/stanfordnlp/dspy/issues/11068#issuecomment-7920328548).
-        with ExitStack() as rollback:
-            wrap_function_wrapper(
-                embedding_mod,
-                _RESPONSE_EMBEDDINGS,
-                _wrap_response_embeddings(),
-            )
-            rollback.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
-
-            if _wrap_cached_embedding_fn(
+        if _wrap_cached_embedding_fn(
+            embedding_mod,
+            _CACHED_COMPUTE_EMBEDDINGS,
+            _embedder_compute_embeddings(handler),
+        ):
+            rollback.callback(
+                _unwrap_cached_embedding_fn,
                 embedding_mod,
                 _CACHED_COMPUTE_EMBEDDINGS,
-                _embedder_compute_embeddings(handler),
-            ):
-                rollback.callback(
-                    _unwrap_cached_embedding_fn,
-                    embedding_mod,
-                    _CACHED_COMPUTE_EMBEDDINGS,
-                )
+            )
 
-            if _wrap_cached_embedding_fn(
+        if _wrap_cached_embedding_fn(
+            embedding_mod,
+            _CACHED_ACOMPUTE_EMBEDDINGS,
+            _embedder_acompute_embeddings(handler),
+        ):
+            rollback.callback(
+                _unwrap_cached_embedding_fn,
                 embedding_mod,
                 _CACHED_ACOMPUTE_EMBEDDINGS,
-                _embedder_acompute_embeddings(handler),
-            ):
-                rollback.callback(
-                    _unwrap_cached_embedding_fn,
-                    embedding_mod,
-                    _CACHED_ACOMPUTE_EMBEDDINGS,
-                )
-
-            wrap_function_wrapper(
-                execution_mod,
-                _FINALIZE,
-                _lm_finalize(),
             )
-            rollback.callback(unwrap, execution_mod, _FINALIZE)
 
-            register_callback(callback)
-            _active_callback = callback
-            rollback.pop_all()
+        wrap_function_wrapper(
+            execution_mod,
+            _FINALIZE,
+            _lm_finalize(),
+        )
+        rollback.callback(unwrap, execution_mod, _FINALIZE)
+
+        register_callback(callback)
+        rollback.pop_all()
+
+    return callback
 
 
-def unpatch_dspy() -> None:
+def unpatch_dspy(callback: BaseCallback) -> None:
     """Unregister the DSPy callback and remove module-level hooks."""
-    global _active_callback
+    # Push in reverse order so ExitStack unwraps entry hooks before metadata
+    # hooks after unregistering the callback. Leave in-flight entries on the
+    # callback; DSPy snapshots active callbacks at call start so running
+    # calls still finish and detach in place.
+    with ExitStack() as cleanup:
+        execution_mod = sys.modules.get(_EXECUTION_MODULE)
+        if execution_mod is not None:
+            cleanup.callback(unwrap, execution_mod, _FINALIZE)
 
-    with _callback_lock:
-        callback, _active_callback = _active_callback, None
-        if callback is None:
-            return
+        embedding_mod = sys.modules.get(_EMBEDDING_MODULE)
+        if embedding_mod is not None:
+            cleanup.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
+            cleanup.callback(
+                _unwrap_cached_embedding_fn,
+                embedding_mod,
+                _CACHED_ACOMPUTE_EMBEDDINGS,
+            )
+            cleanup.callback(
+                _unwrap_cached_embedding_fn,
+                embedding_mod,
+                _CACHED_COMPUTE_EMBEDDINGS,
+            )
 
-        # Push in reverse order so ExitStack unwraps entry hooks before metadata
-        # hooks after unregistering the callback. Leave in-flight entries on the
-        # callback; DSPy snapshots active callbacks at call start so running
-        # calls still finish and detach in place.
-        with ExitStack() as cleanup:
-            execution_mod = sys.modules.get(_EXECUTION_MODULE)
-            if execution_mod is not None:
-                cleanup.callback(unwrap, execution_mod, _FINALIZE)
+        from dspy.utils import unregister_callback
 
-            embedding_mod = sys.modules.get(_EMBEDDING_MODULE)
-            if embedding_mod is not None:
-                cleanup.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
-                cleanup.callback(
-                    _unwrap_cached_embedding_fn,
-                    embedding_mod,
-                    _CACHED_ACOMPUTE_EMBEDDINGS,
-                )
-                cleanup.callback(
-                    _unwrap_cached_embedding_fn,
-                    embedding_mod,
-                    _CACHED_COMPUTE_EMBEDDINGS,
-                )
-
-            from dspy.utils import unregister_callback
-
-            unregister_callback(callback)
+        unregister_callback(callback)
 
 
 def _start_lm_invocation(
