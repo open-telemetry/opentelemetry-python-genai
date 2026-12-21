@@ -122,7 +122,7 @@ def test_extract_doc_score_excludes_booleans() -> None:
     assert _extract_doc_score("invalid") is None
 
 
-def test_retrieve_forward_direct_call(
+def test_retrieve_keyword_call_overrides_k(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
@@ -139,7 +139,7 @@ def test_retrieve_forward_direct_call(
         content_capture="SPAN_ONLY",
     ):
         retrieve = dspy.Retrieve(k=3)
-        res = retrieve.forward(query="Direct call", k=2)
+        res = retrieve(query="Keyword call", k=2)
         assert len(res.passages) == 2
 
     spans = span_exporter.get_finished_spans()
@@ -147,7 +147,7 @@ def test_retrieve_forward_direct_call(
     attrs = spans[0].attributes or {}
     assert attrs.get(_GEN_AI_RETRIEVAL_TOP_K) == 2
     assert isinstance(attrs.get(_GEN_AI_RETRIEVAL_TOP_K), int)
-    assert attrs.get(GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT) == "Direct call"
+    assert attrs.get(GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT) == "Keyword call"
 
 
 def test_retrieve_with_positional_k(
@@ -389,8 +389,11 @@ def test_colbertv2_direct_and_via_retrieve(
         ret_res = retrieve("ColBERT via Retrieve")
         assert len(ret_res.passages) == 2
 
+        default_k_res = colbert("ColBERT default k query")
+        assert len(default_k_res) == 10
+
     spans = span_exporter.get_finished_spans()
-    assert len(spans) == 2
+    assert len(spans) == 3
 
     direct_span = spans[0]
     direct_attrs = direct_span.attributes or {}
@@ -420,6 +423,9 @@ def test_colbertv2_direct_and_via_retrieve(
         retrieve_attrs.get(server_attributes.SERVER_ADDRESS) == "colbert.local"
     )
     assert retrieve_attrs.get(server_attributes.SERVER_PORT) == 8893
+
+    default_k_attrs = spans[2].attributes or {}
+    assert default_k_attrs.get(_GEN_AI_RETRIEVAL_TOP_K) == 10
 
 
 def test_colbertv2_separate_port_malformed_url_and_error(
@@ -452,6 +458,7 @@ def test_colbertv2_separate_port_malformed_url_and_error(
         tracer_provider=tracer_provider,
         logger_provider=logger_provider,
         meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
     ):
         # 1. Separate .url (without port) and .port attribute
         colbert = dspy.ColBERTv2(url="http://colbert.local")
@@ -477,6 +484,8 @@ def test_colbertv2_separate_port_malformed_url_and_error(
     sep_attrs = spans[0].attributes or {}
     assert sep_attrs.get(server_attributes.SERVER_ADDRESS) == "colbert.local"
     assert sep_attrs.get(server_attributes.SERVER_PORT) == 8893
+    assert GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT not in sep_attrs
+    assert GenAI.GEN_AI_RETRIEVAL_DOCUMENTS not in sep_attrs
 
     mal_attrs = spans[1].attributes or {}
     assert mal_attrs.get(server_attributes.SERVER_ADDRESS) is None

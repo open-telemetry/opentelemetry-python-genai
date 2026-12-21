@@ -1,7 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for DSPy ReAct (v1) agent instrumentation."""
+"""Tests for DSPy ReAct agent instrumentation."""
 
 from __future__ import annotations
 
@@ -12,9 +12,6 @@ import dspy
 import pytest
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
-from opentelemetry.instrumentation.genai.dspy.patch import (
-    _react_finish_reason,
-)
 from opentelemetry.instrumentation.genai.dspy.utils import (
     extract_output_content,
 )
@@ -30,8 +27,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
-
-_REACT_IS_V2 = hasattr(dspy.ReAct, "_make_submit_tool")
 
 
 def add(x: int, y: int) -> int:
@@ -81,32 +76,19 @@ class MockSyncPredict:
 
     def __call__(self, **kwargs: object) -> object:
         self.count += 1
-        if _REACT_IS_V2:
-            if self.count == 1 and "config" not in kwargs:
-                return _make_v2_tool_pred(
-                    f"Need to calculate {self.tool_name}",
-                    self.tool_name,
-                    self.tool_args,
-                    call_id="call_1",
-                )
+        if self.count == 1 and "config" not in kwargs:
             return _make_v2_tool_pred(
-                "Done calculation",
-                "submit",
-                {"answer": self.answer},
-                call_id="call_2",
+                f"Need to calculate {self.tool_name}",
+                self.tool_name,
+                self.tool_args,
+                call_id="call_1",
             )
-
-        class Pred:
-            next_thought = f"Need to calculate {self.tool_name}"
-            next_tool_name = self.tool_name
-            next_tool_args = self.tool_args
-
-        class FinishPred:
-            next_thought = "Done calculation"
-            next_tool_name = "finish"
-            next_tool_args = {}
-
-        return Pred() if self.count == 1 else FinishPred()
+        return _make_v2_tool_pred(
+            "Done calculation",
+            "submit",
+            {"answer": self.answer},
+            call_id="call_2",
+        )
 
 
 class MockAsyncPredict:
@@ -117,40 +99,19 @@ class MockAsyncPredict:
 
     async def acall(self, **kwargs: object) -> object:
         self.count += 1
-        if _REACT_IS_V2:
-            if self.count == 1 and "config" not in kwargs:
-                return _make_v2_tool_pred(
-                    "Need to multiply 3 and 5",
-                    "multiply",
-                    {"a": 3, "b": 5},
-                    call_id="call_1",
-                )
+        if self.count == 1 and "config" not in kwargs:
             return _make_v2_tool_pred(
-                "Done calculation",
-                "submit",
-                {"answer": "15"},
-                call_id="call_2",
+                "Need to multiply 3 and 5",
+                "multiply",
+                {"a": 3, "b": 5},
+                call_id="call_1",
             )
-
-        class Pred:
-            next_thought = "Need to multiply 3 and 5"
-            next_tool_name = "multiply"
-            next_tool_args = {"a": 3, "b": 5}
-
-        class FinishPred:
-            next_thought = "Done calculation"
-            next_tool_name = "finish"
-            next_tool_args = {}
-
-        return Pred() if self.count == 1 else FinishPred()
-
-
-class MockExtract:
-    def __call__(self, **kwargs: object) -> dict[str, str]:
-        return {"answer": "4"}
-
-    async def acall(self, **kwargs: object) -> dict[str, str]:
-        return {"answer": "15"}
+        return _make_v2_tool_pred(
+            "Done calculation",
+            "submit",
+            {"answer": "15"},
+            call_id="call_2",
+        )
 
 
 class InvalidToolPredict:
@@ -159,14 +120,14 @@ class InvalidToolPredict:
     signature = dspy.Signature({})
 
     def __call__(self, **kwargs: object) -> object:
-        if _REACT_IS_V2 and "config" in kwargs:
+        if "config" in kwargs:
             return _make_v2_tool_pred(
                 "Forced submit", "submit", {"answer": "4"}, call_id="call_1"
             )
         raise ValueError("Agent selected an unknown tool")
 
     async def acall(self, **kwargs: object) -> object:
-        if _REACT_IS_V2 and "config" in kwargs:
+        if "config" in kwargs:
             return _make_v2_tool_pred(
                 "Forced submit", "submit", {"answer": "15"}, call_id="call_1"
             )
@@ -214,7 +175,6 @@ def test_react_sync_execution(
         tool = dspy.Tool(add, name="add", desc="Add two numbers.")
         react = dspy.ReAct("question -> answer", tools=[tool])
         react.react = MockSyncPredict()
-        react.extract = MockExtract()
 
         res = react(question="What is 2 + 2?")
         assert res.answer == "4"
@@ -277,9 +237,8 @@ async def test_react_async_execution(
         react = dspy.ReAct("question -> answer", tools=[tool])
         async_predict = MockAsyncPredict()
         react.react = async_predict
-        react.extract = MockExtract()
 
-        res = await react.aforward(question="What is 3 * 5?")
+        res = await react.acall(question="What is 3 * 5?")
         assert res.answer == "15"
 
     spans = span_exporter.get_finished_spans()
@@ -323,7 +282,6 @@ def test_react_no_content_capture(
             tool = dspy.Tool(add, name="add", desc="Add two numbers.")
             react = dspy.ReAct("question -> answer", tools=[tool])
             react.react = MockSyncPredict()
-            react.extract = MockExtract()
 
             res = react(question="What is 2 + 2?")
             assert res.answer == "4"
@@ -405,7 +363,7 @@ async def test_react_async_error_handling(
         react.react = FailingAsyncPredict()
 
         with pytest.raises(RuntimeError, match="Async predict model failure"):
-            await react.aforward(question="What is 3 * 5?")
+            await react.acall(question="What is 3 * 5?")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -452,7 +410,6 @@ def test_react_finish_reasons(
         tool = dspy.Tool(add, name="add", desc="Add two numbers.")
         react = dspy.ReAct("question -> answer", tools=[tool])
         react.react = MockSyncPredict()
-        react.extract = MockExtract()
 
         res = react(question="What is 2 + 2?", **call_kwargs)
         assert res.answer == "4"
@@ -492,9 +449,8 @@ async def test_react_async_finish_reasons(
             "question -> answer", tools=[tool], max_iters=max_iters
         )
         react.react = MockAsyncPredict()
-        react.extract = MockExtract()
 
-        res = await react.aforward(question="What is 3 * 5?")
+        res = await react.acall(question="What is 3 * 5?")
         assert res.answer == "15"
 
     assert_agent_finish_reason(
@@ -518,7 +474,6 @@ def test_react_finish_reason_when_loop_ends_early(
         tool = dspy.Tool(add, name="add", desc="Add two numbers.")
         react = dspy.ReAct("question -> answer", tools=[tool])
         react.react = InvalidToolPredict()
-        react.extract = MockExtract()
 
         res = react(question="What is 2 + 2?")
         assert res.answer == "4"
@@ -547,9 +502,8 @@ async def test_react_async_finish_reason_when_loop_ends_early(
         )
         react = dspy.ReAct("question -> answer", tools=[tool])
         react.react = InvalidToolPredict()
-        react.extract = MockExtract()
 
-        res = await react.aforward(question="What is 3 * 5?")
+        res = await react.acall(question="What is 3 * 5?")
         assert res.answer == "15"
 
     assert_agent_finish_reason(
@@ -557,23 +511,6 @@ async def test_react_async_finish_reason_when_loop_ends_early(
     )
 
 
-@pytest.mark.parametrize(
-    ("trajectory", "finish_reason"),
-    [
-        (None, "error"),
-        ({"tool_name_0": "add"}, "error"),
-        ({"tool_name_0": "add", "tool_name_1": "finish"}, "stop"),
-    ],
-    ids=["no_trajectory", "no_finish", "finish"],
-)
-def test_react_finish_reason_from_trajectory(
-    trajectory: dict[str, str] | None, finish_reason: str
-) -> None:
-    result = dspy.Prediction(answer="4", trajectory=trajectory)
-    assert _react_finish_reason(result) == finish_reason
-
-
-@pytest.mark.skipif(not _REACT_IS_V2, reason="requires DSPy 3.5+ ReAct")
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
@@ -641,7 +578,7 @@ async def test_react_termination_reason_exported_finish_reasons(
         monkeypatch.setattr(react, "_aforced_submit", _async_forced)
 
         if use_async:
-            res = await react.aforward(question="What is 2 + 2?")
+            res = await react.acall(question="What is 2 + 2?")
         else:
             res = react(question="What is 2 + 2?")
         assert res.answer == "4"
@@ -661,7 +598,6 @@ async def test_react_termination_reason_exported_finish_reasons(
         )
 
 
-@pytest.mark.skipif(not _REACT_IS_V2, reason="requires DSPy 3.5+ ReAct")
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("forced_submit_succeeds", [True, False])
@@ -733,7 +669,7 @@ async def test_react_parse_error_and_context_window_exceeded(
 
         if forced_submit_succeeds:
             if use_async:
-                res = await react.aforward(question="What is 2 + 2?")
+                res = await react.acall(question="What is 2 + 2?")
             else:
                 res = react(question="What is 2 + 2?")
             assert res.answer == "4"
@@ -741,7 +677,7 @@ async def test_react_parse_error_and_context_window_exceeded(
         else:
             with pytest.raises(expected_exc):
                 if use_async:
-                    await react.aforward(question="What is 2 + 2?")
+                    await react.acall(question="What is 2 + 2?")
                 else:
                     react(question="What is 2 + 2?")
 
@@ -763,51 +699,42 @@ async def test_react_parse_error_and_context_window_exceeded(
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
 
 
-@pytest.mark.skipif(_REACT_IS_V2, reason="requires legacy DSPy <3.5 ReAct")
-@pytest.mark.anyio
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_react_legacy_termination_reason_output_field_not_leaked(
+def test_react_subclass_positional_forward_args(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
-    use_async: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    class TerminationReasonExtract:
-        def __call__(self, **kwargs: object) -> dict[str, str]:
-            return {"termination_reason": "sensitive user output"}
+    class PositionalReAct(dspy.ReAct):
+        def forward(self, question: str) -> dspy.Prediction:
+            return super().forward(question=question)
 
-        async def acall(self, **kwargs: object) -> dict[str, str]:
-            return {"termination_reason": "sensitive user output"}
-
-    with instrument(
-        DSPyInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-        content_capture="NO_CONTENT",
+    with (
+        caplog.at_level("WARNING"),
+        instrument(
+            DSPyInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ),
     ):
-        tool = dspy.Tool(
-            async_multiply if use_async else add,
-            name="multiply" if use_async else "add",
-            desc="Math helper.",
-        )
-        react = dspy.ReAct("question -> termination_reason", tools=[tool])
-        react.react = MockAsyncPredict() if use_async else MockSyncPredict()
-        react.extract = TerminationReasonExtract()
+        tool = dspy.Tool(add, name="add", desc="Add two numbers.")
+        react = PositionalReAct("question -> answer", tools=[tool])
+        react.react = MockSyncPredict()
+        res = react("What is 2 + 2?")
+        assert res.answer == "4"
 
-        if use_async:
-            res = await react.aforward(question="Why did it stop?")
-        else:
-            res = react(question="Why did it stop?")
-        assert res.termination_reason == "sensitive user output"
-
-    assert_agent_finish_reason(
-        span_exporter, "dspy.ReAct", "stop", "NO_CONTENT"
-    )
-    agent_span = next(
+    assert not any("module.forward" in rec.message for rec in caplog.records)
+    agent_spans = [
         s
         for s in span_exporter.get_finished_spans()
         if s.name == "invoke_agent dspy.ReAct"
+    ]
+    assert len(agent_spans) == 1
+    input_msgs = (agent_spans[0].attributes or {}).get(
+        GenAI.GEN_AI_INPUT_MESSAGES
     )
-    assert "sensitive user output" not in str(agent_span.attributes)
+    assert input_msgs is not None
+    assert input_msgs[0]["parts"][0]["content"] == "What is 2 + 2?"

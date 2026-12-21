@@ -81,27 +81,6 @@ def test_sync_tool_execution(
     assert attrs.get(GenAI.GEN_AI_TOOL_CALL_RESULT) == 7
 
 
-def test_sync_tool_positional_and_mixed_args_extraction(
-    tracer_provider: TracerProvider,
-    logger_provider: LoggerProvider,
-    meter_provider: MeterProvider,
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    from opentelemetry.instrumentation.genai.dspy.patch import (
-        _extract_tool_arguments,
-    )
-
-    tool = dspy.Tool(add, name="add", desc="Add two numbers.")
-    extracted = _extract_tool_arguments(tool, (5,), {"y": 10})
-    assert extracted == {"x": 5, "y": 10}
-
-    extracted_pos = _extract_tool_arguments(tool, (5, 10), {})
-    assert extracted_pos == {"x": 5, "y": 10}
-
-    extracted_partial = _extract_tool_arguments(tool, (5,), {})
-    assert extracted_partial == {"x": 5}
-
-
 def test_tool_arguments_fallback_when_signature_unavailable() -> None:
     from opentelemetry.instrumentation.genai.dspy.patch import (
         _extract_tool_arguments,
@@ -112,25 +91,17 @@ def test_tool_arguments_fallback_when_signature_unavailable() -> None:
 
     tool: Any = DummyTool()
 
-    # Keyword-only arguments map parameter names to argument values
-    assert _extract_tool_arguments(tool, (), {"foo": "bar"}) == {"foo": "bar"}
-
-    # Positional arguments cannot be mapped to parameter names; skip
-    assert _extract_tool_arguments(tool, ("bar",), {}) is None
-    assert _extract_tool_arguments(tool, ("bar",), {"foo": "baz"}) is None
+    assert _extract_tool_arguments(tool, {"foo": "bar"}) == {"foo": "bar"}
+    assert _extract_tool_arguments(tool, {}) is None
 
     # Callable without inspectable signature falls back similarly
     class BuiltinTool:
         func = dir
 
     builtin_tool: Any = BuiltinTool()
-    assert _extract_tool_arguments(builtin_tool, (), {"foo": "bar"}) == {
+    assert _extract_tool_arguments(builtin_tool, {"foo": "bar"}) == {
         "foo": "bar"
     }
-    assert _extract_tool_arguments(builtin_tool, ("bar",), {}) is None
-    assert (
-        _extract_tool_arguments(builtin_tool, ("bar",), {"foo": "baz"}) is None
-    )
 
 
 @pytest.mark.anyio

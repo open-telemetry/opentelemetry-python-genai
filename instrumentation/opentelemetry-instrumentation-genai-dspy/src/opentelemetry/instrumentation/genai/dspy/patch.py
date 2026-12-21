@@ -1,12 +1,13 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Patching functions for DSPy instrumentation."""
+"""Callback registration and telemetry hooks for DSPy instrumentation."""
 
 from __future__ import annotations
 
 import inspect
 import sys
+import threading
 import urllib.parse
 from collections.abc import (
     Awaitable,
@@ -14,20 +15,21 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextvars import ContextVar
-from copy import copy, deepcopy
+from contextlib import ExitStack
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
-
-from wrapt import (
-    BoundFunctionWrapper,
-    FunctionWrapper,
-    ObjectProxy,
-    apply_patch,
-    resolve_path,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Protocol,
+    TypeVar,
+    cast,
+    runtime_checkable,
 )
+
+from wrapt import FunctionWrapper, wrap_function_wrapper
 
 from opentelemetry.instrumentation.genai.dspy.utils import (
     SENTINEL_TOOL_NAMES,
@@ -56,6 +58,7 @@ from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
+    GenAIInvocation,
     InferenceInvocation,
     LocalAgentInvocation,
     RetrievalInvocation,
@@ -73,23 +76,14 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
 )
 
-_REACT_MODULE = "dspy.predict.react"
-_REACT_CLASS = "ReAct"
-
-_REACT_V2_MODULE = "dspy.predict.react_v2"
-_REACT_V2_CLASS = "ReActV2"
-
-_EMBEDDINGS_MODULE = "dspy.retrievers.embeddings"
-_EMBEDDINGS_WITH_SCORES_CLASS = "EmbeddingsWithScores"
-
 _EMBEDDING_MODULE = "dspy.clients.embedding"
-_COMPUTE_EMBEDDINGS = "_compute_embeddings"
-_ACOMPUTE_EMBEDDINGS = "_acompute_embeddings"
 _CACHED_COMPUTE_EMBEDDINGS = "_cached_compute_embeddings"
 _CACHED_ACOMPUTE_EMBEDDINGS = "_cached_acompute_embeddings"
 _RESPONSE_EMBEDDINGS = "_response_embeddings"
-_GET_LITELLM = "_get_litellm"
 _ORIG_EMBEDDING_ATTR = "_otel_orig_cached_embedding_fn"
+
+_EXECUTION_MODULE = "dspy.clients.execution"
+_FINALIZE = "finalize"
 
 
 @dataclass(slots=True)
@@ -113,415 +107,409 @@ _current_lm_history_entry: ContextVar[_LMHistoryMetadata | None] = ContextVar(
     "_current_lm_history_entry", default=None
 )
 
+_callback_lock = threading.Lock()
+_active_callback: BaseCallback | None = None
+
 if TYPE_CHECKING:
     from dspy.adapters.types.tool import Tool
+    from dspy.clients.base_lm import BaseLM
     from dspy.clients.lm import LM
     from dspy.dsp.colbertv2 import ColBERTv2
-    from dspy.primitives.module import Module
+    from dspy.lm15 import Request
+    from dspy.predict.react import ReAct
     from dspy.primitives.prediction import Prediction
     from dspy.retrievers.embeddings import Embeddings
     from dspy.retrievers.retrieve import Retrieve
+    from dspy.utils.callback import BaseCallback
 
     _RetrieverInstance = Retrieve | ColBERTv2 | Embeddings
-    _AgentNameFn = Callable[[Module], str]
-    _FinishReasonFn = Callable[[Prediction], str | None]
-    _BoundFunctionWrapper = BoundFunctionWrapper[Any, Any]
-    _FunctionWrapper = FunctionWrapper[Any, Any]
-    _ObjectProxy = ObjectProxy[Any]
-else:
-    _BoundFunctionWrapper = BoundFunctionWrapper
-    _FunctionWrapper = FunctionWrapper
-    _ObjectProxy = ObjectProxy
 
 
-class _CopyableBoundFunctionWrapper(_BoundFunctionWrapper):
-    """BoundFunctionWrapper that supports copy and deepcopy."""
-
-    def __init__(
-        self,
-        wrapped: Any,
-        instance: Any = None,
-        wrapper: Any = None,
-        enabled: Any = None,
-        binding: str = "callable",
-        parent: Any = None,
-        owner: Any = None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        init_args: tuple[Any, ...] = (
-            wrapped,
-            instance,
-            wrapper,
-            enabled,
-            binding,
-            parent,
-            owner,
-            *args,
-        )
-        super().__init__(*init_args, **kwargs)
-
-    def __copy__(self) -> _CopyableBoundFunctionWrapper:
-        return _CopyableBoundFunctionWrapper(
-            self.__wrapped__,
-            self._self_instance,
-            self._self_wrapper,
-            self._self_enabled,
-            self._self_binding,
-            self._self_parent,
-            self._self_owner,
-        )
-
-    def __deepcopy__(self, memo: dict[Any, Any]) -> Any:
-        if self._self_instance is not None:
-            copied_instance: Any = deepcopy(self._self_instance, memo)
-            attr_name: str | None = getattr(self, "__name__", None)
-            if attr_name and hasattr(copied_instance, attr_name):
-                return getattr(copied_instance, attr_name)
-            return _CopyableBoundFunctionWrapper(
-                deepcopy(self.__wrapped__, memo),
-                copied_instance,
-                self._self_wrapper,
-                self._self_enabled,
-                self._self_binding,
-                self._self_parent,
-                self._self_owner,
-            )
-        return _CopyableBoundFunctionWrapper(
-            deepcopy(self.__wrapped__, memo),
-            None,
-            self._self_wrapper,
-            self._self_enabled,
-            self._self_binding,
-            self._self_parent,
-            self._self_owner,
-        )
+@dataclass(slots=True)
+class _LMEntry:
+    invocation: InferenceInvocation
+    history_token: Token[_LMHistoryMetadata | None]
 
 
-class _CopyableFunctionWrapper(_FunctionWrapper):
-    """FunctionWrapper that supports copy and deepcopy."""
-
-    __bound_function_wrapper__ = _CopyableBoundFunctionWrapper
-
-    def __copy__(self) -> _CopyableFunctionWrapper:
-        wrapped: Any = self.__wrapped__
-        wrapper: Any = self._self_wrapper
-        return _CopyableFunctionWrapper(
-            copy(wrapped),
-            wrapper,
-            self._self_enabled,
-        )
-
-    def __deepcopy__(self, memo: dict[Any, Any]) -> _CopyableFunctionWrapper:
-        wrapped: Any = self.__wrapped__
-        wrapper: Any = self._self_wrapper
-        return _CopyableFunctionWrapper(
-            deepcopy(wrapped, memo),
-            wrapper,
-            self._self_enabled,
-        )
+@dataclass(slots=True)
+class _AgentEntry:
+    invocation: LocalAgentInvocation
+    instance: ReAct
 
 
-def _wrap_function(
-    target: Any,
-    name: str,
-    wrapper: Callable[..., Any],
+@dataclass(slots=True)
+class _RetrievalEntry:
+    invocation: RetrievalInvocation
+    retrieval_token: Token[bool]
+
+
+class _ForwardCallable(Protocol):
+    """Typed view of forward() (DSPy leaves **kwargs untyped)."""
+
+    def forward(self, *args: Any, **kwargs: Any) -> object: ...
+
+
+class _SettingsWithRM(Protocol):
+    """Typed view of dspy.settings.rm (DSPy's Settings.__getattr__ is untyped)."""
+
+    @property
+    def rm(self) -> _RetrieverInstance | Callable[..., Any] | None: ...
+
+
+_EntryT = TypeVar("_EntryT")
+
+
+def _finish_invocation(
+    invocation: GenAIInvocation,
+    exception: BaseException | None,
+    on_success: Callable[[], None],
 ) -> None:
-    """Wrap a target attribute with _CopyableFunctionWrapper.
+    try:
+        if exception is None:
+            on_success()
+    finally:
+        if exception is not None:
+            invocation.__exit__(
+                type(exception), exception, exception.__traceback__
+            )
+        else:
+            invocation.__exit__(None, None, None)
 
-    Resolves target if given as a module name string, traverses dotted attribute
-    paths to find the owning object, and applies the wrapper.
-    """
-    if isinstance(target, str):
-        target = import_module(target)
 
-    parent, attribute, original = resolve_path(target, name)
-    wrapped = _CopyableFunctionWrapper(original, wrapper)
-    apply_patch(parent, attribute, wrapped)
+def _create_callback(handler: TelemetryHandler) -> BaseCallback:
+    """Build the DSPy callback lazily so importing this module does not require dspy."""
+    from dspy.clients.lm import LM
+    from dspy.dsp.colbertv2 import ColBERTv2
+    from dspy.dsp.utils.settings import settings as dspy_settings
+    from dspy.predict.react import ReAct
+    from dspy.retrievers.embeddings import Embeddings
+    from dspy.retrievers.retrieve import Retrieve
+    from dspy.utils.callback import BaseCallback
+
+    # DSPy 3.5.1 exports ReActV2 lazily, and DSPy 3.6 removes it.
+    react_v2_cls: type[ReAct] | None
+    try:
+        from dspy.predict.react_v2 import ReActV2
+
+        react_v2_cls = ReActV2
+    except ImportError:
+        react_v2_cls = None
+
+    typed_settings = cast(_SettingsWithRM, dspy_settings)
+
+    class _DSPyCallback(BaseCallback):
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._lm_entries: dict[str, _LMEntry] = {}
+            self._tool_entries: dict[str, ToolInvocation] = {}
+            self._module_entries: dict[str, _AgentEntry | _RetrievalEntry] = {}
+
+        def _enter_entry(
+            self,
+            entries: dict[str, _EntryT],
+            call_id: str,
+            invocation: GenAIInvocation,
+            entry: _EntryT,
+            reset: Callable[[], None] | None = None,
+        ) -> None:
+            try:
+                invocation.__enter__()
+                with self._lock:
+                    entries[call_id] = entry
+            except BaseException as exc:
+                try:
+                    invocation.__exit__(type(exc), exc, exc.__traceback__)
+                finally:
+                    if reset is not None:
+                        reset()
+                raise
+
+        def on_lm_start(
+            self, call_id: str, instance: BaseLM, inputs: dict[str, Any]
+        ) -> None:
+            if not isinstance(instance, LM):
+                return
+            prompt: Request | str | None = inputs["prompt"]
+            options: dict[str, Any] = inputs["options"]
+            invocation = _start_lm_invocation(
+                handler, instance, prompt, options
+            )
+            # Isolate per-call response metadata from concurrent calls on a shared LM.
+            history_token = _current_lm_history_entry.set(None)
+            self._enter_entry(
+                self._lm_entries,
+                call_id,
+                invocation,
+                _LMEntry(invocation, history_token),
+                lambda: _current_lm_history_entry.reset(history_token),
+            )
+
+        def on_lm_end(
+            self,
+            call_id: str,
+            outputs: Any | None,
+            exception: BaseException | None = None,
+        ) -> None:
+            with self._lock:
+                entry = self._lm_entries.pop(call_id, None)
+            if entry is None:
+                return
+            history_entry = _current_lm_history_entry.get()
+            try:
+                _finish_invocation(
+                    entry.invocation,
+                    exception,
+                    lambda: _set_lm_invocation_response(
+                        handler,
+                        entry.invocation,
+                        outputs,
+                        history_entry=history_entry,
+                    ),
+                )
+            finally:
+                _current_lm_history_entry.reset(entry.history_token)
+
+        def on_tool_start(
+            self, call_id: str, instance: Tool, inputs: dict[str, Any]
+        ) -> None:
+            if _get_tool_name(instance) in SENTINEL_TOOL_NAMES:
+                return
+            raw_kwargs: dict[str, Any] = inputs["kwargs"]
+            invocation = _start_tool_invocation(handler, instance, raw_kwargs)
+            self._enter_entry(
+                self._tool_entries, call_id, invocation, invocation
+            )
+
+        def on_tool_end(
+            self,
+            call_id: str,
+            outputs: Any | None,
+            exception: BaseException | None = None,
+        ) -> None:
+            with self._lock:
+                invocation = self._tool_entries.pop(call_id, None)
+            if invocation is None:
+                return
+
+            def record_result() -> None:
+                if invocation.should_capture_content:
+                    invocation.tool_result = object_to_any_value(outputs)
+
+            _finish_invocation(invocation, exception, record_result)
+
+        def on_module_start(
+            self, call_id: str, instance: Any, inputs: dict[str, Any]
+        ) -> None:
+            if isinstance(instance, ReAct):
+                agent_name = (
+                    "dspy.ReActV2"
+                    if react_v2_cls is not None
+                    and isinstance(instance, react_v2_cls)
+                    else "dspy.ReAct"
+                )
+                raw_args: tuple[Any, ...] = inputs["args"]
+                raw_kwargs: dict[str, Any] = inputs["kwargs"]
+                if raw_args:
+                    # Read forward on the class; Module.__getattribute__ warns
+                    # when accessing instance.forward outside __call__.
+                    bound_inputs = bind_arguments(
+                        cast(_ForwardCallable, type(instance)).forward,
+                        (instance, *raw_args),
+                        raw_kwargs,
+                    )
+                    if bound_inputs.get("self") is instance:
+                        del bound_inputs["self"]
+                    if "input_args" not in raw_kwargs and is_mapping(
+                        extra := bound_inputs.get("input_args")
+                    ):
+                        del bound_inputs["input_args"]
+                        bound_inputs.update(extra)
+                    agent_inputs: Mapping[str, object] = bound_inputs
+                else:
+                    agent_inputs = raw_kwargs
+                agent_invocation = _start_agent_invocation(
+                    handler, instance, agent_inputs, agent_name
+                )
+                self._enter_entry(
+                    self._module_entries,
+                    call_id,
+                    agent_invocation,
+                    _AgentEntry(agent_invocation, instance),
+                )
+                return
+
+            if isinstance(instance, (Retrieve, ColBERTv2, Embeddings)):
+                if _in_retrieval_invocation.get():
+                    return
+                if isinstance(instance, Retrieve):
+                    # Retrieve.__call__ forwards *args, **kwargs; bind against forward()
+                    # (including subclass overrides) to extract query and k.
+                    bound = bind_arguments(
+                        cast(_ForwardCallable, instance).forward,
+                        inputs["args"],
+                        inputs["kwargs"],
+                        apply_defaults=True,
+                    )
+                    default_rm = typed_settings.rm
+                else:
+                    bound = inputs
+                    default_rm = None
+                retrieval_invocation = _start_retrieval_invocation(
+                    handler, instance, bound, default_rm=default_rm
+                )
+                retrieval_token = _in_retrieval_invocation.set(True)
+                self._enter_entry(
+                    self._module_entries,
+                    call_id,
+                    retrieval_invocation,
+                    _RetrievalEntry(retrieval_invocation, retrieval_token),
+                    lambda: _in_retrieval_invocation.reset(retrieval_token),
+                )
+
+        def on_module_end(
+            self,
+            call_id: str,
+            outputs: Any | None,
+            exception: BaseException | None = None,
+        ) -> None:
+            with self._lock:
+                entry = self._module_entries.pop(call_id, None)
+            if entry is None:
+                return
+            if isinstance(entry, _AgentEntry):
+                _finish_invocation(
+                    entry.invocation,
+                    exception,
+                    lambda: _set_agent_invocation_output(
+                        handler,
+                        entry.invocation,
+                        entry.instance,
+                        outputs,
+                        _react_v2_finish_reason(outputs)
+                        if outputs is not None
+                        else None,
+                    ),
+                )
+                return
+            try:
+                _finish_invocation(
+                    entry.invocation,
+                    exception,
+                    lambda: _set_retrieval_invocation_documents(
+                        handler, entry.invocation, outputs
+                    ),
+                )
+            finally:
+                _in_retrieval_invocation.reset(entry.retrieval_token)
+
+    return _DSPyCallback()
 
 
 def patch_dspy(handler: TelemetryHandler) -> None:
-    """Apply patches to DSPy Tool, ReAct, and Retrieve classes."""
-    import dspy
+    """Register the DSPy callback and wrap remaining module-level hooks."""
+    global _active_callback
 
-    tool_module = dspy.Tool.__module__
-    tool_name = dspy.Tool.__name__
-    _wrap_function(
-        tool_module,
-        f"{tool_name}.__call__",
-        _tool_call(handler),
-    )
-    _wrap_function(
-        tool_module,
-        f"{tool_name}.acall",
-        _tool_acall(handler),
-    )
+    with _callback_lock:
+        if _active_callback is not None:
+            return
 
-    retrieve_module = dspy.Retrieve.__module__
-    retrieve_name = dspy.Retrieve.__name__
-    _wrap_function(
-        retrieve_module,
-        f"{retrieve_name}.__call__",
-        _retrieve_forward(handler),
-    )
-    _wrap_function(
-        retrieve_module,
-        f"{retrieve_name}.forward",
-        _retrieve_forward(handler),
-    )
+        from dspy.utils import register_callback
 
-    if hasattr(dspy, "ColBERTv2"):
-        colbert_module = dspy.ColBERTv2.__module__
-        colbert_name = dspy.ColBERTv2.__name__
-        _wrap_function(
-            colbert_module,
-            f"{colbert_name}.__call__",
-            _retrieve_forward(handler),
-        )
-
-    if hasattr(dspy, "Embeddings"):
-        emb_module = dspy.Embeddings.__module__
-        emb_name = dspy.Embeddings.__name__
-        _wrap_function(
-            emb_module,
-            f"{emb_name}.__call__",
-            _retrieve_forward(handler),
-        )
-        _wrap_function(
-            emb_module,
-            f"{emb_name}.forward",
-            _retrieve_forward(handler),
-        )
-
-    try:
-        import_module(_EMBEDDINGS_MODULE)
-        _wrap_function(
-            _EMBEDDINGS_MODULE,
-            f"{_EMBEDDINGS_WITH_SCORES_CLASS}.forward",
-            _retrieve_forward(handler),
-        )
-    except (ImportError, AttributeError):
-        pass
-
-    react_cls = getattr(import_module(_REACT_MODULE), _REACT_CLASS, None)
-    react_finish_reason: _FinishReasonFn = (
-        _react_v2_finish_reason
-        if isinstance(react_cls, type)
-        and hasattr(react_cls, "_make_submit_tool")
-        else _react_finish_reason
-    )
-    react_v2_cls = getattr(
-        sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
-    )
-    react_v2_type = react_v2_cls if isinstance(react_v2_cls, type) else None
-
-    _wrap_function(
-        _REACT_MODULE,
-        f"{_REACT_CLASS}.forward",
-        _react_forward(
-            handler,
-            _react_agent_name(react_v2_type),
-            react_finish_reason,
-        ),
-    )
-    _wrap_function(
-        _REACT_MODULE,
-        f"{_REACT_CLASS}.aforward",
-        _react_aforward(
-            handler,
-            _react_agent_name(react_v2_type),
-            react_finish_reason,
-        ),
-    )
-
-    # DSPy 3.5 makes ReActV2 a thin subclass of ReAct without its own forward;
-    # only patch ReActV2 directly when it defines its own methods to avoid double spans.
-    if react_v2_type is not None:
-        if "forward" in react_v2_type.__dict__:
-            _wrap_function(
-                _REACT_V2_MODULE,
-                f"{_REACT_V2_CLASS}.forward",
-                _react_forward(
-                    handler,
-                    lambda _instance: "dspy.ReActV2",
-                    _react_v2_finish_reason,
-                ),
-            )
-        if "aforward" in react_v2_type.__dict__:
-            _wrap_function(
-                _REACT_V2_MODULE,
-                f"{_REACT_V2_CLASS}.aforward",
-                _react_aforward(
-                    handler,
-                    lambda _instance: "dspy.ReActV2",
-                    _react_v2_finish_reason,
-                ),
-            )
-
-    try:
         embedding_mod = import_module(_EMBEDDING_MODULE)
-        if hasattr(embedding_mod, _COMPUTE_EMBEDDINGS):
-            _wrap_function(
-                _EMBEDDING_MODULE,
-                _COMPUTE_EMBEDDINGS,
-                _embedder_compute_embeddings(handler),
+        execution_mod = import_module(_EXECUTION_MODULE)
+        callback = _create_callback(handler)
+
+        # Wrap metadata hooks before entry hooks and callback registration so
+        # concurrent calls cannot miss response metadata. These hooks remain
+        # until DSPy callbacks expose LM response metadata and per-batch
+        # Embedder events (https://github.com/stanfordnlp/dspy/issues/11068#issuecomment-7920328548).
+        with ExitStack() as rollback:
+            wrap_function_wrapper(
+                embedding_mod,
+                _RESPONSE_EMBEDDINGS,
+                _wrap_response_embeddings(),
             )
-            _wrap_function(
-                _EMBEDDING_MODULE,
-                _ACOMPUTE_EMBEDDINGS,
-                _embedder_acompute_embeddings(handler),
-            )
-            if hasattr(embedding_mod, _GET_LITELLM):
-                _wrap_function(
-                    _EMBEDDING_MODULE,
-                    _GET_LITELLM,
-                    _wrap_get_litellm(),
-                )
-        elif hasattr(embedding_mod, _CACHED_COMPUTE_EMBEDDINGS):
-            _wrap_cached_embedding_fn(
+            rollback.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
+
+            if _wrap_cached_embedding_fn(
                 embedding_mod,
                 _CACHED_COMPUTE_EMBEDDINGS,
                 _embedder_compute_embeddings(handler),
-            )
-            _wrap_cached_embedding_fn(
+            ):
+                rollback.callback(
+                    _unwrap_cached_embedding_fn,
+                    embedding_mod,
+                    _CACHED_COMPUTE_EMBEDDINGS,
+                )
+
+            if _wrap_cached_embedding_fn(
                 embedding_mod,
                 _CACHED_ACOMPUTE_EMBEDDINGS,
-                _embedder_acompute_embeddings(
-                    handler, delegates_non_str_to_sync=True
-                ),
-            )
-            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
-                _wrap_function(
-                    _EMBEDDING_MODULE,
-                    _RESPONSE_EMBEDDINGS,
-                    _wrap_response_embeddings(),
+                _embedder_acompute_embeddings(handler),
+            ):
+                rollback.callback(
+                    _unwrap_cached_embedding_fn,
+                    embedding_mod,
+                    _CACHED_ACOMPUTE_EMBEDDINGS,
                 )
-    except (ImportError, AttributeError):
-        pass
 
-    if hasattr(dspy, "LM"):
-        lm_module = dspy.LM.__module__
-        lm_name = dspy.LM.__name__
-        request_inherits_defaults = hasattr(dspy.LM, "forward")
-        _wrap_function(
-            lm_module,
-            f"{lm_name}.__call__",
-            _lm_call(
-                handler, request_inherits_defaults=request_inherits_defaults
-            ),
-        )
-        _wrap_function(
-            lm_module,
-            f"{lm_name}.acall",
-            _lm_acall(
-                handler, request_inherits_defaults=request_inherits_defaults
-            ),
-        )
-        if hasattr(dspy.LM, "update_history"):
-            _wrap_function(
-                lm_module,
-                f"{lm_name}.update_history",
-                _lm_update_history(),
-            )
-        if hasattr(dspy.LM, "_process_lm_response"):
-            _wrap_function(
-                lm_module,
-                f"{lm_name}._process_lm_response",
-                _lm_process_response(),
-            )
-        try:
-            import_module("dspy.clients.execution")
-
-            _wrap_function(
-                "dspy.clients.execution",
-                "finalize",
+            wrap_function_wrapper(
+                execution_mod,
+                _FINALIZE,
                 _lm_finalize(),
             )
-        except (ImportError, AttributeError):
-            pass
+            rollback.callback(unwrap, execution_mod, _FINALIZE)
+
+            register_callback(callback)
+            _active_callback = callback
+            rollback.pop_all()
 
 
 def unpatch_dspy() -> None:
-    """Remove patches from DSPy classes."""
-    import dspy
-    import dspy.predict.react
+    """Unregister the DSPy callback and remove module-level hooks."""
+    global _active_callback
 
-    unwrap(dspy.Tool, "__call__")
-    unwrap(dspy.Tool, "acall")
+    with _callback_lock:
+        callback, _active_callback = _active_callback, None
+        if callback is None:
+            return
 
-    unwrap(dspy.Retrieve, "__call__")
-    unwrap(dspy.Retrieve, "forward")
+        # Push in reverse order so ExitStack unwraps entry hooks before metadata
+        # hooks after unregistering the callback. Leave in-flight entries on the
+        # callback; DSPy snapshots active callbacks at call start so running
+        # calls still finish and detach in place.
+        with ExitStack() as cleanup:
+            execution_mod = sys.modules.get(_EXECUTION_MODULE)
+            if execution_mod is not None:
+                cleanup.callback(unwrap, execution_mod, _FINALIZE)
 
-    if hasattr(dspy, "ColBERTv2"):
-        unwrap(dspy.ColBERTv2, "__call__")
+            embedding_mod = sys.modules.get(_EMBEDDING_MODULE)
+            if embedding_mod is not None:
+                cleanup.callback(unwrap, embedding_mod, _RESPONSE_EMBEDDINGS)
+                cleanup.callback(
+                    _unwrap_cached_embedding_fn,
+                    embedding_mod,
+                    _CACHED_ACOMPUTE_EMBEDDINGS,
+                )
+                cleanup.callback(
+                    _unwrap_cached_embedding_fn,
+                    embedding_mod,
+                    _CACHED_COMPUTE_EMBEDDINGS,
+                )
 
-    if hasattr(dspy, "Embeddings"):
-        unwrap(dspy.Embeddings, "__call__")
-        unwrap(dspy.Embeddings, "forward")
+            from dspy.utils import unregister_callback
 
-    embeddings_with_scores_cls = getattr(
-        sys.modules.get(_EMBEDDINGS_MODULE),
-        _EMBEDDINGS_WITH_SCORES_CLASS,
-        None,
-    )
-    if embeddings_with_scores_cls is not None:
-        unwrap(embeddings_with_scores_cls, "forward")
-
-    unwrap(dspy.predict.react.ReAct, "forward")
-    unwrap(dspy.predict.react.ReAct, "aforward")
-
-    react_v2_cls = getattr(
-        sys.modules.get(_REACT_V2_MODULE), _REACT_V2_CLASS, None
-    )
-    if isinstance(react_v2_cls, type):
-        if "forward" in react_v2_cls.__dict__:
-            unwrap(react_v2_cls, "forward")
-        if "aforward" in react_v2_cls.__dict__:
-            unwrap(react_v2_cls, "aforward")
-
-    embedding_mod = sys.modules.get(_EMBEDDING_MODULE)
-    if embedding_mod is not None:
-        if hasattr(embedding_mod, _COMPUTE_EMBEDDINGS):
-            unwrap(embedding_mod, _COMPUTE_EMBEDDINGS)
-            unwrap(embedding_mod, _ACOMPUTE_EMBEDDINGS)
-            if hasattr(embedding_mod, _GET_LITELLM):
-                unwrap(embedding_mod, _GET_LITELLM)
-        else:
-            _unwrap_cached_embedding_fn(
-                embedding_mod, _CACHED_COMPUTE_EMBEDDINGS
-            )
-            _unwrap_cached_embedding_fn(
-                embedding_mod, _CACHED_ACOMPUTE_EMBEDDINGS
-            )
-            if hasattr(embedding_mod, _RESPONSE_EMBEDDINGS):
-                unwrap(embedding_mod, _RESPONSE_EMBEDDINGS)
-    if hasattr(dspy, "LM"):
-        unwrap(dspy.LM, "__call__")
-        unwrap(dspy.LM, "acall")
-        if hasattr(dspy.LM, "update_history"):
-            unwrap(dspy.LM, "update_history")
-        if hasattr(dspy.LM, "_process_lm_response"):
-            unwrap(dspy.LM, "_process_lm_response")
-        dspy_execution = sys.modules.get("dspy.clients.execution")
-        if dspy_execution is not None and hasattr(dspy_execution, "finalize"):
-            unwrap(dspy_execution, "finalize")
+            unregister_callback(callback)
 
 
 def _start_lm_invocation(
     handler: TelemetryHandler,
     instance: LM,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    wrapped: Callable[..., Any],
-    *,
-    request_inherits_defaults: bool = True,
+    prompt: Request | str | None,
+    options: Mapping[str, Any],
 ) -> InferenceInvocation:
     req_obj: LMRequestProtocol | None = None
-    for candidate in (
-        kwargs.get("request"),
-        args[0] if args else None,
-        kwargs.get("prompt"),
-    ):
+    for candidate in (options.get("request"), prompt):
         if isinstance(candidate, LMRequestProtocol):
             req_obj = candidate
             break
@@ -536,15 +524,10 @@ def _start_lm_invocation(
         _attach_to_context=False,
     )
 
-    req_config = extract_lm_request_config(req_obj)
-    if req_obj is not None and not request_inherits_defaults:
-        merged_kwargs: dict[str, Any] = {**req_config, **kwargs}
+    if req_obj is not None:
+        merged_kwargs: dict[str, object] = extract_lm_request_config(req_obj)
     else:
-        merged_kwargs = {
-            **getattr(instance, "kwargs", {}),
-            **req_config,
-            **kwargs,
-        }
+        merged_kwargs = {**instance.kwargs, **options}
 
     invocation.temperature = safe_float(merged_kwargs.get("temperature"))
     invocation.max_tokens = safe_int(merged_kwargs.get("max_tokens"))
@@ -568,58 +551,12 @@ def _start_lm_invocation(
         invocation.request_choice_count = choice_count
 
     if handler.should_capture_content():
-        bound = bind_arguments(wrapped, args, kwargs)
-        if req_obj is not None:
-            bound["request"] = req_obj
+        bound: dict[str, object] = (
+            {"request": req_obj} if req_obj is not None else {"prompt": prompt}
+        )
         invocation.input_messages = extract_lm_input_messages(bound)
 
     return invocation
-
-
-def _lm_update_history() -> Callable[..., Any]:
-    """Capture the history entry in context to isolate concurrent calls from shared instance.history."""
-
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: LM,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        entry = get_argument("entry", wrapped, args, kwargs)
-        if entry is not None:
-            _current_lm_history_entry.set(
-                _LMHistoryMetadata(
-                    response=_get_field(entry, "response"),
-                    usage=_get_field(entry, "usage"),
-                    model=_get_field(entry, "model"),
-                    response_model=_get_field(entry, "response_model"),
-                )
-            )
-        return wrapped(*args, **kwargs)
-
-    return traced_method
-
-
-def _lm_process_response() -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: LM,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        response = get_argument("response", wrapped, args, kwargs)
-        if response is not None:
-            _current_lm_history_entry.set(
-                _LMHistoryMetadata(
-                    response=response,
-                    usage=getattr(response, "usage", None),
-                    model=getattr(instance, "model", None),
-                    response_model=getattr(response, "model", None),
-                )
-            )
-        return wrapped(*args, **kwargs)
-
-    return traced_method
 
 
 def _lm_finalize() -> Callable[..., Any]:
@@ -632,11 +569,9 @@ def _lm_finalize() -> Callable[..., Any]:
         lm = get_argument("lm", wrapped, args, kwargs)
         result = get_argument("result", wrapped, args, kwargs)
         if result is not None:
-            raw = getattr(result, "raw", None)
-            responses = getattr(result, "responses", None)
             _current_lm_history_entry.set(
                 _LMHistoryMetadata(
-                    response=raw if raw is not None else responses,
+                    response=getattr(result, "responses", None),
                     usage=getattr(result, "usage", None),
                     model=getattr(lm, "model", None),
                     response_model=getattr(result, "response_model", None),
@@ -762,9 +697,9 @@ def _set_lm_invocation_response(
             )
         return
 
-    # DSPy 3.x LM calls return a legacy list by default unless experimental=True
-    # or an LMRequest is used. Only use the history_entry captured for this
-    # invocation; never fall back to shared instance.history.
+    # String-prompt LM calls return a list of outputs rather than a Response.
+    # Only use the history_entry captured for this invocation; never fall back
+    # to shared instance.history.
     entry = history_entry
     if entry is not None:
         resp_model = entry.response_model or entry.model
@@ -777,11 +712,11 @@ def _set_lm_invocation_response(
             if is_sequence(resp_obj) and not is_mapping(resp_obj)
             else None
         )
-        provider_usage = None
-        if resp_seq is not None:
-            provider_usage = _extract_provider_usages(resp_seq)
-        elif isinstance(resp_obj, _ProviderDataResponse):
-            provider_usage = _extract_provider_usage(resp_obj)
+        provider_usage = (
+            _extract_provider_usages(resp_seq)
+            if resp_seq is not None
+            else None
+        )
 
         if entry.usage is not None:
             apply_usage_to_invocation(
@@ -804,26 +739,6 @@ def _set_lm_invocation_response(
                         )
                 if fr is not None:
                     finish_reasons.append(str(fr))
-        elif resp_obj is not None:
-            resp_id = _extract_response_id(resp_obj)
-            if resp_id:
-                invocation.response_id = resp_id
-
-            choices = _get_field(resp_obj, "choices")
-            if isinstance(choices, Sequence) and choices:
-                for choice in cast(Sequence[object], choices):
-                    fr = _get_field(choice, "finish_reason")
-                    if fr is not None:
-                        finish_reasons.append(str(fr))
-            elif (fr := _get_field(resp_obj, "finish_reason")) is not None:
-                finish_reasons.append(str(fr))
-            else:
-                outputs = _get_field(resp_obj, "outputs")
-                if isinstance(outputs, Sequence) and outputs:
-                    for out in cast(Sequence[object], outputs):
-                        fr = _get_field(out, "finish_reason")
-                        if fr is not None:
-                            finish_reasons.append(str(fr))
 
     if handler.should_capture_content():
         invocation.output_messages = extract_lm_output_messages(
@@ -832,95 +747,15 @@ def _set_lm_invocation_response(
         )
 
 
-def _lm_call(
-    handler: TelemetryHandler,
-    *,
-    request_inherits_defaults: bool = True,
-) -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: LM,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        invocation = _start_lm_invocation(
-            handler,
-            instance,
-            args,
-            kwargs,
-            wrapped,
-            request_inherits_defaults=request_inherits_defaults,
-        )
-        # Isolate per-call history metadata from concurrent calls on the shared LM instance.
-        token = _current_lm_history_entry.set(None)
-        try:
-            with invocation:
-                result = wrapped(*args, **kwargs)
-                history_entry = _current_lm_history_entry.get()
-                _set_lm_invocation_response(
-                    handler,
-                    invocation,
-                    result,
-                    history_entry=history_entry,
-                )
-                return result
-        finally:
-            _current_lm_history_entry.reset(token)
-
-    return traced_method
-
-
-def _lm_acall(
-    handler: TelemetryHandler,
-    *,
-    request_inherits_defaults: bool = True,
-) -> Callable[..., Any]:
-    async def traced_method(
-        wrapped: Callable[..., Awaitable[Any]],
-        instance: LM,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        invocation = _start_lm_invocation(
-            handler,
-            instance,
-            args,
-            kwargs,
-            wrapped,
-            request_inherits_defaults=request_inherits_defaults,
-        )
-        # Isolate per-call history metadata from concurrent calls on the shared LM instance.
-        token = _current_lm_history_entry.set(None)
-        try:
-            with invocation:
-                result = await wrapped(*args, **kwargs)
-                history_entry = _current_lm_history_entry.get()
-                _set_lm_invocation_response(
-                    handler,
-                    invocation,
-                    result,
-                    history_entry=history_entry,
-                )
-                return result
-        finally:
-            _current_lm_history_entry.reset(token)
-
-    return traced_method
-
-
 def _extract_tool_arguments(
     instance: Tool,
-    args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> dict[str, Any] | None:
     func: Any = getattr(instance, "func", None)
     if func is not None and callable(func):
-        bound = bind_arguments(func, args, kwargs, apply_defaults=True)
-        if args and bound == kwargs:
-            return None
-        return bound
+        return bind_arguments(func, (), kwargs, apply_defaults=True)
 
-    if kwargs and not args:
+    if kwargs:
         return dict(kwargs)
     return None
 
@@ -936,7 +771,6 @@ def _get_tool_name(instance: Tool) -> str:
 def _start_tool_invocation(
     handler: TelemetryHandler,
     instance: Tool,
-    args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> ToolInvocation:
     tool_name = _get_tool_name(instance)
@@ -952,116 +786,31 @@ def _start_tool_invocation(
     )
     if tool_desc is not None:
         invocation.tool_description = str(tool_desc)
-    if handler.should_capture_content():
+    if invocation.should_capture_content:
         invocation.arguments = object_to_any_value(
-            _extract_tool_arguments(instance, args, kwargs)
+            _extract_tool_arguments(instance, kwargs)
         )
     return invocation
 
 
-def _tool_call(handler: TelemetryHandler) -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: Tool,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        if _get_tool_name(instance) in SENTINEL_TOOL_NAMES:
-            return wrapped(*args, **kwargs)
-
-        invocation = _start_tool_invocation(handler, instance, args, kwargs)
-        with invocation:
-            result = wrapped(*args, **kwargs)
-            if handler.should_capture_content():
-                invocation.tool_result = object_to_any_value(result)
-            return result
-
-    return traced_method
-
-
-def _tool_acall(handler: TelemetryHandler) -> Callable[..., Any]:
-    async def traced_method(
-        wrapped: Callable[..., Awaitable[Any]],
-        instance: Tool,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        if _get_tool_name(instance) in SENTINEL_TOOL_NAMES:
-            return await wrapped(*args, **kwargs)
-
-        invocation = _start_tool_invocation(handler, instance, args, kwargs)
-        with invocation:
-            result = await wrapped(*args, **kwargs)
-            if handler.should_capture_content():
-                invocation.tool_result = object_to_any_value(result)
-            return result
-
-    return traced_method
-
-
-def _extract_agent_inputs(
-    wrapped: Callable[..., Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> Mapping[str, object]:
-    bound = bind_arguments(wrapped, args, kwargs)
-    input_args = bound.get("input_args")
-    if isinstance(input_args, Mapping):
-        return {
-            **{k: v for k, v in bound.items() if k != "input_args"},
-            **cast(Mapping[str, object], input_args),
-        }
-    return bound
-
-
 def _start_agent_invocation(
     handler: TelemetryHandler,
-    instance: Module,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    instance: ReAct,
+    agent_inputs: Mapping[str, object],
     agent_name: str,
-    wrapped: Callable[..., Any],
 ) -> LocalAgentInvocation:
     invocation = handler.invoke_local_agent(
         agent_name=agent_name, _attach_to_context=False
     )
-    if handler.should_capture_content():
-        agent_inputs = _extract_agent_inputs(wrapped, args, kwargs)
-        if agent_inputs:
-            content_str = extract_input_content(agent_inputs)
-            invocation.input_messages = [
-                InputMessage(
-                    role="user", parts=[TextPart(content=content_str)]
-                )
-            ]
+    if invocation.should_capture_content and agent_inputs:
+        content_str = extract_input_content(agent_inputs)
+        invocation.input_messages = [
+            InputMessage(role="user", parts=[TextPart(content=content_str)])
+        ]
 
     tools: Any = getattr(instance, "tools", None)
     invocation.tool_definitions = prepare_tool_definitions(tools)
     return invocation
-
-
-def _react_agent_name(react_v2_cls: type | None) -> _AgentNameFn:
-    def resolve(instance: Module) -> str:
-        if react_v2_cls is not None and isinstance(instance, react_v2_cls):
-            return "dspy.ReActV2"
-        return "dspy.ReAct"
-
-    return resolve
-
-
-def _react_finish_reason(result: Prediction) -> str:
-    trajectory: Mapping[str, object] | None = getattr(
-        result, "trajectory", None
-    )
-    if isinstance(trajectory, Mapping):
-        tool_names = [
-            value
-            for key, value in trajectory.items()
-            if key.startswith("tool_name_")
-        ]
-        if tool_names and tool_names[-1] == "finish":
-            return "stop"
-    return "error"
 
 
 def _react_v2_finish_reason(result: Prediction) -> str | None:
@@ -1076,7 +825,7 @@ def _react_v2_finish_reason(result: Prediction) -> str | None:
 def _set_agent_invocation_output(
     handler: TelemetryHandler,
     invocation: LocalAgentInvocation,
-    instance: Module,
+    instance: ReAct,
     result: Prediction | None,
     finish_reason: str | None,
 ) -> None:
@@ -1092,54 +841,6 @@ def _set_agent_invocation_output(
             parts=[TextPart(content=output_str)],
         )
     ]
-
-
-def _react_forward(
-    handler: TelemetryHandler,
-    agent_name: _AgentNameFn,
-    finish_reason: _FinishReasonFn,
-) -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: Module,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name(instance), wrapped
-        )
-        with invocation:
-            result = wrapped(*args, **kwargs)
-            _set_agent_invocation_output(
-                handler, invocation, instance, result, finish_reason(result)
-            )
-            return result
-
-    return traced_method
-
-
-def _react_aforward(
-    handler: TelemetryHandler,
-    agent_name: _AgentNameFn,
-    finish_reason: _FinishReasonFn,
-) -> Callable[..., Any]:
-    async def traced_method(
-        wrapped: Callable[..., Awaitable[Any]],
-        instance: Module,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name(instance), wrapped
-        )
-        with invocation:
-            result = await wrapped(*args, **kwargs)
-            _set_agent_invocation_output(
-                handler, invocation, instance, result, finish_reason(result)
-            )
-            return result
-
-    return traced_method
 
 
 def _extract_retrieval_query(
@@ -1215,17 +916,15 @@ def _extract_server_address_and_port(
 def _start_retrieval_invocation(
     handler: TelemetryHandler,
     instance: _RetrieverInstance,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    wrapped: Callable[..., Any],
+    bound: Mapping[str, object],
+    *,
+    default_rm: _RetrieverInstance | Callable[..., Any] | None = None,
 ) -> RetrievalInvocation:
-    import dspy
-
     rm: _RetrieverInstance | Callable[..., Any] | None = getattr(
         instance, "rm", None
     )
-    if rm is None and isinstance(instance, dspy.Retrieve):
-        rm = getattr(dspy.settings, "rm", None)
+    if rm is None:
+        rm = default_rm
 
     # DSPy retrieval models lack a uniform identifier schema, so inspect common index
     # attributes across the retriever instance and configured RM.
@@ -1258,15 +957,6 @@ def _start_retrieval_invocation(
         _attach_to_context=False,
     )
 
-    target_callable: Callable[..., Any] = wrapped
-    # Retrieve.__call__ delegates *args, **kwargs without named parameters; bind
-    # against forward() when available to extract query and k.
-    if getattr(wrapped, "__name__", None) == "__call__":
-        forward_attr = getattr(instance, "forward", None)
-        if callable(forward_attr):
-            target_callable = forward_attr
-
-    bound = bind_arguments(target_callable, args, kwargs, apply_defaults=True)
     invocation.query_text = _extract_retrieval_query(bound)
     invocation.top_k = _extract_retrieval_k(instance, bound)
     return invocation
@@ -1359,35 +1049,6 @@ def _set_retrieval_invocation_documents(
     invocation.documents = docs
 
 
-def _retrieve_forward(
-    handler: TelemetryHandler,
-) -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: _RetrieverInstance,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        if _in_retrieval_invocation.get():
-            return wrapped(*args, **kwargs)
-
-        invocation = _start_retrieval_invocation(
-            handler, instance, args, kwargs, wrapped
-        )
-        token = _in_retrieval_invocation.set(True)
-        try:
-            with invocation:
-                result = wrapped(*args, **kwargs)
-                _set_retrieval_invocation_documents(
-                    handler, invocation, result
-                )
-                return result
-        finally:
-            _in_retrieval_invocation.reset(token)
-
-    return traced_method
-
-
 def _extract_encoding_formats(
     merged_kwargs: Mapping[str, object],
 ) -> list[str] | None:
@@ -1432,44 +1093,6 @@ def _record_embedding_response(
             invocation.input_tokens = tokens_int
 
 
-class _LiteLLMProxy(_ObjectProxy):
-    """Proxy around LiteLLM module to capture embedding responses."""
-
-    def __init__(
-        self,
-        wrapped: Any,
-        invocation: EmbeddingInvocation,
-    ) -> None:
-        super().__init__(wrapped)
-        self._self_invocation = invocation
-
-    def embedding(self, *args: Any, **kwargs: Any) -> Any:
-        response = self.__wrapped__.embedding(*args, **kwargs)
-        _record_embedding_response(self._self_invocation, response)
-        return response
-
-    async def aembedding(self, *args: Any, **kwargs: Any) -> Any:
-        response = await self.__wrapped__.aembedding(*args, **kwargs)
-        _record_embedding_response(self._self_invocation, response)
-        return response
-
-
-def _wrap_get_litellm() -> Callable[..., Any]:
-    def traced_method(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        litellm_module = wrapped(*args, **kwargs)
-        inv = _active_embedding_invocation.get()
-        if inv is not None:
-            return _LiteLLMProxy(litellm_module, inv)
-        return litellm_module
-
-    return traced_method
-
-
 def _wrap_response_embeddings() -> Callable[..., Any]:
     def traced_method(
         wrapped: Callable[..., Any],
@@ -1490,20 +1113,20 @@ def _wrap_cached_embedding_fn(
     embedding_mod: ModuleType,
     attr_name: str,
     wrapper: Callable[..., Any],
-) -> None:
+) -> bool:
     """Wrap the uncached embedding function inside DSPy 3.5's @request_cache decorator."""
     from dspy.clients.cache import request_cache
 
     orig_cached = getattr(embedding_mod, attr_name, None)
     if orig_cached is None or hasattr(orig_cached, _ORIG_EMBEDDING_ATTR):
-        return
+        return False
     orig_fn = getattr(orig_cached, "__wrapped__", None)
     if orig_fn is None:
-        return
+        return False
     nonlocals = inspect.getclosurevars(orig_cached).nonlocals
     ignored_args = nonlocals.get("ignored_args_for_cache_key")
     enable_memory_cache = nonlocals.get("enable_memory_cache", True)
-    wrapped_fn = _CopyableFunctionWrapper(orig_fn, wrapper)
+    wrapped_fn = FunctionWrapper(orig_fn, wrapper)
     request_cache_fn = cast(
         Callable[..., Callable[[object], object]], request_cache
     )
@@ -1515,6 +1138,7 @@ def _wrap_cached_embedding_fn(
     )(wrapped_fn)
     setattr(new_cached, _ORIG_EMBEDDING_ATTR, orig_cached)
     setattr(embedding_mod, attr_name, new_cached)
+    return True
 
 
 def _unwrap_cached_embedding_fn(
@@ -1598,8 +1222,6 @@ def _embedder_compute_embeddings(
 
 def _embedder_acompute_embeddings(
     handler: TelemetryHandler,
-    *,
-    delegates_non_str_to_sync: bool = False,
 ) -> Callable[..., Any]:
     async def traced_method(
         wrapped: Callable[..., Awaitable[Any]],
@@ -1612,7 +1234,7 @@ def _embedder_acompute_embeddings(
         token = _active_embedding_invocation.set(invocation)
         fallback_token = (
             _async_embedder_fallback_pending.set(True)
-            if delegates_non_str_to_sync and not isinstance(model, str)
+            if not isinstance(model, str)
             else None
         )
         try:

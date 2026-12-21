@@ -5,14 +5,13 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import dspy
 import pytest
 from dspy.adapters.types.tool import ToolCalls
-from dspy.predict.react_v2 import ReActV2
 from tests.test_react import (
-    MockExtract,
     MockSyncPredict,
     assert_agent_finish_reason,
 )
@@ -33,11 +32,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
-
-# DSPy 3.4+ raises, instead of returning, when the forced submit fails.
-_FORCED_SUBMIT_FAILURE_RAISES = tuple(
-    int(part) for part in dspy.__version__.split(".")[:2]
-) >= (3, 4)
 
 
 def add(x: int, y: int) -> int:
@@ -268,16 +262,21 @@ def test_react_v2_error_handling(
     assert attrs.get(error_attributes.ERROR_TYPE) == "RuntimeError"
 
 
+@pytest.mark.parametrize("missing_mode", ["attr", "module"])
 def test_react_v2_missing_tolerated(
     monkeypatch: pytest.MonkeyPatch,
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
+    missing_mode: str,
 ) -> None:
-    import dspy.predict.react_v2
+    if missing_mode == "module":
+        monkeypatch.setitem(sys.modules, "dspy.predict.react_v2", None)
+    else:
+        import dspy.predict.react_v2 as react_v2_mod
 
-    monkeypatch.delattr(dspy.predict.react_v2, "ReActV2", raising=False)
+        monkeypatch.delattr(react_v2_mod, "ReActV2", raising=False)
 
     with instrument(
         DSPyInstrumentor(),
@@ -289,7 +288,6 @@ def test_react_v2_missing_tolerated(
         tool = dspy.Tool(add, name="add", desc="Add two numbers.")
         react = dspy.ReAct("question -> answer", tools=[tool])
         react.react = MockSyncPredict()
-        react.extract = MockExtract()
 
         res = react(question="What is 2 + 2?")
         assert res.answer == "4"
@@ -333,10 +331,6 @@ def test_react_v2_finish_reasons(
     )
 
 
-@pytest.mark.skipif(
-    not hasattr(ReActV2, "aforward"),
-    reason="ReActV2.aforward not available in this DSPy version",
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
 @pytest.mark.parametrize(
@@ -365,7 +359,7 @@ async def test_react_v2_async_finish_reasons(
         )
         react_v2.react = MockSyncPredictV2()
 
-        res = await react_v2.aforward(question="What is 2 + 2?")
+        res = await react_v2.acall(question="What is 2 + 2?")
         assert res.answer == "4"
 
     assert_agent_finish_reason(
@@ -398,10 +392,6 @@ def test_react_v2_finish_reason_when_loop_ends_early(
     )
 
 
-@pytest.mark.skipif(
-    not hasattr(ReActV2, "aforward"),
-    reason="ReActV2.aforward not available in this DSPy version",
-)
 @pytest.mark.anyio
 async def test_react_v2_async_finish_reason_when_loop_ends_early(
     tracer_provider: TracerProvider,
@@ -419,7 +409,7 @@ async def test_react_v2_async_finish_reason_when_loop_ends_early(
         react_v2 = dspy.ReActV2("question -> answer", tools=[add])
         react_v2.react = MockNoToolCallsPredictV2()
 
-        res = await react_v2.aforward(question="What is 2 + 2?")
+        res = await react_v2.acall(question="What is 2 + 2?")
         assert res.answer == "4"
         assert res.termination_reason == "forced_submit"
 
@@ -446,15 +436,11 @@ def test_react_v2_finish_reason_mapping(
 
 
 @pytest.mark.parametrize(
-    ("predictor", "termination_reason", "finish_reason"),
+    "predictor",
     [
-        (MockNeverSubmitPredictV2(), "max_iters", "max_iters"),
-        (
-            MockNoToolCallsPredictV2(submit_when_forced=False),
-            "empty_tool_calls",
-            "empty_tool_calls",
-        ),
-        (MockParseErrorPredictV2(), "parse_error", "error"),
+        MockNeverSubmitPredictV2(),
+        MockNoToolCallsPredictV2(submit_when_forced=False),
+        MockParseErrorPredictV2(),
     ],
     ids=["max_iters", "empty_tool_calls", "parse_error"],
 )
@@ -464,8 +450,6 @@ def test_react_v2_finish_reason_when_forced_submit_fails(
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
     predictor: object,
-    termination_reason: str,
-    finish_reason: str,
 ) -> None:
     with instrument(
         DSPyInstrumentor(),
@@ -477,18 +461,8 @@ def test_react_v2_finish_reason_when_forced_submit_fails(
         react_v2 = dspy.ReActV2("question -> answer", tools=[add], max_iters=1)
         react_v2.react = predictor
 
-        if _FORCED_SUBMIT_FAILURE_RAISES:
-            with pytest.raises(ValueError, match="failed to produce"):
-                react_v2(question="What is 2 + 2?")
-        else:
-            res = react_v2(question="What is 2 + 2?")
-            assert res.termination_reason == termination_reason
-
-    if not _FORCED_SUBMIT_FAILURE_RAISES:
-        assert_agent_finish_reason(
-            span_exporter, "dspy.ReActV2", finish_reason, "NO_CONTENT"
-        )
-        return
+        with pytest.raises(ValueError, match="failed to produce"):
+            react_v2(question="What is 2 + 2?")
 
     agent_spans = [
         s
@@ -511,12 +485,6 @@ async def test_react_v2_uninstrument(
     span_exporter: InMemorySpanExporter,
     use_async: bool,
 ) -> None:
-    if use_async and not hasattr(ReActV2, "aforward"):
-        pytest.skip("ReActV2.aforward not available in this DSPy version")
-
-    original_forward = ReActV2.__dict__.get("forward")
-    original_aforward = ReActV2.__dict__.get("aforward")
-
     with instrument(
         DSPyInstrumentor(),
         tracer_provider=tracer_provider,
@@ -527,7 +495,7 @@ async def test_react_v2_uninstrument(
         react_v2 = dspy.ReActV2("question -> answer", tools=[add])
         react_v2.react = MockSyncPredictV2()
         if use_async:
-            res = await react_v2.aforward(question="What is 2 + 2?")
+            res = await react_v2.acall(question="What is 2 + 2?")
         else:
             res = react_v2(question="What is 2 + 2?")
         assert res.answer == "4"
@@ -538,14 +506,11 @@ async def test_react_v2_uninstrument(
         if s.name.startswith("invoke_agent")
     ] == ["invoke_agent dspy.ReActV2"]
 
-    assert ReActV2.__dict__.get("forward") is original_forward
-    assert ReActV2.__dict__.get("aforward") is original_aforward
-
     span_exporter.clear()
     react_v2 = dspy.ReActV2("question -> answer", tools=[add])
     react_v2.react = MockSyncPredictV2()
     if use_async:
-        res = await react_v2.aforward(question="What is 2 + 2?")
+        res = await react_v2.acall(question="What is 2 + 2?")
     else:
         res = react_v2(question="What is 2 + 2?")
     assert res.answer == "4"

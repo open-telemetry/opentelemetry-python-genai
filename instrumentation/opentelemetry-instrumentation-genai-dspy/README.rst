@@ -31,6 +31,14 @@ Usage
 
     DSPyInstrumentor().instrument()
 
+This package requires DSPy 3.5.1 or newer (``< 4``). Instrumentation stays
+active across ``dspy.configure(callbacks=...)`` and
+``dspy.context(callbacks=...)``. Invoke modules and retrievers directly
+(``module(...)``, or ``acall()`` for async modules); calling ``forward()`` or
+``aforward()`` directly, including through
+``dspy.syncify(..., in_place=False)``, does not emit a span for that call,
+though nested calls still emit their own spans.
+
 Message content capture is disabled by default. Set
 ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT`` to record
