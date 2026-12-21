@@ -61,14 +61,13 @@ jobs:
           # shellcheck disable=SC2002
           cat versions.env | grep -E '^(WEAVER_VERSION|SEMCONV_GENAI_REF)=' >> "$GITHUB_OUTPUT"
 
-      # Tests validate content against the semconv-genai JSON schemas. Fetching the
-      # registry lazily from a test can run under a VCR cassette, which blocks it.
+      # Tests validate content against the semconv-genai JSON schemas.
       - name: Cache semconv-genai registry
         id: semconv-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/otel-conformance/semconv
-          key: semconv-genai-${{ steps.versions.outputs.SEMCONV_GENAI_REF }}-${{ hashFiles('util/opentelemetry-test-util-genai/src/opentelemetry/test_util_genai/_setup_weaver.py') }}
+          key: semconv-genai-${{ runner.os }}-${{ steps.versions.outputs.SEMCONV_GENAI_REF }}-${{ hashFiles('util/opentelemetry-test-util-genai/src/opentelemetry/test_util_genai/_setup_weaver.py') }}
 
       - name: Fetch semconv-genai registry
         if: ${{ steps.semconv-cache.outputs.cache-hit != 'true' }}

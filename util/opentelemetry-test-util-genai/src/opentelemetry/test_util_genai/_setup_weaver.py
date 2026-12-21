@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import shutil
+import ssl
 import tarfile
 import tempfile
 import urllib.error
@@ -24,11 +25,20 @@ from unittest.mock import patch
 # GitHub doesn't hang conformance runs until the OS-level socket timeout.
 _FETCH_TIMEOUT_SECONDS = 60
 
-# Capture the real connection classes before any @pytest.mark.vcr cassette
+# Capture the real connection class before any @pytest.mark.vcr cassette
 # patches http.client, so lazy schema provisioning inside a VCR test still
-# reaches GitHub.
-_HTTPConnection = http.client.HTTPConnection
+# reaches GitHub. vcrpy<10 swaps the module global (which the real class's
+# super() calls resolve), vcrpy>=10 intercepts every attribute lookup on the
+# module, so restore the global and pass the class to urllib directly.
 _HTTPSConnection = http.client.HTTPSConnection
+
+
+class _RealHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(
+        self, req: urllib.request.Request
+    ) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req, context=self._context)
+
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +89,14 @@ def _download_and_extract(url: str, target: Path, label: str) -> None:
 
         logger.info("Fetching %s from %s", label, url)
         try:
+            opener = urllib.request.build_opener(
+                _RealHTTPSHandler(
+                    debuglevel=0, context=ssl.create_default_context()
+                )
+            )
             with (
-                patch.object(http.client, "HTTPConnection", _HTTPConnection),
                 patch.object(http.client, "HTTPSConnection", _HTTPSConnection),
-                urllib.request.urlopen(
-                    url, timeout=_FETCH_TIMEOUT_SECONDS
-                ) as response,
+                opener.open(url, timeout=_FETCH_TIMEOUT_SECONDS) as response,
                 archive_path.open("wb") as out,
             ):
                 shutil.copyfileobj(response, out)
