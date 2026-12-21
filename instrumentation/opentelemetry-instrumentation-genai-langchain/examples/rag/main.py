@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
+from langchain_core.language_models.base import LangSmithParams
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
@@ -172,20 +172,18 @@ class InMemoryRegulationRetriever(BaseRetriever):
         scored.sort(key=lambda item: (-item[0], item[1].id or ""))
         return [document for _, document in scored[: self.top_k]]
 
-    def _get_ls_params(self, **kwargs: Any) -> Any:
-        params = super()._get_ls_params(**kwargs)
-        params["ls_vector_store_provider"] = "InMemoryRegulationRetriever"
-        return params
-
 
 class ScriptedChatModel(FakeMessagesListChatModel):
     """Deterministic chat model that returns a scripted answer offline."""
 
     model_name: str = "scripted-spanish-rag-model"
 
-    @property
-    def _identifying_params(self) -> dict[str, object]:
-        return {"model_name": self.model_name}
+    def _get_ls_params(self, **_: object) -> LangSmithParams:
+        return LangSmithParams(
+            ls_provider="unknown",
+            ls_model_name=self.model_name,
+            ls_model_type="chat",
+        )
 
 
 def format_context(documents: list[Document]) -> str:
@@ -198,7 +196,7 @@ def format_context(documents: list[Document]) -> str:
 
 def build_chain(
     retriever: BaseRetriever, model: BaseChatModel
-) -> Runnable[Any, str]:
+) -> Runnable[str, str]:
     return (
         {
             "context": retriever | format_context,
@@ -218,7 +216,14 @@ def build_scripted_model() -> ScriptedChatModel:
                     "La solicitud se presenta con el formulario F-01 y se "
                     "resuelve en un plazo máximo de diez (10) días hábiles "
                     "[D1]."
-                )
+                ),
+                response_metadata={"finish_reason": "stop"},
+                # Scripted placeholder usage; no provider call is made.
+                usage_metadata={
+                    "input_tokens": 128,
+                    "output_tokens": 24,
+                    "total_tokens": 152,
+                },
             )
         ]
     )
