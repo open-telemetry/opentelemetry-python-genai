@@ -56,6 +56,8 @@ class InvokeAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 2, "execute_tool": 2}
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
+        "gen_ai.invoke_agent.inference_calls",
+        "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
     )
 

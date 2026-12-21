@@ -592,3 +592,297 @@ def test_agent_run_with_user_list_messages(
     assert list(output_data[0]["parts"]) == [
         {"content": "Answer from UserList", "type": "text"}
     ]
+
+
+def _agent_metric_points(
+    metric_reader, metric_name: str
+) -> dict[str, tuple[int, float]]:
+    """Return {agent_name: (count, sum)} for the given agent metric."""
+    metrics_data = metric_reader.get_metrics_data()
+    if metrics_data is None:
+        return {}
+    result: dict[str, tuple[int, float]] = {}
+    for resource_metric in metrics_data.resource_metrics:
+        for scope_metric in resource_metric.scope_metrics:
+            for metric in scope_metric.metrics:
+                if metric.name != metric_name:
+                    continue
+                for dp in metric.data.data_points:
+                    attrs = dict(dp.attributes or {})
+                    agent_name = str(
+                        attrs.get(GenAIAttributes.GEN_AI_AGENT_NAME, "")
+                    )
+                    prev_count, prev_sum = result.get(agent_name, (0, 0.0))
+                    result[agent_name] = (
+                        prev_count + dp.count,
+                        prev_sum + dp.sum,
+                    )
+    return result
+
+
+def _make_stub_llm() -> MagicMock:
+    return MagicMock(
+        model="qwen-max",
+        model_type="qwen_dashscope",
+        chat=MagicMock(
+            side_effect=lambda *_, **__: iter(
+                [[Message(role="assistant", content="ok")]]
+            )
+        ),
+    )
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="tool-call cassette requires qwen-agent raw API support",
+)
+def test_agent_call_count_metrics_with_tool_call_vcr(
+    metric_reader, instrument_no_content, vcr
+):
+    """VCR tool-calling run records inference_calls and tool_calls even with capture off."""
+
+    @register_tool("get_current_weather_test", allow_overwrite=True)
+    class _WeatherTool(BaseTool):
+        description = "Get the current weather for a given city."
+        parameters = [
+            {
+                "name": "city",
+                "type": "string",
+                "description": "The city name.",
+                "required": True,
+            }
+        ]
+
+        def call(self, params, **kwargs):
+            if isinstance(params, str):
+                try:
+                    params = json.loads(params)
+                except ValueError:
+                    params = {"city": params}
+            city = (
+                params.get("city", "unknown")
+                if isinstance(params, dict)
+                else "unknown"
+            )
+            return f"The weather in {city} is sunny and 22 degrees Celsius."
+
+    bot = Assistant(
+        llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+        name="WeatherAgent",
+        function_list=["get_current_weather_test"],
+    )
+    with vcr.use_cassette("test_agent_run_with_tool_call.yaml"):
+        responses = list(
+            bot.run(
+                [
+                    {
+                        "role": "user",
+                        "content": "What is the weather in Beijing right now?",
+                    }
+                ]
+            )
+        )
+    assert responses
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["WeatherAgent"] == (1, 3)
+    assert tool_pts["WeatherAgent"] == (1, 2)
+    assert inference_pts["Memory"] == (1, 0)
+    assert tool_pts["Memory"] == (1, 0)
+
+
+def test_agent_call_count_metrics_nested_agents_isolated(
+    metric_reader, instrument_no_content
+):
+    """Nested agent runs attribute _call_llm and _call_tool to the innermost agent."""
+    stub_llm = _make_stub_llm()
+    parent = _StubAgent.create(name="ParentCounter", llm=stub_llm)
+    child = _StubAgent.create(name="ChildCounter", llm=stub_llm)
+    tool = MagicMock(
+        description="Test tool", call=MagicMock(return_value="ok")
+    )
+    parent.function_map = {"parent_tool": tool}
+    child.function_map = {"child_tool": tool}
+
+    def fake_run(self, messages, **kwargs):
+        if self is parent:
+            list(self._call_llm(messages))
+            self._call_tool("parent_tool", "{}")
+            yield from child.run([Message(role="user", content="subtask")])
+            yield [Message(role="assistant", content="parent done")]
+        else:
+            list(self._call_llm(messages))
+            list(self._call_llm(messages))
+            self._call_tool("child_tool", "{}")
+            yield [Message(role="assistant", content="child done")]
+
+    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
+        list(parent.run([Message(role="user", content="go")]))
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ParentCounter": (1, 1), "ChildCounter": (1, 2)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ParentCounter": (1, 1), "ChildCounter": (1, 1)}
+
+
+def test_agent_call_count_metrics_ignores_other_instance_direct_calls(
+    metric_reader, instrument_no_content
+):
+    """Direct _call_llm/_call_tool on another agent instance don't increment the active agent."""
+    stub_llm = _make_stub_llm()
+    active_agent = _StubAgent.create(name="ActiveAgent", llm=stub_llm)
+    other_agent = _StubAgent.create(name="OtherAgent", llm=stub_llm)
+    tool = MagicMock(
+        description="Test tool", call=MagicMock(return_value="ok")
+    )
+    active_agent.function_map = {"t": tool}
+    other_agent.function_map = {"t": tool}
+
+    def fake_run(self, messages, **kwargs):
+        list(self._call_llm(messages))
+        list(other_agent._call_llm(messages))
+        other_agent._call_tool("t", "{}")
+        yield [Message(role="assistant", content="done")]
+
+    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
+        list(active_agent.run([Message(role="user", content="go")]))
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ActiveAgent": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ActiveAgent": (1, 0)}
+
+
+def test_agent_call_count_metrics_interleaved_generators(
+    metric_reader, instrument_no_content
+):
+    """Interleaved Agent.run() generators attribute calls to their own invocations."""
+    stub_llm = _make_stub_llm()
+    agent_a = _StubAgent.create(name="AgentA", llm=stub_llm)
+    agent_b = _StubAgent.create(name="AgentB", llm=stub_llm)
+    tool = MagicMock(
+        description="Test tool", call=MagicMock(return_value="ok")
+    )
+    agent_a.function_map = {"t": tool}
+    agent_b.function_map = {"t": tool}
+
+    def fake_run(self, messages, **kwargs):
+        list(self._call_llm(messages))
+        yield [Message(role="assistant", content="step 1")]
+        if self is agent_a:
+            list(self._call_llm(messages))
+            self._call_tool("t", "{}")
+        yield [Message(role="assistant", content="step 2")]
+
+    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
+        gen_a = agent_a.run([Message(role="user", content="a")])
+        gen_b = agent_b.run([Message(role="user", content="b")])
+        next(gen_a)
+        next(gen_b)
+        list(gen_a)
+        list(gen_b)
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"AgentA": (1, 2), "AgentB": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"AgentA": (1, 1), "AgentB": (1, 0)}
+
+
+def test_agent_call_count_metrics_on_error_and_early_close(
+    metric_reader, instrument_no_content
+):
+    """Call counts are still recorded when an agent raises or is closed early."""
+    stub_llm = _make_stub_llm()
+    failing_agent = _StubAgent.create(name="FailingCounter", llm=stub_llm)
+    early_agent = _StubAgent.create(name="EarlyCloseCounter", llm=stub_llm)
+    tool = MagicMock(
+        description="Test tool", call=MagicMock(return_value="ok")
+    )
+    failing_agent.function_map = {"t": tool}
+    early_agent.function_map = {"t": tool}
+
+    def fake_run(self, messages, **kwargs):
+        list(self._call_llm(messages))
+        self._call_tool("t", "{}")
+        if self is failing_agent:
+            raise RuntimeError("boom")
+        yield [Message(role="assistant", content="first")]
+        list(self._call_llm(messages))
+        yield [Message(role="assistant", content="second")]
+
+    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
+        with pytest.raises(RuntimeError, match="boom"):
+            list(failing_agent.run([Message(role="user", content="fail")]))
+
+        gen = early_agent.run([Message(role="user", content="early")])
+        next(gen)
+        gen.close()
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"FailingCounter": (1, 1), "EarlyCloseCounter": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"FailingCounter": (1, 1), "EarlyCloseCounter": (1, 1)}
+
+
+def test_agent_call_count_metrics_zero_when_no_calls(
+    metric_reader, instrument_no_content
+):
+    """An agent that makes no LLM or tool calls records zero for both metrics."""
+    agent = _StubAgent.create(name="ZeroCounter", llm=_StubLLM())
+
+    def fake_run(self, messages, **kwargs):
+        yield [Message(role="assistant", content="cached")]
+
+    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
+        list(agent.run([Message(role="user", content="hi")]))
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ZeroCounter": (1, 0)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ZeroCounter": (1, 0)}
+
+
+def test_agent_call_count_metrics_uninstrument_unwraps_call_llm(
+    metric_reader, tracer_provider, logger_provider, meter_provider
+):
+    """Direct _call_llm outside run() is safe and uninstrument() unwraps _call_llm."""
+    from opentelemetry.instrumentation.genai.qwen_agent import (
+        QwenAgentInstrumentor,
+    )
+
+    stub_llm = _make_stub_llm()
+    agent = _StubAgent.create(name="UnwrapAgent", llm=stub_llm)
+    instrumentor = QwenAgentInstrumentor()
+    instrumentor.instrument(
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    )
+    try:
+        # Direct _call_llm outside Agent.run() must not raise or record metrics.
+        assert list(agent._call_llm([Message(role="user", content="direct")]))
+        assert (
+            _agent_metric_points(
+                metric_reader, "gen_ai.invoke_agent.inference_calls"
+            )
+            == {}
+        )
+    finally:
+        instrumentor.uninstrument()
+
+    assert not hasattr(Agent._call_llm, "__wrapped__")

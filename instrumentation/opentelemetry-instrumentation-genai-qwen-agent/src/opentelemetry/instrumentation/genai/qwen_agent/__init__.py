@@ -44,6 +44,7 @@ from opentelemetry.instrumentation.genai.qwen_agent.package import (
     _instruments,
 )
 from opentelemetry.instrumentation.genai.qwen_agent.patch import (
+    wrap_agent_call_llm,
     wrap_agent_call_tool,
     wrap_agent_run,
 )
@@ -81,7 +82,12 @@ class QwenAgentInstrumentor(BaseInstrumentor):
       ``Agent.run_nonstream()`` is not wrapped separately — it calls
       ``run()`` internally, so the ``invoke_agent`` span is created once
       by the ``run()`` wrapper.
-    - ``Agent._call_tool()``: tool execution spans (``execute_tool``).
+    - ``Agent._call_llm()``: counts inference calls on the active
+      ``invoke_agent`` invocation (``gen_ai.invoke_agent.inference_calls``)
+      without creating duplicate LLM spans.
+    - ``Agent._call_tool()``: tool execution spans (``execute_tool``) and
+      tool call counts on the active ``invoke_agent`` invocation
+      (``gen_ai.invoke_agent.tool_calls``).
 
     LLM call spans (``chat``) are not emitted by this instrumentation;
     enable the instrumentation of the underlying model client library
@@ -114,6 +120,11 @@ class QwenAgentInstrumentor(BaseInstrumentor):
         )
         wrap_function_wrapper(
             _AGENT_MODULE,
+            "Agent._call_llm",
+            wrap_agent_call_llm,
+        )
+        wrap_function_wrapper(
+            _AGENT_MODULE,
             "Agent._call_tool",
             _with_handler(wrap_agent_call_tool, handler),
         )
@@ -123,4 +134,5 @@ class QwenAgentInstrumentor(BaseInstrumentor):
         import qwen_agent.agent
 
         unwrap(qwen_agent.agent.Agent, "run")
+        unwrap(qwen_agent.agent.Agent, "_call_llm")
         unwrap(qwen_agent.agent.Agent, "_call_tool")
