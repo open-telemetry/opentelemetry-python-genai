@@ -29,7 +29,7 @@
 # The instrumented model classes run inference in this process and the tests stub
 # their runtimes. openai is the model backend the VCR agent test runs against; it
 # is test-only, so pyproject.toml does not declare it.
-smolagents[openai]~=1.26.0
+smolagents[openai]~=1.26.1
 wrapt>=2.5.2
 
 -e util/opentelemetry-util-genai[wrapt]
