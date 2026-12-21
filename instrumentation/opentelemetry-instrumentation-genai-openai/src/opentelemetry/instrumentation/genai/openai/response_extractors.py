@@ -746,7 +746,13 @@ def get_output_messages_from_response(
             continue
 
         if isinstance(item, ResponseReasoningItem):
-            finish_reason = _finish_reason_from_status(item.status)
+            incomplete_details = response.incomplete_details
+            finish_reason = _finish_reason_from_status(
+                item.status or response.status,
+                incomplete_details.reason
+                if item.status is None and incomplete_details is not None
+                else None,
+            )
             if finish_reason is None:
                 continue
 
