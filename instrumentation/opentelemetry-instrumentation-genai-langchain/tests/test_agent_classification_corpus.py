@@ -122,6 +122,7 @@ def test_create_agent_root(
     name: str | None,
     expected_name: str | None,
     span_exporter,
+    metric_reader,
     start_instrumentation,
 ) -> None:
     agent_kwargs = {"name": name} if name is not None else {}
@@ -136,12 +137,23 @@ def test_create_agent_root(
         f"invoke_agent {expected_name}" if expected_name else "invoke_agent"
     )
     assert [span.name for span in spans] == ["chat", expected_span_name]
-    agent_span = spans[1]
+    chat_span, agent_span = spans
     assert agent_span.parent is None
+    assert chat_span.parent.span_id == agent_span.context.span_id
     if expected_name:
         assert agent_span.attributes["gen_ai.agent.name"] == expected_name
     else:
         assert "gen_ai.agent.name" not in agent_span.attributes
+
+    [point] = [
+        point
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "gen_ai.invoke_agent.inference_calls"
+        for point in metric.data.data_points
+    ]
+    assert (point.count, point.sum) == (1, 1)
 
 
 def test_create_agent_stream_root(
