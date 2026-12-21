@@ -101,6 +101,11 @@ The Claude Code CLI used by ``claude-agent-sdk`` ships its own
 disabled by default. When it's enabled, this instrumentation doesn't report
 ``query()`` calls to avoid duplicate spans.
 
+This instrumentation detects built-in tracing as enabled when
+``CLAUDE_CODE_ENABLE_TELEMETRY=1``, ``CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`` and
+``OTEL_TRACES_EXPORTER`` (other than ``none``) are all set, in the process
+environment or ``ClaudeAgentOptions.env``.
+
 To use the built-in tracing instead, uninstall this package::
 
     pip uninstall opentelemetry-instrumentation-genai-claude-agent-sdk
