@@ -367,9 +367,14 @@ class StreamingTestCase(TestCase):
 
         # start=100.0; 5 chunks at 100.1..100.5 -> qualifying outputs at idx 2
         # (100.3) and idx 4 (100.5); stop=101.0.
+        # Disable AFC: older google-genai indexes candidates[0] when empty.
         clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 101.0])
         with patch("timeit.default_timer", side_effect=clock):
-            self.generate_content(model="gemini-2.0-flash", contents="Hi")
+            self.generate_content(
+                model="gemini-2.0-flash",
+                contents="Hi",
+                config={"automatic_function_calling": {"disable": True}},
+            )
 
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertIs(span.attributes["gen_ai.request.stream"], True)
@@ -398,7 +403,12 @@ class StreamingTestCase(TestCase):
             candidates=[],
         )
 
-        self.generate_content(model="gemini-2.0-flash", contents="Hi")
+        # Disable AFC: older google-genai indexes candidates[0] when empty.
+        self.generate_content(
+            model="gemini-2.0-flash",
+            contents="Hi",
+            config={"automatic_function_calling": {"disable": True}},
+        )
 
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertIs(span.attributes["gen_ai.request.stream"], True)
