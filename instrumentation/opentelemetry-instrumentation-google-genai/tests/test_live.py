@@ -4891,6 +4891,180 @@ async def test_live_gemini_4_non_blocking_and_thinking_tool_exchanges(
 
 
 @pytest.mark.asyncio
+async def test_live_non_blocking_tool_result_while_model_talks(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    def text(t: str, done: bool = False) -> dict[str, Any]:
+        content: dict[str, Any] = {
+            "modelTurn": {"role": "model", "parts": [{"text": t}]}
+        }
+        if done:
+            content["turnComplete"] = True
+        return {"serverContent": content}
+
+    ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "nb-1",
+                            "name": "get_weather",
+                            "args": {"city": "Berlin"},
+                        }
+                    ]
+                }
+            },
+            text("Let me check..."),
+            text("...the weather for you.", done=True),
+            text("Berlin is 15C.", done=True),
+        ]
+    )
+    with patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-4-live"
+            ) as session:
+                async for msg in session.receive():
+                    sc = msg.server_content
+                    if sc and sc.model_turn and not sc.turn_complete:
+                        await session.send_tool_response(
+                            function_responses=[
+                                genai_types.FunctionResponse(
+                                    id="nb-1",
+                                    name="get_weather",
+                                    response={"temp_c": 15},
+                                )
+                            ]
+                        )
+                async for _ in session.receive():
+                    pass
+
+    span1, span2 = span_exporter.get_finished_spans()
+    assert span1.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    assert GenAI.GEN_AI_INPUT_MESSAGES not in span1.attributes
+    assert {
+        "type": "tool_call",
+        "id": "nb-1",
+        "name": "get_weather",
+        "arguments": {"city": "Berlin"},
+    } in span1.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES][0]["parts"]
+    assert span2.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "nb-1",
+                    "response": {"temp_c": 15},
+                },
+            ),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_close_mid_turn_clears_deferred_tool_response(
+    span_exporter,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+):
+    from google import genai
+
+    created_trackers: list[live_module._LiveSessionTracker] = []
+    orig_tracker_init = live_module._LiveSessionTracker.__init__
+
+    def _spy_tracker_init(self, *args, **kwargs):
+        orig_tracker_init(self, *args, **kwargs)
+        created_trackers.append(self)
+
+    ws = _FakeWebSocket(
+        [
+            {"setupComplete": {}},
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "nb-close-1",
+                            "name": "get_weather",
+                            "args": {"city": "Berlin"},
+                        }
+                    ]
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Let me check..."}],
+                    }
+                }
+            },
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "role": "model",
+                        "parts": [{"text": "Still talking."}],
+                    },
+                    "turnComplete": True,
+                }
+            },
+        ]
+    )
+    with (
+        patch("google.genai.live.ws_connect", _make_fake_ws_connect(ws)),
+        patch.object(
+            live_module._LiveSessionTracker, "__init__", _spy_tracker_init
+        ),
+    ):
+        with instrument(
+            GoogleGenAiSdkInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            client = genai.Client(api_key="test-key", vertexai=False)
+            async with client.aio.live.connect(
+                model="gemini-4-live"
+            ) as session:
+                async for msg in session.receive():
+                    sc = msg.server_content
+                    if sc and sc.model_turn and not sc.turn_complete:
+                        await session.send_tool_response(
+                            function_responses=[
+                                genai_types.FunctionResponse(
+                                    id="nb-close-1",
+                                    name="get_weather",
+                                    response={"temp_c": 15},
+                                )
+                            ]
+                        )
+                        break
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
+    assert len(created_trackers) == 1
+    assert len(created_trackers[0]._pending_tool_responses) == 0
+
+
+@pytest.mark.asyncio
 async def test_live_tool_call_no_content_records_finish_reason(
     span_exporter,
     tracer_provider,

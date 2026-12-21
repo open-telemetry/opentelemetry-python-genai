@@ -127,16 +127,10 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
         content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
     )
 
-Truncating binary payloads (e.g. audio / image blobs)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Gemini Live content capture
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Inline binary media (such as realtime PCM output audio or inline images) is only buffered and recorded when content capture is enabled, and is stored on ``BlobPart.content`` as raw ``bytes``. For Gemini Live (``aio.live.connect``), ``realtime_inference`` spans do not emit a ``gen_ai.client.inference.operation.details`` log event and the ``gen_ai.client.realtime_session.started`` / ``ended`` events carry no message payload, so Live message and audio content is recorded only in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode or when a ``CompletionHook`` is configured. Client-side outbound inputs are not buffered (server-reported user speech transcripts are recorded when input transcription is enabled); streamed output audio is bounded in memory per turn so always-on sessions cannot grow memory unboundedly.
-
-When content capture is enabled, ``BlobPart.content`` is passed to the OpenTelemetry SDK as raw ``bytes`` inside structured ``AnyValue`` maps/lists on both spans and log events. You can cap the size of each binary payload (and string field) without corrupting the surrounding message structure by configuring ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` / ``SpanLimits(max_span_attribute_length=...)``, or ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` / ``LoggerProvider(log_record_limits=LogRecordLimits(max_log_record_attribute_length=...))``.
-
-.. note::
-
-   Truncating ``bytes`` and ``bytearray`` attribute values requires `open-telemetry/opentelemetry-python#5855 <https://github.com/open-telemetry/opentelemetry-python/pull/5855>`_ (currently in an unreleased version of ``opentelemetry-api``).
+Gemini Live (``aio.live.connect``) records message and audio content only on ``realtime_inference`` spans, so it's captured in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode, or by a ``CompletionHook``. Output audio is truncated at 4 MiB per ``realtime_inference`` span.
 
 
 Configuration recording

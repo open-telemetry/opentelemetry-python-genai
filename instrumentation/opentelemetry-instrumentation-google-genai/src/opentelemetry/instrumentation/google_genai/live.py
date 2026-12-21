@@ -303,6 +303,7 @@ class _PendingSend:
 class _PendingToolCall:
     part: ToolCallRequestPart
     answered_response: ToolCallResponsePart | None = None
+    output_after_call: bool = False
 
 
 @dataclass(frozen=True)
@@ -1059,15 +1060,16 @@ class _LiveSessionTracker:
 
             model_turn = server_content.model_turn
             if model_turn is not None and model_turn.parts:
-                # Drop intermediate tool calls already answered inside this same
-                # generation (blocking single-span exchanges), while keeping
-                # unanswered (non-blocking/async) calls on this span's output.
+                # Drop tool calls answered before the model said anything after
+                # them (blocking tools); keep calls the model talked over.
                 active_gen.has_pending_tool_call = False
                 active_gen.pending_tool_calls = [
                     tc
                     for tc in active_gen.pending_tool_calls
-                    if tc.answered_response is None
+                    if tc.answered_response is None or tc.output_after_call
                 ]
+                for tc in active_gen.pending_tool_calls:
+                    tc.output_after_call = True
 
             if capture_content:
                 output_tx = server_content.output_transcription
@@ -1188,8 +1190,8 @@ class _LiveSessionTracker:
             return
         self._session_finalized = True
         self._pending_sends.clear()
-        self._pending_tool_responses.clear()
         self._close_active_operations(error=error)
+        self._pending_tool_responses.clear()
         effective_error = error if error is not None else self.terminal_error
         self._telemetry_handler.emit_realtime_session_ended(
             self.provider,
