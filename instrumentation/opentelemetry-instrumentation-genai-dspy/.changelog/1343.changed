@@ -1,1 +1,1 @@
-Require `dspy >= 3.5.1, < 4` and adopt DSPy callbacks; direct `forward()` and `aforward()` calls (including `dspy.syncify(..., in_place=False)`) no longer emit a span for that call.
+Require `dspy >= 3.5.1, < 4`; direct `forward()`/`aforward()` calls (including `dspy.syncify(..., in_place=False)`) no longer emit a span for that call, and tools named `finish` are no longer skipped.

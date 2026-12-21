@@ -180,7 +180,7 @@ def test_react_sync_execution(
         assert res.answer == "4"
 
     spans = span_exporter.get_finished_spans()
-    # Expect 1 execute_tool add, 1 invoke_agent dspy.ReAct (finish sentinel skipped)
+    # Expect 1 execute_tool add, 1 invoke_agent dspy.ReAct (submit sentinel skipped)
     assert len(spans) == 2
 
     agent_spans = [s for s in spans if s.name == "invoke_agent dspy.ReAct"]
@@ -209,10 +209,10 @@ def test_react_sync_execution(
     assert tool_defs is not None
     assert any(t["name"] == "add" for t in tool_defs)
 
-    # Verify child tool spans reference agent span and finish is skipped
+    # Verify child tool spans reference agent span and submit is skipped
     assert len(tool_spans) == 1
     assert tool_spans[0].name == "execute_tool add"
-    assert not any(s.name == "execute_tool finish" for s in spans)
+    assert not any(s.name == "execute_tool submit" for s in spans)
     assert tool_spans[0].parent is not None
     assert tool_spans[0].parent.span_id == agent_span.context.span_id
 
@@ -251,7 +251,7 @@ async def test_react_async_execution(
     tool_spans = [s for s in spans if s.name.startswith("execute_tool")]
     assert len(tool_spans) == 1
     assert tool_spans[0].name == "execute_tool multiply"
-    assert not any(s.name == "execute_tool finish" for s in spans)
+    assert not any(s.name == "execute_tool submit" for s in spans)
 
     agent_attrs = agent_span.attributes or {}
     assert agent_attrs.get(GenAI.GEN_AI_OPERATION_NAME) == "invoke_agent"
@@ -379,17 +379,25 @@ def test_agent_output_respects_signature() -> None:
     result = dspy.Prediction(
         answer="Paris",
         reasoning="The capital is Paris.",
-        trajectory={},
+        history=[],
     )
 
     assert extract_output_content(result, signature) == "Paris"
+    assert (
+        extract_output_content(
+            dspy.Prediction(
+                trajectory="kept", history=[], termination_reason="submit"
+            )
+        )
+        == "kept"
+    )
 
 
 @pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
 @pytest.mark.parametrize(
     ("call_kwargs", "finish_reason"),
     [({}, "stop"), ({"max_iters": 1}, "error")],
-    ids=["finish", "max_iters"],
+    ids=["submit", "max_iters"],
 )
 def test_react_finish_reasons(
     tracer_provider: TracerProvider,
@@ -424,7 +432,7 @@ def test_react_finish_reasons(
 @pytest.mark.parametrize(
     ("max_iters", "finish_reason"),
     [(20, "stop"), (1, "error")],
-    ids=["finish", "max_iters"],
+    ids=["submit", "max_iters"],
 )
 async def test_react_async_finish_reasons(
     tracer_provider: TracerProvider,
@@ -518,7 +526,6 @@ async def test_react_async_finish_reason_when_loop_ends_early(
     [
         ("submit", "stop"),
         ("forced_submit", "error"),
-        ("parse_error", "error"),
         ("context_window_exceeded", "context_window_exceeded"),
         (None, None),
     ],
