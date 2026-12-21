@@ -128,6 +128,7 @@ def total_input_tokens(
     cache_read_input_tokens: int | None,
     cache_write_input_tokens: int | None,
     provider: str | None = None,
+    model: Model | None = None,
 ) -> int | None:
     """Fold agno's cached prompt tokens into ``gen_ai.usage.input_tokens``.
 
@@ -148,7 +149,7 @@ def total_input_tokens(
     ):
         return None
     total = input_tokens or 0
-    if _normalize_provider(provider) in _CACHE_TOKENS_OUTSIDE_INPUT:
+    if _cache_tokens_outside_input(provider, model):
         total += (cache_read_input_tokens or 0) + (
             cache_write_input_tokens or 0
         )
@@ -162,8 +163,13 @@ class UnobservableUsage:
     ``continue_run(run_id=...)`` makes agno reload the paused run, including its
     cumulative metrics, from agno's own storage. This instrumentation does not
     read that store, so there is no baseline to subtract; recording the result
-    would attribute the paused run's tokens to the continuation's span.
+    would attribute the paused run's tokens to the continuation's span. The
+    requested run id is retained so a result or stream event that shows a new
+    run id can clear this sentinel: agno auto-forks a completed run into a new
+    run with fresh metrics.
     """
+
+    requested_run_id: str | None = None
 
 
 UNOBSERVABLE_USAGE = UnobservableUsage()
@@ -176,17 +182,18 @@ def record_token_usage(
     *,
     baseline: UsageBaseline | UnobservableUsage | None = None,
     messages: Sequence[Message] | None = None,
+    model: Model | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
     ``provider`` is agno's ``RunOutput.model_provider``; it decides whether the
     cached prompt tokens sit outside ``input_tokens`` and whether reasoning
-    tokens sit outside ``output_tokens``. When the metrics carry a per-model
-    ``details`` breakdown, each entry is normalized with its own provider
-    instead, because the aggregate sums every model in the run while
-    ``model_provider`` names only the primary one. Workflow results carry a
-    ``WorkflowMetrics`` with no token fields, and workflow invocations carry no
-    ``input_tokens``, so both are left alone.
+    tokens sit outside ``output_tokens``. When the model is known its class
+    supplies the accounting policy, which matters for OpenAI-compatible
+    adapters configured with another provider label; per-model ``details``
+    entries use the same class rule when they match that model. Workflow
+    results carry a ``WorkflowMetrics`` with no token fields, and workflow
+    invocations carry no ``input_tokens``, so both are left alone.
 
     ``baseline`` is the counters the run already reported when this span
     started. A continuation's result is cumulative for the whole run on every
@@ -216,7 +223,7 @@ def record_token_usage(
                 if baseline.response is not None
                 else None
             )
-        added = _added_message_usage(messages, baseline, provider)
+        added = _added_message_usage(messages, baseline, provider, model)
         if added is not None:
             input_tokens, output_tokens = added
             if not any((input_tokens, output_tokens)):
@@ -226,7 +233,9 @@ def record_token_usage(
             if output_tokens is not None:
                 invocation.output_tokens = output_tokens
             return
-    input_tokens, output_tokens = _run_usage(metrics, provider, baseline)
+    input_tokens, output_tokens = _run_usage(
+        metrics, provider, baseline, model
+    )
     if not any((input_tokens, output_tokens)):
         # All-zero metrics mean agno reported nothing, not that the run used
         # no tokens.
@@ -241,6 +250,7 @@ def _added_message_usage(
     messages: Sequence[Message] | None,
     baseline: UsageBaseline,
     provider: str | None,
+    model: Model | None = None,
 ) -> tuple[int | None, int | None] | None:
     """Usage on the assistant messages added since the baseline snapshot."""
     if not messages:
@@ -248,7 +258,7 @@ def _added_message_usage(
     previous = set(baseline.message_ids)
     input_total: int | None = None
     output_total: int | None = None
-    excludes_reasoning = _provider_excludes_reasoning(provider)
+    excludes_reasoning = _provider_excludes_reasoning(provider, model)
     for message in messages:
         if id(message) in previous or message.role != "assistant":
             continue
@@ -266,7 +276,9 @@ def _added_message_usage(
         ):
             continue
         input_total = (input_total or 0) + (
-            total_input_tokens(input_tokens, cache_read, cache_write, provider)
+            total_input_tokens(
+                input_tokens, cache_read, cache_write, provider, model
+            )
             or 0
         )
         added_output = output_tokens or 0
@@ -286,10 +298,11 @@ def _run_usage(
     metrics: RunMetrics,
     provider: str | None,
     baseline: UsageBaseline | None = None,
+    model: Model | None = None,
 ) -> tuple[int | None, int | None]:
     """The run's input and output tokens, normalized per model when possible."""
     per_model_input, per_model_output = _per_model_totals(
-        _run_metrics_details(metrics), baseline
+        _run_metrics_details(metrics), baseline, model
     )
     if per_model_input is not None and per_model_output is not None:
         return per_model_input, per_model_output
@@ -309,11 +322,13 @@ def _run_usage(
     if (
         reasoning_tokens is not None
         and reasoning_tokens > 0
-        and _provider_excludes_reasoning(provider)
+        and _provider_excludes_reasoning(provider, model)
     ):
         output_tokens = (output_tokens or 0) + reasoning_tokens
     return (
-        total_input_tokens(input_tokens, cache_read, cache_write, provider),
+        total_input_tokens(
+            input_tokens, cache_read, cache_write, provider, model
+        ),
         output_tokens,
     )
 
@@ -449,9 +464,41 @@ def usage_baseline(
     )
 
 
+def _model_for_usage_entry(
+    model: Model | None,
+    role: str,
+    provider: str,
+    model_id: str,
+) -> Model | None:
+    """The agent model that produced a details entry, when it is known.
+
+    ``OpenAILike(provider="Anthropic")`` reports the Anthropic label while
+    using the OpenAI usage schema, so the entry's provider string alone cannot
+    choose the normalization. The primary model covers the ``model`` role and
+    any entry whose id and provider match it.
+    """
+    if model is None:
+        return None
+    if role == "model":
+        return model
+    get_provider = getattr(model, "get_provider", None)
+    agent_provider = (
+        str(get_provider())
+        if callable(get_provider)
+        else str(getattr(model, "provider", "") or "")
+    )
+    agent_id = getattr(model, "id", None)
+    if str(agent_id) == str(model_id) and _normalize_provider(
+        agent_provider
+    ) == _normalize_provider(provider):
+        return model
+    return None
+
+
 def _per_model_totals(
     details: dict[str, list[ModelMetrics]] | None,
     baseline: UsageBaseline | None = None,
+    model: Model | None = None,
 ) -> tuple[int | None, int | None]:
     """Sum input and output tokens per model, normalizing with each provider.
 
@@ -473,12 +520,21 @@ def _per_model_totals(
         output_tokens = max(counters[3] - previous[3], 0)
         reasoning_tokens = max(counters[4] - previous[4], 0)
         counted = True
+        entry_model = _model_for_usage_entry(model, key[0], provider, key[2])
         input_total += (
-            total_input_tokens(input_tokens, cache_read, cache_write, provider)
+            total_input_tokens(
+                input_tokens,
+                cache_read,
+                cache_write,
+                provider,
+                entry_model,
+            )
             or 0
         )
         output_total += output_tokens
-        if reasoning_tokens > 0 and _provider_excludes_reasoning(provider):
+        if reasoning_tokens > 0 and _provider_excludes_reasoning(
+            provider, entry_model
+        ):
             output_total += reasoning_tokens
     if not counted:
         return None, None
@@ -591,8 +647,32 @@ _GOOGLE_USAGE_PROVIDERS = frozenset(
 )
 
 
-def _provider_excludes_reasoning(provider: str | None) -> bool:
+def _cache_tokens_outside_input(
+    provider: str | None, model: Model | None = None
+) -> bool:
+    """Whether cached prompt tokens sit outside Agno's ``input_tokens``.
+
+    An adapter's class decides its usage schema when it is known: an
+    OpenAI-compatible class keeps cached tokens inside ``input_tokens`` even
+    when it is configured with an Anthropic/Google provider label.
+    """
+    if model is not None:
+        if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
+            return False
+        if _has_mro_class(model, _UNCACHED_INPUT_CLASSES):
+            return True
+    return _normalize_provider(provider) in _CACHE_TOKENS_OUTSIDE_INPUT
+
+
+def _provider_excludes_reasoning(
+    provider: str | None, model: Model | None = None
+) -> bool:
     """Whether an Agno provider reports reasoning tokens outside output_tokens."""
+    if model is not None:
+        if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
+            return False
+        if _has_mro_class(model, _EXCLUDED_REASONING_OUTPUT_CLASSES):
+            return True
     normalized = _normalize_provider(provider)
     if normalized is None:
         return False

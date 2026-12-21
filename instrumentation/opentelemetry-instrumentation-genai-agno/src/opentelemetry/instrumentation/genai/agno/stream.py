@@ -125,6 +125,7 @@ class _AgentStreamMixin:
     _self_usage_baseline: UsageBaseline | UnobservableUsage | None = None
     _self_is_team: bool = False
     _self_team_run_id: str | None = None
+    _self_model: Any = None
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
@@ -168,11 +169,24 @@ class _AgentStreamMixin:
         if not self._self_is_team or _belongs_to_the_team(
             chunk, event_name, chunk_type, self._self_team_run_id
         ):
+            if isinstance(self._self_usage_baseline, UnobservableUsage):
+                requested = self._self_usage_baseline.requested_run_id
+                if self._self_is_team:
+                    owned_run_id = self._self_team_run_id
+                elif event_name.endswith(("RunStarted", "RunContinued")):
+                    owned_run_id = (
+                        str(getattr(chunk, "run_id", None) or "") or None
+                    )
+                else:
+                    owned_run_id = None
+                if requested and owned_run_id and owned_run_id != requested:
+                    self._self_usage_baseline = None
             record_token_usage(
                 self._self_agent_invocation,
                 getattr(chunk, "metrics", None),
                 provider,
                 baseline=self._self_usage_baseline,
+                model=self._self_model,
             )
 
         is_completed = event_name in (
@@ -273,6 +287,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         baseline: UsageBaseline | UnobservableUsage | None = None,
         provider_fallback: str | None = None,
         is_team: bool = False,
+        model: Any = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -284,6 +299,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         self._self_usage_baseline = baseline
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
+        self._self_model = model
 
 
 class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
@@ -298,6 +314,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         baseline: UsageBaseline | UnobservableUsage | None = None,
         provider_fallback: str | None = None,
         is_team: bool = False,
+        model: Any = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -309,6 +326,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         self._self_usage_baseline = baseline
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
+        self._self_model = model
 
 
 class _WorkflowStreamMixin:

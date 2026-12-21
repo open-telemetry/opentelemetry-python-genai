@@ -996,6 +996,7 @@ def _set_invocation_output(
     result: object | None,
     capture_content: bool,
     baseline: UsageBaseline | UnobservableUsage | None = None,
+    model: Any = None,
 ) -> None:
     if capture_content and result is not None:
         output_str = _extract_output_content(result)
@@ -1009,12 +1010,14 @@ def _set_invocation_output(
     session_id = getattr(result, "session_id", None)
     if session_id:
         invocation.conversation_id = str(session_id)
+    baseline = _continuation_baseline_for_result(baseline, result)
     record_token_usage(
         invocation,
         getattr(result, "metrics", None),
         getattr(result, "model_provider", None),
         baseline=baseline,
         messages=getattr(result, "messages", None),
+        model=model,
     )
 
 
@@ -1052,6 +1055,28 @@ def _continuation_resets_metrics(
     )
 
 
+def _continuation_baseline_for_result(
+    baseline: UsageBaseline | UnobservableUsage | None,
+    result: object | None,
+) -> UsageBaseline | UnobservableUsage | None:
+    """Drop the unobservable sentinel when the result is a fresh fork.
+
+    Agno auto-forks ``continue_run(run_id=...)`` when the loaded run is
+    completed, even without ``fork=True``: the result has a new run id and
+    fresh metrics. The requested run id was kept in the sentinel so the fork's
+    own usage can be recorded; an ordinary resume keeps the sentinel.
+    """
+    if not isinstance(baseline, UnobservableUsage) or result is None:
+        return baseline
+    if getattr(result, "forked_from_run_id", None):
+        return None
+    requested = baseline.requested_run_id
+    result_run_id = getattr(result, "run_id", None)
+    if requested and result_run_id and str(result_run_id) != requested:
+        return None
+    return baseline
+
+
 def _continuation_usage_baseline(
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
@@ -1073,7 +1098,14 @@ def _continuation_usage_baseline(
     if _continuation_resets_metrics(response, wrapped, args, kwargs):
         return None
     if response is None:
-        return None if run_response is not None else UNOBSERVABLE_USAGE
+        if run_response is not None:
+            return None
+        run_id = get_argument("run_id", wrapped, args, kwargs)
+        return (
+            UnobservableUsage(str(run_id))
+            if run_id is not None
+            else UNOBSERVABLE_USAGE
+        )
     return usage_baseline(response.metrics, response=response)
 
 
@@ -1213,6 +1245,7 @@ def _agent_run(
             wrapped=wrapped,
             is_continue=is_continue,
         )
+        model = getattr(instance, "model", None)
         with invocation.activate():
             result = wrapped(*args, **kwargs)
             if isinstance(result, Iterator):
@@ -1225,10 +1258,11 @@ def _agent_run(
                         instance, wrapped, args, kwargs, is_continue
                     ),
                     is_team=is_team,
+                    model=model,
                 )
 
             _set_invocation_output(
-                invocation, result, capture_content, baseline
+                invocation, result, capture_content, baseline, model
             )
         invocation.stop()
         return result
@@ -1258,6 +1292,7 @@ def _agent_arun(
         provider_fallback = _continuation_provider(
             instance, wrapped, args, kwargs, is_continue
         )
+        model = getattr(instance, "model", None)
         try:
             result = wrapped(*args, **kwargs)
         except BaseException as error:
@@ -1290,12 +1325,18 @@ def _agent_arun(
                 baseline=baseline,
                 provider_fallback=provider_fallback,
                 is_team=is_team,
+                model=model,
             )
 
         if isinstance(result, Awaitable):
 
             @functools.wraps(wrapped)
             async def _await_result() -> object:
+                await_baseline = (
+                    _continuation_usage_baseline(wrapped, args, kwargs)
+                    if is_continue
+                    else None
+                )
                 invocation = _start_agent_invocation(
                     handler,
                     instance,
@@ -1313,12 +1354,17 @@ def _agent_arun(
                             response,
                             invocation,
                             capture_content,
-                            baseline=baseline,
+                            baseline=await_baseline,
                             provider_fallback=provider_fallback,
                             is_team=is_team,
+                            model=model,
                         )
                     _set_invocation_output(
-                        invocation, response, capture_content, baseline
+                        invocation,
+                        response,
+                        capture_content,
+                        await_baseline,
+                        model,
                     )
                 invocation.stop()
                 return response
@@ -1334,7 +1380,9 @@ def _agent_arun(
             wrapped=wrapped,
             is_continue=is_continue,
         )
-        _set_invocation_output(invocation, result, capture_content, baseline)
+        _set_invocation_output(
+            invocation, result, capture_content, baseline, model
+        )
         invocation.stop()
         return result
 
