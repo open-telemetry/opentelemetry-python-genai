@@ -10,7 +10,7 @@ from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger, SeverityNumber
-from opentelemetry.metrics import Histogram
+from opentelemetry.metrics import Counter, Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -34,6 +34,7 @@ from opentelemetry.util.genai.types import (
     ErrorTypeResolver,
     InputMessage,
     MessagePart,
+    Modality,
     OutputMessage,
     SystemInstructionPart,
     ToolDefinition,
@@ -45,6 +46,9 @@ _GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID: Final = (
 )
 _GEN_AI_CONVERSATION_COMPACTED: Final = "gen_ai.conversation.compacted"
 _GEN_AI_PROMPT_VERSION: Final = "gen_ai.prompt.version"
+_GEN_AI_REQUEST_SERVICE_TIER: Final = "gen_ai.request.service_tier"
+_GEN_AI_RESPONSE_SERVICE_TIER: Final = "gen_ai.response.service_tier"
+_GEN_AI_TOKEN_MODALITY: Final = "gen_ai.token.modality"
 
 
 CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
@@ -104,6 +108,8 @@ class InferenceData(ContextData):
     usage_text_cache_read_input_tokens: int | None = None
     usage_text_input_tokens: int | None = None
     usage_text_output_tokens: int | None = None
+    request_service_tier: str | None = None
+    response_service_tier: str | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
@@ -118,6 +124,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
     _request_stream: bool | None = None
     _ttfc_seconds: float | None = None
     _stream_last_chunk_at: float | None = None
+    _stream_response_service_tier: str | None = None
 
     def __init__(
         self,
@@ -280,6 +287,28 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.request_stream = value
 
     @property
+    def request_service_tier(self) -> str | None:
+        """Service tier passed to the provider, recorded as ``gen_ai.request.service_tier``."""
+        return self.data.request_service_tier
+
+    @request_service_tier.setter
+    def request_service_tier(self, value: str | None) -> None:
+        self.data.request_service_tier = value
+
+    @property
+    def response_service_tier(self) -> str | None:
+        """Service tier returned by the provider, recorded as ``gen_ai.response.service_tier``.
+
+        Also recorded on inference metrics. Streaming timing metrics only carry
+        it when it is set by the time the first chunk is recorded.
+        """
+        return self.data.response_service_tier
+
+    @response_service_tier.setter
+    def response_service_tier(self, value: str | None) -> None:
+        self.data.response_service_tier = value
+
+    @property
     def ttfc_seconds(self) -> float | None:
         return self.data.response_time_to_first_chunk
 
@@ -371,6 +400,9 @@ class InferenceInvocation(_BaseInferenceInvocation):
         is_first_chunk = self._ttfc_seconds is None
         if is_first_chunk:
             self._ttfc_seconds = delta
+            self._stream_response_service_tier = (
+                self.data.response_service_tier
+            )
         self.data.request_stream = True
         self.data.response_time_to_first_chunk = self._ttfc_seconds
 
@@ -378,6 +410,13 @@ class InferenceInvocation(_BaseInferenceInvocation):
             return
 
         attributes = self._get_metric_attributes()
+        # Streaming timing metrics keep the tier known at the first chunk so
+        # all measurements from one stream share the same value.
+        attributes.pop(_GEN_AI_RESPONSE_SERVICE_TIER, None)
+        if self._stream_response_service_tier is not None:
+            attributes[_GEN_AI_RESPONSE_SERVICE_TIER] = (
+                self._stream_response_service_tier
+            )
         if is_first_chunk:
             self._instruments.time_to_first_chunk.record(
                 delta,
@@ -415,6 +454,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 self.data.request_stop_sequences,
             ),
             (GenAI.GEN_AI_REQUEST_SEED, self.data.request_seed),
+            (_GEN_AI_REQUEST_SERVICE_TIER, self.data.request_service_tier),
+            (_GEN_AI_RESPONSE_SERVICE_TIER, self.data.response_service_tier),
             (
                 GenAI.GEN_AI_REQUEST_CHOICE_COUNT,
                 self.data.request_choice_count,
@@ -493,6 +534,10 @@ class InferenceInvocation(_BaseInferenceInvocation):
             attrs[GenAI.GEN_AI_REQUEST_MODEL] = self.data.request_model
         if self.data.response_model is not None:
             attrs[GenAI.GEN_AI_RESPONSE_MODEL] = self.data.response_model
+        if self.data.response_service_tier is not None:
+            attrs[_GEN_AI_RESPONSE_SERVICE_TIER] = (
+                self.data.response_service_tier
+            )
         if self.data.server_address is not None:
             attrs[server_attributes.SERVER_ADDRESS] = self.data.server_address
         if self.data.server_port is not None:
@@ -500,17 +545,116 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        if self.data.usage_input_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.INPUT.value] = (
-                self.data.usage_input_tokens
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        """Record aggregate histograms and positive modality-aware usage counters."""
+        input_tokens = self.input_tokens
+        if input_tokens is None:
+            input_tokens = sum(
+                count
+                for count in (
+                    self.text_input_tokens,
+                    self.image_input_tokens,
+                    self.audio_input_tokens,
+                )
+                if count is not None and count > 0
             )
-        if self.data.usage_output_tokens is not None:
-            counts[GenAI.GenAiTokenTypeValues.OUTPUT.value] = (
-                self.data.usage_output_tokens
+        output_tokens = self.output_tokens
+        if output_tokens is None:
+            output_tokens = sum(
+                count
+                for count in (
+                    self.text_output_tokens,
+                    self.image_output_tokens,
+                    self.audio_output_tokens,
+                )
+                if count is not None and count > 0
             )
-        return counts
+        self._instruments.inference_input_tokens.record(
+            input_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
+        self._instruments.inference_output_tokens.record(
+            output_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
+        for counter, total, modalities in (
+            (
+                self._instruments.inference_usage_input_tokens,
+                self.input_tokens,
+                (
+                    (Modality.TEXT, self.text_input_tokens),
+                    (Modality.IMAGE, self.image_input_tokens),
+                    (Modality.AUDIO, self.audio_input_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_output_tokens,
+                self.output_tokens,
+                (
+                    (Modality.TEXT, self.text_output_tokens),
+                    (Modality.IMAGE, self.image_output_tokens),
+                    (Modality.AUDIO, self.audio_output_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_cache_read_input_tokens,
+                self.cache_read_input_tokens,
+                (
+                    (Modality.TEXT, self.text_cache_read_input_tokens),
+                    (Modality.IMAGE, self.image_cache_read_input_tokens),
+                    (Modality.AUDIO, self.audio_cache_read_input_tokens),
+                ),
+            ),
+            (
+                self._instruments.inference_usage_cache_write_input_tokens,
+                self.cache_write_input_tokens,
+                (),
+            ),
+        ):
+            self._record_token_usage(counter, total, modalities, attributes)
+        if self.thinking_tokens is not None and self.thinking_tokens > 0:
+            self._instruments.inference_usage_reasoning_output_tokens.add(
+                self.thinking_tokens,
+                attributes=attributes,
+                context=self._span_context,
+            )
+
+    def _record_token_usage(
+        self,
+        counter: Counter,
+        total: int | None,
+        modalities: tuple[tuple[str, int | None], ...],
+        attributes: dict[str, AttributeValue],
+    ) -> None:
+        if (
+            total is not None
+            and sum(
+                count
+                for _, count in modalities
+                if count is not None and count > 0
+            )
+            > total
+        ):
+            modalities = ()
+        known_tokens = 0
+        for modality, count in modalities:
+            if count is not None and count > 0:
+                counter.add(
+                    count,
+                    attributes=attributes | {_GEN_AI_TOKEN_MODALITY: modality},
+                    context=self._span_context,
+                )
+                known_tokens += count
+        if total is not None and total > known_tokens:
+            counter.add(
+                total - known_tokens,
+                attributes=attributes | {_GEN_AI_TOKEN_MODALITY: "unknown"},
+                context=self._span_context,
+            )
 
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:

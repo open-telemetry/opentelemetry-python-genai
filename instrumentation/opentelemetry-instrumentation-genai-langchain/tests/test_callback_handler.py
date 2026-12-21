@@ -1155,6 +1155,33 @@ async def test_chat_token_usage_fallbacks(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_chat_reported_usage_without_generations(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        generations=[],
+        llm_output={
+            "token_usage": {"prompt_tokens": 11, "completion_tokens": 0}
+        },
+    )
+    messages = [[HumanMessage(content="Hello")]]
+    if asynchronous:
+        await model.agenerate(messages)
+    else:
+        model.generate(messages)
+    span = finished_span(span_exporter, "chat test-model")
+    assert span.status.status_code == StatusCode.UNSET
+    attrs = span.attributes
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 11
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("message_first", [False, True])
 async def test_chat_message_usage_precedes_fallbacks(
     asynchronous: bool,
