@@ -24,6 +24,7 @@ from opentelemetry.util.genai.types import (
 )
 
 if TYPE_CHECKING:
+    from qwen_agent.agent import Agent
     from qwen_agent.llm.schema import ContentItem, Message
 
     # qwen-agent accepts a ``Message`` or a plain dict wherever a message or a
@@ -284,17 +285,12 @@ def convert_to_final_output_messages(
 
 def create_agent_invocation(
     handler: TelemetryHandler,
-    agent_instance: Any,
+    agent_instance: Agent,
     messages: QwenMessage | Sequence[QwenMessage] | None,
 ) -> LocalAgentInvocation:
     """Create and start an AgentInvocation for Agent.run()."""
     llm_instance = getattr(agent_instance, "llm", None)
-    raw_agent_name = getattr(agent_instance, "name", None)
-    agent_name = (
-        raw_agent_name
-        if isinstance(raw_agent_name, str) and raw_agent_name
-        else None
-    )
+    agent_name = agent_instance.name
 
     # invoke_local_agent() intentionally takes no provider: the INTERNAL
     # invoke_agent span describes in-process agent logic, not a provider call.
