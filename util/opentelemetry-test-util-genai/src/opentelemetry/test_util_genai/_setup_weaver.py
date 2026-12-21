@@ -195,3 +195,7 @@ def semconv_registry() -> Path:
 def weaver_config_file() -> Path:
     """Return the path to the workspace ``.weaver.toml``."""
     return _workspace_root() / ".weaver.toml"
+
+
+if __name__ == "__main__":
+    print(_provision_genai_root())
