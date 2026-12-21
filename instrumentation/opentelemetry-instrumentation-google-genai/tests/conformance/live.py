@@ -53,18 +53,6 @@ _COMMON_LIVE_VIOLATIONS = (
         advice_id="genai_operation_name_unknown",
         message_substring="realtime_inference",
     ),
-    ExpectedViolation(
-        advice_id="missing_event",
-        message_substring="gen_ai.client.realtime_session.started",
-    ),
-    ExpectedViolation(
-        advice_id="missing_event",
-        message_substring="gen_ai.client.realtime_session.ended",
-    ),
-    ExpectedViolation(
-        advice_id="missing_attribute",
-        message_substring="gen_ai.realtime_session.id",
-    ),
 )
 
 
