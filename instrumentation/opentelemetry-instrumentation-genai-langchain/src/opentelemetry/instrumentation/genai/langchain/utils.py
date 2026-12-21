@@ -639,6 +639,39 @@ def _is_int(value: AnyValue) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def raw_usage_matches_message_usage(
+    usage_metadata: Mapping[str, Any],
+    raw_usage: Mapping[str, AnyValue],
+    input_tokens: int,
+    output_tokens: int,
+) -> bool:
+    """Return True when raw Vertex usage agrees with selected message usage."""
+    raw_input = raw_usage.get("prompt_token_count")
+    if raw_input is not None and (
+        not _is_int(raw_input) or raw_input != input_tokens
+    ):
+        return False
+    raw_output = raw_usage.get("candidates_token_count")
+    if raw_output is not None and (
+        not _is_int(raw_output) or raw_output != output_tokens
+    ):
+        return False
+    msg_total = usage_metadata.get("total_tokens")
+    raw_total = raw_usage.get("total_token_count")
+    if msg_total is not None and raw_total is not None:
+        if (
+            not _is_int(msg_total)
+            or not _is_int(raw_total)
+            or raw_total != msg_total
+        ):
+            return False
+    thoughts = raw_usage.get("thoughts_token_count")
+    if _is_int(thoughts) and _is_int(msg_total):
+        if input_tokens + output_tokens + thoughts != msg_total:
+            return False
+    return True
+
+
 def raw_vertex_thoughts_tokens(
     raw_usage: Mapping[str, AnyValue] | None,
     *,

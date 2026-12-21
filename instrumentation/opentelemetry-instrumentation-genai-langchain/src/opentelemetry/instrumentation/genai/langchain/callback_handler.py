@@ -45,6 +45,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     normalize_output_tokens,
     normalize_provider,
     prepare_tool_definitions,
+    raw_usage_matches_message_usage,
     raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
     response_fields_from_generation,
@@ -947,6 +948,16 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             if isinstance(raw_usage, Mapping)
                             else None
                         )
+                        if (
+                            raw_usage_map is not None
+                            and not raw_usage_matches_message_usage(
+                                usage_metadata,
+                                raw_usage_map,
+                                input_tokens,
+                                output_tokens,
+                            )
+                        ):
+                            raw_usage_map = None
                         llm_invocation.output_tokens = normalize_output_tokens(
                             output_tokens,
                             token_details.get("reasoning_tokens"),

@@ -3598,7 +3598,7 @@ async def test_same_generation_message_usage_precedes_raw_usage(
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
-    model = FakeChatModel(
+    model = _VertexFakeChatModel(
         responses=[AIMessage(content="hi", usage_metadata=usage_metadata)],
         generation_info={"usage_metadata": raw_usage},
     )
@@ -3609,6 +3609,7 @@ async def test_same_generation_message_usage_precedes_raw_usage(
     attrs = finished_chat(span_exporter).attributes
     assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == expected_input
     assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == expected_output
+    assert GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS not in attrs
 
 
 @pytest.mark.asyncio
@@ -3657,22 +3658,11 @@ async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
         for scope in resource.scope_metrics
         for metric in scope.metrics
     }
-    if "gen_ai.client.inference.operation.output_tokens" in metrics_by_name:
-        output_sums = [
-            point.sum
-            for point in metrics_by_name[
-                "gen_ai.client.inference.operation.output_tokens"
-            ].data.data_points
-            if isinstance(point, HistogramDataPoint)
-        ]
-    else:
-        output_sums = [
-            point.sum
-            for point in metrics_by_name[
-                "gen_ai.client.token.usage"
-            ].data.data_points
-            if isinstance(point, HistogramDataPoint)
-            and point.attributes is not None
-            and point.attributes.get(GenAI.GEN_AI_TOKEN_TYPE) == "output"
-        ]
+    output_sums = [
+        point.sum
+        for point in metrics_by_name[
+            "gen_ai.client.inference.operation.output_tokens"
+        ].data.data_points
+        if isinstance(point, HistogramDataPoint)
+    ]
     assert output_sums == [35]
