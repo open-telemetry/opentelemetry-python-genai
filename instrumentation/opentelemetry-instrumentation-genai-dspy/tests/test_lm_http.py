@@ -22,7 +22,6 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
@@ -295,6 +294,44 @@ def _metrics_by_name(metric_reader: InMemoryMetricReader) -> dict[str, Any]:
     }
 
 
+def _assert_uncached_metrics(
+    metric_reader: InMemoryMetricReader, *, expected_calls: int
+) -> None:
+    by_name = _metrics_by_name(metric_reader)
+    duration_points = list(
+        by_name["gen_ai.client.inference.duration"].data.data_points
+    )
+    assert sum(p.count for p in duration_points) == expected_calls
+    for direction, per_call in (("input", 25), ("output", 12)):
+        op_points = list(
+            by_name[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ].data.data_points
+        )
+        assert sum(p.count for p in op_points) == expected_calls
+        assert sum(p.sum for p in op_points) == per_call * expected_calls
+        usage_points = list(
+            by_name[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ].data.data_points
+        )
+        assert sum(p.value for p in usage_points) == per_call * expected_calls
+    if _uses_responses(None):
+        for suffix, per_call in (
+            ("cache_read.input_tokens", 5),
+            ("cache_write.input_tokens", 8),
+            ("reasoning.output_tokens", 3),
+        ):
+            usage_points = list(
+                by_name[
+                    f"gen_ai.client.inference.usage.{suffix}"
+                ].data.data_points
+            )
+            assert (
+                sum(p.value for p in usage_points) == per_call * expected_calls
+            )
+
+
 def _assert_content_capture(
     span: ReadableSpan, mode: ContentCapturingMode
 ) -> None:
@@ -378,16 +415,7 @@ def test_http_cache_hit_marks_span_and_suppresses_usage_and_metrics(
     assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in hit_second.attributes
     _assert_content_capture(hit_second, content_capture)
 
-    by_name = _metrics_by_name(metric_reader)
-    duration_points = list(
-        by_name["gen_ai.client.inference.duration"].data.data_points
-    )
-    assert sum(p.count for p in duration_points) == 2
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
-    assert sum(p.count for p in token_points) == 4
-    assert sum(p.sum for p in token_points) == 74
+    _assert_uncached_metrics(metric_reader, expected_calls=2)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -433,16 +461,7 @@ def test_http_cache_hit_with_disable_history(
     assert GenAI.GEN_AI_USAGE_INPUT_TOKENS not in spans[1].attributes
     assert GenAI.GEN_AI_USAGE_OUTPUT_TOKENS not in spans[1].attributes
 
-    by_name = _metrics_by_name(metric_reader)
-    duration_points = list(
-        by_name["gen_ai.client.inference.duration"].data.data_points
-    )
-    assert sum(p.count for p in duration_points) == 1
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
-    assert sum(p.count for p in token_points) == 2
-    assert sum(p.sum for p in token_points) == 37
+    _assert_uncached_metrics(metric_reader, expected_calls=1)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -497,13 +516,4 @@ def test_http_cache_hit_concurrent_mixed_async(
         assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
         assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
 
-    by_name = _metrics_by_name(metric_reader)
-    duration_points = list(
-        by_name["gen_ai.client.inference.duration"].data.data_points
-    )
-    assert sum(p.count for p in duration_points) == 2
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
-    assert sum(p.count for p in token_points) == 4
-    assert sum(p.sum for p in token_points) == 74
+    _assert_uncached_metrics(metric_reader, expected_calls=2)

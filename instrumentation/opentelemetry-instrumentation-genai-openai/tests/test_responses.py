@@ -277,6 +277,119 @@ def _assert_request_attrs(
         )
 
 
+def _statusless_reasoning_transport(stream: bool) -> httpx.MockTransport:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        payload = {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0.0,
+            "model": DEFAULT_MODEL,
+            "status": "completed",
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": [
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "Thought step"}
+                    ],
+                },
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Done",
+                            "annotations": [],
+                        },
+                    ],
+                },
+            ],
+        }
+        if stream:
+            event = {
+                "type": "response.completed",
+                "sequence_number": 0,
+                "response": payload,
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"event: response.completed\ndata: {json.dumps(event)}\n\n",
+            )
+        return httpx.Response(200, json=payload)
+
+    return httpx.MockTransport(respond)
+
+
+def _assert_statusless_reasoning_content(
+    span_exporter, log_exporter, mode: str
+) -> None:
+    expected = [
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "Thought step"}],
+            "finish_reason": "stop",
+        },
+        *format_simple_expected_output_message("Done"),
+    ]
+    (span,) = span_exporter.get_finished_spans()
+    output_key = GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    if mode in ("span_only", "span_and_event"):
+        assert_messages_attribute(span.attributes[output_key], expected)
+    else:
+        assert output_key not in span.attributes
+
+    if mode == "disabled":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+    logs = log_exporter.get_finished_logs()
+    if mode in ("event_only", "span_and_event"):
+        (log,) = logs
+        assert_messages_attribute(
+            log.log_record.attributes[output_key], expected
+        )
+    else:
+        assert_inference_event_without_content(logs)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("capture_content", [False, True])
+def test_responses_create_with_statusless_reasoning(
+    request, span_exporter, log_exporter, content_mode, stream, capture_content
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_content
+        else "instrument_no_content"
+    )
+    with OpenAI(
+        api_key="test_openai_api_key",
+        http_client=httpx.Client(
+            transport=_statusless_reasoning_transport(stream)
+        ),
+    ) as client:
+        if stream:
+            _collect_completed_response(
+                client.responses.create(
+                    model=DEFAULT_MODEL, input="Think", stream=True
+                )
+            )
+        else:
+            client.responses.create(model=DEFAULT_MODEL, input="Think")
+
+    _assert_statusless_reasoning_content(
+        span_exporter,
+        log_exporter,
+        content_mode[1] if capture_content else "disabled",
+    )
+
+
 def _collect_completed_response(stream):
     response = None
     for event in stream:
@@ -306,9 +419,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
     """
     metrics = _collect_metrics(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     assert ttfc_point.count == 1
@@ -318,9 +429,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
         == GenAIAttributes.GenAiOperationNameValues.CHAT.value
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     assert per_chunk_point.count >= 1
@@ -1061,7 +1170,7 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
         openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
     metrics = _collect_metrics(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
+    assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
 
     duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
     (point,) = duration.data.data_points
