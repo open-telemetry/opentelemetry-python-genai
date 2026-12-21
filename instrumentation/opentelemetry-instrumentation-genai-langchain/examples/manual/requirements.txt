@@ -1,6 +1,6 @@
 langchain==1.5.2
 langchain-openai>=1.8.9
-opentelemetry-sdk>=1.46.1
-opentelemetry-exporter-otlp-proto-grpc>=1.46.1
+opentelemetry-sdk>=1.46.2
+opentelemetry-exporter-otlp-proto-grpc>=1.46.2
 
 opentelemetry-instrumentation-genai-langchain~=1.0b0
