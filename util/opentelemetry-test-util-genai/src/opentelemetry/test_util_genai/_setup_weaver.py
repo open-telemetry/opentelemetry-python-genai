@@ -18,7 +18,6 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
 
 # Bounds the fetch of the registry tarballs so a slow/unreachable
 # GitHub doesn't hang conformance runs until the OS-level socket timeout.
@@ -29,6 +28,29 @@ _FETCH_TIMEOUT_SECONDS = 60
 # reaches GitHub.
 _HTTPConnection = http.client.HTTPConnection
 _HTTPSConnection = http.client.HTTPSConnection
+
+
+class _UnpatchedHTTPHandler(urllib.request.HTTPHandler):
+    """HTTPHandler bound directly to the unpatched ``http.client.HTTPConnection``.
+
+    vcrpy patches ``http.client`` by installing data descriptors on a custom
+    module subclass, which shadow ``unittest.mock.patch.object`` writes into
+    ``http.client.__dict__``. Passing the captured class directly to
+    ``do_open`` bypasses ``http.client`` attribute lookup completely.
+    """
+
+    def http_open(
+        self, req: urllib.request.Request
+    ) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _UnpatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(
+        self, req: urllib.request.Request
+    ) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req)
+
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +100,13 @@ def _download_and_extract(url: str, target: Path, label: str) -> None:
         extract_dir.mkdir()
 
         logger.info("Fetching %s from %s", label, url)
+        opener = urllib.request.build_opener(
+            _UnpatchedHTTPHandler(),
+            _UnpatchedHTTPSHandler(),
+        )
         try:
             with (
-                patch.object(http.client, "HTTPConnection", _HTTPConnection),
-                patch.object(http.client, "HTTPSConnection", _HTTPSConnection),
-                urllib.request.urlopen(
-                    url, timeout=_FETCH_TIMEOUT_SECONDS
-                ) as response,
+                opener.open(url, timeout=_FETCH_TIMEOUT_SECONDS) as response,
                 archive_path.open("wb") as out,
             ):
                 shutil.copyfileobj(response, out)
