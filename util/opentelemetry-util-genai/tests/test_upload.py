@@ -7,6 +7,7 @@ import hashlib
 import logging
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from platform import python_implementation
@@ -1016,6 +1017,70 @@ class TestUploadCompletionHookIntegration(TestBase):
             log_record.attributes["gen_ai.output.messages_ref"],
             '[{"finish_reason":"stop","parts":[{"mime_type":"image/png","modality":"image","type":"blob"}],"role":"assistant"}]\n',
         )
+
+    def test_concurrent_on_completion_lru_thread_safety(self) -> None:
+        class YieldingOrderedDict(OrderedDict[str, bool]):
+            def __contains__(self, key: object) -> bool:
+                result = super().__contains__(key)
+                if result:
+                    time.sleep(0.001)
+                return result
+
+        hook = UploadCompletionHook(
+            base_path=BASE_PATH,
+            max_queue_size=32,
+            lru_cache_max_size=2,
+        )
+        hook.lru_dict = YieldingOrderedDict()
+        self.addCleanup(hook.shutdown)
+
+        instructions = [
+            [types.TextPart(content=f"system prompt {i}")] for i in range(6)
+        ]
+        errors: list[BaseException] = []
+        records: list[LogRecord] = []
+        records_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker(worker_id: int) -> None:
+            try:
+                barrier.wait()
+                for step in range(40):
+                    record = LogRecord()
+                    hook.on_completion(
+                        inputs=[],
+                        outputs=[],
+                        system_instruction=instructions[
+                            (worker_id + step) % len(instructions)
+                        ],
+                        tool_definitions=[],
+                        log_record=record,
+                    )
+                    with records_lock:
+                        records.append(record)
+            except BaseException as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        with self.assertNoLogs(
+            "opentelemetry.util.genai._upload.completion_hook",
+            level=logging.ERROR,
+        ):
+            threads = [
+                threading.Thread(target=worker, args=(i,)) for i in range(8)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            hook.shutdown()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(records), 320)
+        for record in records:
+            self.assertIsNotNone(record.attributes)
+            self.assertIn("gen_ai.system_instructions_ref", record.attributes)
+        self.assertLessEqual(len(hook.lru_dict), hook.lru_cache_max_size)
 
     def test_on_content_uploads_generic_attributes_and_stamps_refs(
         self,

@@ -632,17 +632,16 @@ async def test_output_tokens_include_thought_tokens(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
-    output_sums = [
-        point.sum
+    (output_point,) = [
+        point
         for resource_metrics in metrics_data.resource_metrics
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
-        if metric.name == "gen_ai.client.token.usage"
+        if metric.name == "gen_ai.client.inference.operation.output_tokens"
         for point in metric.data.data_points
-        if point.attributes is not None
-        and point.attributes["gen_ai.token.type"] == "output"
     ]
-    assert output_sums == [28 + 222]
+    assert output_point.count == 1
+    assert output_point.sum == 28 + 222
 
 
 # Each continuation hop numbers its steps from 0 again, so the second hop
