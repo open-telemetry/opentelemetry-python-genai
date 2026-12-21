@@ -67,6 +67,22 @@ class _StubLLM:
     model_type = "qwen_dashscope"
 
 
+class _ToolOnlyAgent(Agent):
+    """Normally initialized Agent whose run path executes only a tool."""
+
+    def __init__(self):
+        super().__init__(
+            llm=_StubLLM(),
+            name="ToolOnlyBot",
+            function_list=["echo_text_test"],
+        )
+
+    def _run(self, messages, **kwargs):
+        del messages, kwargs
+        self._call_tool("echo_text_test", '{"text": "hello"}')
+        yield [Message(role="assistant", content="done")]
+
+
 def _spans_named(span_exporter, name):
     return [s for s in span_exporter.get_finished_spans() if s.name == name]
 
@@ -1093,21 +1109,9 @@ def test_assistant_run_abandoned_iterator_records_counts(
 def test_public_agent_run_tool_only_records_zero_inference_calls(
     span_exporter, metric_reader, instrument_no_content
 ):
-    """A public Agent.run() with only a tool call records an inference zero."""
-    agent = _StubAgent.create(name="ToolOnlyBot", llm=_StubLLM())
-    agent.function_map = {
-        "only_tool": MagicMock(
-            description="A tool-only test", call=MagicMock(return_value="ok")
-        )
-    }
-
-    def run_with_tool(self, messages, **kwargs):
-        del messages, kwargs
-        self._call_tool("only_tool", "{}")
-        yield [Message(role="assistant", content="done")]
-
-    with patch.object(_StubAgent, "_run", run_with_tool):
-        responses = list(agent.run([{"role": "user", "content": "Use it."}]))
+    """A normally initialized Agent.run() with only a registered tool records zero inference calls."""
+    agent = _ToolOnlyAgent()
+    responses = list(agent.run([{"role": "user", "content": "Use it."}]))
 
     assert responses[-1][-1]["content"] == "done"
     observations = _call_observations(metric_reader)
