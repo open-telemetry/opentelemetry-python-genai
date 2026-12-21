@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from collections.abc import AsyncIterator, Iterator
 from types import AsyncGeneratorType, GeneratorType
@@ -18,7 +19,7 @@ from langchain_core.runnables import (
     RunnableLambda,
     RunnableParallel,
 )
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI, OpenAI
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.langchain import _run_context
@@ -52,6 +53,15 @@ def _model(clients: Any, **kwargs: Any) -> ChatOpenAI:
         http_client=clients.http,
         http_async_client=clients.ahttp,
         **kwargs,
+    )
+
+
+def _llm(clients: Any) -> OpenAI:
+    return OpenAI(
+        model="test-model",
+        api_key="test",
+        http_client=clients.http,
+        http_async_client=clients.ahttp,
     )
 
 
@@ -247,6 +257,92 @@ async def test_chat_stream_failure_and_close(
     assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
     if ending != "close":
+        assert model_span.status.status_code == StatusCode.ERROR
+        assert (
+            model_span.attributes[error_attributes.ERROR_TYPE]
+            == "ConnectionError"
+        )
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "ending", ["complete", "provider_error", "caller_error", "close"]
+)
+async def test_text_completion_stream_ending(
+    clients, span_exporter, tracer_provider, asynchronous: bool, ending: str
+) -> None:
+    error = ConnectionError("stream failed")
+    if ending == "provider_error":
+        clients.stream_error = error
+    llm = _llm(clients)
+    with tracer_provider.get_tracer("test").start_as_current_span(
+        "request"
+    ) as root:
+        before = context.get_current()
+        stream = llm.astream("hello") if asynchronous else llm.stream("hello")
+        if ending == "complete":
+            chunks = []
+            if asynchronous:
+                async for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
+            else:
+                for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
+            assert "".join(chunks) == "answer"
+        elif ending == "caller_error":
+            with pytest.raises(ConnectionError) as raised:
+                if asynchronous:
+                    async with contextlib.aclosing(stream):
+                        await anext(stream)
+                        assert context.get_current() is before
+                        raise error
+                else:
+                    with contextlib.closing(stream):
+                        next(stream)
+                        assert context.get_current() is before
+                        raise error
+            assert raised.value is error
+        elif ending == "close":
+            if asynchronous:
+                await anext(stream)
+                assert context.get_current() is before
+                await stream.aclose()
+            else:
+                next(stream)
+                assert context.get_current() is before
+                stream.close()
+        else:
+            with pytest.raises(ConnectionError) as raised:
+                if asynchronous:
+                    async for _ in stream:
+                        assert context.get_current() is before
+                else:
+                    for _ in stream:
+                        assert context.get_current() is before
+            assert raised.value is error
+        assert context.get_current() is before
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.name == "text_completion test-model"
+    assert model_span.parent == root.get_span_context()
+    (http,) = _spans(span_exporter, _HTTP_SCOPE)
+    _child(http, model_span)
+    if ending == "complete":
+        assert model_span.status.status_code == StatusCode.UNSET
+        assert model_span.attributes["gen_ai.response.finish_reasons"] == (
+            "stop",
+        )
+    elif ending in ("caller_error", "close"):
+        assert model_span.status.status_code == StatusCode.ERROR
+        assert (
+            model_span.attributes[error_attributes.ERROR_TYPE]
+            == "GeneratorExit"
+        )
+    else:
         assert model_span.status.status_code == StatusCode.ERROR
         assert (
             model_span.attributes[error_attributes.ERROR_TYPE]

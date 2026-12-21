@@ -94,6 +94,19 @@ def _isolate_context() -> Iterator[None]:
         detach(token)
 
 
+# The semconv registry is fetched from GitHub on first use, possibly inside a
+# cassette. Never record or block it.
+VCR_IGNORED_HOSTS = ("github.com", "codeload.github.com")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _vcr_ignore_github(request: pytest.FixtureRequest) -> None:
+    if not request.config.pluginmanager.hasplugin("vcr"):
+        return
+    vcr = request.getfixturevalue("vcr")
+    vcr.ignore_hosts = (*vcr.ignore_hosts, *VCR_IGNORED_HOSTS)
+
+
 # ─── In-memory exporters and providers ──────────────────────────────────────
 
 
