@@ -1,0 +1,1 @@
+Stop skipping tools named `finish` now that DSPy 3.5 `ReAct` uses only `submit`.
