@@ -101,8 +101,8 @@ def _download_and_extract(url: str, target: Path, label: str) -> None:
 
         logger.info("Fetching %s from %s", label, url)
         opener = urllib.request.build_opener(
-            _UnpatchedHTTPHandler(),
-            _UnpatchedHTTPSHandler(),
+            _UnpatchedHTTPHandler(debuglevel=0),
+            _UnpatchedHTTPSHandler(debuglevel=0),
         )
         try:
             with (

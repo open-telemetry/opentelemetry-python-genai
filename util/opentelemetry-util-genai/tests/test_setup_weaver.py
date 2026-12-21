@@ -11,6 +11,7 @@ import threading
 import types
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from opentelemetry.test_util_genai._setup_weaver import (
     _download_and_extract,
@@ -87,7 +88,6 @@ def test_download_and_extract_bypasses_http_client_descriptor_patch(
 
 def test_unpatched_https_handler_bypasses_descriptor_patch() -> None:
     original_module_class = http.client.__class__
-    seen_classes: list[object] = []
 
     class _BlockedHTTPSConnection:
         pass
@@ -101,17 +101,13 @@ def test_unpatched_https_handler_bypasses_descriptor_patch() -> None:
         def HTTPSConnection(self, _value: object) -> None:
             pass
 
-    class _RecordingHTTPSHandler(_UnpatchedHTTPSHandler):
-        def do_open(self, http_class, req, **http_conn_args):  # type: ignore[override]
-            seen_classes.append(http_class)
-            return http_class  # type: ignore[return-value]
-
+    handler = _UnpatchedHTTPSHandler(debuglevel=0)
+    req = urllib.request.Request("https://example.invalid/archive.tar.gz")
     try:
         http.client.__class__ = _DescriptorPatchedModule
-        _RecordingHTTPSHandler().https_open(
-            urllib.request.Request("https://example.invalid/archive.tar.gz")
-        )
+        with patch.object(handler, "do_open") as mock_do_open:
+            handler.https_open(req)
     finally:
         http.client.__class__ = original_module_class
 
-    assert seen_classes == [_HTTPSConnection]
+    mock_do_open.assert_called_once_with(_HTTPSConnection, req)
