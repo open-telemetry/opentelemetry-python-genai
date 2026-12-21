@@ -26,7 +26,6 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
@@ -311,6 +310,24 @@ def _reset_dspy_memory_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     dspy.cache.reset_memory_cache()
 
 
+_TOKEN_OPERATION_METRICS = (
+    "gen_ai.client.inference.operation.input_tokens",
+    "gen_ai.client.inference.operation.output_tokens",
+)
+_TOKEN_USAGE_METRICS = (
+    "gen_ai.client.inference.usage.input_tokens",
+    "gen_ai.client.inference.usage.output_tokens",
+)
+
+
+def _token_operation_points(by_name: dict[str, Any]) -> list[Any]:
+    return [
+        point
+        for name in _TOKEN_OPERATION_METRICS
+        for point in by_name[name].data.data_points
+    ]
+
+
 def _metrics_by_name(metric_reader: InMemoryMetricReader) -> dict[str, Any]:
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
@@ -422,9 +439,7 @@ def test_http_cache_hit_skips_span_and_metrics(
         by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 2
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
+    token_points = _token_operation_points(by_name)
     assert sum(p.count for p in token_points) == 4
     assert sum(p.sum for p in token_points) == 74
 
@@ -571,9 +586,7 @@ def test_http_lm_request_cache_settings(
         by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 5
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
+    token_points = _token_operation_points(by_name)
     assert sum(p.count for p in token_points) == 10
     assert sum(p.sum for p in token_points) == 185
 
@@ -649,7 +662,9 @@ def test_http_cache_enabled_provider_error(
         duration_points[0].attributes[error_attributes.ERROR_TYPE]
         == "dspy.utils.exceptions.LMInvalidRequestError"
     )
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in by_name
+    assert sum(p.sum for p in _token_operation_points(by_name)) == 0
+    for metric_name in _TOKEN_USAGE_METRICS:
+        assert metric_name not in by_name
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -743,7 +758,9 @@ def test_http_cache_enabled_async_cancellation(
         duration_points[0].attributes[error_attributes.ERROR_TYPE]
         == "asyncio.exceptions.CancelledError"
     )
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in by_name
+    assert sum(p.sum for p in _token_operation_points(by_name)) == 0
+    for metric_name in _TOKEN_USAGE_METRICS:
+        assert metric_name not in by_name
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -882,9 +899,7 @@ def test_http_cache_enabled_concurrent_async_misses(
         by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 2
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
+    token_points = _token_operation_points(by_name)
     assert sum(p.count for p in token_points) == 4
     assert sum(p.sum for p in token_points) == 68
 
@@ -1011,8 +1026,6 @@ def test_http_custom_cache_hit_skips_span_and_metrics(
         by_name["gen_ai.client.inference.duration"].data.data_points
     )
     assert sum(p.count for p in duration_points) == 1
-    token_points = list(
-        by_name[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE].data.data_points
-    )
+    token_points = _token_operation_points(by_name)
     assert sum(p.count for p in token_points) == 2
     assert sum(p.sum for p in token_points) == 37
