@@ -40,8 +40,8 @@ from opentelemetry.semconv.attributes import (
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind, StatusCode, get_current_span
 from opentelemetry.util.genai.environment_variables import (
-    OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
-    OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
+    OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 
@@ -141,7 +141,7 @@ async def test_live_voice_turn_spans_events_and_metrics(
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         *_server_vad_messages(),
@@ -358,7 +358,7 @@ async def test_live_gemini_2_5_two_generation_tool_call(
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     gen1_messages: list[genai_types.LiveServerMessage | BaseException] = [
         genai_types.LiveServerMessage(
@@ -519,7 +519,7 @@ async def test_live_gemini_3_single_generation_parallel_tool_calls_and_followup_
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         genai_types.LiveServerMessage(
@@ -664,7 +664,7 @@ async def test_live_user_speech_and_interrupted_and_session_error(
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         genai_types.LiveServerMessage(
@@ -750,7 +750,7 @@ async def test_live_interleaved_events_speech_across_generations_and_error_spans
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         genai_types.LiveServerMessage(
@@ -889,7 +889,7 @@ async def test_live_public_client_transport_replay_zero_settings_and_client_cont
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     server_frames: list[dict[str, Any] | BaseException] = [
         {"setupComplete": {}},
@@ -1040,7 +1040,7 @@ async def test_live_no_content_capture_skips_payload_buffering_and_session_http_
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "NO_CONTENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "NO_CONTENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         *_server_vad_messages(),
@@ -1189,7 +1189,7 @@ async def test_live_barge_in_overlapping_speech_and_transcription(
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         # Turn 1 input transcript + model starts speaking
@@ -1353,7 +1353,7 @@ async def test_live_generation_complete_before_turn_complete_preserves_end_times
     # Realtime semconv defines no client duration metric.
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is None or not any(
-        m.name == "gen_ai.client.operation.duration"
+        m.name.startswith("gen_ai.client.")
         for rm in metrics_data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
@@ -1403,7 +1403,7 @@ async def test_live_session_closed_before_generation_completes_records_interrupt
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is None or not any(
-        m.name == "gen_ai.client.operation.duration"
+        m.name.startswith("gen_ai.client.")
         for rm in metrics_data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
@@ -1470,7 +1470,7 @@ async def test_live_fallback_session_id_and_continuous_audio_coalescing(
     monkeypatch,
 ):
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     messages: list[genai_types.LiveServerMessage | BaseException] = [
         # Turn 1: multiple model output chunks while mic audio is streaming concurrently
@@ -1585,7 +1585,7 @@ async def test_live_public_client_tool_exchange_2_5_and_3_1_and_callable_tools(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
 
     def get_weather(city: str) -> dict[str, Any]:
@@ -1800,7 +1800,7 @@ async def test_live_public_client_barge_in_interruption_and_receive_error(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     fake_ws = _FakeWebSocket(
         [
@@ -1920,7 +1920,7 @@ async def test_live_transactional_sends_failed_requests_retries_and_session_send
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     fake_ws = _FakeWebSocket(
         [
@@ -2119,7 +2119,7 @@ async def test_live_send_context_update_snapshot_and_missing_method_branch(
         return
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     fake_ws = _FakeWebSocket(
         [
@@ -2199,9 +2199,7 @@ async def test_live_send_context_update_snapshot_and_missing_method_branch(
     # Also verify send_context_update with NO_CONTENT and EVENT_ONLY does not record instructions/tools
     span_exporter.clear()
     for mode in ("NO_CONTENT", "EVENT_ONLY"):
-        monkeypatch.setenv(
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, mode
-        )
+        monkeypatch.setenv(OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, mode)
         ws_nc = _FakeWebSocket(
             [
                 {"setupComplete": {}},
@@ -2334,7 +2332,7 @@ async def test_live_bounded_media_buffering_during_prolonged_silence(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     out_chunks = [b"11111111", b"22222222", b"33333333"]
     fake_ws = _FakeWebSocket(
@@ -2420,7 +2418,7 @@ async def test_live_camelcase_dict_config_aliases(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "SPAN_AND_EVENT"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "SPAN_AND_EVENT"
     )
     has_thinking_level = (
         "thinking_config" in genai_types.LiveConnectConfig.model_fields
@@ -2569,7 +2567,7 @@ async def test_live_independent_of_outer_inference_context(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "EVENT_ONLY"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "EVENT_ONLY"
     )
     fake_ws = _FakeWebSocket(
         [
@@ -2957,7 +2955,7 @@ async def test_live_vertex_output_tokens_include_thoughts(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is None or not any(
-        m.name == "gen_ai.client.token.usage"
+        m.name.startswith("gen_ai.client.")
         for rm in metrics_data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
@@ -3026,7 +3024,7 @@ async def test_live_developer_api_output_tokens_include_thoughts(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is None or not any(
-        m.name == "gen_ai.client.token.usage"
+        m.name.startswith("gen_ai.client.")
         for rm in metrics_data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
@@ -3057,9 +3055,7 @@ async def test_live_completion_hook_capture_and_independent_of_outer_inference(
         TranscriptionPart,
     )
 
-    monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, mode
-    )
+    monkeypatch.setenv(OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, mode)
 
     class _RecordingHook(CompletionHook):
         def __init__(self) -> None:
@@ -5267,12 +5263,12 @@ async def test_live_event_only_without_hook_omits_span_content_attributes(
     from google import genai
 
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, "EVENT_ONLY"
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "EVENT_ONLY"
     )
     # Even if an unresolvable hook entry point is configured, spans in
     # EVENT_ONLY must omit content and Live must align with TelemetryHandler.
     monkeypatch.setenv(
-        OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK, "nonexistent-hook-entry"
+        OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK, "nonexistent-hook-entry"
     )
 
     fake_ws = _FakeWebSocket(
