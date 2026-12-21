@@ -1,4 +1,4 @@
-openai-agents~=0.24.0
+openai-agents~=0.28.0
 python-dotenv>=1.2.4
 
 opentelemetry-sdk~=1.46.2
