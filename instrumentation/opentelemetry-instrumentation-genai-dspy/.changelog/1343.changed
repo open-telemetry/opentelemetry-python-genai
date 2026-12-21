@@ -1,0 +1,1 @@
+Require `dspy >= 3.5.1, < 4` and adopt DSPy callbacks; direct `forward()` and `aforward()` calls (including `dspy.syncify(..., in_place=False)`) no longer emit a span for that call.
