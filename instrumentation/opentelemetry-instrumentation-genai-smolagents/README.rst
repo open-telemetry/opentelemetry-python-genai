@@ -90,12 +90,12 @@ Capture Message Content
 
 By default, prompts and completions are not captured. To capture message
 content, set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of ``NO_CONTENT``,
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of ``NO_CONTENT``,
 ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_AND_EVENT
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -119,7 +119,7 @@ through a completion hook instead of being recorded inline. Select the built-in
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload
+    export OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload
     export OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH=/path/to/prompts  # or gs://my_bucket
 
 The ``upload`` hook is provided by ``opentelemetry-util-genai`` and requires its
