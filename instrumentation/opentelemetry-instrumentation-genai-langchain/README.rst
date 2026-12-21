@@ -40,7 +40,7 @@ LangGraph is optional. Graph node boundaries are instrumented from LangGraph
 propagated across its nodes.
 
 See the `examples <examples>`_ directory for runnable ``workflow``, ``agent``,
-``tools``, and ``zero-code`` scenarios.
+``tools``, ``zero-code``, and ``rag`` scenarios.
 
 Usage
 -----
