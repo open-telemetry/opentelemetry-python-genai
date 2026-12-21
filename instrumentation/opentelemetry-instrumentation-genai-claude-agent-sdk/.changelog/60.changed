@@ -1,1 +1,0 @@
-Renamed package to `opentelemetry-instrumentation-genai-claude-agent-sdk` (imports `opentelemetry.instrumentation.genai.claude_agent_sdk`).

@@ -1,1 +1,0 @@
-Workflow invocations record `inference_calls` and `tool_calls` and emit the `gen_ai.invoke_agent.exception` event on failure, like local agent invocations.
