@@ -83,6 +83,7 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     format_retrieval_document,
     has_model_output_content,
     has_model_token_usage,
+    models_for_agent,
     populate_provider_data,
     prepare_tool_definitions,
     record_model_token_usage,
@@ -996,7 +997,7 @@ def _set_invocation_output(
     result: object | None,
     capture_content: bool,
     baseline: UsageBaseline | UnobservableUsage | None = None,
-    model: Any = None,
+    models: Sequence[Model] | None = None,
 ) -> None:
     if capture_content and result is not None:
         output_str = _extract_output_content(result)
@@ -1017,7 +1018,7 @@ def _set_invocation_output(
         getattr(result, "model_provider", None),
         baseline=baseline,
         messages=getattr(result, "messages", None),
-        model=model,
+        models=models,
     )
 
 
@@ -1059,17 +1060,17 @@ def _continuation_baseline_for_result(
     baseline: UsageBaseline | UnobservableUsage | None,
     result: object | None,
 ) -> UsageBaseline | UnobservableUsage | None:
-    """Drop the unobservable sentinel when the result is a fresh fork.
+    """Drop the unobservable sentinel when the result has a new run id.
 
     Agno auto-forks ``continue_run(run_id=...)`` when the loaded run is
     completed, even without ``fork=True``: the result has a new run id and
     fresh metrics. The requested run id was kept in the sentinel so the fork's
-    own usage can be recorded; an ordinary resume keeps the sentinel.
+    own usage can be recorded; resuming an already-forked paused run keeps the
+    same run id (and its persistent ``forked_from_run_id`` lineage), so only a
+    different result run id clears the sentinel.
     """
     if not isinstance(baseline, UnobservableUsage) or result is None:
         return baseline
-    if getattr(result, "forked_from_run_id", None):
-        return None
     requested = baseline.requested_run_id
     result_run_id = getattr(result, "run_id", None)
     if requested and result_run_id and str(result_run_id) != requested:
@@ -1248,6 +1249,7 @@ def _agent_run(
         model = getattr(instance, "model", None)
         with invocation.activate():
             result = wrapped(*args, **kwargs)
+            models = models_for_agent(instance)
             if isinstance(result, Iterator):
                 return AgnoAgentStreamWrapper(
                     result,
@@ -1259,10 +1261,11 @@ def _agent_run(
                     ),
                     is_team=is_team,
                     model=model,
+                    models=models,
                 )
 
             _set_invocation_output(
-                invocation, result, capture_content, baseline, model
+                invocation, result, capture_content, baseline, models
             )
         invocation.stop()
         return result
@@ -1318,6 +1321,7 @@ def _agent_arun(
                 wrapped=wrapped,
                 is_continue=is_continue,
             )
+            models = models_for_agent(instance)
             return AsyncAgnoAgentStreamWrapper(
                 result,
                 invocation,
@@ -1326,6 +1330,7 @@ def _agent_arun(
                 provider_fallback=provider_fallback,
                 is_team=is_team,
                 model=model,
+                models=models,
             )
 
         if isinstance(result, Awaitable):
@@ -1349,6 +1354,7 @@ def _agent_arun(
                 with invocation.activate():
                     awaitable = cast(Awaitable[object], result)
                     response: object = await awaitable
+                    models = models_for_agent(instance)
                     if isinstance(response, AsyncIterator):
                         return AsyncAgnoAgentStreamWrapper(
                             response,
@@ -1358,13 +1364,14 @@ def _agent_arun(
                             provider_fallback=provider_fallback,
                             is_team=is_team,
                             model=model,
+                            models=models,
                         )
                     _set_invocation_output(
                         invocation,
                         response,
                         capture_content,
                         await_baseline,
-                        model,
+                        models,
                     )
                 invocation.stop()
                 return response
@@ -1380,8 +1387,9 @@ def _agent_arun(
             wrapped=wrapped,
             is_continue=is_continue,
         )
+        models = models_for_agent(instance)
         _set_invocation_output(
-            invocation, result, capture_content, baseline, model
+            invocation, result, capture_content, baseline, models
         )
         invocation.stop()
         return result

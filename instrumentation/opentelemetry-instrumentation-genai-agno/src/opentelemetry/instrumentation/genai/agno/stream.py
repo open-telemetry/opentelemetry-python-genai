@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
@@ -126,6 +126,7 @@ class _AgentStreamMixin:
     _self_is_team: bool = False
     _self_team_run_id: str | None = None
     _self_model: Any = None
+    _self_models: tuple[Any, ...] = ()
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
@@ -187,6 +188,7 @@ class _AgentStreamMixin:
                 provider,
                 baseline=self._self_usage_baseline,
                 model=self._self_model,
+                models=self._self_models,
             )
 
         is_completed = event_name in (
@@ -288,6 +290,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         provider_fallback: str | None = None,
         is_team: bool = False,
         model: Any = None,
+        models: Sequence[Any] | None = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -299,7 +302,16 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         self._self_usage_baseline = baseline
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
-        self._self_model = model
+        self._self_models = (
+            tuple(models)
+            if models is not None
+            else ((model,) if model is not None else ())
+        )
+        self._self_model = (
+            model
+            if model is not None
+            else (self._self_models[0] if self._self_models else None)
+        )
 
 
 class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
@@ -315,6 +327,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         provider_fallback: str | None = None,
         is_team: bool = False,
         model: Any = None,
+        models: Sequence[Any] | None = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -326,7 +339,16 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         self._self_usage_baseline = baseline
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
-        self._self_model = model
+        self._self_models = (
+            tuple(models)
+            if models is not None
+            else ((model,) if model is not None else ())
+        )
+        self._self_model = (
+            model
+            if model is not None
+            else (self._self_models[0] if self._self_models else None)
+        )
 
 
 class _WorkflowStreamMixin:

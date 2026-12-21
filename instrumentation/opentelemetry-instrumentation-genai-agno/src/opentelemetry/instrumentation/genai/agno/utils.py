@@ -183,17 +183,19 @@ def record_token_usage(
     baseline: UsageBaseline | UnobservableUsage | None = None,
     messages: Sequence[Message] | None = None,
     model: Model | None = None,
+    models: Sequence[Model] | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
     ``provider`` is agno's ``RunOutput.model_provider``; it decides whether the
     cached prompt tokens sit outside ``input_tokens`` and whether reasoning
-    tokens sit outside ``output_tokens``. When the model is known its class
-    supplies the accounting policy, which matters for OpenAI-compatible
-    adapters configured with another provider label; per-model ``details``
-    entries use the same class rule when they match that model. Workflow
-    results carry a ``WorkflowMetrics`` with no token fields, and workflow
-    invocations carry no ``input_tokens``, so both are left alone.
+    tokens sit outside ``output_tokens``. Each candidate model supplies its
+    accounting policy for the per-model ``details`` entry matching its provider
+    and id, which matters for OpenAI-compatible adapters configured with another
+    provider label, fallback models sharing the ``model`` role, and parser or
+    output models. Workflow results carry a ``WorkflowMetrics`` with no token
+    fields, and workflow invocations carry no ``input_tokens``, so both are left
+    alone.
 
     ``baseline`` is the counters the run already reported when this span
     started. A continuation's result is cumulative for the whole run on every
@@ -213,6 +215,8 @@ def record_token_usage(
         metrics, _run_metrics_cls()
     ):
         return
+    candidate_models = _model_candidates(model, models)
+    primary_model = candidate_models[0] if candidate_models else None
     if (
         isinstance(baseline, UsageBaseline)
         and _run_metrics_details(metrics) is None
@@ -223,7 +227,9 @@ def record_token_usage(
                 if baseline.response is not None
                 else None
             )
-        added = _added_message_usage(messages, baseline, provider, model)
+        added = _added_message_usage(
+            messages, baseline, provider, primary_model
+        )
         if added is not None:
             input_tokens, output_tokens = added
             if not any((input_tokens, output_tokens)):
@@ -234,7 +240,7 @@ def record_token_usage(
                 invocation.output_tokens = output_tokens
             return
     input_tokens, output_tokens = _run_usage(
-        metrics, provider, baseline, model
+        metrics, provider, baseline, primary_model, candidate_models
     )
     if not any((input_tokens, output_tokens)):
         # All-zero metrics mean agno reported nothing, not that the run used
@@ -299,10 +305,11 @@ def _run_usage(
     provider: str | None,
     baseline: UsageBaseline | None = None,
     model: Model | None = None,
+    models: Sequence[Model] = (),
 ) -> tuple[int | None, int | None]:
     """The run's input and output tokens, normalized per model when possible."""
     per_model_input, per_model_output = _per_model_totals(
-        _run_metrics_details(metrics), baseline, model
+        _run_metrics_details(metrics), baseline, models
     )
     if per_model_input is not None and per_model_output is not None:
         return per_model_input, per_model_output
@@ -464,43 +471,88 @@ def usage_baseline(
     )
 
 
-def _model_for_usage_entry(
+def _model_candidates(
     model: Model | None,
-    role: str,
+    models: Sequence[Model] | None,
+) -> tuple[Model, ...]:
+    """Distinct model adapters in primary-first order."""
+    candidates: list[Model] = []
+    for candidate in (model, *(models or ())):
+        if candidate is not None and not any(
+            candidate is existing for existing in candidates
+        ):
+            candidates.append(candidate)
+    return tuple(candidates)
+
+
+def models_for_agent(instance: Any) -> tuple[Model, ...]:
+    """The distinct model adapters an agent or team can use in a run."""
+    candidates: list[Model] = []
+
+    def add(value: Any) -> None:
+        if value is None or isinstance(value, str):
+            return
+        if not callable(getattr(value, "get_provider", None)):
+            return
+        if not any(value is existing for existing in candidates):
+            candidates.append(cast("Model", value))
+
+    for attribute in (
+        "model",
+        "output_model",
+        "parser_model",
+        "reasoning_model",
+        "followup_model",
+        "memory_model",
+    ):
+        add(getattr(instance, attribute, None))
+
+    fallback_config = getattr(instance, "fallback_config", None)
+    for attribute in ("on_error", "on_rate_limit", "on_context_overflow"):
+        fallbacks = getattr(fallback_config, attribute, None)
+        if isinstance(fallbacks, (list, tuple)):
+            for fallback in cast("Sequence[Any]", fallbacks):
+                add(fallback)
+    fallback_models = getattr(instance, "fallback_models", None)
+    if isinstance(fallback_models, (list, tuple)):
+        for fallback in cast("Sequence[Any]", fallback_models):
+            add(fallback)
+    return tuple(candidates)
+
+
+def _model_for_usage_entry(
+    models: Sequence[Model],
     provider: str,
     model_id: str,
 ) -> Model | None:
-    """The agent model that produced a details entry, when it is known.
+    """The adapter that produced a per-model details entry.
 
-    ``OpenAILike(provider="Anthropic")`` reports the Anthropic label while
-    using the OpenAI usage schema, so the entry's provider string alone cannot
-    choose the normalization. The primary model covers the ``model`` role and
-    any entry whose id and provider match it.
+    The entry only records provider and id. The ``model`` details role also
+    includes fallback models, and parser or output models have their own
+    adapters, so match provider and id across every adapter the agent can use.
     """
-    if model is None:
-        return None
-    if role == "model":
-        return model
-    get_provider = getattr(model, "get_provider", None)
-    agent_provider = (
-        str(get_provider())
-        if callable(get_provider)
-        else str(getattr(model, "provider", "") or "")
-    )
-    agent_id = getattr(model, "id", None)
-    if str(agent_id) == str(model_id) and _normalize_provider(
-        agent_provider
-    ) == _normalize_provider(provider):
-        return model
+    entry_provider = _normalize_provider(provider)
+    for candidate in models:
+        get_provider = getattr(candidate, "get_provider", None)
+        candidate_provider = (
+            str(get_provider())
+            if callable(get_provider)
+            else str(getattr(candidate, "provider", "") or "")
+        )
+        candidate_id = getattr(candidate, "id", None)
+        if candidate_id is None or str(candidate_id) != str(model_id):
+            continue
+        if _normalize_provider(candidate_provider) == entry_provider:
+            return candidate
     return None
 
 
 def _per_model_totals(
     details: dict[str, list[ModelMetrics]] | None,
     baseline: UsageBaseline | None = None,
-    model: Model | None = None,
+    models: Sequence[Model] | None = None,
 ) -> tuple[int | None, int | None]:
-    """Sum input and output tokens per model, normalizing with each provider.
+    """Sum input and output tokens per model, normalizing with each adapter.
 
     With ``baseline``, only the tokens a model added since the baseline run are
     counted: a continuation reports the paused run's counts plus its own, and
@@ -509,6 +561,7 @@ def _per_model_totals(
     if not details:
         return None, None
     known = baseline.model_counters() if baseline is not None else {}
+    candidates = tuple(models or ())
     input_total = 0
     output_total = 0
     counted = False
@@ -520,7 +573,7 @@ def _per_model_totals(
         output_tokens = max(counters[3] - previous[3], 0)
         reasoning_tokens = max(counters[4] - previous[4], 0)
         counted = True
-        entry_model = _model_for_usage_entry(model, key[0], provider, key[2])
+        entry_model = _model_for_usage_entry(candidates, provider, key[2])
         input_total += (
             total_input_tokens(
                 input_tokens,

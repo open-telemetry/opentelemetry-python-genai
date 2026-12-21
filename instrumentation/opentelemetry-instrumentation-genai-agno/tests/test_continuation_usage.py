@@ -292,3 +292,297 @@ def test_openai_like_provider_override_uses_openai_usage_schema(
         span.attributes.get("gen_ai.usage.input_tokens"),
         span.attributes.get("gen_ai.usage.output_tokens"),
     ) == expected
+
+
+def test_resuming_existing_fork_by_run_id_keeps_usage_unobservable(
+    instrument_agno, span_exporter
+) -> None:
+    """Persistent fork lineage must not clear the baseline on resume by id."""
+    import agno.agent
+    from agno.agent import Agent
+    from agno.db.in_memory import InMemoryDb
+    from agno.models.response import ModelResponse, ToolExecution
+    from agno.tools import tool
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    if not hasattr(agno.agent, "_run") or not hasattr(
+        ToolExecution, "external_execution_required"
+    ):
+        pytest.skip("forked paused runs are Agno 3.x only")
+
+    @tool(external_execution=True)
+    def pause_tool(value: str) -> str:
+        """Pause the run for an external caller."""
+        raise AssertionError("external")
+
+    metrics_cls = message_metrics_cls()
+
+    def paused(call_id: str, input_tokens: int, output_tokens: int) -> Any:
+        return ModelResponse(
+            tool_executions=[
+                ToolExecution(
+                    tool_call_id=call_id,
+                    tool_name="pause_tool",
+                    tool_args={"value": call_id},
+                    external_execution_required=True,
+                )
+            ],
+            response_usage=metrics_cls(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+            ),
+        )
+
+    session_id = "forked-paused-session"
+    agent = Agent(
+        name="forked-paused-agent",
+        model=ScriptedModel(
+            [
+                paused("call_1", 6, 2),
+                paused("call_2", 9, 1),
+                ModelResponse(
+                    content="finished",
+                    response_usage=metrics_cls(
+                        input_tokens=4, output_tokens=3, total_tokens=7
+                    ),
+                ),
+            ]
+        ),
+        tools=[pause_tool],
+        db=InMemoryDb(),
+        session_id=session_id,
+    )
+    first = agent.run("start", session_id=session_id)
+    assert first.is_paused
+    first.tools_awaiting_external_execution[0].result = "done"
+    forked = agent.continue_run(
+        run_response=first, fork=True, session_id=session_id
+    )
+    assert forked.is_paused
+    assert forked.forked_from_run_id == first.run_id
+    forked.tools_awaiting_external_execution[0].result = "done"
+    agent.db.upsert_run(forked, session_id=session_id)
+    span_exporter.clear()
+
+    agent.continue_run(run_id=forked.run_id, session_id=session_id)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get("gen_ai.usage.input_tokens") is None
+    assert span.attributes.get("gen_ai.usage.output_tokens") is None
+
+
+def _usage_details(**details: Any) -> Any:
+    run_metrics_cls = _run_metrics_cls()
+    metrics = run_metrics_cls()
+    if not hasattr(metrics, "details"):
+        pytest.skip("per-model metrics details are Agno 3.x only")
+    from agno.metrics import ModelMetrics
+
+    return run_metrics_cls, {
+        role: [
+            ModelMetrics(
+                id=entry["id"],
+                provider=entry["provider"],
+                input_tokens=entry["input"],
+                output_tokens=entry["output"],
+                total_tokens=entry["input"] + entry["output"],
+                cache_read_tokens=entry.get("cache", 0),
+            )
+            for entry in entries
+        ]
+        for role, entries in details.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "fallback_provider",
+    ["OpenAI", "Anthropic"],
+)
+def test_fallback_model_usage_uses_fallback_adapter_policy(
+    instrument_agno,
+    span_exporter,
+    fallback_provider: str,
+) -> None:
+    """Fallback models share the ``model`` role but not the primary class."""
+    from agno.agent import RunOutput
+    from agno.models.openai.like import OpenAILike
+    from tests.mock_model import ScriptedModel
+
+    class Claude(ScriptedModel):
+        """Test double named like Agno's Anthropic adapter."""
+
+    RunMetrics, details = _usage_details(
+        model=[
+            {
+                "id": "claude-sonnet",
+                "provider": "Anthropic",
+                "input": 10,
+                "output": 1,
+            },
+            {
+                "id": "fallback-model",
+                "provider": fallback_provider,
+                "input": 1000,
+                "output": 10,
+                "cache": 800,
+            },
+        ]
+    )
+    fallback = OpenAILike(
+        id="fallback-model",
+        provider=fallback_provider,
+        base_url="http://localhost:1",
+    )
+    agent = Agent(
+        name="fallback-usage-agent",
+        model=Claude([], provider="Anthropic", model_id="claude-sonnet"),
+        fallback_models=[fallback],
+    )
+    metrics = RunMetrics(
+        input_tokens=1010, output_tokens=11, total_tokens=1021
+    )
+    metrics.details = details
+    output = RunOutput(
+        content="done", model_provider="Anthropic", metrics=metrics
+    )
+
+    with _patch_run(output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert (
+        span.attributes.get("gen_ai.usage.input_tokens"),
+        span.attributes.get("gen_ai.usage.output_tokens"),
+    ) == (1010, 11)
+
+
+def test_parser_model_usage_uses_parser_adapter_policy(
+    instrument_agno, span_exporter
+) -> None:
+    """A parser model with an overridden label keeps its OpenAI schema."""
+    from agno.agent import RunOutput
+    from agno.models.openai.like import OpenAILike
+
+    RunMetrics, details = _usage_details(
+        model=[
+            {
+                "id": "primary-openai",
+                "provider": "OpenAI",
+                "input": 20,
+                "output": 2,
+            }
+        ],
+        parser_model=[
+            {
+                "id": "parser-claude-compatible",
+                "provider": "Anthropic",
+                "input": 112,
+                "output": 8,
+                "cache": 100,
+            }
+        ],
+    )
+    agent = Agent(
+        name="parser-usage-agent",
+        model=OpenAILike(
+            id="primary-openai",
+            provider="OpenAI",
+            base_url="http://localhost:1",
+        ),
+        parser_model=OpenAILike(
+            id="parser-claude-compatible",
+            provider="Anthropic",
+            base_url="http://localhost:1",
+        ),
+    )
+    metrics = RunMetrics(
+        input_tokens=132,
+        output_tokens=10,
+        total_tokens=142,
+        cache_read_tokens=100,
+    )
+    metrics.details = details
+    output = RunOutput(
+        content="done", model_provider="OpenAI", metrics=metrics
+    )
+
+    with _patch_run(output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert (
+        span.attributes.get("gen_ai.usage.input_tokens"),
+        span.attributes.get("gen_ai.usage.output_tokens"),
+    ) == (132, 10)
+
+
+def test_stream_parser_model_usage_uses_parser_adapter_policy(
+    instrument_agno, span_exporter
+) -> None:
+    """The stream wrapper also resolves the parser adapter by provider and id."""
+    from agno.agent import RunCompletedEvent, RunStartedEvent
+    from agno.models.openai.like import OpenAILike
+
+    RunMetrics, details = _usage_details(
+        model=[
+            {
+                "id": "primary-openai",
+                "provider": "OpenAI",
+                "input": 20,
+                "output": 2,
+            }
+        ],
+        parser_model=[
+            {
+                "id": "parser-claude-compatible",
+                "provider": "Anthropic",
+                "input": 112,
+                "output": 8,
+                "cache": 100,
+            }
+        ],
+    )
+    metrics = RunMetrics(
+        input_tokens=132,
+        output_tokens=10,
+        total_tokens=142,
+        cache_read_tokens=100,
+    )
+    metrics.details = details
+    agent = Agent(
+        name="parser-stream-usage-agent",
+        model=OpenAILike(
+            id="primary-openai",
+            provider="OpenAI",
+            base_url="http://localhost:1",
+        ),
+        parser_model=OpenAILike(
+            id="parser-claude-compatible",
+            provider="Anthropic",
+            base_url="http://localhost:1",
+        ),
+    )
+
+    def fake_stream(*args: Any, **kwargs: Any) -> Any:
+        yield RunStartedEvent(run_id="run-1", model_provider="OpenAI")
+        yield RunCompletedEvent(run_id="run-1", metrics=metrics)
+
+    try:
+        import agno.agent._run  # noqa: F401
+
+        stream_patch = patch(
+            "agno.agent._run.run_dispatch", side_effect=fake_stream
+        )
+    except (ImportError, AttributeError):
+        stream_patch = patch.object(
+            Agent, "_run_stream", side_effect=fake_stream
+        )
+    with stream_patch:
+        list(agent.run("hello", stream=True))
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert (
+        span.attributes.get("gen_ai.usage.input_tokens"),
+        span.attributes.get("gen_ai.usage.output_tokens"),
+    ) == (132, 10)
