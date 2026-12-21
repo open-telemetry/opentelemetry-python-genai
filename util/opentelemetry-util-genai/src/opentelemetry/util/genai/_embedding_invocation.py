@@ -189,12 +189,14 @@ class EmbeddingInvocation(GenAIInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        if self._data.usage_input_tokens is not None:
-            return {
-                GenAI.GenAiTokenTypeValues.INPUT.value: self._data.usage_input_tokens
-            }
-        return {}
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        self._instruments.embeddings_input_tokens.record(
+            0 if self.input_tokens is None else self.input_tokens,
+            attributes=attributes,
+            context=self._span_context,
+        )
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (

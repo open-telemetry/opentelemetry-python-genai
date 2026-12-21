@@ -1,1 +1,0 @@
-Emit `gen_ai.client.inference.duration` instead of `gen_ai.client.operation.duration` for `InferenceInvocation`, leaving `gen_ai.client.operation.duration` for operations without a dedicated duration metric (such as `FetchResponseInvocation`).

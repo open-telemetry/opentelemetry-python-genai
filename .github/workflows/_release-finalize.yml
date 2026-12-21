@@ -112,10 +112,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/merge_changelog_to_main.sh
 
-      - name: Regenerate instrumentations README
-        if: inputs.sync_main
-        run: python ./scripts/generate_instrumentation_readme.py
-
       - name: Use CLA approved github bot
         if: inputs.sync_main
         run: .github/scripts/use-cla-approved-github-bot.sh
@@ -140,7 +136,7 @@ jobs:
           fi
 
           message="Finalize patch release for ${PACKAGE_NAME} v${VERSION}"
-          body="Copy patch changelog updates to main and regenerate instrumentation README for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
+          body="Copy patch changelog updates to main for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
           branch="otelbot/finalize-${PACKAGE_NAME}-${VERSION}"
 
           git commit -a -m "$message"

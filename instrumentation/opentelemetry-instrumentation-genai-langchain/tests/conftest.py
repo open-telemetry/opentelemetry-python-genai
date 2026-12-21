@@ -54,6 +54,7 @@ _DURATION_METRICS = {
     "invoke_workflow": "gen_ai.invoke_agent.duration",
     "retrieval": "gen_ai.retrieval.duration",
     "chat": "gen_ai.client.inference.duration",
+    "text_completion": "gen_ai.client.inference.duration",
 }
 
 
