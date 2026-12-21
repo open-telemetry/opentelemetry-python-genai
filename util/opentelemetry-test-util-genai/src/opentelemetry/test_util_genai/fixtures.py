@@ -23,7 +23,7 @@ Parametrized fixtures
 
 ``content_capture`` yields each ``ContentCapturingMode`` enum value in
 ``CONTENT_CAPTURE_MODES`` in turn (``NO_CONTENT`` and ``SPAN_ONLY``). It sets
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` for the duration of
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` for the duration of
 the test and restores the previous value afterwards. ``SPAN_AND_EVENT`` and
 ``EVENT_ONLY`` coverage lives in targeted per-package tests rather than the
 default matrix.
@@ -74,7 +74,7 @@ from opentelemetry.test_util_genai._setup_weaver import (
     weaver_config_file,
 )
 from opentelemetry.util.genai.environment_variables import (
-    OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import ContentCapturingMode
@@ -92,6 +92,19 @@ def _isolate_context() -> Iterator[None]:
         yield
     finally:
         detach(token)
+
+
+# The semconv registry is fetched from GitHub on first use, possibly inside a
+# cassette. Never record or block it.
+VCR_IGNORED_HOSTS = ("github.com", "codeload.github.com")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _vcr_ignore_github(request: pytest.FixtureRequest) -> None:
+    if not request.config.pluginmanager.hasplugin("vcr"):
+        return
+    vcr = request.getfixturevalue("vcr")
+    vcr.ignore_hosts = (*vcr.ignore_hosts, *VCR_IGNORED_HOSTS)
 
 
 # ─── In-memory exporters and providers ──────────────────────────────────────
@@ -225,25 +238,19 @@ def content_capture(
 ) -> Iterator[ContentCapturingMode]:
     """Parametrized fixture yielding each content-capture mode in turn.
 
-    Sets ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` for the test
+    Sets ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` for the test
     and restores the previous value afterwards.
     """
     mode: ContentCapturingMode = request.param
-    previous = os.environ.get(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
-    )
-    os.environ[OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT] = mode.name
+    previous = os.environ.get(OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT)
+    os.environ[OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT] = mode.name
     try:
         yield mode
     finally:
         if previous is None:
-            os.environ.pop(
-                OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, None
-            )
+            os.environ.pop(OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, None)
         else:
-            os.environ[OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT] = (
-                previous
-            )
+            os.environ[OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT] = previous
 
 
 # ─── Weaver live-check ──────────────────────────────────────────────────────
