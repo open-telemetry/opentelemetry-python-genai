@@ -50,8 +50,10 @@ from .test_responses import (
     SERVER_COMPACTION_STREAM_CASSETTE,
     ComputerCallOutput,
     ResponseComputerToolCall,
+    _assert_statusless_reasoning_content,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
+    _statusless_reasoning_transport,
     _supports_computer_call_response_output,
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
@@ -68,6 +70,8 @@ from .test_utils import (
     EXPECTED_TOOL_DEFINITIONS,
     EXPECTED_TOOL_LOOP_INPUT_MESSAGES,
     GEN_AI_CONVERSATION_COMPACTED,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
@@ -153,6 +157,39 @@ def _skip_if_not_latest():
         pytest.skip(
             "Responses create instrumentation only supports the latest experimental semconv path"
         )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("capture_content", [False, True])
+async def test_async_responses_create_with_statusless_reasoning(
+    request, span_exporter, log_exporter, content_mode, stream, capture_content
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_content
+        else "instrument_no_content"
+    )
+    async with AsyncOpenAI(
+        api_key="test_openai_api_key",
+        http_client=httpx.AsyncClient(
+            transport=_statusless_reasoning_transport(stream)
+        ),
+    ) as client:
+        if stream:
+            await _collect_completed_response(
+                await client.responses.create(
+                    model=DEFAULT_MODEL, input="Think", stream=True
+                )
+            )
+        else:
+            await client.responses.create(model=DEFAULT_MODEL, input="Think")
+
+    _assert_statusless_reasoning_content(
+        span_exporter,
+        log_exporter,
+        content_mode[1] if capture_content else "disabled",
+    )
 
 
 async def _collect_completed_response(stream):
@@ -272,6 +309,47 @@ async def test_async_responses_create_basic(
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GEN_AI_CONVERSATION_COMPACTED not in span.attributes
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "variant, tier_kwargs",
+    [
+        ("kwarg", {"service_tier": "auto"}),
+        ("extra_body", {"extra_body": {"service_tier": "auto"}}),
+        (
+            "extra_body_overrides_kwarg",
+            {
+                "service_tier": "default",
+                "extra_body": {"service_tier": "auto"},
+            },
+        ),
+    ],
+)
+async def test_async_responses_create_records_auto_service_tier(
+    span_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+    variant,
+    tier_kwargs,
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(
+        f"test_async_responses_create_auto_service_tier_{variant}.yaml"
+    ):
+        await async_openai_client.responses.create(
+            model=DEFAULT_MODEL,
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=USER_ONLY_PROMPT[0]["content"],
+            stream=False,
+            **tier_kwargs,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 @pytest.mark.asyncio()

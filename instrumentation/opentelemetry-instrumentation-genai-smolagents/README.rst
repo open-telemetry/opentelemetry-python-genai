@@ -41,8 +41,8 @@ A streamed call gets a ``chat`` span that stays open until the caller drains the
 deltas. This covers both ``stream_outputs=True`` on an agent and a direct
 ``generate_stream`` call. The span carries ``gen_ai.request.stream``, and the
 call also records the
-``gen_ai.client.operation.time_to_first_chunk`` and
-``gen_ai.client.operation.time_per_output_chunk`` metrics.
+``gen_ai.client.inference.time_to_first_chunk`` and
+``gen_ai.client.inference.time_per_output_chunk`` metrics.
 
 Known gaps:
 
