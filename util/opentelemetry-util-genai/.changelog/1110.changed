@@ -1,1 +1,0 @@
-BREAKING: Replace `gen_ai.prompt.variable.<key>` attributes with the structured `gen_ai.prompt.variables` object attribute on inference spans and events.

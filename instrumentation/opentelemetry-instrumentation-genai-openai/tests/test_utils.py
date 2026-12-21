@@ -63,6 +63,8 @@ GEN_AI_CONVERSATION_COMPACTED = "gen_ai.conversation.compacted"
 # in https://github.com/open-telemetry/semantic-conventions-genai/pull/353.
 GEN_AI_REQUEST_STREAM_CURSOR = "gen_ai.request.stream_cursor"
 GEN_AI_RESPONSE_STATUS = "gen_ai.response.status"
+GEN_AI_REQUEST_SERVICE_TIER = "gen_ai.request.service_tier"
+GEN_AI_RESPONSE_SERVICE_TIER = "gen_ai.response.service_tier"
 GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = (
     "gen_ai.usage.cache_creation.input_tokens"
 )
@@ -461,26 +463,11 @@ def assert_all_attributes(
     if server_port != 443 and server_port > 0:
         assert server_port == span.attributes[ServerAttributes.SERVER_PORT]
 
-    request_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
+    _assert_optional_attribute(
+        span, GEN_AI_REQUEST_SERVICE_TIER, request_service_tier
     )
     _assert_optional_attribute(
-        span,
-        request_service_tier_attr_name,
-        request_service_tier,
-    )
-
-    response_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_RESPONSE_SERVICE_TIER
-    )
-    _assert_optional_attribute(
-        span,
-        response_service_tier_attr_name,
-        response_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
 
@@ -547,9 +534,7 @@ def assert_fetch_response_attributes(
         span, GEN_AI_REQUEST_STREAM_CURSOR, stream_cursor
     )
     _assert_optional_attribute(
-        span,
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER,
-        response_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
 
@@ -1045,7 +1030,6 @@ def test_chat_invocation_records_max_tokens(
         handler,
         {"model": DEFAULT_MODEL, **request_kwargs},
         SimpleNamespace(),
-        capture_content=False,
     )
     invocation.stop()
 
