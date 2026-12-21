@@ -87,7 +87,7 @@ _FINALIZE = "finalize"
 
 
 @dataclass(slots=True)
-class _LMHistoryMetadata:
+class _LMResponseMetadata:
     response: Any = None
     usage: Any = None
     model: str | None = None
@@ -103,8 +103,8 @@ _active_embedding_invocation: ContextVar[EmbeddingInvocation | None] = (
 _async_embedder_fallback_pending: ContextVar[bool] = ContextVar(
     "_async_embedder_fallback_pending", default=False
 )
-_current_lm_history_entry: ContextVar[_LMHistoryMetadata | None] = ContextVar(
-    "_current_lm_history_entry", default=None
+_current_lm_response_metadata: ContextVar[_LMResponseMetadata | None] = (
+    ContextVar("_current_lm_response_metadata", default=None)
 )
 
 if TYPE_CHECKING:
@@ -125,7 +125,7 @@ if TYPE_CHECKING:
 @dataclass(slots=True)
 class _LMEntry:
     invocation: InferenceInvocation
-    history_token: Token[_LMHistoryMetadata | None]
+    metadata_token: Token[_LMResponseMetadata | None]
 
 
 @dataclass(slots=True)
@@ -232,13 +232,13 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
                 handler, instance, prompt, options
             )
             # Isolate per-call response metadata from concurrent calls on a shared LM.
-            history_token = _current_lm_history_entry.set(None)
+            metadata_token = _current_lm_response_metadata.set(None)
             self._enter_entry(
                 self._lm_entries,
                 call_id,
                 invocation,
-                _LMEntry(invocation, history_token),
-                lambda: _current_lm_history_entry.reset(history_token),
+                _LMEntry(invocation, metadata_token),
+                lambda: _current_lm_response_metadata.reset(metadata_token),
             )
 
         def on_lm_end(
@@ -251,7 +251,7 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
                 entry = self._lm_entries.pop(call_id, None)
             if entry is None:
                 return
-            history_entry = _current_lm_history_entry.get()
+            response_metadata = _current_lm_response_metadata.get()
             try:
                 _finish_invocation(
                     entry.invocation,
@@ -260,11 +260,11 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
                         handler,
                         entry.invocation,
                         outputs,
-                        history_entry=history_entry,
+                        response_metadata=response_metadata,
                     ),
                 )
             finally:
-                _current_lm_history_entry.reset(entry.history_token)
+                _current_lm_response_metadata.reset(entry.metadata_token)
 
         def on_tool_start(
             self, call_id: str, instance: Tool, inputs: dict[str, Any]
@@ -554,8 +554,8 @@ def _lm_finalize() -> Callable[..., Any]:
         lm = get_argument("lm", wrapped, args, kwargs)
         result = get_argument("result", wrapped, args, kwargs)
         if result is not None:
-            _current_lm_history_entry.set(
-                _LMHistoryMetadata(
+            _current_lm_response_metadata.set(
+                _LMResponseMetadata(
                     response=getattr(result, "responses", None),
                     usage=getattr(result, "usage", None),
                     model=getattr(lm, "model", None),
@@ -626,7 +626,7 @@ def _set_lm_invocation_response(
     handler: TelemetryHandler,
     invocation: InferenceInvocation,
     result: object,
-    history_entry: _LMHistoryMetadata | None = None,
+    response_metadata: _LMResponseMetadata | None = None,
 ) -> None:
     invocation.finish_reasons = []
     finish_reasons = invocation.finish_reasons
@@ -645,10 +645,13 @@ def _set_lm_invocation_response(
             if isinstance(result, _ProviderDataResponse)
             else None
         )
-        if history_entry is not None and history_entry.usage is not None:
+        if (
+            response_metadata is not None
+            and response_metadata.usage is not None
+        ):
             apply_usage_to_invocation(
                 invocation,
-                history_entry.usage,
+                response_metadata.usage,
                 provider_usage=provider_usage,
             )
         else:
@@ -683,9 +686,9 @@ def _set_lm_invocation_response(
         return
 
     # String-prompt LM calls return a list of outputs rather than a Response.
-    # Only use the history_entry captured for this invocation; never fall back
-    # to shared instance.history.
-    entry = history_entry
+    # Only use the response metadata captured for this invocation; never fall
+    # back to shared instance.history.
+    entry = response_metadata
     if entry is not None:
         resp_model = entry.response_model or entry.model
         if resp_model:

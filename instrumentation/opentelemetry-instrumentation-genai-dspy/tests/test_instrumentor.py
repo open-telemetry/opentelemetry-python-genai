@@ -616,7 +616,7 @@ def test_midflight_uninstrument_lm_finishes_span_with_metadata(
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == "gpt-4o-mini"
     assert attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 1
     assert attrs.get(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
-    assert dspy_patch._current_lm_history_entry.get() is None
+    assert dspy_patch._current_lm_response_metadata.get() is None
     assert not trace.get_current_span().get_span_context().is_valid
 
 
