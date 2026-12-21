@@ -27,9 +27,10 @@ Run
 
 The script prints the exported spans and then the question and scripted
 answer. Content capture is enabled in the example (``SPAN_ONLY``), so the
-retrieval span includes the query and documents, and the chat span includes
-the prompt and answer. The scripted model reports placeholder token usage and
-a ``stop`` finish reason; no provider call is made.
+retrieval span includes the query and each document's ID and score, and the
+chat span includes the prompt and answer. The scripted model reports
+placeholder token usage and a ``stop`` finish reason; no provider call is
+made.
 
 Expected output
 ---------------
