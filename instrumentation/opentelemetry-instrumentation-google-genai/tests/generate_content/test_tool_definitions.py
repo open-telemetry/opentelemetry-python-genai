@@ -63,14 +63,19 @@ def _run_sync_generate_content(
     content_capture: str,
     completion_hook: CompletionHook | None = None,
 ) -> None:
-    response = types.GenerateContentResponse(candidates=[])
+    response = types.GenerateContentResponse()
     method_name = "generate_content_stream" if stream else "generate_content"
+    inner_method = (
+        generate_content._SYNC_STREAM_MODEL_CALL_METHOD
+        if stream
+        else generate_content._SYNC_MODEL_CALL_METHOD
+    )
 
-    @wraps(getattr(Models, method_name))
+    @wraps(getattr(Models, inner_method))
     def call(*args: object, **kwargs: object) -> object:
         return iter([response]) if stream else response
 
-    monkeypatch.setattr(Models, method_name, call)
+    monkeypatch.setattr(Models, inner_method, call)
     with instrument(
         GoogleGenAiSdkInstrumentor(),
         tracer_provider=tracer_provider,

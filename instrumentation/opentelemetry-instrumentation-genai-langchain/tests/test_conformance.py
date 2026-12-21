@@ -31,6 +31,10 @@ from .conformance.multimodal import (
     OpenAIStandardBlockMultimodalScenario,
 )
 from .conformance.retrieval import RetrievalScenario
+from .conformance.text_completion import TextCompletionScenario
+from .conformance.text_completion_streaming import (
+    TextCompletionStreamingScenario,
+)
 from .conformance.tool_calling import (
     ToolCallingScenario,
     ToolResultErrorScenario,
@@ -43,6 +47,8 @@ from .conformance.workflow import WorkflowScenario
     [
         InferenceScenario(),
         InferenceStreamingScenario(),
+        TextCompletionScenario(),
+        TextCompletionStreamingScenario(),
         OpenAIMultimodalScenario(),
         OpenAIStandardBlockMultimodalScenario(),
         OpenAIResponsesInputImageScenario(),
