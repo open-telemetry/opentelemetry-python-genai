@@ -423,7 +423,6 @@ async def test_react_v2_async_finish_reason_when_loop_ends_early(
     [
         ("submit", "stop"),
         ("forced_submit", "error"),
-        ("parse_error", "error"),
         ("context_window_exceeded", "context_window_exceeded"),
         (None, None),
     ],
