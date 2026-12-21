@@ -90,7 +90,6 @@ class InferenceData(ContextData):
     request_temperature: float | None = None
     request_top_k: int | None = None
     request_top_p: float | None = None
-    response_cached: bool | None = None
     response_finish_reasons: list[str] | None = None
     response_id: str | None = None
     response_model: str | None = None
@@ -117,6 +116,7 @@ class InferenceData(ContextData):
     usage_text_output_tokens: int | None = None
     request_service_tier: str | None = None
     response_service_tier: str | None = None
+    response_cached: bool | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
