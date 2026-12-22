@@ -179,6 +179,91 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         self.assertNotIn(GenAI.GEN_AI_OUTPUT_MESSAGES, span_attrs)
         self.assertNotIn(GenAI.GEN_AI_SYSTEM_INSTRUCTIONS, span_attrs)
 
+    def test_cached_inference_event_sets_cached_and_omits_usage(self) -> None:
+        with patch("timeit.default_timer", return_value=100.0):
+            invocation = self.telemetry_handler.inference(
+                "test-provider", request_model="event-model"
+            )
+        invocation.response_model_name = "response-model"
+        invocation.response_id = "event-response-id"
+        invocation.input_tokens = 15
+        invocation.text_input_tokens = 10
+        invocation.output_tokens = 9
+        invocation.text_output_tokens = 6
+        invocation.cache_read_input_tokens = 4
+        invocation.text_cache_read_input_tokens = 2
+        invocation.cache_write_input_tokens = 3
+        invocation.thinking_tokens = 2
+        invocation.response_cached = True
+        with patch("timeit.default_timer", return_value=100.05):
+            invocation.record_stream_chunk()
+        invocation.stop()
+
+        (log,) = self.log_exporter.get_finished_logs()
+        log_record = log.log_record
+        self.assertEqual(
+            log_record.event_name, "gen_ai.client.inference.operation.details"
+        )
+        self.assertEqual(log_record.severity_number, SeverityNumber.DEBUG)
+        attrs = log_record.attributes
+        self.assertIsNotNone(attrs)
+        self.assertIs(attrs["gen_ai.response.cached"], True)
+        self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_MODEL], "response-model")
+        self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_ID], "event-response-id")
+        self.assertAlmostEqual(
+            attrs[GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK], 0.05, places=6
+        )
+        self.assertEqual(
+            [key for key in attrs if key.startswith("gen_ai.usage.")], []
+        )
+
+    def test_cached_inference_fail_event_sets_cached_and_omits_usage(
+        self,
+    ) -> None:
+        invocation = self.telemetry_handler.inference(
+            "test-provider", request_model="event-model"
+        )
+        invocation.input_tokens = 12
+        invocation.output_tokens = 4
+        invocation.cache_read_input_tokens = 3
+        invocation.cache_write_input_tokens = 2
+        invocation.thinking_tokens = 1
+        invocation.response_cached = True
+        invocation.fail(ValueError("boom"))
+
+        detail_events = [
+            log.log_record
+            for log in self.log_exporter.get_finished_logs()
+            if log.log_record.event_name
+            == "gen_ai.client.inference.operation.details"
+        ]
+        (log_record,) = detail_events
+        attrs = log_record.attributes
+        self.assertIsNotNone(attrs)
+        self.assertIs(attrs["gen_ai.response.cached"], True)
+        self.assertEqual(attrs[error_attributes.ERROR_TYPE], "ValueError")
+        self.assertEqual(
+            [key for key in attrs if key.startswith("gen_ai.usage.")], []
+        )
+
+    def test_uncached_inference_event_omits_cached_attribute(self) -> None:
+        for cached in (None, False):
+            invocation = self.telemetry_handler.inference(
+                "test-provider", request_model="event-model"
+            )
+            invocation.input_tokens = 10
+            invocation.output_tokens = 20
+            invocation.response_cached = cached
+            invocation.stop()
+
+        logs = self.log_exporter.get_finished_logs()
+        self.assertEqual(len(logs), 2)
+        for log in logs:
+            attrs = log.log_record.attributes
+            self.assertNotIn("gen_ai.response.cached", attrs)
+            self.assertEqual(attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 10)
+            self.assertEqual(attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 20)
+
     @patch.dict(
         os.environ,
         {

@@ -838,12 +838,15 @@ class _TimingSyncWrapper(SyncStreamWrapper):
 
 
 class _TimingAsyncWrapper(AsyncStreamWrapper):
-    def __init__(self, stream, invocation=None):
+    def __init__(self, stream, invocation=None, process_hook=None):
         super().__init__(stream, invocation=invocation)
         self._self_processed = []
+        self._self_process_hook = process_hook
 
     def _process_chunk(self, chunk):
         self._self_processed.append(chunk)
+        if self._self_process_hook is not None:
+            self._self_process_hook()
 
     def _on_stream_end(self):
         pass
@@ -1061,6 +1064,57 @@ def test_async_wrapper_records_no_chunk_metrics_for_non_inference_invocation(
         assert not _metric_names(reader) & _CHUNK_METRICS
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_wrapper_skips_chunk_metrics_when_cached_in_first_chunk(is_async):
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reader = InMemoryMetricReader()
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    with patch("timeit.default_timer", return_value=100.0):
+        invocation = handler.inference(
+            "prov", request_model="model", _attach_to_context=False
+        )
+
+    def mark_cached() -> None:
+        invocation.response_cached = True
+
+    with patch("timeit.default_timer", side_effect=iter([100.05, 100.1])):
+        if is_async:
+
+            async def drain():
+                wrapper = _TimingAsyncWrapper(
+                    _FakeAsyncStream(chunks=["a", "b"]),
+                    invocation=invocation,
+                    process_hook=mark_cached,
+                )
+                return [chunk async for chunk in wrapper]
+
+            assert asyncio.run(drain()) == ["a", "b"]
+        else:
+            wrapper = _TimingSyncWrapper(
+                _FakeSyncStream(chunks=["a", "b"]),
+                invocation=invocation,
+                process_hook=mark_cached,
+            )
+            assert list(wrapper) == ["a", "b"]
+
+    with patch("timeit.default_timer", return_value=100.2):
+        invocation.stop()
+
+    metric_names = _metric_names(reader)
+    assert "gen_ai.client.inference.duration" in metric_names
+    assert not metric_names & _CHUNK_METRICS
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.cached"] is True
+    assert span.attributes[
+        GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.05)
 
 
 @pytest.mark.parametrize(

@@ -61,11 +61,13 @@ from opentelemetry.util.genai.utils import (
 from opentelemetry.util.types import AttributeValue
 
 _GEN_AI_PROMPT_VARIABLES: Final = "gen_ai.prompt.variables"
+_GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 ContextToken: TypeAlias = Token[Context]
 
 __all__ = [
+    "_GEN_AI_RESPONSE_CACHED",
     "ContextData",
     "ContextToken",
     "GenAIInvocation",
@@ -403,6 +405,50 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             self.attributes.pop(k, None)
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
+
+    def _merge_cached_context_data(
+        self,
+        target: ContextData,
+        source: ContextData,
+        *,
+        outer_cached: bool | None,
+        inner_cached: bool | None,
+    ) -> None:
+        """Merge context data while keeping ``response_cached`` precedence over inner raw keys."""
+        if not source.attributes and not source.metric_attributes:
+            self._merge_context_data(target, source)
+            return
+        effective_cached = (
+            inner_cached if outer_cached is None else outer_cached
+        )
+        # Omitted typed keys are absent from _get_attributes()/_get_metric_attributes(),
+        # so track colliding inner raw keys explicitly before merging.
+        drop_usage = (
+            [
+                k
+                for k in source.attributes
+                if k.startswith("gen_ai.usage.")
+                and k.endswith("_tokens")
+                and k not in self.attributes
+            ]
+            if effective_cached
+            else ()
+        )
+        drop_cached_attr = (
+            outer_cached is False
+            and _GEN_AI_RESPONSE_CACHED not in self.attributes
+        )
+        drop_cached_metric = (
+            outer_cached is False
+            and _GEN_AI_RESPONSE_CACHED not in self.metric_attributes
+        )
+        self._merge_context_data(target, source)
+        for k in drop_usage:
+            self.attributes.pop(k, None)
+        if drop_cached_attr:
+            self.attributes.pop(_GEN_AI_RESPONSE_CACHED, None)
+        if drop_cached_metric:
+            self.metric_attributes.pop(_GEN_AI_RESPONSE_CACHED, None)
 
     def _record_token_metrics(
         self, attributes: dict[str, AttributeValue]

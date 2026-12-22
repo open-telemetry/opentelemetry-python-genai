@@ -25,6 +25,7 @@ from opentelemetry.util.genai._inference_base import (
 )
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
+    _GEN_AI_RESPONSE_CACHED,
     ContextData,
     Error,
     _is_active_completion_hook,
@@ -113,6 +114,7 @@ class InferenceData(ContextData):
     usage_text_output_tokens: int | None = None
     request_service_tier: str | None = None
     response_service_tier: str | None = None
+    response_cached: bool | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
@@ -312,6 +314,29 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.response_service_tier = value
 
     @property
+    def response_cached(self) -> bool | None:
+        """Whether the entire response was served from a response cache.
+
+        Set to ``True`` only for full-response cache hits, not partial hits or
+        prompt/prefix caching. When ``True``, records
+        ``gen_ai.response.cached`` as ``True`` on the span, details event,
+        duration, and per-operation token histograms, records ``0`` on those
+        token histograms, and omits ``gen_ai.usage.*`` attributes and
+        ``gen_ai.client.inference.usage.*`` counters.
+
+        Leave ``None`` when unknown; ``False`` is not emitted, but overrides a
+        nested invocation's ``True``. Streaming timing metrics are skipped only
+        for chunks recorded while this is ``True``, so set it by the first
+        chunk to omit them all; ``gen_ai.response.time_to_first_chunk`` is
+        still recorded when a chunk arrives.
+        """
+        return self.data.response_cached
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self.data.response_cached = value
+
+    @property
     def ttfc_seconds(self) -> float | None:
         return self.data.response_time_to_first_chunk
 
@@ -422,7 +447,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.request_stream = True
         self.data.response_time_to_first_chunk = self._ttfc_seconds
 
-        if not self._start_span:
+        if not self._start_span or self.data.response_cached:
             return
 
         attributes = self._get_metric_attributes()
@@ -445,6 +470,11 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 attributes=attributes,
                 context=self._span_context,
             )
+
+    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
+        if self.data.response_cached:
+            return {}
+        return super()._get_token_usage_attributes()
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         attrs = self._get_common_attributes()
@@ -496,6 +526,10 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
                 self.data.response_time_to_first_chunk,
             ),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self.data.response_cached else None,
+            ),
         )
         attrs.update({k: v for k, v in optional_attrs if v is not None})
         return attrs
@@ -512,7 +546,12 @@ class InferenceInvocation(_BaseInferenceInvocation):
         prompt_variable = self.data.prompt_variable
         tool_definitions = self.data.tool_definitions
 
-        self._merge_context_data(self.data, data)
+        self._merge_cached_context_data(
+            self.data,
+            data,
+            outer_cached=self.data.response_cached,
+            inner_cached=data.response_cached,
+        )
 
         if data.capture_content:
             self.data.input_messages = (
@@ -554,6 +593,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
             attrs[_GEN_AI_RESPONSE_SERVICE_TIER] = (
                 self.data.response_service_tier
             )
+        if self.data.response_cached:
+            attrs[_GEN_AI_RESPONSE_CACHED] = True
         if self.data.server_address is not None:
             attrs[server_attributes.SERVER_ADDRESS] = self.data.server_address
         if self.data.server_port is not None:
@@ -565,6 +606,17 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self, attributes: dict[str, AttributeValue]
     ) -> None:
         """Record aggregate histograms and positive modality-aware usage counters."""
+        if self.data.response_cached:
+            for histogram in (
+                self._instruments.inference_input_tokens,
+                self._instruments.inference_output_tokens,
+            ):
+                histogram.record(
+                    0,
+                    attributes=attributes,
+                    context=self._span_context,
+                )
+            return
         input_tokens = self.input_tokens
         if input_tokens is None:
             input_tokens = sum(

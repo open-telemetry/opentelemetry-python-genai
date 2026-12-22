@@ -6,6 +6,8 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -667,6 +669,289 @@ class TelemetryHandlerMetricsTest(TestBase):
             duration.attributes["gen_ai.response.service_tier"], "default"
         )
 
+    def _assert_no_usage_attributes(self, attrs: Any) -> None:
+        self.assertEqual(
+            [key for key in attrs if key.startswith("gen_ai.usage.")], []
+        )
+
+    def _assert_cached_inference_metrics(
+        self,
+        metrics: dict[str, list[Any]],
+        *,
+        expected_points: int = 1,
+        expected_duration: float | None = None,
+        error_type: str | None = None,
+        extra_metrics: set[str] | None = None,
+    ) -> None:
+        expected_names = {
+            "gen_ai.client.inference.duration",
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        } | (extra_metrics or set())
+        self.assertEqual(set(metrics), expected_names)
+
+        duration_points = metrics["gen_ai.client.inference.duration"]
+        self.assertEqual(len(duration_points), expected_points)
+        for point in duration_points:
+            self.assertEqual(point.count, 1)
+            if expected_duration is not None:
+                self.assertAlmostEqual(point.sum, expected_duration, places=6)
+            self.assertIs(point.attributes["gen_ai.response.cached"], True)
+            if error_type is not None:
+                self.assertEqual(point.attributes["error.type"], error_type)
+
+        for direction in ("input", "output"):
+            points = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(len(points), expected_points)
+            for point in points:
+                self.assertEqual(point.count, 1)
+                self.assertEqual(point.sum, 0)
+                self.assertIs(point.attributes["gen_ai.response.cached"], True)
+                if error_type is not None:
+                    self.assertEqual(
+                        point.attributes["error.type"], error_type
+                    )
+
+    def test_inference_response_cached_records_histograms_and_omits_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation.response_model_name = "model-v1"
+        invocation.response_id = "resp-123"
+        invocation.input_tokens = 30
+        invocation.text_input_tokens = 10
+        invocation.image_input_tokens = 8
+        invocation.audio_input_tokens = 6
+        invocation.output_tokens = 20
+        invocation.text_output_tokens = 7
+        invocation.image_output_tokens = 5
+        invocation.audio_output_tokens = 4
+        invocation.cache_read_input_tokens = 12
+        invocation.text_cache_read_input_tokens = 4
+        invocation.image_cache_read_input_tokens = 3
+        invocation.audio_cache_read_input_tokens = 2
+        invocation.cache_write_input_tokens = 5
+        invocation.thinking_tokens = 3
+        invocation.response_cached = True
+        self.assertIs(invocation.response_cached, True)
+
+        with patch("timeit.default_timer", return_value=1000.25):
+            invocation.stop()
+
+        (span,) = self.get_finished_spans()
+        attrs = span.attributes
+        self.assertIs(attrs["gen_ai.response.cached"], True)
+        self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_MODEL], "model-v1")
+        self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_ID], "resp-123")
+        self._assert_no_usage_attributes(attrs)
+        self._assert_cached_inference_metrics(
+            self._harvest_metrics(), expected_duration=0.25
+        )
+
+    def test_inference_response_cached_with_modality_only_and_zero_tokens(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        modality_only = handler.inference(
+            "prov", request_model="modality-only"
+        )
+        modality_only.text_input_tokens = 10
+        modality_only.text_output_tokens = 6
+        modality_only.text_cache_read_input_tokens = 3
+        modality_only.response_cached = True
+        modality_only.stop()
+
+        zero_tokens = handler.inference("prov", request_model="zero-tokens")
+        zero_tokens.input_tokens = 0
+        zero_tokens.output_tokens = 0
+        zero_tokens.response_cached = True
+        zero_tokens.stop()
+
+        spans = self.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        for span in spans:
+            self.assertIs(span.attributes["gen_ai.response.cached"], True)
+            self._assert_no_usage_attributes(span.attributes)
+
+        self._assert_cached_inference_metrics(
+            self._harvest_metrics(), expected_points=2
+        )
+
+    def test_inference_response_cached_false_and_unset_omit_attribute(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        for model, set_false in (
+            ("model-unset", False),
+            ("model-false", True),
+        ):
+            invocation = handler.inference("prov", request_model=model)
+            self.assertIsNone(invocation.response_cached)
+            invocation.input_tokens = 5
+            invocation.output_tokens = 7
+            if set_false:
+                invocation.response_cached = False
+            invocation.record_stream_chunk()
+            invocation.record_stream_chunk()
+            invocation.stop()
+
+        spans = self.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        for span in spans:
+            self.assertNotIn("gen_ai.response.cached", span.attributes)
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 5
+            )
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 7
+            )
+
+        metrics = self._harvest_metrics()
+        for name in (
+            "gen_ai.client.inference.duration",
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+            "gen_ai.client.inference.usage.input_tokens",
+            "gen_ai.client.inference.usage.output_tokens",
+            "gen_ai.client.inference.time_to_first_chunk",
+            "gen_ai.client.inference.time_per_output_chunk",
+        ):
+            points = metrics[name]
+            self.assertEqual(len(points), 2)
+            for point in points:
+                self.assertNotIn("gen_ai.response.cached", point.attributes)
+        for direction, expected in (("input", 5), ("output", 7)):
+            for point in metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]:
+                self.assertEqual(point.sum, expected)
+            for usage in metrics[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ]:
+                self.assertEqual(usage.value, expected)
+
+    def test_inference_response_cached_fail_records_error_and_omits_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation.input_tokens = 12
+        invocation.output_tokens = 4
+        invocation.cache_read_input_tokens = 3
+        invocation.cache_write_input_tokens = 2
+        invocation.thinking_tokens = 1
+        invocation.response_cached = True
+
+        with patch("timeit.default_timer", return_value=1000.5):
+            invocation.fail(ValueError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(span.attributes["error.type"], "ValueError")
+        self.assertIs(span.attributes["gen_ai.response.cached"], True)
+        self._assert_no_usage_attributes(span.attributes)
+        self._assert_cached_inference_metrics(
+            self._harvest_metrics(),
+            expected_duration=0.5,
+            error_type="ValueError",
+        )
+
+    def test_inference_response_cached_streaming_omits_timing_metrics(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        invocation.response_cached = True
+        with patch(
+            "timeit.default_timer",
+            side_effect=iter([1000.05, 1000.08, 1000.12]),
+        ):
+            for _ in range(3):
+                invocation.record_stream_chunk()
+        invocation.input_tokens = 8
+        invocation.output_tokens = 4
+        with patch("timeit.default_timer", return_value=1000.2):
+            invocation.stop()
+
+        (span,) = self.get_finished_spans()
+        self.assertIs(span.attributes["gen_ai.response.cached"], True)
+        self.assertIs(span.attributes[GenAI.GEN_AI_REQUEST_STREAM], True)
+        self.assertAlmostEqual(
+            span.attributes[GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK],
+            0.05,
+            places=6,
+        )
+        self._assert_no_usage_attributes(span.attributes)
+        self._assert_cached_inference_metrics(
+            self._harvest_metrics(), expected_duration=0.2
+        )
+
+    def test_inference_response_cached_set_after_first_chunk_skips_later_chunks(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=1000.0):
+            invocation = handler.inference("prov", request_model="model")
+        with patch("timeit.default_timer", return_value=1000.1):
+            invocation.record_stream_chunk()
+        invocation.response_cached = True
+        with patch("timeit.default_timer", return_value=1000.2):
+            invocation.record_stream_chunk()
+        invocation.input_tokens = 6
+        invocation.output_tokens = 3
+        with patch("timeit.default_timer", return_value=1000.3):
+            invocation.stop()
+
+        metrics = self._harvest_metrics()
+        self._assert_cached_inference_metrics(
+            metrics,
+            expected_duration=0.3,
+            extra_metrics={"gen_ai.client.inference.time_to_first_chunk"},
+        )
+        (ttfc,) = metrics["gen_ai.client.inference.time_to_first_chunk"]
+        self.assertEqual(ttfc.count, 1)
+        self.assertNotIn("gen_ai.response.cached", ttfc.attributes)
+
+    def test_inference_response_cached_records_metrics_when_unsampled(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=TracerProvider(sampler=ALWAYS_OFF),
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        self.assertFalse(invocation.span.is_recording())
+        invocation.input_tokens = 10
+        invocation.output_tokens = 5
+        invocation.response_cached = True
+        invocation.record_stream_chunk()
+        invocation.stop()
+
+        self._assert_cached_inference_metrics(self._harvest_metrics())
+
     def test_streaming_records_ttfc_span_attribute(self) -> None:
         handler = TelemetryHandler(
             tracer_provider=self.tracer_provider,
@@ -1019,6 +1304,179 @@ class TelemetryHandlerMetricsTest(TestBase):
         ]
         self.assertEqual(token_point.count, 1)
         self.assertEqual(token_point.sum, 0)
+
+    def test_embedding_response_cached_records_histograms_and_omits_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        for model, tokens in (("embed-pos", 100), ("embed-zero", 0)):
+            with patch("timeit.default_timer", return_value=1000.0):
+                invocation = handler.embedding(
+                    "embed-prov", request_model=model
+                )
+            invocation.response_model_name = f"{model}-v1"
+            invocation.dimension_count = 1536
+            invocation.input_tokens = tokens
+            invocation.response_cached = True
+            self.assertIs(invocation.response_cached, True)
+            with patch("timeit.default_timer", return_value=1000.1):
+                invocation.stop()
+
+        spans = self.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        for span in spans:
+            model = span.attributes[GenAI.GEN_AI_REQUEST_MODEL]
+            self.assertIs(span.attributes["gen_ai.response.cached"], True)
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_RESPONSE_MODEL], f"{model}-v1"
+            )
+            self.assertEqual(
+                span.attributes[GenAI.GEN_AI_EMBEDDINGS_DIMENSION_COUNT], 1536
+            )
+            self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
+
+        metrics = self._harvest_metrics()
+        self.assertEqual(
+            set(metrics),
+            {
+                "gen_ai.client.embeddings.duration",
+                "gen_ai.client.embeddings.operation.input_tokens",
+            },
+        )
+        duration_points = metrics["gen_ai.client.embeddings.duration"]
+        self.assertEqual(len(duration_points), 2)
+        for point in duration_points:
+            self.assertEqual(point.count, 1)
+            self.assertAlmostEqual(point.sum, 0.1, places=6)
+            self.assertIs(point.attributes["gen_ai.response.cached"], True)
+
+        token_points = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(len(token_points), 2)
+        for point in token_points:
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, 0)
+            self.assertIs(point.attributes["gen_ai.response.cached"], True)
+
+    def test_embedding_response_cached_false_and_unset_omit_attribute(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        cases = (
+            ("embed-unset", None, 25),
+            ("embed-false", False, 25),
+            ("embed-false-zero", False, 0),
+        )
+        for model, cached, tokens in cases:
+            invocation = handler.embedding("embed-prov", request_model=model)
+            self.assertIsNone(invocation.response_cached)
+            invocation.input_tokens = tokens
+            if cached is not None:
+                invocation.response_cached = cached
+            invocation.stop()
+
+        spans = self.get_finished_spans()
+        self.assertEqual(len(spans), len(cases))
+        spans_by_model = {
+            span.attributes[GenAI.GEN_AI_REQUEST_MODEL]: span for span in spans
+        }
+        for model, _, tokens in cases:
+            attrs = spans_by_model[model].attributes
+            self.assertNotIn("gen_ai.response.cached", attrs)
+            self.assertEqual(attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], tokens)
+
+        metrics = self._harvest_metrics()
+        for name in (
+            "gen_ai.client.embeddings.duration",
+            "gen_ai.client.embeddings.operation.input_tokens",
+        ):
+            self.assertEqual(len(metrics[name]), len(cases))
+            for point in metrics[name]:
+                self.assertNotIn("gen_ai.response.cached", point.attributes)
+        tokens_by_model = {
+            point.attributes[GenAI.GEN_AI_REQUEST_MODEL]: point.sum
+            for point in metrics[
+                "gen_ai.client.embeddings.operation.input_tokens"
+            ]
+        }
+        self.assertEqual(
+            tokens_by_model, {model: tokens for model, _, tokens in cases}
+        )
+
+    def test_embedding_response_cached_fail_records_error_and_omits_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        with patch("timeit.default_timer", return_value=2000.0):
+            invocation = handler.embedding(
+                "embed-prov", request_model="embed-model"
+            )
+        invocation.input_tokens = 42
+        invocation.response_cached = True
+        with patch("timeit.default_timer", return_value=2000.4):
+            invocation.fail(RuntimeError("boom"))
+
+        (span,) = self.get_finished_spans()
+        self.assertEqual(span.attributes["error.type"], "RuntimeError")
+        self.assertIs(span.attributes["gen_ai.response.cached"], True)
+        self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
+
+        metrics = self._harvest_metrics()
+        (duration,) = metrics["gen_ai.client.embeddings.duration"]
+        self.assertAlmostEqual(duration.sum, 0.4, places=6)
+        self.assertEqual(duration.attributes["error.type"], "RuntimeError")
+        self.assertIs(duration.attributes["gen_ai.response.cached"], True)
+
+        (token_point,) = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(token_point.count, 1)
+        self.assertEqual(token_point.sum, 0)
+        self.assertEqual(token_point.attributes["error.type"], "RuntimeError")
+        self.assertIs(token_point.attributes["gen_ai.response.cached"], True)
+
+    def test_embedding_response_cached_records_metrics_when_unsampled(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=TracerProvider(sampler=ALWAYS_OFF),
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.embedding(
+            "embed-prov", request_model="embed-model"
+        )
+        self.assertFalse(invocation.span.is_recording())
+        invocation.input_tokens = 25
+        invocation.response_cached = True
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        self.assertEqual(
+            set(metrics),
+            {
+                "gen_ai.client.embeddings.duration",
+                "gen_ai.client.embeddings.operation.input_tokens",
+            },
+        )
+        (duration,) = metrics["gen_ai.client.embeddings.duration"]
+        self.assertEqual(duration.count, 1)
+        self.assertIs(duration.attributes["gen_ai.response.cached"], True)
+        (token_point,) = metrics[
+            "gen_ai.client.embeddings.operation.input_tokens"
+        ]
+        self.assertEqual(token_point.count, 1)
+        self.assertEqual(token_point.sum, 0)
+        self.assertIs(token_point.attributes["gen_ai.response.cached"], True)
 
 
 class TelemetryHandlerToolMetricsTest(TestBase):

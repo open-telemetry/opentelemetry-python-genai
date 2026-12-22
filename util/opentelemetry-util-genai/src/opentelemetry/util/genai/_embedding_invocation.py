@@ -17,6 +17,7 @@ from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
+    _GEN_AI_RESPONSE_CACHED,
     ContextData,
     Error,
     GenAIInvocation,
@@ -44,6 +45,7 @@ class EmbeddingData(ContextData):
     embeddings_dimension_count: int | None = None
     request_encoding_formats: list[str] | None = None
     usage_input_tokens: int | None = None
+    response_cached: bool | None = None
 
 
 class EmbeddingInvocation(GenAIInvocation):
@@ -139,6 +141,23 @@ class EmbeddingInvocation(GenAIInvocation):
         self._data.response_model = value
 
     @property
+    def response_cached(self) -> bool | None:
+        """Whether the entire response was served from a response cache.
+
+        Set to ``True`` only for full-response cache hits, not partial batch
+        hits. When ``True``, records ``gen_ai.response.cached`` as ``True`` on
+        the span, duration, and input-token histograms, records ``0`` on the
+        input-token histogram, and omits ``gen_ai.usage.input_tokens`` from the
+        span. Leave ``None`` when unknown; ``False`` is not emitted, but
+        overrides a nested invocation's ``True``.
+        """
+        return self._data.response_cached
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self._data.response_cached = value
+
+    @property
     def dimension_count(self) -> int | None:
         return self._data.embeddings_dimension_count
 
@@ -169,7 +188,12 @@ class EmbeddingInvocation(GenAIInvocation):
 
         Outer (root) attributes take precedence over inner values.
         """
-        self._merge_context_data(self._data, data)
+        self._merge_cached_context_data(
+            self._data,
+            data,
+            outer_cached=self._data.response_cached,
+            inner_cached=data.response_cached,
+        )
 
     def _get_duration_histogram(self) -> Histogram:
         return self._instruments.embeddings_duration
@@ -179,6 +203,10 @@ class EmbeddingInvocation(GenAIInvocation):
             (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
             (GenAI.GEN_AI_REQUEST_MODEL, self._data.request_model),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self._data.response_cached else None,
+            ),
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
         )
@@ -193,7 +221,9 @@ class EmbeddingInvocation(GenAIInvocation):
         self, attributes: dict[str, AttributeValue]
     ) -> None:
         self._instruments.embeddings_input_tokens.record(
-            0 if self.input_tokens is None else self.input_tokens,
+            0
+            if self._data.response_cached or self.input_tokens is None
+            else self.input_tokens,
             attributes=attributes,
             context=self._span_context,
         )
@@ -219,7 +249,16 @@ class EmbeddingInvocation(GenAIInvocation):
                 self._data.request_encoding_formats,
             ),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
-            (GenAI.GEN_AI_USAGE_INPUT_TOKENS, self._data.usage_input_tokens),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self._data.response_cached else None,
+            ),
+            (
+                GenAI.GEN_AI_USAGE_INPUT_TOKENS,
+                None
+                if self._data.response_cached
+                else self._data.usage_input_tokens,
+            ),
         )
         return {
             key: value for key, value in optional_attrs if value is not None
