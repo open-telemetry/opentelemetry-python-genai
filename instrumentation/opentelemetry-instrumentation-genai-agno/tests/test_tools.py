@@ -25,6 +25,7 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.types import FunctionToolDefinition
 
 
@@ -566,6 +567,7 @@ def test_tool_call_execute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
     assert "error.type" not in span.attributes
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT)
@@ -667,6 +669,7 @@ def test_tool_call_aexecute_streaming_caller_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
     assert "error.type" not in span.attributes
     assert span.attributes.get(GenAIAttributes.GEN_AI_TOOL_CALL_RESULT) == "a"
 

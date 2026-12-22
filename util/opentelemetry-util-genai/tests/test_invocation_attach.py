@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.trace import get_current_span
+from opentelemetry.trace import StatusCode, get_current_span
 from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
@@ -296,6 +296,7 @@ async def test_async_stream_drained_in_other_task(
     if ending == "error":
         assert span.attributes["error.type"] == "ConnectionError"
     else:
+        assert span.status.status_code == StatusCode.UNSET
         assert "error.type" not in span.attributes
     assert _no_context_errors(caplog)
 

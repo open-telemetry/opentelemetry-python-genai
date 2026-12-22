@@ -271,7 +271,7 @@ async def test_sdk_detailed_usage(
     )
 
 
-# portkey-ai 1.x sync streams have neither ``with`` nor ``close()``.
+# portkey-ai sync streams before 1.11.2 have neither ``with`` nor ``close()``.
 _SYNC_STREAM_SUPPORTS_WITH = hasattr(_PortkeyStream, "__enter__")
 
 
