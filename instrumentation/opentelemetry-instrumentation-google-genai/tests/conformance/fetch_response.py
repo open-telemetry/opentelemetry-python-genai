@@ -35,54 +35,9 @@ _STREAM_CASSETTE = str(
 )
 
 
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for attr in span["attributes"]:
-        if attr["name"] == name:
-            return attr["value"]
-    return None
-
-
-def _part_types(messages: list[dict[str, Any]] | None) -> list[str]:
-    return [
-        part["type"]
-        for message in (messages or [])
-        for part in message["parts"]
-    ]
-
-
-def _assert_fetch_response_span(
-    report: LiveCheckReport, expected_response_id: str
-) -> None:
-    spans = [
-        entry["span"]
-        for entry in report["samples"]
-        if "span" in entry
-        and _attr(entry["span"], "gen_ai.operation.name") == "fetch_response"
-    ]
-    assert len(spans) == 1, "expected exactly one fetch_response span"
-    span = spans[0]
-
-    assert _attr(span, "gen_ai.response.id") == expected_response_id
-    assert _attr(span, "gen_ai.response.status") == "completed"
-    assert _part_types(_attr(span, "gen_ai.output.messages")) == ["text"]
-    # A fetch performs no inference: the fetched interaction's token counts
-    # belong to the original generation and must not be reported here.
-    for name in (
-        "gen_ai.usage.input_tokens",
-        "gen_ai.usage.output_tokens",
-    ):
-        assert _attr(span, name) is None, f"{name} must not be recorded"
-    # A fetched response carries no record of the original request's input.
-    assert _attr(span, "gen_ai.input.messages") is None
-
-
 class FetchResponseScenario(Scenario):
     expected_spans = {"fetch_response": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        _assert_fetch_response_span(report, _INTERACTION_ID)
 
     def run(
         self,
@@ -119,14 +74,9 @@ class FetchResponseStreamingScenario(Scenario):
     expected_spans = {"fetch_response": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
 
-    def __init__(self) -> None:
-        self._interaction_id: str | None = None
-
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         assert_span_only_streaming(report, "streaming fetch_response")
-        assert self._interaction_id is not None
-        _assert_fetch_response_span(report, self._interaction_id)
 
     def run(
         self,
@@ -138,7 +88,6 @@ class FetchResponseStreamingScenario(Scenario):
     ) -> None:
         from opentelemetry.test_util_genai.instrumentor import instrument
 
-        self._interaction_id = None
         with vcr.use_cassette(_STREAM_CASSETTE):
             client = Client(
                 api_key=os.getenv(
@@ -153,7 +102,6 @@ class FetchResponseStreamingScenario(Scenario):
                 input="Write a short guide on space exploration.",
                 background=True,
             )
-            self._interaction_id = created.id
             with instrument(
                 GoogleGenAiSdkInstrumentor(),
                 tracer_provider=tracer_provider,

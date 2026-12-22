@@ -16,6 +16,7 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_context import with_agent_name
 from opentelemetry.util.genai._agent_invocation_context import (
     GEN_AI_AGENT_INVOCATION_ROOT,
     has_active_agent_invocation,
@@ -157,6 +158,9 @@ class AgentInvocation(GenAIInvocation, ABC):
         self._agent_name: str | None = agent_name
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
+
+    def _build_span_context(self, context: Context) -> Context:
+        return with_agent_name(self._data.agent_name or None, context=context)
 
     @property
     def agent_name(self) -> str | None:
@@ -456,6 +460,7 @@ class _InternalAgentInvocation(AgentInvocation):
         self.tool_calls: int | None = None
 
     def _build_span_context(self, context: Context) -> Context:
+        context = super()._build_span_context(context)
         if self._is_root:
             return with_active_agent_invocation(context)
         return context

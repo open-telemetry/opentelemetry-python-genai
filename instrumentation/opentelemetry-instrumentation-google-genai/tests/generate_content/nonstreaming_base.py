@@ -7,12 +7,16 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from google.genai import errors as genai_errors
 from google.genai.types import (
+    CodeExecutionResult,
+    ExecutableCode,
     FunctionDeclarationDict,
     GenerateContentConfig,
     GenerateContentResponseUsageMetadata,
     GoogleMaps,
+    Language,
     MediaModality,
     ModalityTokenCount,
+    Outcome,
     Part,
     ToolDict,
 )
@@ -781,6 +785,60 @@ class NonStreamingTestCase(TestCase):
                     "parts": (
                         {"content": "Let me think.", "type": "reasoning"},
                         {"content": "It is sunny.", "type": "text"},
+                    ),
+                    "finish_reason": "",
+                },
+            ),
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_reports_code_execution_as_server_tool_parts(self):
+        self.configure_valid_response(
+            parts=[
+                Part(
+                    executable_code=ExecutableCode(
+                        code='print("one")\n', language=Language.PYTHON
+                    )
+                ),
+                Part(
+                    code_execution_result=CodeExecutionResult(
+                        outcome=Outcome.OUTCOME_OK, output="one\n"
+                    )
+                ),
+                Part(text="Printed one."),
+            ]
+        )
+        self.generate_content(
+            model="gemini-2.0-flash", contents="Run Python to print one."
+        )
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertEqual(
+            span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {
+                            "name": "code_execution",
+                            "server_tool_call": {
+                                "code": 'print("one")\n',
+                                "language": "PYTHON",
+                                "type": "code_execution",
+                            },
+                            "type": "server_tool_call",
+                        },
+                        {
+                            "server_tool_call_response": {
+                                "outcome": "OUTCOME_OK",
+                                "output": "one\n",
+                                "type": "code_execution",
+                            },
+                            "type": "server_tool_call_response",
+                        },
+                        {"content": "Printed one.", "type": "text"},
                     ),
                     "finish_reason": "",
                 },

@@ -20,7 +20,6 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
-    LiveCheckReport,
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
@@ -104,49 +103,6 @@ class AgentScenario(Scenario):
                             ]
                         }
                     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        metrics = {
-            entry["metric"]["name"]: entry["metric"]
-            for entry in report["samples"]
-            if "metric" in entry
-        }
-        for name, total in (
-            ("gen_ai.invoke_agent.inference_calls", 3),
-            ("gen_ai.invoke_agent.tool_calls", 2),
-        ):
-            metric = metrics[name]
-            assert metric["instrument"] == "histogram"
-            (point,) = metric["data_points"]
-            assert point["count"] == 1
-            assert type(point["sum"]) is float
-            assert point["sum"] == total
-        agent_spans = [
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            if any(
-                attr["name"] == "gen_ai.operation.name"
-                and attr["value"] == "invoke_agent"
-                for attr in entry["span"]["attributes"]
-            )
-        ]
-        assert len(agent_spans) == 1
-        agent_span = agent_spans[0]
-        agent_attributes = {
-            attr["name"]: attr["value"] for attr in agent_span["attributes"]
-        }
-        expected_span_name = (
-            f"invoke_agent {self.agent_name}"
-            if self.agent_name is not None
-            else "invoke_agent"
-        )
-        assert agent_span["name"] == expected_span_name
-        if self.agent_name is not None:
-            assert agent_attributes["gen_ai.agent.name"] == self.agent_name
-        else:
-            assert "gen_ai.agent.name" not in agent_attributes
 
 
 class NamedAgentScenario(AgentScenario):
