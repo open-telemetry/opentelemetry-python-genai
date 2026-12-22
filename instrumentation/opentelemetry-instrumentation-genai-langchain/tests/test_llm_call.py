@@ -894,6 +894,25 @@ def test_chat_anthropic_claude_sonnet_llm_call(
 
 
 @pytest.mark.vcr()
+def test_chat_anthropic_model_kwargs_service_tier(
+    span_exporter, start_instrumentation, chat_anthropic_claude_sonnet
+):
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model_kwargs": {"service_tier": "standard_only"}}
+    )
+    llm.invoke(
+        [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "standard_only"
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
+
+
+@pytest.mark.vcr()
 def test_chat_anthropic_claude_sonnet_tool_call(
     span_exporter, start_instrumentation, chat_anthropic_claude_sonnet
 ):

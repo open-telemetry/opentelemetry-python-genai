@@ -1514,6 +1514,14 @@ async def test_chat_error(
         ({"service_tier": "flex", "extra_body": {"seed": 1}}, "flex"),
         ({"service_tier": "flex", "extra_body": {"service_tier": None}}, None),
         ({"service_tier": ""}, None),
+        ({"model_kwargs": {"service_tier": "standard_only"}}, "standard_only"),
+        (
+            {
+                "service_tier": "auto",
+                "model_kwargs": {"service_tier": "standard_only"},
+            },
+            "auto",
+        ),
         ({}, None),
     ],
 )

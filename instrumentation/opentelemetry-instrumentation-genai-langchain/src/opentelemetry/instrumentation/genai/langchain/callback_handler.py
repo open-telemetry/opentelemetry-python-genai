@@ -194,7 +194,14 @@ def _request_service_tier(params: Mapping[str, Any]) -> str | None:
     extra_body = params.get("extra_body")
     if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
         return _service_tier(cast(Mapping[str, Any], extra_body))
-    return _service_tier(params)
+    if "service_tier" in params:
+        return _service_tier(params)
+    # langchain-anthropic keeps constructor model_kwargs nested, under
+    # per-call parameters.
+    model_kwargs = params.get("model_kwargs")
+    if isinstance(model_kwargs, Mapping):
+        return _service_tier(cast(Mapping[str, Any], model_kwargs))
+    return None
 
 
 def _response_service_tier(source: Mapping[str, Any] | None) -> str | None:
