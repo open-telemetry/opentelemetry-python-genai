@@ -301,7 +301,9 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
     def test_failed_fetch_records_original_usage_only_on_span(self) -> None:
         self._assert_fetch_usage_on_span_only(ValueError("failed after usage"))
 
-    def test_completed_poll_and_later_read_count_usage_once(self) -> None:
+    def test_fetches_keep_usage_on_spans_when_chat_usage_is_unset(
+        self,
+    ) -> None:
         with self.handler.inference(
             "openai", request_model="gpt-4o-mini"
         ) as chat:
@@ -309,8 +311,6 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
                 poll.input_tokens = 25
                 poll.output_tokens = 12
             chat.response_id = RESPONSE_ID
-            chat.input_tokens = poll.input_tokens
-            chat.output_tokens = poll.output_tokens
 
         with self._fetch_response() as later:
             later.input_tokens = 25
@@ -323,27 +323,47 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
             self.assertEqual(
                 span.attributes[GenAI.GEN_AI_RESPONSE_ID], RESPONSE_ID
             )
+        self.assertFalse(
+            any(k.startswith("gen_ai.usage.") for k in inference.attributes)
+        )
+        for span in (completed, reread):
             self.assertEqual(
-                span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 25
+                span.attributes[GenAI.GEN_AI_OPERATION_NAME], "fetch_response"
             )
-            self.assertEqual(
-                span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 12
-            )
+            for key, expected in (
+                (GenAI.GEN_AI_USAGE_INPUT_TOKENS, 25),
+                (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, 12),
+            ):
+                self.assertIs(type(span.attributes[key]), int)
+                self.assertEqual(span.attributes[key], expected)
 
         metrics = self._get_metrics()
-        for direction, total in (("input", 25), ("output", 12)):
-            (counter,) = metrics[
-                f"gen_ai.client.inference.usage.{direction}_tokens"
-            ].data.data_points
-            self.assertEqual(counter.value, total)
+        token_histograms = (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        )
+        self.assertEqual(
+            set(metrics),
+            {
+                "gen_ai.client.operation.duration",
+                "gen_ai.client.inference.duration",
+                *token_histograms,
+            },
+        )
+        (duration,) = metrics[
+            "gen_ai.client.operation.duration"
+        ].data.data_points
+        self.assertEqual(duration.count, 2)
+        self.assertEqual(
+            duration.attributes[GenAI.GEN_AI_OPERATION_NAME], "fetch_response"
+        )
+        for name in token_histograms:
+            (point,) = metrics[name].data.data_points
             self.assertEqual(
-                counter.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
+                point.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
             )
-            (histogram,) = metrics[
-                f"gen_ai.client.inference.operation.{direction}_tokens"
-            ].data.data_points
-            self.assertEqual(histogram.count, 1)
-            self.assertEqual(histogram.sum, total)
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, 0)
 
     def test_suppressed_fetch_keeps_zero_totals_and_omits_zero_details(
         self,
