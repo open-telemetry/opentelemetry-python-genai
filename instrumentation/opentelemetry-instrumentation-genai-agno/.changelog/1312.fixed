@@ -1,0 +1,1 @@
+Tool streams dropped before completion now end with `error.type` `_OTHER` instead of `GeneratorExit`.

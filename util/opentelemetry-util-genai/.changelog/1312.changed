@@ -1,0 +1,1 @@
+`SyncStreamWrapper` and `AsyncStreamWrapper` support `with` / `async with` only when the wrapped stream does, and no longer close a stream on exit that the application didn't close.

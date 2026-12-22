@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing, closing, nullcontext
 from functools import wraps
@@ -118,6 +119,7 @@ def _assert_finished_spans(
     caller: Span,
     expected_operation: str,
     ending: str,
+    abandoned: bool = False,
 ) -> None:
     invocation_span, caller_span = span_exporter.get_finished_spans()
     assert invocation_span.context == sdk_span.get_span_context()
@@ -128,6 +130,10 @@ def _assert_finished_spans(
         invocation_span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == expected_operation
     )
+    if abandoned:
+        assert invocation_span.status.status_code == StatusCode.ERROR
+        assert invocation_span.attributes[ERROR_TYPE] == "_OTHER"
+        return
     # ``generate_content_stream`` returns a plain generator: a caller error
     # only reaches it as ``close()``, which ends the span successfully.
     failed = ending == "stream_error" or (
@@ -264,6 +270,9 @@ def test_sync_stream_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "managed", [True, False], ids=["managed", "unmanaged"]
+)
 async def test_async_stream_context(
     monkeypatch: pytest.MonkeyPatch,
     tracer_provider: TracerProvider,
@@ -272,6 +281,7 @@ async def test_async_stream_context(
     span_exporter: InMemorySpanExporter,
     expected_operation: str,
     ending: str,
+    managed: bool,
 ) -> None:
     tracer = tracer_provider.get_tracer(__name__)
     sdk_span: Span | None = None
@@ -372,7 +382,9 @@ async def test_async_stream_context(
         async def consume() -> None:
             try:
                 async with (
-                    aclosing(stream)
+                    nullcontext()
+                    if not managed
+                    else aclosing(stream)
                     if expected_operation == "generate_content"
                     else stream
                 ):
@@ -400,10 +412,24 @@ async def test_async_stream_context(
         if raised is not None:
             assert raised.value is error
         assert len(received) == (2 if ending == "drain" else 1)
-        assert cleanup_spans == [sdk_span]
+        left_open = not managed and ending in ("close", "caller_error")
+        if left_open:
+            # Nothing closes a stream the caller leaves open, so the span ends
+            # only when the stream is dropped.
+            assert sdk_span.is_recording()
+            del stream
+            gc.collect()
+            assert not cleanup_spans
+        else:
+            assert cleanup_spans == [sdk_span]
         assert context.get_current() is before
         assert not sdk_span.is_recording()
 
     _assert_finished_spans(
-        span_exporter, sdk_span, caller, expected_operation, ending
+        span_exporter,
+        sdk_span,
+        caller,
+        expected_operation,
+        ending,
+        abandoned=left_open,
     )
