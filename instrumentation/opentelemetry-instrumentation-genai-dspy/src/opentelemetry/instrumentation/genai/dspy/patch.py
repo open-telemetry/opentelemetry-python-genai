@@ -124,7 +124,6 @@ if TYPE_CHECKING:
     from dspy.retrievers.retrieve import Retrieve
 
     _RetrieverInstance = Retrieve | ColBERTv2 | Embeddings
-    _AgentNameFn = Callable[[Module], str]
     _FinishReasonFn = Callable[[Prediction], str | None]
     _BoundFunctionWrapper = BoundFunctionWrapper[Any, Any]
     _FunctionWrapper = FunctionWrapper[Any, Any]
@@ -319,20 +318,12 @@ def patch_dspy(handler: TelemetryHandler) -> None:
     _wrap_function(
         _REACT_MODULE,
         f"{_REACT_CLASS}.forward",
-        _react_forward(
-            handler,
-            _react_agent_name(react_v2_type),
-            react_finish_reason,
-        ),
+        _react_forward(handler, react_finish_reason),
     )
     _wrap_function(
         _REACT_MODULE,
         f"{_REACT_CLASS}.aforward",
-        _react_aforward(
-            handler,
-            _react_agent_name(react_v2_type),
-            react_finish_reason,
-        ),
+        _react_aforward(handler, react_finish_reason),
     )
 
     # DSPy 3.5 makes ReActV2 a thin subclass of ReAct without its own forward;
@@ -342,21 +333,13 @@ def patch_dspy(handler: TelemetryHandler) -> None:
             _wrap_function(
                 _REACT_V2_MODULE,
                 f"{_REACT_V2_CLASS}.forward",
-                _react_forward(
-                    handler,
-                    lambda _instance: "dspy.ReActV2",
-                    _react_v2_finish_reason,
-                ),
+                _react_forward(handler, _react_v2_finish_reason),
             )
         if "aforward" in react_v2_type.__dict__:
             _wrap_function(
                 _REACT_V2_MODULE,
                 f"{_REACT_V2_CLASS}.aforward",
-                _react_aforward(
-                    handler,
-                    lambda _instance: "dspy.ReActV2",
-                    _react_v2_finish_reason,
-                ),
+                _react_aforward(handler, _react_v2_finish_reason),
             )
 
     try:
@@ -1035,12 +1018,9 @@ def _start_agent_invocation(
     instance: Module,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-    agent_name: str,
     wrapped: Callable[..., Any],
 ) -> LocalAgentInvocation:
-    invocation = handler.invoke_local_agent(
-        agent_name=agent_name, _attach_to_context=False
-    )
+    invocation = handler.invoke_local_agent(_attach_to_context=False)
     if handler.should_capture_content():
         agent_inputs = _extract_agent_inputs(wrapped, args, kwargs)
         if agent_inputs:
@@ -1054,15 +1034,6 @@ def _start_agent_invocation(
     tools: Any = getattr(instance, "tools", None)
     invocation.tool_definitions = prepare_tool_definitions(tools)
     return invocation
-
-
-def _react_agent_name(react_v2_cls: type | None) -> _AgentNameFn:
-    def resolve(instance: Module) -> str:
-        if react_v2_cls is not None and isinstance(instance, react_v2_cls):
-            return "dspy.ReActV2"
-        return "dspy.ReAct"
-
-    return resolve
 
 
 def _react_finish_reason(result: Prediction) -> str:
@@ -1112,7 +1083,6 @@ def _set_agent_invocation_output(
 
 def _react_forward(
     handler: TelemetryHandler,
-    agent_name: _AgentNameFn,
     finish_reason: _FinishReasonFn,
 ) -> Callable[..., Any]:
     def traced_method(
@@ -1122,7 +1092,7 @@ def _react_forward(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name(instance), wrapped
+            handler, instance, args, kwargs, wrapped
         )
         with invocation:
             result = wrapped(*args, **kwargs)
@@ -1136,7 +1106,6 @@ def _react_forward(
 
 def _react_aforward(
     handler: TelemetryHandler,
-    agent_name: _AgentNameFn,
     finish_reason: _FinishReasonFn,
 ) -> Callable[..., Any]:
     async def traced_method(
@@ -1146,7 +1115,7 @@ def _react_aforward(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation = _start_agent_invocation(
-            handler, instance, args, kwargs, agent_name(instance), wrapped
+            handler, instance, args, kwargs, wrapped
         )
         with invocation:
             result = await wrapped(*args, **kwargs)

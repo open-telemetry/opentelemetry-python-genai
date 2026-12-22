@@ -107,7 +107,7 @@ Enabling message content
 
 Message content such as the contents of the prompt, completion, function arguments and return values
 are not captured by default. To capture message content, set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of the following values:
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of the following values:
 
 - ``span_only`` - capture content on *span* attributes.
 - ``event_only`` - capture content on *event* attributes.
@@ -132,7 +132,7 @@ Uploading prompts and completions
 
 To enable the built-in upload hook, set:
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to an ``fsspec``-compatible URI/path
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``).
 
