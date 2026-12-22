@@ -39,6 +39,7 @@ from .conformance.responses_conversation import ResponsesConversationScenario
 from .conformance.responses_fetch import (
     ResponsesFetchScenario,
     ResponsesFetchStreamingScenario,
+    ResponsesFetchUsageScenario,
 )
 from .conformance.responses_server_tool_calling import (
     ResponsesServerToolCallingScenario,
@@ -71,6 +72,7 @@ from .conformance.tool_calling import ToolCallingScenario
         ResponsesConversationScenario(),
         ResponsesCompactionScenario(),
         ResponsesFetchScenario(),
+        ResponsesFetchUsageScenario(),
         ResponsesFetchStreamingScenario(),
         ResponsesStreamScenario(),
         ResponsesStreamingScenario(),
