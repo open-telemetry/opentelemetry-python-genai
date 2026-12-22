@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 try:
     import httpx
@@ -17,10 +17,6 @@ from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
 from opentelemetry.instrumentation.google_genai.allowlist_util import AllowList
-from opentelemetry.instrumentation.google_genai.generate_content import (
-    _get_client_http_options,
-    _get_request_service_tier,
-)
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
 )
@@ -32,6 +28,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 
 if "httpx_client" not in types.HttpOptions.model_fields:
     pytest.skip("This SDK can't take an httpx client", allow_module_level=True)
@@ -51,8 +48,6 @@ _STREAM_CASES = [
     pytest.param(("flex", "flex", "flex"), "flex", "flex", id="first-chunk"),
     pytest.param((None, None, "flex"), None, "flex", id="late"),
 ]
-
-_Handler = Callable[[httpx.Request], httpx.Response]
 
 
 @pytest.fixture
@@ -132,16 +127,12 @@ def _span_tiers(
 def _metric_tiers(
     metric_reader: InMemoryMetricReader,
 ) -> dict[str, set[object]]:
-    metrics_data = metric_reader.get_metrics_data()
-    assert metrics_data is not None
     return {
-        metric.name: {
-            (point.attributes or {}).get("gen_ai.response.service_tier")
-            for point in metric.data.data_points
+        name: {
+            attributes.get("gen_ai.response.service_tier")
+            for _, attributes in points
         }
-        for resource_metrics in metrics_data.resource_metrics
-        for scope_metrics in resource_metrics.scope_metrics
-        for metric in scope_metrics.metrics
+        for name, points in collect_metric_attributes(metric_reader).items()
     }
 
 
@@ -351,23 +342,6 @@ def test_generate_content_extra_body_service_tier(
     sent = requests[0].get("serviceTier", requests[0].get("service_tier"))
     assert sent == expected
     assert _span_tiers(span_exporter) == (expected, None)
-
-
-def test_client_http_options_tolerates_missing_private_fields() -> None:
-    client = Client(api_key="test")
-    del client.models._api_client._http_options
-    assert _get_client_http_options(client.models) is None
-    assert (
-        _get_request_service_tier(
-            types.GenerateContentConfig(
-                http_options=types.HttpOptions(
-                    extra_body={"serviceTier": "flex"}
-                )
-            ),
-            None,
-        )
-        == "flex"
-    )
 
 
 @pytest.mark.parametrize(

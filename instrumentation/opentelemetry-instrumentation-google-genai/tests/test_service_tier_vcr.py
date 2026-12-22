@@ -22,6 +22,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 
 _MODEL = "gemini-2.5-flash"
 _API_KEY = "test_google_genai_api_key"
@@ -55,16 +56,12 @@ def _assert_tiers(
     assert span.attributes.get("gen_ai.request.service_tier") == "flex"
     assert span.attributes.get("gen_ai.response.service_tier") == "flex"
 
-    metrics_data = metric_reader.get_metrics_data()
-    assert metrics_data is not None
     tiers = {
-        metric.name: {
-            (point.attributes or {}).get("gen_ai.response.service_tier")
-            for point in metric.data.data_points
+        name: {
+            attributes.get("gen_ai.response.service_tier")
+            for _, attributes in points
         }
-        for resource_metrics in metrics_data.resource_metrics
-        for scope_metrics in resource_metrics.scope_metrics
-        for metric in scope_metrics.metrics
+        for name, points in collect_metric_attributes(metric_reader).items()
     }
     assert "gen_ai.client.inference.duration" in tiers
     assert (
