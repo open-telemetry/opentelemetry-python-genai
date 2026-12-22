@@ -145,7 +145,7 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   [`OpenAIInstrumentor`](../../instrumentation/opentelemetry-instrumentation-genai-openai/src/opentelemetry/instrumentation/genai/openai/__init__.py)):
   `_instrument` resolves `kwargs.get("completion_hook") or load_completion_hook()` and passes it to
   the `TelemetryHandler` (an explicit `instrument(completion_hook=…)` takes precedence over the
-  `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` env var). Flag instrumentations that define their own
+  `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` env var). Flag instrumentations that define their own
   hook interface, call `on_completion` directly, wrap the hook in `try/except`, drop the
   `load_completion_hook()` fallback, or fail to thread `completion_hook` through `instrument()`.
 - Message content, prompts, and tool call arguments must only be set through the util's content
@@ -164,15 +164,17 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   invocation during reads, and an override bypasses that guard.
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
-  Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_self_*`
-  attributes, `_attach_to_context`
+  Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
+  `_finalize_on_close`, `_finalize_on_aclose`, `_self_*` attributes, `_attach_to_context`
   ([#1105](https://github.com/open-telemetry/opentelemetry-python-genai/issues/1105)). See
   [private APIs](../../instrumentation/AGENTS.md#private-apis).
 - Instrumentation should not change what a call returns or when its work happens. Flag: work the SDK
   didn't do (materializing a result early to build telemetry — stay lazy); a changed return type
   (`isinstance`/`__class__` should still resolve to the original; `wrapt.ObjectProxy` is the usual
-  way); and replacement functions missing `@functools.wraps(original)`. Full transparency isn't
-  always reachable — prefer the least intrusive option that works.
+  way); replacement functions missing `@functools.wraps(original)`; and public (non-`_`) members
+  added to a proxy returned to the user, which show up on the user's object and can shadow SDK
+  attributes. Full transparency isn't always reachable — prefer the least intrusive option that
+  works.
 - Agent and workflow invocations start when the wrapped call starts, not later (e.g. on the first
   stream read or after the library normalizes its input). Starting the span at call time is not SDK
   work done early. Flag deferred starts.

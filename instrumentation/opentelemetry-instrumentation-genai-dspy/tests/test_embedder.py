@@ -81,7 +81,7 @@ def test_sync_embedder_custom_callable_batch(
         for sm in rm.scope_metrics
         for m in sm.metrics
     ]
-    assert "gen_ai.client.operation.duration" in metric_names
+    assert "gen_ai.client.embeddings.duration" in metric_names
 
 
 def test_sync_embedder_single_string_input(
@@ -260,8 +260,8 @@ def test_sync_embedder_hosted_model(
         for sm in rm.scope_metrics
         for m in sm.metrics
     ]
-    assert "gen_ai.client.operation.duration" in metric_names
-    assert "gen_ai.client.token.usage" in metric_names
+    assert "gen_ai.client.embeddings.duration" in metric_names
+    assert "gen_ai.client.embeddings.operation.input_tokens" in metric_names
 
 
 @pytest.mark.anyio

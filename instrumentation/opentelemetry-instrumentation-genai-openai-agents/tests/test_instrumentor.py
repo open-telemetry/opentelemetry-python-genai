@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, NonCallableMock
 
@@ -14,6 +15,7 @@ import pytest
 from openai.types.responses import Response, ResponseCompletedEvent
 
 from opentelemetry import trace
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.instrumentation.genai.openai_agents import (
     OpenAIAgentsInstrumentor,
 )
@@ -33,6 +35,8 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 
 def _registered_processors() -> tuple:
@@ -1123,6 +1127,160 @@ async def test_spans_are_current_only_inside_their_work(
     assert tool_span.parent.span_id == agent_span.context.span_id
     assert current["model"] == [agent_span.context.span_id] * 2
     assert current["tool"] == [tool_span.context.span_id]
+
+
+@pytest.mark.parametrize(
+    ("sdk_agent_name", "ambient_mode", "expected_agent_name"),
+    [
+        ("sdk_parent", "missing", "sdk_parent"),
+        ("sdk_parent", "conflicting", "sdk_parent"),
+        ("", "conflicting", None),
+    ],
+    ids=["missing-ambient", "conflicting-ambient", "empty-sdk-parent"],
+)
+def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
+    sdk_agent_name: str,
+    ambient_mode: str,
+    expected_agent_name: str | None,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    other_handler = TelemetryHandler(tracer_provider=sampling_tracer_provider)
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("sdk_parent_lookup"),
+            agents.agent_span(name=sdk_agent_name),
+        ):
+            if ambient_mode == "missing":
+                token = attach(Context())
+                try:
+                    with agents.function_span(name="get_weather"):
+                        pass
+                finally:
+                    detach(token)
+            else:
+                with other_handler.invoke_local_agent(
+                    agent_name="wrong_ambient"
+                ):
+                    with agents.function_span(name="get_weather"):
+                        pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    if expected_agent_name is None:
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
+    else:
+        assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+        assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_AGENT_NAME]
+            == expected_agent_name
+        )
+
+
+@pytest.mark.parametrize("via_intermediate", [False, True])
+def test_function_span_under_agent_sets_agent_name_at_span_start(
+    via_intermediate: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("agent_name_at_start"),
+            agents.agent_span(name="weather_specialist"),
+            agents.handoff_span(
+                from_agent="triage", to_agent="weather_specialist"
+            )
+            if via_intermediate
+            else nullcontext(),
+        ):
+            if via_intermediate:
+                # Clear OTel context so this exercises SDK parent_id traversal
+                # through the intermediate span rather than ambient fallback.
+                token = attach(Context())
+                try:
+                    with agents.function_span(name="get_weather"):
+                        pass
+                finally:
+                    detach(token)
+            else:
+                with agents.function_span(name="get_weather"):
+                    pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
+    assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_AGENT_NAME], str)
+
+
+@pytest.mark.parametrize("nested_under_named_agent", [False, True])
+def test_function_span_under_unnamed_agent_omits_agent_name(
+    nested_under_named_agent: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("unnamed_agent"),
+            agents.agent_span(name="outer_agent")
+            if nested_under_named_agent
+            else nullcontext(),
+            agents.agent_span(name=""),
+            agents.function_span(name="get_weather"),
+        ):
+            pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
 
 
 def test_function_span_inherits_trace_group_id_as_conversation_id(

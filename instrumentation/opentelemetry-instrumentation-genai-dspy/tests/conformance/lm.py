@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 import dspy
-from tests.stream_program import StreamProgram
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
@@ -99,8 +98,14 @@ class FakeLM(dspy.LM):
 class LMScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.cache_read.input_tokens",
+        "gen_ai.client.inference.usage.cache_write.input_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -125,14 +130,39 @@ class LMScenario(Scenario):
             content_capture="SPAN_ONLY",
         ):
             lm = FakeLM(responses=["Paris"])
-            lm("What is the capital of France?")
+            lm(
+                dspy.lm15.Request(
+                    model=lm.model,
+                    messages=[
+                        dspy.lm15.Message(
+                            role="user",
+                            parts=[
+                                dspy.lm15.TextPart(
+                                    text="What is the capital of France?"
+                                ),
+                                dspy.lm15.AudioPart(
+                                    data="aGVsbG8=",
+                                    media_type="audio/wav",
+                                ),
+                                dspy.lm15.VideoPart(
+                                    data="aGVsbG8=",
+                                    media_type="video/mp4",
+                                ),
+                            ],
+                        )
+                    ],
+                )
+            )
 
 
 class LMResponsesScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -176,11 +206,29 @@ class LMResponsesScenario(Scenario):
             assert server.requests[0]["path"] == "/v1/responses"
 
 
+class _StreamProgram(dspy.Module):
+    def __init__(self, lm: dspy.LM) -> None:
+        super().__init__()
+        self.lm = lm
+
+    def forward(self, request: dspy.lm15.Request) -> dspy.Prediction:
+        response = self.lm(request)
+        text = "".join(
+            part.text
+            for part in response.message.parts
+            if isinstance(part, dspy.lm15.TextPart)
+        )
+        return dspy.Prediction(answer=text)
+
+
 class LMStreamingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -221,11 +269,31 @@ class LMStreamingScenario(Scenario):
                 max_tokens=40,
             )
             stream_fn = dspy.streamify(
-                StreamProgram(lm),
+                _StreamProgram(lm),
                 is_async_program=False,
                 async_streaming=False,
             )
-            items = list(stream_fn(question="Describe the weather."))
+            items = list(
+                stream_fn(
+                    request=dspy.lm15.Request(
+                        model=lm.model,
+                        messages=[
+                            dspy.lm15.Message(
+                                role="user",
+                                parts=[
+                                    dspy.lm15.TextPart(
+                                        text="Describe the weather."
+                                    ),
+                                    dspy.lm15.AudioPart(
+                                        data="aGVsbG8=",
+                                        media_type="audio/wav",
+                                    ),
+                                ],
+                            )
+                        ],
+                    )
+                )
+            )
             assert len(items) > 1
             assert isinstance(items[-1], dspy.Prediction)
             assert items[-1].answer == "This is a mock streamed response."

@@ -181,6 +181,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import decode_base64
 
+from .generate_content import merge_modality_tokens
+
 _logger = logging.getLogger(__name__)
 
 
@@ -327,7 +329,13 @@ def _apply_usage(
     if not hop_usages:
         return
     invocation.input_tokens = _sum_tokens(
-        usage.total_input_tokens for usage in hop_usages
+        _sum_tokens(
+            (
+                usage.total_input_tokens,
+                _get_field(usage, "total_tool_use_tokens"),
+            )
+        )
+        for usage in hop_usages
     )
     # total_output_tokens excludes thoughts; output_tokens must be the full
     # output count including reasoning tokens.
@@ -344,7 +352,11 @@ def _apply_usage(
             usage.total_thought_tokens for usage in hop_usages
         )
         invocation.set_input_tokens(
-            _modality_tokens(hop_usages, "input_tokens_by_modality")
+            _modality_tokens(
+                hop_usages,
+                "input_tokens_by_modality",
+                "tool_use_tokens_by_modality",
+            )
         )
         invocation.set_output_tokens(
             _modality_tokens(hop_usages, "output_tokens_by_modality")
@@ -360,25 +372,24 @@ def _sum_tokens(counts: Iterable[int | None]) -> int | None:
 
 
 def _modality_tokens(
-    hop_usages: Sequence[Usage], name: str
+    hop_usages: Sequence[Usage], *names: str
 ) -> ModalityTokens | None:
-    totals: dict[str, int | None] = {}
-    reported = False
+    groups: list[ModalityTokens | None] = []
     for usage in hop_usages:
-        entries = _get_field(usage, name)
-        if entries is None:
-            continue
-        reported = True
-        for entry in entries:
-            modality = _get_field(entry, "modality") or ""
-            tokens = _get_field(entry, "tokens")
-            if modality not in totals:
-                totals[modality] = tokens
-            else:
-                totals[modality] = _sum_tokens((totals[modality], tokens))
-    if not reported:
-        return None
-    return list(totals.items())
+        for name in names:
+            entries = _get_field(usage, name)
+            if entries is None:
+                continue
+            groups.append(
+                [
+                    (
+                        _get_field(entry, "modality") or "",
+                        _get_field(entry, "tokens"),
+                    )
+                    for entry in entries
+                ]
+            )
+    return merge_modality_tokens(*groups)
 
 
 def _get_field(obj: Any, name: str) -> Any:
@@ -944,6 +955,10 @@ class InteractionsStreamWrapper(
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncInteractionsStreamWrapper(
     _CreateStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -959,6 +974,10 @@ class AsyncInteractionsStreamWrapper(
         self._self_hop_usages = []
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 def _maybe_json(value: str) -> Any:
@@ -1244,6 +1263,10 @@ class FetchInteractionStreamWrapper(
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncFetchInteractionStreamWrapper(
     _FetchStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -1260,6 +1283,10 @@ class AsyncFetchInteractionStreamWrapper(
         self._self_invocation = invocation
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 _GENERIC_TOOL_TYPES = frozenset(
@@ -1496,7 +1523,7 @@ _TRUE_STREAM_STRINGS = frozenset({"1", "true", "yes", "on", "t", "y"})
 
 
 def _requests_stream(value: object) -> bool:
-    """Whether the SDK sends a create request with this ``stream`` as streaming.
+    """Whether the SDK sends a request with this ``stream`` as streaming.
 
     Google GenAI >= 2.9.0 validates ``stream`` as a pydantic bool and rejects
     other values before sending; older SDKs stream on any truthy value.
@@ -1610,6 +1637,7 @@ def _start_interactions_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
+    streaming = _requests_stream(_get_field(request, "stream"))
     if agent := _get_field(request, "agent"):
         invocation: InferenceInvocation | RemoteAgentInvocation = (
             telemetry_handler.invoke_remote_agent(
@@ -1617,6 +1645,7 @@ def _start_interactions_invocation(
                 request_model=_get_field(request, "model"),
                 server_address=server_address,
                 agent_name=agent,
+                request_stream=True if streaming else None,
                 _attach_to_context=False,
             )
         )
@@ -1628,12 +1657,10 @@ def _start_interactions_invocation(
             error_type_resolver=resolve_error_type,
             _attach_to_context=False,
         )
-    # Raw-response streams are returned unparsed, never reaching the stream
-    # wrapper that would otherwise flag the request.
-    if isinstance(invocation, InferenceInvocation) and _requests_stream(
-        _get_field(request, "stream")
-    ):
-        invocation.request_stream = True
+        # Raw-response streams are returned unparsed, never reaching the stream
+        # wrapper that would otherwise flag the request.
+        if streaming:
+            invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
     input_capture: _PendingInputCapture | None = None
@@ -1844,12 +1871,11 @@ def _start_fetch_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
-    streaming = bool(kwargs.get("stream"))
-    # gen_ai.request.stream is not part of the fetch_response span's attributes;
-    # a resumed fetch is identified by gen_ai.request.stream_cursor instead.
+    streaming = _requests_stream(kwargs.get("stream"))
     invocation = telemetry_handler.fetch_response(
         provider=provider,
         response_id=interaction_id,
+        request_stream=True if streaming else None,
         server_address=server_address,
         error_type_resolver=resolve_error_type,
         _attach_to_context=False,

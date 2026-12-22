@@ -16,7 +16,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 from .test_utils import (
     COMPLETION_MODEL,
@@ -51,7 +50,7 @@ def _duration_point(metric_reader):
     duration_metric = next(
         m
         for m in metrics[0].scope_metrics[0].metrics
-        if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        if m.name == "gen_ai.client.inference.duration"
     )
     (point,) = duration_metric.data.data_points
     return point

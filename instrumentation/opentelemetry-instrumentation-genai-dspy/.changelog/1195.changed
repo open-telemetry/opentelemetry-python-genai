@@ -1,0 +1,1 @@
+BREAKING: Stop setting hardcoded `dspy.ReAct` and `dspy.ReActV2` values as `gen_ai.agent.name`, changing agent span names to `invoke_agent` and omitting `gen_ai.agent.name` from `invoke_agent` and child `execute_tool` spans and metrics per semantic conventions.

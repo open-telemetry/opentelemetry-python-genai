@@ -4,21 +4,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from collections.abc import AsyncIterator, Iterator
 from types import AsyncGeneratorType, GeneratorType
 from typing import Any
 from uuid import UUID, uuid4
 
+import openai
 import pytest
-from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.callbacks import (
+    AsyncCallbackManagerForLLMRun,
+    BaseCallbackHandler,
+    CallbackManagerForLLMRun,
+)
 from langchain_core.callbacks.manager import CallbackManager
+from langchain_core.language_models.llms import LLM
 from langchain_core.runnables import (
     RunnableGenerator,
     RunnableLambda,
     RunnableParallel,
 )
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI, OpenAI
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.langchain import _run_context
@@ -53,6 +60,54 @@ def _model(clients: Any, **kwargs: Any) -> ChatOpenAI:
         http_async_client=clients.ahttp,
         **kwargs,
     )
+
+
+def _llm(clients: Any) -> OpenAI:
+    return OpenAI(
+        model="test-model",
+        api_key="test",
+        http_client=clients.http,
+        http_async_client=clients.ahttp,
+    )
+
+
+class _CompletionCallLLM(LLM):
+    """Has no native streaming, so LangChain streams it through invoke."""
+
+    client: openai.OpenAI
+    async_client: openai.AsyncOpenAI
+
+    @property
+    def _llm_type(self) -> str:
+        return "completion-call"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model_name": "test-model"}
+
+    def _call(
+        self,
+        prompt: str,
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> str:
+        response = self.client.completions.create(
+            model="test-model", prompt=prompt
+        )
+        return response.choices[0].text
+
+    async def _acall(
+        self,
+        prompt: str,
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> str:
+        response = await self.async_client.completions.create(
+            model="test-model", prompt=prompt
+        )
+        return response.choices[0].text
 
 
 def _assert_no_runs() -> None:
@@ -252,6 +307,125 @@ async def test_chat_stream_failure_and_close(
             model_span.attributes[error_attributes.ERROR_TYPE]
             == "ConnectionError"
         )
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "ending", ["complete", "provider_error", "caller_error", "close"]
+)
+async def test_text_completion_stream_ending(
+    clients, span_exporter, tracer_provider, asynchronous: bool, ending: str
+) -> None:
+    error = ConnectionError("stream failed")
+    if ending == "provider_error":
+        clients.stream_error = error
+    llm = _llm(clients)
+    with tracer_provider.get_tracer("test").start_as_current_span(
+        "request"
+    ) as root:
+        before = context.get_current()
+        stream = llm.astream("hello") if asynchronous else llm.stream("hello")
+        if ending == "complete":
+            chunks = []
+            if asynchronous:
+                async for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
+            else:
+                for chunk in stream:
+                    assert context.get_current() is before
+                    chunks.append(chunk)
+            assert "".join(chunks) == "answer"
+        elif ending == "caller_error":
+            with pytest.raises(ConnectionError) as raised:
+                if asynchronous:
+                    async with contextlib.aclosing(stream):
+                        await anext(stream)
+                        assert context.get_current() is before
+                        raise error
+                else:
+                    with contextlib.closing(stream):
+                        next(stream)
+                        assert context.get_current() is before
+                        raise error
+            assert raised.value is error
+        elif ending == "close":
+            if asynchronous:
+                await anext(stream)
+                assert context.get_current() is before
+                await stream.aclose()
+            else:
+                next(stream)
+                assert context.get_current() is before
+                stream.close()
+        else:
+            with pytest.raises(ConnectionError) as raised:
+                if asynchronous:
+                    async for _ in stream:
+                        assert context.get_current() is before
+                else:
+                    for _ in stream:
+                        assert context.get_current() is before
+            assert raised.value is error
+        assert context.get_current() is before
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.name == "text_completion test-model"
+    assert model_span.parent == root.get_span_context()
+    (http,) = _spans(span_exporter, _HTTP_SCOPE)
+    _child(http, model_span)
+    if ending == "complete":
+        assert model_span.status.status_code == StatusCode.UNSET
+        assert model_span.attributes["gen_ai.response.finish_reasons"] == (
+            "stop",
+        )
+    elif ending in ("caller_error", "close"):
+        assert model_span.status.status_code == StatusCode.ERROR
+        assert (
+            model_span.attributes[error_attributes.ERROR_TYPE]
+            == "GeneratorExit"
+        )
+    else:
+        assert model_span.status.status_code == StatusCode.ERROR
+        assert (
+            model_span.attributes[error_attributes.ERROR_TYPE]
+            == "ConnectionError"
+        )
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_text_completion_stream_without_native_streaming(
+    clients, span_exporter, tracer_provider, asynchronous: bool
+) -> None:
+    llm = _CompletionCallLLM(
+        client=clients.openai, async_client=clients.aopenai
+    )
+    with tracer_provider.get_tracer("test").start_as_current_span(
+        "request"
+    ) as root:
+        before = context.get_current()
+        chunks = []
+        if asynchronous:
+            async for chunk in llm.astream("hello"):
+                assert context.get_current() is before
+                chunks.append(chunk)
+        else:
+            for chunk in llm.stream("hello"):
+                assert context.get_current() is before
+                chunks.append(chunk)
+        assert chunks == ["answer"]
+        assert context.get_current() is before
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.name == "text_completion test-model"
+    assert model_span.parent == root.get_span_context()
+    assert model_span.status.status_code == StatusCode.UNSET
+    (http,) = _spans(span_exporter, _HTTP_SCOPE)
+    _child(http, model_span)
     _assert_no_runs()
 
 
