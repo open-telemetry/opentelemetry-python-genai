@@ -379,6 +379,14 @@ via Weaver live-check. Each scenario module defines a subclass of
 `expected_spans`, `expected_metrics`, and implements
 `run(*, tracer_provider, meter_provider, logger_provider, vcr)`.
 
+Do not duplicate unit tests in `Scenario.validate()`. Weaver checks attribute
+names, value types, span names, metric instruments, and content schemas, and
+the base `validate()` checks `expected_spans` counts and `expected_metrics`.
+Leave exact attribute values, message payloads, metric sums, and negative
+assertions to unit tests. Override `validate()` only when Weaver cannot
+require an optional attribute or message part on its own, such as non-text
+part types, tool parts, or `gen_ai.tool.definitions`.
+
 Ship a scenario for **every** semconv operation the library emits, even an
 operation currently blocked by a util-genai or semconv gap. Skipping the
 scenario hides the gap; writing it records the gap (as a declared violation
