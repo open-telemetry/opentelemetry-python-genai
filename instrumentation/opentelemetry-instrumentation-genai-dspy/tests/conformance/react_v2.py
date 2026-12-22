@@ -27,6 +27,8 @@ def add(x: int, y: int) -> int:
 
 
 class MockSyncPredictV2:
+    signature = dspy.Signature({})
+
     def __init__(self) -> None:
         self.count = 0
 

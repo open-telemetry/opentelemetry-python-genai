@@ -26,7 +26,10 @@ def _dummy_embedder(texts: list[str], **kwargs: Any) -> list[list[float]]:
 
 class EmbedderScenario(Scenario):
     expected_spans = {"embeddings": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = (
+        "gen_ai.client.embeddings.duration",
+        "gen_ai.client.embeddings.operation.input_tokens",
+    )
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
@@ -65,8 +68,8 @@ class EmbedderScenario(Scenario):
 class HostedEmbedderScenario(Scenario):
     expected_spans = {"embeddings": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.embeddings.duration",
+        "gen_ai.client.embeddings.operation.input_tokens",
     )
 
     def run(
@@ -77,36 +80,10 @@ class HostedEmbedderScenario(Scenario):
         logger_provider: LoggerProvider,
         vcr: Any,
     ) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock, patch
-
-        def _fake_embedding(
-            model: str, input: list[str], **kwargs: Any
-        ) -> SimpleNamespace:
-            return SimpleNamespace(
-                model="text-embedding-3-small-2024",
-                data=[{"embedding": [0.1, 0.2, 0.3, 0.4, 0.5]} for _ in input],
-                usage=SimpleNamespace(prompt_tokens=len(input) * 3),
-            )
-
-        fake_litellm = SimpleNamespace(
-            cache=None,
-            embedding=MagicMock(side_effect=_fake_embedding),
-        )
+        from ..conftest import run_mock_server
 
         with (
-            patch.object(
-                dspy.clients.embedding,
-                "_get_litellm",
-                return_value=fake_litellm,
-                create=True,
-            ),
-            patch.object(
-                dspy.clients.embedding,
-                "litellm",
-                fake_litellm,
-                create=True,
-            ),
+            run_mock_server() as server,
             instrument(
                 DSPyInstrumentor(),
                 tracer_provider=tracer_provider,
@@ -119,6 +96,7 @@ class HostedEmbedderScenario(Scenario):
                 "openai/text-embedding-3-small",
                 caching=False,
                 encoding_format="float",
-                api_base="https://api.openai.com:443/v1",
+                api_base=server.url,
+                api_key="local-test-key",
             )
             embedder(["hello", "world"])

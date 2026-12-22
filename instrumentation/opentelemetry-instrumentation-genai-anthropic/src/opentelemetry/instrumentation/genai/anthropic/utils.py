@@ -7,17 +7,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from io import IOBase
+from os import PathLike
 from typing import TYPE_CHECKING, Any, cast
 
 from anthropic.types import (
-    InputJSONDelta,
     RedactedThinkingBlock,
     ServerToolUseBlock,
     TextBlock,
-    TextDelta,
     ThinkingBlock,
-    ThinkingDelta,
     ToolUseBlock,
 )
 
@@ -55,6 +54,7 @@ if TYPE_CHECKING:
     from anthropic.types.beta import (
         BetaContentBlock,
         BetaContentBlockParam,
+        BetaRawContentBlockDelta,
         BetaRedactedThinkingBlock,
         BetaTextBlock,
         BetaThinkingBlock,
@@ -122,12 +122,10 @@ def is_anthropic_async_stream(value: object) -> bool:
 @dataclass
 class StreamBlockState:
     type: str
-    text: str = ""
     tool_id: str | None = None
     tool_name: str = ""
     tool_input: dict[str, object] | None = None
-    input_json: str = ""
-    thinking: str = ""
+    input_json_parts: list[str] = field(default_factory=list[str])
 
 
 def normalize_finish_reason(stop_reason: str | None) -> str | None:
@@ -147,21 +145,24 @@ def _extract_base64_blob(
 ) -> MessagePart | None:
     """Convert an Anthropic base64 source to a GenAI message part.
 
-    String data becomes a ``BlobPart``; file-backed data is dropped so it is
-    never read.
+    String data becomes a ``BlobPart`` with decoded bytes; file-backed data
+    becomes a ``BlobPart`` without ``content`` so it is never read.
     """
     if not isinstance(source, dict):
         return None
     source_dict = cast(dict[str, object], source)
+    media_type = source_dict.get("media_type")
+    mime_type = media_type if isinstance(media_type, str) else None
     data = source_dict.get("data")
     if not isinstance(data, str):
+        if isinstance(data, (IOBase, PathLike)):
+            return BlobPart(mime_type=mime_type, modality=modality)
         return None
     decoded = decode_base64(data)
     if decoded is None:
         return None
-    media_type = source_dict.get("media_type")
     return BlobPart(
-        mime_type=media_type if isinstance(media_type, str) else None,
+        mime_type=mime_type,
         modality=modality,
         content=decoded,
     )
@@ -450,61 +451,55 @@ def convert_content_to_parts(
     return parts
 
 
-def create_stream_block_state(content_block: ContentBlock) -> StreamBlockState:
-    if isinstance(content_block, TextBlock):
-        return StreamBlockState(type="text", text=content_block.text)
-
-    if isinstance(content_block, (ToolUseBlock, ServerToolUseBlock)):
+def create_stream_block_state(
+    content_block: ContentBlock | BetaContentBlock,
+) -> StreamBlockState:
+    if (
+        content_block.type == "tool_use"
+        or content_block.type == "server_tool_use"
+    ):
         return StreamBlockState(
-            type="tool_use",
+            type=content_block.type,
             tool_id=content_block.id,
             tool_name=content_block.name,
             tool_input=content_block.input,
         )
 
-    if isinstance(content_block, ThinkingBlock):
-        return StreamBlockState(
-            type="thinking", thinking=content_block.thinking
-        )
-
-    if isinstance(content_block, RedactedThinkingBlock):
-        return StreamBlockState(type="redacted_thinking")
-
     return StreamBlockState(type=content_block.type)
 
 
 def update_stream_block_state(
-    state: StreamBlockState, delta: RawContentBlockDelta
+    state: StreamBlockState,
+    delta: RawContentBlockDelta | BetaRawContentBlockDelta,
 ) -> None:
-    if isinstance(delta, TextDelta):
-        state.type = "text"
-        state.text += delta.text
-    elif isinstance(delta, InputJSONDelta):
-        state.type = "tool_use"
-        state.input_json += delta.partial_json
-    elif isinstance(delta, ThinkingDelta):
-        state.type = "thinking"
-        state.thinking += delta.thinking
+    if delta.type == "input_json_delta" and delta.partial_json:
+        state.input_json_parts.append(delta.partial_json)
 
 
 def stream_block_state_to_part(state: StreamBlockState) -> MessagePart | None:
-    if state.type == "text":
-        return TextPart(content=state.text)
+    if state.type not in ("tool_use", "server_tool_use"):
+        return None
 
-    if state.type == "tool_use":
-        arguments: str | dict[str, object] | None = state.tool_input
-        if state.input_json:
-            try:
-                arguments = json.loads(state.input_json)
-            except ValueError:
-                arguments = state.input_json
-        return ToolCallRequestPart(
-            arguments=arguments,
+    arguments: str | dict[str, object] | None = state.tool_input
+    if state.input_json_parts:
+        input_json = "".join(state.input_json_parts)
+        try:
+            arguments = json.loads(input_json)
+        except ValueError:
+            arguments = input_json
+
+    if state.type == "server_tool_use":
+        return ServerToolCallPart(
             name=state.tool_name,
+            server_tool_call={
+                "type": state.tool_name,
+                "input": arguments,
+            },
             id=state.tool_id,
         )
 
-    if state.type in ("thinking", "redacted_thinking"):
-        return ReasoningPart(content=state.thinking)
-
-    return None
+    return ToolCallRequestPart(
+        arguments=arguments,
+        name=state.tool_name,
+        id=state.tool_id,
+    )

@@ -84,7 +84,7 @@ def test_copy_and_deepcopy_wrapped_callables(
 
     spans = span_exporter.get_finished_spans()
     span_names = [s.name for s in spans]
-    assert "invoke_agent dspy.ReAct" in span_names
+    assert "invoke_agent" in span_names
     assert "execute_tool add" in span_names
 
 
@@ -113,7 +113,7 @@ def test_copy_and_deepcopy_react_v2(
 
     spans = span_exporter.get_finished_spans()
     span_names = [s.name for s in spans]
-    assert "invoke_agent dspy.ReActV2" in span_names
+    assert "invoke_agent" in span_names
     assert "execute_tool add" in span_names
 
 
@@ -143,7 +143,7 @@ def test_deepcopy_agent_as_tool_module_tree(
     span_names = [s.name for s in spans]
     assert "execute_tool add" in span_names
     assert "execute_tool subagent" in span_names
-    assert span_names.count("invoke_agent dspy.ReAct") == 2
+    assert span_names.count("invoke_agent") == 2
 
 
 @pytest.mark.skipif(

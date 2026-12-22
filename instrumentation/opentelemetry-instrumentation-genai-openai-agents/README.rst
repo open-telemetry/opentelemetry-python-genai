@@ -12,9 +12,10 @@ tracing processor with the Agents runtime and turns its trace/span callbacks
 into spans that mirror the structure of your agent run:
 
 * **Workflow spans** for an agent run — one per ``Runner.run`` / ``run_sync``
-  invocation, named after the run's ``RunConfig.workflow_name``.
+  invocation, named after the run's ``RunConfig.workflow_name`` when it is
+  set to something other than the SDK default (``"Agent workflow"``).
 * **Agent spans** for each agent invoked within the workflow, including the
-  agent name.
+  agent name and token usage.
 * **Tool spans** for function tool calls, capturing the tool arguments and
   result.
 
@@ -90,10 +91,15 @@ is set) active alongside OpenTelemetry emission. Pass
 
     OpenAIAgentsInstrumentor().instrument(disable_openai_trace_export=True)
 
+Or set ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT=true``.
+
+This replaces all trace processors registered with the Agents SDK, including
+custom ones, until ``uninstrument()`` restores them.
+
 The workflow span name comes from the Agents SDK's own
 ``Runner.run(..., run_config=RunConfig(workflow_name=...))`` knob. Content
 capture is controlled through
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` environment variable.
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` environment variable.
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -109,7 +115,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     )
 
 Prompts and completions can instead be uploaded to external storage via a
-completion hook: set ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` with
+completion hook: set ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` with
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` (install the ``upload`` extra:
 ``pip install opentelemetry-util-genai[upload]``), or pass a custom
 ``CompletionHook`` programmatically, which takes precedence over the

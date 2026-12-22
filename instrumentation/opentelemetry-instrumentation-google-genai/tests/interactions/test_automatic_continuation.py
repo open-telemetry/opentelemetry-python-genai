@@ -13,9 +13,11 @@ tests run on every SDK that has the Interactions API.
 from __future__ import annotations
 
 import json
+import os
 import warnings
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 try:
@@ -34,6 +36,7 @@ from opentelemetry.instrumentation.google_genai.interactions import (
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -47,6 +50,14 @@ from opentelemetry.trace import StatusCode
 
 if not _HAS_INTERACTIONS:
     pytest.skip("This SDK has no Interactions API", allow_module_level=True)
+
+try:
+    from google.genai._interactions import APIConnectionError, BadRequestError
+except ImportError:
+    from google.genai._gaos.lib.compat_errors import (
+        APIConnectionError,
+        BadRequestError,
+    )
 
 try:
     # Google GenAI >= 2.34.0
@@ -261,8 +272,46 @@ class _Server:
         return httpx.Response(200, json=_interaction(hop, with_steps=True))
 
 
+_TransportHandler = Callable[[httpx.Request], httpx.Response]
+
+
+class _TrackingSSEStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """SSE byte stream that records yielded chunks and close calls."""
+
+    def __init__(
+        self,
+        chunks: list[bytes],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        self._chunks = chunks
+        self._error = error
+        self.chunks_yielded = 0
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+        if self._error is not None:
+            raise self._error
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+        if self._error is not None:
+            raise self._error
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 @contextmanager
-def _sync_client(server: _Server) -> Iterator[Client]:
+def _sync_client(server: _TransportHandler) -> Iterator[Client]:
     with httpx.Client(transport=httpx.MockTransport(server)) as transport:
         with Client(
             api_key="test-key",
@@ -273,7 +322,7 @@ def _sync_client(server: _Server) -> Iterator[Client]:
 
 
 @asynccontextmanager
-async def _async_client(server: _Server) -> AsyncIterator[Client]:
+async def _async_client(server: _TransportHandler) -> AsyncIterator[Client]:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(server)
     ) as transport:
@@ -286,7 +335,7 @@ async def _async_client(server: _Server) -> AsyncIterator[Client]:
 
 
 async def _create(
-    server: _Server, asynchronous: bool, **params: Any
+    server: _TransportHandler, asynchronous: bool, **params: Any
 ) -> list[Any] | Any:
     """Run one ``create()``, draining it when streamed."""
     if asynchronous:
@@ -335,7 +384,8 @@ def _assert_summed_usage(span: ReadableSpan) -> None:
     assert attributes is not None
     expected = {
         GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 25,
-        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 12,
+        # 5 + 7 output tokens plus 3 + 1 thought tokens across both hops.
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 16,
         GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 10,
         GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 4,
         "gen_ai.usage.text.input_tokens": 25,
@@ -432,7 +482,8 @@ async def test_interrupted_continuation_keeps_completed_hops(
         == "google.genai.errors.ContinuationInterruptedError"
     )
     assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
-    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
+    # The first hop's 5 output tokens plus its 3 thought tokens.
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     # The completed hop's id is the one the caller resumes from.
     assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
     assert (
@@ -533,7 +584,66 @@ async def test_disabled_continuation_records_one_span_per_call(
         assert (
             attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS]
             == hop["usage"]["total_output_tokens"]
+            + hop["usage"]["total_thought_tokens"]
         )
+
+
+# One completed hop whose model thought before answering.
+_THINKING_HOP: dict[str, Any] = {
+    "id": "v1_thinking",
+    "status": "completed",
+    "text": "Answer",
+    "usage": {
+        "total_input_tokens": 17,
+        "total_output_tokens": 28,
+        "total_thought_tokens": 222,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 17}],
+        "output_tokens_by_modality": [{"modality": "text", "tokens": 28}],
+    },
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_output_tokens_include_thought_tokens(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    # total_output_tokens excludes thoughts, so output_tokens adds them on
+    # top, and the token metric stays consistent with the span.
+    server = _Server(hops=[_THINKING_HOP])
+    await _create(
+        server,
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="Think first",
+        stream=stream,
+    )
+
+    attributes = _only_span(span_exporter).attributes
+    assert attributes is not None
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 17
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 28 + 222
+    assert (
+        attributes[GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 222
+    )
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    (output_point,) = [
+        point
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == "gen_ai.client.inference.operation.output_tokens"
+        for point in metric.data.data_points
+    ]
+    assert output_point.count == 1
+    assert output_point.sum == 28 + 222
 
 
 # Each continuation hop numbers its steps from 0 again, so the second hop
@@ -765,6 +875,11 @@ async def test_raw_response_records_request_only_span(
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
 
 
+@pytest.mark.parametrize(
+    "target",
+    [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}],
+    ids=["model", "agent"],
+)
 @pytest.mark.parametrize("stream_value", [True, 1, "true", False, 0, "false"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("accessor", ["raw", "streaming"])
@@ -775,6 +890,7 @@ async def test_raw_response_records_request_stream(
     asynchronous: bool,
     accessor: str,
     stream_value: object,
+    target: dict[str, str],
 ) -> None:
     streaming = (
         stream_value in (True, 1, "true")
@@ -783,7 +899,7 @@ async def test_raw_response_records_request_stream(
     )
     server = _Server()
     params = {
-        "model": "gemini-2.5-flash",
+        **target,
         "input": "Say hello",
         "stream": stream_value,
     }
@@ -857,6 +973,222 @@ async def test_stream_closed_early_ends_span(
     assert ERROR_TYPE not in attributes
 
 
+def _agent_sse_event(payload: dict[str, Any]) -> bytes:
+    return (
+        f"event: {payload['event_type']}\ndata: {json.dumps(payload)}\n\n"
+    ).encode()
+
+
+_AGENT_CREATED_SSE = _agent_sse_event(
+    {
+        "event_type": "interaction.created",
+        "interaction": {
+            "id": "v1_agent_1",
+            "object": "interaction",
+            "agent": "my_agent",
+            "status": "in_progress",
+        },
+    }
+)
+_AGENT_COMPLETED_SSE = _agent_sse_event(
+    {
+        "event_type": "interaction.completed",
+        "interaction": {
+            "id": "v1_agent_1",
+            "object": "interaction",
+            "agent": "my_agent",
+            "status": "completed",
+        },
+    }
+)
+
+
+def _assert_agent_stream_span(
+    span: ReadableSpan,
+    *,
+    status_code: StatusCode,
+    error_type: str | None = None,
+) -> None:
+    attributes = span.attributes
+    assert attributes is not None
+    assert span.name == "invoke_agent my_agent"
+    assert span.status.status_code == status_code
+    assert (
+        attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+        == GenAIAttributes.GenAiOperationNameValues.INVOKE_AGENT.value
+    )
+    assert attributes[GenAIAttributes.GEN_AI_AGENT_NAME] == "my_agent"
+    assert attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert type(attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM]) is bool
+    if error_type is None:
+        assert ERROR_TYPE not in attributes
+    else:
+        assert attributes[ERROR_TYPE] == error_type
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_agent_stream_request_error_records_request_stream(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    server = _Server(fail_from=0)
+    with pytest.raises(BadRequestError) as exc_info:
+        await _create(
+            server,
+            asynchronous,
+            agent="my_agent",
+            input="Say hello",
+            stream=True,
+        )
+
+    assert len(server.requests) == 1
+    exc_type = type(exc_info.value)
+    _assert_agent_stream_span(
+        _only_span(span_exporter),
+        status_code=StatusCode.ERROR,
+        error_type=f"{exc_type.__module__}.{exc_type.__qualname__}",
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_agent_stream_mid_stream_error_records_request_stream(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    raw_stream = _TrackingSSEStream(
+        [_AGENT_CREATED_SSE],
+        error=httpx.ReadError("connection dropped"),
+    )
+
+    def _respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=raw_stream,
+        )
+
+    received: list[Any] = []
+    # google-genai < 2.9 propagates httpx.ReadError; newer SDKs wrap it in
+    # APIConnectionError.
+    with pytest.raises((httpx.ReadError, APIConnectionError)) as exc_info:
+        if asynchronous:
+            async with _async_client(_respond) as client:
+                stream = await client.aio.interactions.create(
+                    agent="my_agent",
+                    input="Say hello",
+                    stream=True,
+                )
+                async for event in stream:
+                    received.append(event)
+        else:
+            with _sync_client(_respond) as client:
+                stream = client.interactions.create(
+                    agent="my_agent",
+                    input="Say hello",
+                    stream=True,
+                )
+                for event in stream:
+                    received.append(event)
+
+    assert len(received) == 1
+    assert received[0].event_type == "interaction.created"
+    assert raw_stream.closed
+    exc_type = type(exc_info.value)
+    _assert_agent_stream_span(
+        _only_span(span_exporter),
+        status_code=StatusCode.ERROR,
+        error_type=f"{exc_type.__module__}.{exc_type.__qualname__}",
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_agent_stream_closed_early_records_request_stream(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    raw_stream = _TrackingSSEStream([_AGENT_CREATED_SSE, _AGENT_COMPLETED_SSE])
+
+    def _respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=raw_stream,
+        )
+
+    params = {"agent": "my_agent", "input": "Say hello", "stream": True}
+    if asynchronous:
+        async with _async_client(_respond) as client:
+            stream = await client.aio.interactions.create(**params)
+            first = await anext(aiter(stream))
+            assert first.event_type == "interaction.created"
+            assert raw_stream.chunks_yielded == 1
+            assert span_exporter.get_finished_spans() == ()
+            await stream.close()
+    else:
+        with _sync_client(_respond) as client:
+            stream = client.interactions.create(**params)
+            first = next(iter(stream))
+            assert first.event_type == "interaction.created"
+            assert raw_stream.chunks_yielded == 1
+            assert span_exporter.get_finished_spans() == ()
+            stream.close()
+
+    assert raw_stream.closed
+    assert raw_stream.chunks_yielded == 1
+    _assert_agent_stream_span(
+        _only_span(span_exporter),
+        status_code=StatusCode.UNSET,
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_agent_stream_caller_error_records_request_stream(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    raw_stream = _TrackingSSEStream([_AGENT_CREATED_SSE, _AGENT_COMPLETED_SSE])
+
+    def _respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=raw_stream,
+        )
+
+    params = {"agent": "my_agent", "input": "Say hello", "stream": True}
+    with pytest.raises(RuntimeError, match="caller blew up"):
+        if asynchronous:
+            async with _async_client(_respond) as client:
+                async with await client.aio.interactions.create(
+                    **params
+                ) as stream:
+                    first = await anext(aiter(stream))
+                    assert first.event_type == "interaction.created"
+                    raise RuntimeError("caller blew up")
+        else:
+            with _sync_client(_respond) as client:
+                with client.interactions.create(**params) as stream:
+                    first = next(iter(stream))
+                    assert first.event_type == "interaction.created"
+                    raise RuntimeError("caller blew up")
+
+    assert raw_stream.closed
+    assert raw_stream.chunks_yielded == 1
+    _assert_agent_stream_span(
+        _only_span(span_exporter),
+        status_code=StatusCode.ERROR,
+        error_type="RuntimeError",
+    )
+
+
 @requires_continuation
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
@@ -897,3 +1229,97 @@ async def test_untyped_content_blocks_are_recorded_as_text(
             ),
         },
     )
+
+
+@requires_continuation
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.usefixtures("instrumented")
+async def test_summed_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    hops: list[dict[str, Any]] = [
+        {
+            "id": "v1_tool_hop_1",
+            "status": "requires_continuation",
+            "continuation_token": "token-tool-1",
+            "text": "Calling tool",
+            "usage": {
+                "total_input_tokens": 10,
+                "total_tool_use_tokens": 7,
+                "total_output_tokens": 5,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 10}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 5}
+                ],
+            },
+        },
+        {
+            "id": "v1_tool_hop_2",
+            "status": "completed",
+            "text": "Done",
+            "usage": {
+                "total_input_tokens": 15,
+                "total_tool_use_tokens": 11,
+                "total_output_tokens": 7,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 15}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 11}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+            },
+        },
+    ]
+    await _create(
+        _Server(hops=hops),
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="run tool",
+        stream=stream,
+    )
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 10 + 15 input tokens plus 7 + 11 tool-use tokens across both hops.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 43
+    assert attrs["gen_ai.usage.text.input_tokens"] == 43
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+
+
+@pytest.mark.usefixtures("instrumented")
+def test_single_hop_server_tool_calling_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    vcr: Any,
+) -> None:
+    cassette = str(
+        Path(__file__).resolve().parents[1]
+        / "cassettes"
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with vcr.use_cassette(cassette):
+        client = Client(
+            api_key=os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key"),
+            vertexai=False,
+        )
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 6 prompt + 65 tool-use tokens in interactions_server_tool_calling_conformance.yaml.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 71
+    assert attrs["gen_ai.usage.text.input_tokens"] == 71
