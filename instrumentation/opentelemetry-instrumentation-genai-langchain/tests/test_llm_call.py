@@ -1165,6 +1165,10 @@ def test_chat_openai_responses_api_input_image_llm_call(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert (
+        spans[0].attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
+        == "gpt-4o-2024-11-20"
+    )
 
     input_message = spans[0].attributes.get(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES

@@ -1,0 +1,1 @@
+Skip extracting tool definitions (including MCP ``list_tools()`` calls) in ``generate_content`` when content capture is disabled.

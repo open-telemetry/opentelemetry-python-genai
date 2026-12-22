@@ -1,0 +1,1 @@
+Record `gen_ai.tool.call.id` on function tool spans when using `openai-agents >= 0.28.0`.
