@@ -309,6 +309,9 @@ async def test_chat_stream_failure_and_close(
             model_span.attributes[error_attributes.ERROR_TYPE]
             == "ConnectionError"
         )
+    else:
+        assert model_span.status.status_code == StatusCode.UNSET
+        assert error_attributes.ERROR_TYPE not in model_span.attributes
     _assert_no_runs()
 
 
@@ -417,11 +420,8 @@ async def test_text_completion_stream_ending(
             "stop",
         )
     elif ending in ("caller_error", "close"):
-        assert model_span.status.status_code == StatusCode.ERROR
-        assert (
-            model_span.attributes[error_attributes.ERROR_TYPE]
-            == "GeneratorExit"
-        )
+        assert model_span.status.status_code == StatusCode.UNSET
+        assert error_attributes.ERROR_TYPE not in model_span.attributes
     else:
         assert model_span.status.status_code == StatusCode.ERROR
         assert (

@@ -1085,7 +1085,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     if isinstance(error, GeneratorExit)
                     else "error",
                 )
-        llm_invocation.fail(error)
+        # LangChain reports a stream closed by the caller as an error.
+        if isinstance(error, GeneratorExit):
+            llm_invocation.stop()
+        else:
+            llm_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_start(
