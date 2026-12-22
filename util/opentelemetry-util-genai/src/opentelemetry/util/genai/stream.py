@@ -125,6 +125,21 @@ def _activation(
     return nullcontext()
 
 
+def _exit_suppressed(
+    exc_type: type[BaseException] | None, result: object
+) -> bool:
+    # Python ignores the result on a clean exit.
+    return exc_type is not None and bool(result)
+
+
+def _exit_failure(
+    exc_val: BaseException | None, error: BaseException
+) -> BaseException:
+    # The caller's error is what ended the stream; a cleanup error it led to
+    # is secondary.
+    return exc_val if exc_val is not None else error
+
+
 _Reader = asyncio.Task[object] | int
 
 
@@ -325,12 +340,9 @@ class SyncStreamWrapper(
             if stream_exit is not None:
                 try:
                     result = stream_exit(exc_type, exc_val, exc_tb)
-                    # Python ignores the result on a clean exit.
-                    suppressed = exc_type is not None and bool(result)
+                    suppressed = _exit_suppressed(exc_type, result)
                 except BaseException as error:
-                    self._finalize_failure(
-                        exc_val if exc_val is not None else error
-                    )
+                    self._finalize_failure(_exit_failure(exc_val, error))
                     raise
             self._finalize_exit(exc_val, suppressed)
             return suppressed
@@ -468,11 +480,9 @@ class AsyncStreamWrapper(
             if stream_exit is not None:
                 try:
                     result = await stream_exit(exc_type, exc_val, exc_tb)
-                    suppressed = exc_type is not None and bool(result)
+                    suppressed = _exit_suppressed(exc_type, result)
                 except BaseException as error:
-                    self._finalize_failure(
-                        exc_val if exc_val is not None else error
-                    )
+                    self._finalize_failure(_exit_failure(exc_val, error))
                     raise
             self._finalize_exit(exc_val, suppressed)
             return suppressed
@@ -809,6 +819,17 @@ def finalize_on_aclose(
     )
 
 
+def _fail_manager_exit(
+    stream_wrapper: _StreamTelemetry[Any] | None,
+    invocation: _StreamingInvocation | None,
+    error: BaseException,
+) -> None:
+    if stream_wrapper is not None:
+        stream_wrapper._finalize_failure(error)
+    elif invocation is not None:
+        invocation.fail(error)
+
+
 class SyncStreamManagerWrapper(
     _ObjectProxy,
     Generic[StreamT, InvocationT, SyncStreamWrapperT],
@@ -866,7 +887,7 @@ class SyncStreamManagerWrapper(
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> bool | None:
+    ) -> bool:
         stream_wrapper = self._self_stream_wrapper
         self._self_stream_wrapper = None
         # The SDK manager closes its stream on exit, so that runs in the
@@ -877,23 +898,17 @@ class SyncStreamManagerWrapper(
             else stream_wrapper._execution_context()
         ):
             try:
-                suppressed = self.__wrapped__.__exit__(
-                    exc_type, exc_val, exc_tb
-                )
+                result = self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
+                suppressed = _exit_suppressed(exc_type, result)
             except BaseException as error:
-                if stream_wrapper is not None:
-                    stream_wrapper._finalize_failure(error)
-                elif self._self_invocation is not None:
-                    self._self_invocation.fail(error)
+                _fail_manager_exit(
+                    stream_wrapper,
+                    self._self_invocation,
+                    _exit_failure(exc_val, error),
+                )
                 raise
             if stream_wrapper is not None:
-                # The manager already closed the stream. If it swallowed the
-                # caller's exception, the stream ended successfully as far as
-                # telemetry is concerned.
-                if exc_val is not None and not suppressed:
-                    stream_wrapper._finalize_failure(exc_val)
-                else:
-                    stream_wrapper._finalize_success()
+                stream_wrapper._finalize_exit(exc_val, suppressed)
             return suppressed
 
 
@@ -941,7 +956,7 @@ class AsyncStreamManagerWrapper(
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> bool | None:
+    ) -> bool:
         stream_wrapper = self._self_stream_wrapper
         self._self_stream_wrapper = None
         # See SyncStreamManagerWrapper.__exit__.
@@ -951,20 +966,19 @@ class AsyncStreamManagerWrapper(
             else stream_wrapper._execution_context()
         ):
             try:
-                suppressed = await self.__wrapped__.__aexit__(
+                result = await self.__wrapped__.__aexit__(
                     exc_type, exc_val, exc_tb
                 )
+                suppressed = _exit_suppressed(exc_type, result)
             except BaseException as error:
-                if stream_wrapper is not None:
-                    stream_wrapper._finalize_failure(error)
-                elif self._self_invocation is not None:
-                    self._self_invocation.fail(error)
+                _fail_manager_exit(
+                    stream_wrapper,
+                    self._self_invocation,
+                    _exit_failure(exc_val, error),
+                )
                 raise
             if stream_wrapper is not None:
-                if exc_val is not None and not suppressed:
-                    stream_wrapper._finalize_failure(exc_val)
-                else:
-                    stream_wrapper._finalize_success()
+                stream_wrapper._finalize_exit(exc_val, suppressed)
             return suppressed
 
 

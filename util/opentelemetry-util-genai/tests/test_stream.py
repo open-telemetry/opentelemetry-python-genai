@@ -1899,6 +1899,41 @@ def test_sync_manager_wrapper_finalizes_stream_when_exit_is_cancelled():
     assert stream_wrapper._self_failures == [manager_error]
 
 
+def test_sync_manager_wrapper_exit_error_keeps_caller_error():
+    manager_error = RuntimeError("manager failure")
+    manager = _FakeSyncManager(_FakeSyncStream(), exit_error=manager_error)
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+    user_error = _FalsyError("user failure")
+
+    with pytest.raises(RuntimeError, match="manager failure"):
+        with wrapper as stream_wrapper:
+            raise user_error
+
+    assert stream_wrapper._self_failures == [user_error]
+
+
+def test_sync_manager_wrapper_exit_result_truth_test_failure_finalizes():
+    manager = _FakeSyncManager(_FakeSyncStream(), suppressed=_Untestable())
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+    user_error = ValueError("user failure")
+
+    with pytest.raises(AssertionError, match="truth-tested"):
+        with wrapper as stream_wrapper:
+            raise user_error
+
+    assert stream_wrapper._self_failures == [user_error]
+
+
+def test_sync_manager_wrapper_clean_exit_ignores_exit_result():
+    manager = _FakeSyncManager(_FakeSyncStream(), suppressed=_Untestable())
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+
+    with wrapper as stream_wrapper:
+        pass
+
+    assert stream_wrapper._self_stop_count == 1
+
+
 def test_sync_manager_wrapper_fails_invocation_when_exit_raises_before_enter():
     manager_error = RuntimeError("manager failure")
     invocation = _FakeInvocation()
@@ -2200,6 +2235,56 @@ def test_async_manager_wrapper_fails_factory_invocation_on_caller_error():
 
         assert invocation.failures == [error]
         assert invocation.stop_count == 0
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_exit_error_keeps_caller_error():
+    async def exercise():
+        manager_error = RuntimeError("manager failure")
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), exit_error=manager_error
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+        user_error = _FalsyError("user failure")
+
+        with pytest.raises(RuntimeError, match="manager failure"):
+            async with wrapper as stream_wrapper:
+                raise user_error
+
+        assert stream_wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_exit_result_truth_test_failure_finalizes():
+    async def exercise():
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), suppressed=_Untestable()
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+        user_error = ValueError("user failure")
+
+        with pytest.raises(AssertionError, match="truth-tested"):
+            async with wrapper as stream_wrapper:
+                raise user_error
+
+        assert stream_wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_clean_exit_ignores_exit_result():
+    async def exercise():
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), suppressed=_Untestable()
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+
+        async with wrapper as stream_wrapper:
+            pass
+
+        assert stream_wrapper._self_stop_count == 1
 
     asyncio.run(exercise())
 
