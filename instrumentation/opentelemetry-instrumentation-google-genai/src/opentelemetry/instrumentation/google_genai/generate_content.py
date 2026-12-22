@@ -31,9 +31,12 @@ from google.genai.types import (
     GenerateContentConfig,
     GenerateContentConfigOrDict,
     GenerateContentResponse,
+    GenerateContentResponseUsageMetadata,
+    HttpOptions,
     ModalityTokenCount,
     Tool,
     ToolUnionDict,
+    TrafficType,
 )
 from wrapt import wrap_function_wrapper
 
@@ -126,6 +129,12 @@ _INNER_METHODS: tuple[tuple[type[Models | AsyncModels], str], ...] = (
     (AsyncModels, _ASYNC_MODEL_CALL_METHOD),
     (AsyncModels, _ASYNC_STREAM_MODEL_CALL_METHOD),
 )
+
+_CONFIG_HAS_SERVICE_TIER = "service_tier" in GenerateContentConfig.model_fields
+_USAGE_HAS_SERVICE_TIER = (
+    "service_tier" in GenerateContentResponseUsageMetadata.model_fields
+)
+_SERVICE_TIER_HEADER = "x-gemini-service-tier"
 
 
 class _MethodsSnapshot:
@@ -375,10 +384,66 @@ async def _to_tool_definition_async(
     return _to_tool_definition_common(tool)
 
 
+def _get_client_http_options(
+    models: Models | AsyncModels,
+) -> HttpOptions | None:
+    # Private SDK fields with no public accessor; tolerate their removal.
+    http_options = getattr(
+        getattr(models, "_api_client", None), "_http_options", None
+    )
+    return http_options if isinstance(http_options, HttpOptions) else None
+
+
+def _get_request_service_tier(
+    config: GenerateContentConfig, client_http_options: HttpOptions | None
+) -> str | None:
+    # The SDK merges extra_body over the request body last, and a config-level
+    # extra_body replaces the client-level one instead of merging with it.
+    extra_body = (
+        config.http_options.extra_body
+        if config.http_options is not None
+        else None
+    )
+    if extra_body is None and client_http_options is not None:
+        extra_body = client_http_options.extra_body
+    if extra_body is not None:
+        for key in ("serviceTier", "service_tier"):
+            if key in extra_body:
+                tier = extra_body[key]
+                return tier if isinstance(tier, str) else None
+    if _CONFIG_HAS_SERVICE_TIER and config.service_tier is not None:
+        return config.service_tier.value
+    return None
+
+
+def _get_response_service_tier(
+    response: GenerateContentResponse,
+) -> str | None:
+    usage = response.usage_metadata
+    if (
+        _USAGE_HAS_SERVICE_TIER
+        and usage is not None
+        and usage.service_tier is not None
+    ):
+        return usage.service_tier.value
+    if response.sdk_http_response is not None:
+        for name, value in (response.sdk_http_response.headers or {}).items():
+            if name.lower() == _SERVICE_TIER_HEADER:
+                return value
+    if (
+        usage is not None
+        and usage.traffic_type is not None
+        and usage.traffic_type != TrafficType.TRAFFIC_TYPE_UNSPECIFIED
+    ):
+        return usage.traffic_type.value
+    return None
+
+
 def _apply_request_attributes(
     config: GenerateContentConfig,
     allow_list: AllowList,
     invocation: InferenceInvocation,
+    client_http_options: HttpOptions | None,
 ) -> None:
     invocation.temperature = config.temperature
     invocation.top_p = config.top_p
@@ -390,6 +455,9 @@ def _apply_request_attributes(
     invocation.frequency_penalty = config.frequency_penalty
     invocation.presence_penalty = config.presence_penalty
     invocation.seed = config.seed
+    invocation.request_service_tier = _get_request_service_tier(
+        config, client_http_options
+    )
     if config.response_mime_type == "text/plain":
         invocation.output_type = "text"
     elif config.response_mime_type == "application/json":
@@ -414,6 +482,7 @@ def _apply_request_attributes(
             f"{GCP_GENAI_OPERATION_CONFIG}.presence_penalty",
             f"{GCP_GENAI_OPERATION_CONFIG}.seed",
             f"{GCP_GENAI_OPERATION_CONFIG}.response_mime_type",
+            f"{GCP_GENAI_OPERATION_CONFIG}.service_tier",
         },
     )
     invocation.attributes.update(
@@ -542,6 +611,9 @@ def _apply_response_attributes(
             output_tokens if isinstance(output_tokens, int) else 0
         )
         invocation.output_tokens = candidates_tokens + thinking_tokens
+    service_tier = _get_response_service_tier(response)
+    if service_tier is not None:
+        invocation.response_service_tier = service_tier
     if response.usage_metadata is not None:
         invocation.set_input_tokens(
             merge_modality_tokens(
@@ -630,12 +702,14 @@ def _populate_request_attributes(
     wrapped_config: GenerateContentConfig,
     tool_definitions: list[ToolDefinition],
     extra_attributes: dict[str, AttributeValue],
+    client_http_options: HttpOptions | None,
 ) -> None:
     invocation.attributes.update(extra_attributes)
     _apply_request_attributes(
         wrapped_config,
         allow_list,
         invocation,
+        client_http_options,
     )
     if telemetry_handler.should_capture_content():
         invocation.tool_definitions = tool_definitions
@@ -746,6 +820,7 @@ def _fail_unstarted_outer_call(
             outer_state.wrapped_config,
             outer_state.tool_definitions,
             outer_state.extra_attributes,
+            _get_client_http_options(outer_state.instance),
         )
     except Exception:  # pylint: disable=broad-exception-caught
         _logger.debug(
@@ -1089,6 +1164,7 @@ def _start_turn(
             outer_state.wrapped_config,
             outer_state.tool_definitions,
             outer_state.extra_attributes,
+            _get_client_http_options(instance),
         )
         yield invocation
 
