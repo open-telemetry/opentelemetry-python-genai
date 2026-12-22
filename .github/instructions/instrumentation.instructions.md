@@ -167,8 +167,8 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   in `pyproject.toml`). Flag hand-rolled stream wrappers, and
   invocation-backed wrappers that do not pass the invocation to `super().__init__(stream, invocation)`
   or do not `invocation.suspend()` before the stream is returned. Flag an `_execution_context()`
-  override that doesn't enter `super()._execution_context()`: the base wrapper activates the
-  invocation during reads, and skipping it bypasses that guard.
+  override that doesn't enter `super()._execution_context()` on a wrapper with an invocation:
+  the base wrapper activates the invocation during reads, and skipping it bypasses that guard.
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
   Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,

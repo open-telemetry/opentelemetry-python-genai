@@ -181,8 +181,8 @@ and don't call `invocation.stop()` when the SDK returns the stream.
 An instrumented stream must behave exactly like the uninstrumented one. Don't add protocols the
 SDK stream lacks (e.g. `with` on a generator), don't close a stream the application didn't close,
 and don't change what iteration, `close()`, or errors do. Detect the end of a stream only through
-what the application does without instrumentation: draining it, a stream error, `close()` /
-`aclose()`, `throw()` / `athrow()`, or garbage collection.
+what the application does without instrumentation: draining it, a stream error, exiting `with`,
+`close()` / `aclose()`, `throw()` / `athrow()`, or garbage collection.
 
 ### Context propagation
 
