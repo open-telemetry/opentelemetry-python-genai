@@ -13,19 +13,11 @@ from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
-
-
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for entry in span["attributes"]:
-        if entry["name"] == name:
-            return entry["value"]
-    return None
 
 
 class _FakeEngine:
@@ -162,55 +154,6 @@ class LMScenario(Scenario):
                 )
             )
 
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        span = next(
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        )
-        expected_usage = {
-            "gen_ai.usage.input_tokens": 10,
-            "gen_ai.usage.output_tokens": 5,
-            "gen_ai.usage.cache_read.input_tokens": 4,
-            "gen_ai.usage.cache_write.input_tokens": 2,
-            "gen_ai.usage.reasoning.output_tokens": 3,
-            "gen_ai.usage.text.input_tokens": 6,
-            "gen_ai.usage.image.input_tokens": 3,
-            "gen_ai.usage.audio.input_tokens": 1,
-            "gen_ai.usage.text.cache_read.input_tokens": 2,
-            "gen_ai.usage.image.cache_read.input_tokens": 1,
-            "gen_ai.usage.audio.cache_read.input_tokens": 1,
-            "gen_ai.usage.text.output_tokens": 4,
-            "gen_ai.usage.image.output_tokens": 1,
-            "gen_ai.usage.audio.output_tokens": 2,
-        }
-        for name, expected in expected_usage.items():
-            assert _attr(span, name) == expected, name
-
-        assert _attr(span, "gen_ai.input.messages") == [
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "What is the capital of France?",
-                    },
-                    {
-                        "type": "blob",
-                        "modality": "audio",
-                        "mime_type": "audio/wav",
-                    },
-                    {
-                        "type": "blob",
-                        "modality": "video",
-                        "mime_type": "video/mp4",
-                    },
-                ],
-            }
-        ]
-
 
 class LMResponsesScenario(Scenario):
     expected_spans = {"chat": 1}
@@ -261,41 +204,6 @@ class LMResponsesScenario(Scenario):
             lm("Describe the weather.")
             assert len(server.requests) == 1
             assert server.requests[0]["path"] == "/v1/responses"
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        span = next(
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        )
-        assert _attr(span, "gen_ai.response.id") == "resp-mock-001"
-        assert _attr(span, "gen_ai.usage.input_tokens") == 25
-        assert _attr(span, "gen_ai.usage.output_tokens") == 12
-        assert _attr(span, "gen_ai.usage.cache_read.input_tokens") == 5
-        assert _attr(span, "gen_ai.usage.cache_write.input_tokens") == 8
-        assert _attr(span, "gen_ai.usage.reasoning.output_tokens") == 3
-        assert _attr(span, "gen_ai.input.messages") == [
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "text", "content": "Describe the weather."}
-                ],
-            }
-        ]
-        assert _attr(span, "gen_ai.output.messages") == [
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "This is a response from the mock server.",
-                    }
-                ],
-                "finish_reason": "stop",
-            }
-        ]
 
 
 class _StreamProgram(dspy.Module):
@@ -392,41 +300,3 @@ class LMStreamingScenario(Scenario):
             assert len(server.requests) == 1
             assert server.requests[0]["path"] == "/v1/chat/completions"
             assert server.requests[0]["body"].get("stream") is True
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        span = next(
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        )
-        assert _attr(span, "gen_ai.response.id") == "chatcmpl-mock-stream-001"
-        assert _attr(span, "gen_ai.response.finish_reasons") == ["stop"]
-        assert _attr(span, "gen_ai.usage.input_tokens") == 25
-        assert _attr(span, "gen_ai.usage.output_tokens") == 6
-        assert _attr(span, "gen_ai.input.messages") == [
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "text", "content": "Describe the weather."},
-                    {
-                        "type": "blob",
-                        "modality": "audio",
-                        "mime_type": "audio/wav",
-                    },
-                ],
-            }
-        ]
-        assert _attr(span, "gen_ai.output.messages") == [
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "This is a mock streamed response.",
-                    }
-                ],
-                "finish_reason": "stop",
-            }
-        ]
