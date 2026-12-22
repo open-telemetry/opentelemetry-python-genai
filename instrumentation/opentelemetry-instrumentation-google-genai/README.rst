@@ -131,6 +131,7 @@ Gemini Live content capture
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Gemini Live (``aio.live.connect``) records message and audio content only on ``realtime_inference`` spans, so it's captured in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode, or by a ``CompletionHook``. Output audio is truncated at 4 MiB per ``realtime_inference`` span.
+Set ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`` (or ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` for spans only) to truncate individual string and binary attribute values.
 
 
 Configuration recording
