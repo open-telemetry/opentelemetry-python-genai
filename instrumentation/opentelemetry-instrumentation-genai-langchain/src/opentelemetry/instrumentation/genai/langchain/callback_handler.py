@@ -835,7 +835,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def _record_response(
-        self, llm_invocation: InferenceInvocation, response: LLMResult
+        self,
+        llm_invocation: InferenceInvocation,
+        response: LLMResult,
+        missing_finish_reason: str = "error",
     ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
@@ -911,7 +914,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 "done_reason"
                             )
                         )
-                    finish_reason = finish_reason or "error"
+                    finish_reason = finish_reason or missing_finish_reason
 
                     name_str = _message_name(chat_generation.message)
 
@@ -1075,7 +1078,12 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             ]
             if streamed := [gens for gens in streamed if gens]:
                 self._record_response(
-                    llm_invocation, LLMResult(generations=streamed)
+                    llm_invocation,
+                    LLMResult(generations=streamed),
+                    # The caller closed the stream before it finished.
+                    missing_finish_reason="interrupted"
+                    if isinstance(error, GeneratorExit)
+                    else "error",
                 )
         llm_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)

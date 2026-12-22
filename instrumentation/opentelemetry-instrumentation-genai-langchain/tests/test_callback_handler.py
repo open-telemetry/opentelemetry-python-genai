@@ -1626,6 +1626,38 @@ async def test_stream_error_records_partial_response(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_stream_close_records_interrupted_finish_reason(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(message=AIMessageChunk(content="Hi ")),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+            ChatGenerationChunk(message=AIMessageChunk(content="!")),
+        ],
+    )
+    # langchain-core < 1 adds a chunk to the partial result only once the
+    # next one is requested.
+    if asynchronous:
+        stream = model.astream("Hello")
+        await anext(stream)
+        await anext(stream)
+        await stream.aclose()
+    else:
+        stream = model.stream("Hello")
+        next(stream)
+        next(stream)
+        stream.close()
+
+    attrs = finished_span(span_exporter, "chat test-model").attributes
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     "metadata",
     [
