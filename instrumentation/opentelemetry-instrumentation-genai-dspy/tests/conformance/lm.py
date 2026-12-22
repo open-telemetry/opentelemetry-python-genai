@@ -13,11 +13,25 @@ from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+
+def _input_blob_modalities(report: LiveCheckReport) -> set[str | None]:
+    return {
+        part.get("modality")
+        for entry in report["samples"]
+        if "span" in entry
+        for attr in entry["span"]["attributes"]
+        if attr["name"] == "gen_ai.input.messages"
+        for message in attr["value"]
+        for part in message["parts"]
+        if part["type"] == "blob"
+    }
 
 
 class _FakeEngine:
@@ -113,6 +127,10 @@ class LMScenario(Scenario):
             message_substring="server.address",
         ),
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert {"audio", "video"} <= _input_blob_modalities(report)
 
     def run(
         self,
@@ -236,6 +254,10 @@ class LMStreamingScenario(Scenario):
             message_substring="server.address",
         ),
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert "audio" in _input_blob_modalities(report)
 
     def run(
         self,
