@@ -27,6 +27,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -63,15 +64,22 @@ def _build_handler() -> MagicMock:
     return MagicMock()
 
 
-def test_trace_start_end_creates_and_stops_workflow() -> None:
+@pytest.mark.parametrize(
+    ("trace_name", "expected_name"),
+    [("Agent workflow", None), ("weather-triage", "weather-triage")],
+    ids=["default", "custom"],
+)
+def test_trace_start_end_creates_and_stops_workflow(
+    trace_name: str, expected_name: str | None
+) -> None:
     handler = _build_handler()
     handler.workflow.return_value = MagicMock(attributes={})
     processor = GenAITracingProcessor(handler, provider="openai")
-    trace = _Trace("trace-1", "Agent workflow")
+    trace = _Trace("trace-1", trace_name)
 
     processor.on_trace_start(trace)
     handler.workflow.assert_called_once_with(
-        name="Agent workflow", conversation_id=None
+        name=expected_name, conversation_id=None
     )
     workflow_invocation = handler.workflow.return_value
 
@@ -88,7 +96,7 @@ def test_trace_group_id_is_passed_as_conversation_id() -> None:
     processor.on_trace_start(trace)
 
     handler.workflow.assert_called_once_with(
-        name="Agent workflow", conversation_id="chat-thread-42"
+        name=None, conversation_id="chat-thread-42"
     )
 
 
@@ -292,6 +300,7 @@ def test_function_span_creates_tool_invocation() -> None:
     handler.tool.assert_called_once_with(
         name="get_weather",
         tool_type="function",
+        agent_name=None,
     )
     tool_invocation = handler.tool.return_value
     assert "gen_ai.provider.name" not in tool_invocation.metric_attributes
@@ -482,6 +491,9 @@ def test_no_content_captured_when_capture_env_unset(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, raising=False
+    )
     monkeypatch.delenv(
         OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, raising=False
     )

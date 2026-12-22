@@ -1,0 +1,1 @@
+Add `invoke_agent` spans for CrewAI agents and `execute_tool` spans for CrewAI tools.

@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, NonCallableMock
 
@@ -14,6 +15,7 @@ import pytest
 from openai.types.responses import Response, ResponseCompletedEvent
 
 from opentelemetry import trace
+from opentelemetry.context import Context, attach, detach
 from opentelemetry.instrumentation.genai.openai_agents import (
     OpenAIAgentsInstrumentor,
 )
@@ -28,8 +30,13 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 
 def _registered_processors() -> tuple:
@@ -70,7 +77,10 @@ def _assert_agent_call_metrics(
             assert name not in metrics
         else:
             (point,) = metrics[name].data.data_points
-            assert point.attributes == {"gen_ai.agent.name": "test_agent"}
+            assert point.attributes == {
+                "gen_ai.operation.name": "invoke_agent",
+                "gen_ai.agent.name": "test_agent",
+            }
             assert point.count == invocations
             assert point.sum == calls
             assert isinstance(point.sum, int)
@@ -80,7 +90,24 @@ def _assert_agent_call_metrics(
         )
 
 
-def _mock_model(*outputs: list[dict[str, Any]]) -> MagicMock:
+def _usage_payload(tokens: tuple[int, int] | None) -> dict[str, Any] | None:
+    if tokens is None:
+        return None
+    input_tokens, output_tokens = tokens
+    return {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _mock_model(
+    *outputs: list[dict[str, Any]],
+    usage: Sequence[tuple[int, int] | None] | None = None,
+) -> MagicMock:
+    usages = list(usage) if usage is not None else [None] * len(outputs)
     responses = [
         Response.model_validate(
             {
@@ -92,15 +119,25 @@ def _mock_model(*outputs: list[dict[str, Any]]) -> MagicMock:
                 "parallel_tool_calls": True,
                 "tool_choice": "auto",
                 "tools": [],
+                "usage": _usage_payload(tokens),
             }
         )
-        for index, output in enumerate(outputs)
+        for index, (output, tokens) in enumerate(
+            zip(outputs, usages, strict=True)
+        )
     ]
     model = MagicMock(spec=agents.Model)
     model.get_response.side_effect = [
         agents.ModelResponse(
             output=response.output,
-            usage=agents.Usage(),
+            usage=agents.Usage(
+                requests=1,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+                total_tokens=response.usage.total_tokens,
+            )
+            if response.usage is not None
+            else agents.Usage(),
             response_id=response.id,
         )
         for response in responses
@@ -188,6 +225,48 @@ def test_instrument_with_disable_openai_trace_export_replaces_processors() -> (
         assert isinstance(post[0], GenAITracingProcessor)
     finally:
         instrumentor.uninstrument()
+
+
+@pytest.mark.parametrize(
+    ("env_value", "argument", "replaces_default"),
+    [
+        ("true", None, True),
+        (" TRUE ", None, True),
+        ("1", None, False),
+        ("FALSE", None, False),
+        ("invalid", None, False),
+        ("true", False, False),
+        ("false", True, True),
+    ],
+)
+def test_disable_openai_trace_export_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str,
+    argument: bool | None,
+    replaces_default: bool,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT",
+        env_value,
+    )
+    baseline = _registered_processors()
+    kwargs = (
+        {} if argument is None else {"disable_openai_trace_export": argument}
+    )
+    instrumentor = OpenAIAgentsInstrumentor()
+    try:
+        instrumentor.instrument(**kwargs)
+        processors = _registered_processors()
+        if replaces_default:
+            assert len(processors) == 1
+            assert isinstance(processors[0], GenAITracingProcessor)
+        else:
+            assert len(processors) == len(baseline) + 1
+            assert processors[:-1] == baseline
+            assert isinstance(processors[-1], GenAITracingProcessor)
+    finally:
+        instrumentor.uninstrument()
+    assert _registered_processors() == baseline
 
 
 def test_uninstrument_restores_processors_in_replace_mode() -> None:
@@ -604,6 +683,171 @@ async def test_failed_inference_records_call_count(
     )
 
 
+def _invoke_agent_usage(
+    span_exporter: InMemorySpanExporter,
+) -> dict[str, tuple[Any, Any]]:
+    return {
+        attributes["gen_ai.agent.name"]: (
+            attributes.get("gen_ai.usage.input_tokens"),
+            attributes.get("gen_ai.usage.output_tokens"),
+        )
+        for span in span_exporter.get_finished_spans()
+        if (attributes := span.attributes or {}).get("gen_ai.operation.name")
+        == "invoke_agent"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ([(10, 3), (20, 5)], (30, 8)),
+        ([(0, 3), (20, 0)], (20, 3)),
+        ([(10, 0), (20, 0)], (30, 0)),
+        ([(0, 3), (0, 5)], (0, 8)),
+        ([(10, 3), None], (None, None)),
+        ([None, (20, 5)], (None, None)),
+        ([None, None], (None, None)),
+    ],
+)
+async def test_invoke_agent_records_token_usage(
+    streaming: bool,
+    usage: list[tuple[int, int] | None],
+    expected: tuple[int | None, int | None],
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    tool_call = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": _get_weather.name,
+        "arguments": '{"city":"Barcelona"}',
+    }
+    agent = agents.Agent(
+        name="test_agent",
+        model=_mock_model([tool_call], [_FINAL_MESSAGE], usage=usage),
+        tools=[_get_weather],
+    )
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if streaming:
+            result = agents.Runner.run_streamed(agent, "hello")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await agents.Runner.run(agent, "hello")
+    recorded = _invoke_agent_usage(span_exporter)
+    assert recorded == {"test_agent": expected}
+    assert all(
+        isinstance(tokens, int)
+        for tokens in recorded["test_agent"]
+        if tokens is not None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_handoff_records_token_usage_per_agent(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    specialist = agents.Agent(
+        name="specialist",
+        model=_mock_model([_FINAL_MESSAGE], usage=[(20, 5)]),
+    )
+    handoff_call = {
+        "type": "function_call",
+        "id": "fc_handoff",
+        "call_id": "call_handoff",
+        "name": agents.handoff(specialist).tool_name,
+        "arguments": "{}",
+    }
+    triage = agents.Agent(
+        name="triage",
+        model=_mock_model([handoff_call], usage=[(10, 3)]),
+        handoffs=[specialist],
+    )
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if streaming:
+            result = agents.Runner.run_streamed(triage, "hello")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await agents.Runner.run(triage, "hello")
+    assert _invoke_agent_usage(span_exporter) == {
+        "triage": (10, 3),
+        "specialist": (20, 5),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_failed_inference_keeps_prior_token_usage(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    tool_call = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": _get_weather.name,
+        "arguments": '{"city":"Barcelona"}',
+    }
+    model = _mock_model([tool_call], usage=[(10, 3)])
+    model.get_retry_advice = MagicMock(return_value=None)
+    if streaming:
+        original_stream = model.stream_response.side_effect
+
+        async def stream_response(
+            *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ResponseCompletedEvent]:
+            if model.stream_response.call_count > 1:
+                raise ValueError("model failed")
+            async for event in original_stream(*args, **kwargs):
+                yield event
+
+        model.stream_response.side_effect = stream_response
+    else:
+        model.get_response.side_effect = [
+            *model.get_response.side_effect,
+            ValueError("model failed"),
+        ]
+    agent = agents.Agent(name="test_agent", model=model, tools=[_get_weather])
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with pytest.raises(ValueError, match="model failed"):
+            if streaming:
+                result = agents.Runner.run_streamed(agent, "hello")
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await agents.Runner.run(agent, "hello")
+    assert _invoke_agent_usage(span_exporter) == {"test_agent": (10, 3)}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool_class", "tool_name"),
@@ -783,7 +1027,8 @@ async def test_spans_are_current_only_inside_their_work(
 
     spans = {s.name: s for s in span_exporter.get_finished_spans()}
     caller_span = spans["caller"]
-    workflow_span = spans["invoke_workflow Agent workflow"]
+    workflow_span = spans["invoke_workflow"]
+    assert "gen_ai.agent.name" not in (workflow_span.attributes or {})
     agent_span = spans["invoke_agent test_agent"]
     tool_span = spans["execute_tool get_weather"]
     assert workflow_span.parent is not None
@@ -794,3 +1039,188 @@ async def test_spans_are_current_only_inside_their_work(
     assert tool_span.parent.span_id == agent_span.context.span_id
     assert current["model"] == [agent_span.context.span_id] * 2
     assert current["tool"] == [tool_span.context.span_id]
+
+
+@pytest.mark.parametrize(
+    ("sdk_agent_name", "ambient_mode", "expected_agent_name"),
+    [
+        ("sdk_parent", "missing", "sdk_parent"),
+        ("sdk_parent", "conflicting", "sdk_parent"),
+        ("", "conflicting", None),
+    ],
+    ids=["missing-ambient", "conflicting-ambient", "empty-sdk-parent"],
+)
+def test_function_span_sampler_uses_sdk_parent_over_ambient_context(
+    sdk_agent_name: str,
+    ambient_mode: str,
+    expected_agent_name: str | None,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    other_handler = TelemetryHandler(tracer_provider=sampling_tracer_provider)
+
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("sdk_parent_lookup"),
+            agents.agent_span(name=sdk_agent_name),
+        ):
+            if ambient_mode == "missing":
+                token = attach(Context())
+                try:
+                    with agents.function_span(name="get_weather"):
+                        pass
+                finally:
+                    detach(token)
+            else:
+                with other_handler.invoke_local_agent(
+                    agent_name="wrong_ambient"
+                ):
+                    with agents.function_span(name="get_weather"):
+                        pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    if expected_agent_name is None:
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+        assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
+    else:
+        assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == expected_agent_name
+        assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+        assert (
+            tool_span.attributes[GenAI.GEN_AI_AGENT_NAME]
+            == expected_agent_name
+        )
+
+
+@pytest.mark.parametrize("via_intermediate", [False, True])
+def test_function_span_under_agent_sets_agent_name_at_span_start(
+    via_intermediate: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("agent_name_at_start"),
+            agents.agent_span(name="weather_specialist"),
+            agents.handoff_span(
+                from_agent="triage", to_agent="weather_specialist"
+            )
+            if via_intermediate
+            else nullcontext(),
+        ):
+            if via_intermediate:
+                # Clear OTel context so this exercises SDK parent_id traversal
+                # through the intermediate span rather than ambient fallback.
+                token = attach(Context())
+                try:
+                    with agents.function_span(name="get_weather"):
+                        pass
+                finally:
+                    detach(token)
+            else:
+                with agents.function_span(name="get_weather"):
+                    pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    assert tool_start_attrs[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
+    assert isinstance(tool_start_attrs[GenAI.GEN_AI_AGENT_NAME], str)
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "weather_specialist"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_AGENT_NAME], str)
+
+
+@pytest.mark.parametrize("nested_under_named_agent", [False, True])
+def test_function_span_under_unnamed_agent_omits_agent_name(
+    nested_under_named_agent: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("unnamed_agent"),
+            agents.agent_span(name="outer_agent")
+            if nested_under_named_agent
+            else nullcontext(),
+            agents.agent_span(name=""),
+            agents.function_span(name="get_weather"),
+        ):
+            pass
+
+    tool_start_attrs = dict(sampled_spans)["execute_tool get_weather"]
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_start_attrs
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert GenAI.GEN_AI_AGENT_NAME not in tool_span.attributes
+
+
+def test_function_span_inherits_trace_group_id_as_conversation_id(
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        with (
+            agents.trace("Agent workflow", group_id="chat-thread-42"),
+            agents.agent_span(name="weather_specialist"),
+            agents.function_span(name="get_weather"),
+        ):
+            pass
+
+    tool_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "execute_tool get_weather"
+    )
+    assert tool_span.attributes is not None
+    assert (
+        tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID] == "chat-thread-42"
+    )
+    assert isinstance(tool_span.attributes[GenAI.GEN_AI_CONVERSATION_ID], str)
