@@ -654,8 +654,9 @@ def test_shared_provider_and_model_id_resolves_usage_by_role(
     ) == (1124, 11)
 
 
+@pytest.mark.parametrize("output_tokens", [0, 8])
 def test_ambiguous_same_role_fallback_usage_omits_uncertain_input(
-    instrument_agno, span_exporter
+    instrument_agno, span_exporter, output_tokens: int
 ) -> None:
     """Identical metadata cannot identify which fallback adapter ran."""
     from agno.agent import RunOutput
@@ -668,7 +669,7 @@ def test_ambiguous_same_role_fallback_usage_omits_uncertain_input(
                 id="same-model",
                 provider="Anthropic",
                 input=112,
-                output=8,
+                output=output_tokens,
                 cache=100,
             )
         ]
@@ -685,7 +686,7 @@ def test_ambiguous_same_role_fallback_usage_omits_uncertain_input(
         ],
     )
     metrics = RunMetrics(
-        input_tokens=112, output_tokens=8, cache_read_tokens=100
+        input_tokens=112, output_tokens=output_tokens, cache_read_tokens=100
     )
     metrics.details = details
     with _patch_run(
@@ -694,7 +695,7 @@ def test_ambiguous_same_role_fallback_usage_omits_uncertain_input(
         agent.run("hello")
     attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
     assert "gen_ai.usage.input_tokens" not in attrs
-    assert attrs.get("gen_ai.usage.output_tokens") == 8
+    assert attrs.get("gen_ai.usage.output_tokens") == output_tokens
     assert type(attrs.get("gen_ai.usage.output_tokens")) is int
 
 
@@ -776,3 +777,67 @@ def test_usage_across_public_run_paths_and_capture_modes(
         assert "gen_ai.output.messages" not in attrs
     else:
         assert "gen_ai.output.messages" in attrs
+
+
+@pytest.mark.parametrize(
+    "role,manager_name",
+    [
+        ("memory_model", "memory_manager"),
+        ("session_summary_model", "session_summary_manager"),
+        ("compression_model", "compression_manager"),
+        ("compaction_model", "compaction"),
+        ("learning_model", "learning"),
+    ],
+)
+def test_nested_manager_usage_uses_configured_adapter_policy(
+    instrument_agno,
+    span_exporter,
+    role: str,
+    manager_name: str,
+) -> None:
+    """Use actual Agno managers and metrics recorded by Agno's accumulator."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.compaction.compaction import Compaction
+    from agno.compression.manager import CompressionManager
+    from agno.learn.machine import LearningMachine
+    from agno.memory.manager import MemoryManager
+    from agno.metrics import ModelType, accumulate_model_metrics
+    from agno.models.openai.like import OpenAILike
+    from agno.session.summary import SessionSummaryManager
+    from tests.mock_model import message_metrics_cls
+
+    adapter = OpenAILike(
+        id="manager-model", provider="Anthropic", base_url="http://localhost:1"
+    )
+    factory = {
+        "memory_manager": MemoryManager,
+        "session_summary_manager": SessionSummaryManager,
+        "compression_manager": CompressionManager,
+        "compaction": Compaction,
+        "learning": LearningMachine,
+    }[manager_name]
+    agent = Agent(
+        name="nested-manager-usage",
+        model=MockModel(id="primary"),
+        **{manager_name: factory(model=adapter)},
+    )
+    metrics = _run_metrics_cls()()
+    model_response = ModelResponse(
+        response_usage=message_metrics_cls()(
+            input_tokens=112,
+            output_tokens=8,
+            cache_read_tokens=100,
+            total_tokens=120,
+        )
+    )
+    accumulate_model_metrics(model_response, adapter, ModelType(role), metrics)
+    assert role in metrics.details
+    with _patch_run(
+        RunOutput(content="done", model_provider="OpenAI", metrics=metrics)
+    ):
+        agent.run("hello")
+    attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
+    assert type(attrs.get("gen_ai.usage.input_tokens")) is int
+    assert attrs.get("gen_ai.usage.input_tokens") == 112
+    assert attrs.get("gen_ai.usage.output_tokens") == 8

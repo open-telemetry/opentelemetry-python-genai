@@ -243,7 +243,7 @@ def record_token_usage(
     input_tokens, output_tokens = _run_usage(
         metrics, provider, baseline, primary_model, candidate_models
     )
-    if not any((input_tokens, output_tokens)):
+    if (input_tokens, output_tokens) == (0, 0):
         # All-zero metrics mean agno reported nothing, not that the run used
         # no tokens.
         return
@@ -510,6 +510,16 @@ def models_for_agent(instance: Any) -> dict[str, tuple[Model, ...]]:
         "memory_model",
     ):
         add(attribute, getattr(instance, attribute, None))
+
+    for role, manager_name in (
+        ("memory_model", "memory_manager"),
+        ("session_summary_model", "session_summary_manager"),
+        ("compression_model", "compression_manager"),
+        ("compaction_model", "compaction"),
+        ("learning_model", "learning"),
+    ):
+        manager = getattr(instance, manager_name, None)
+        add(role, getattr(manager, "model", None))
 
     fallback_config = getattr(instance, "fallback_config", None)
     for attribute in ("on_error", "on_rate_limit", "on_context_overflow"):
