@@ -18,8 +18,9 @@ duplicate LLM spans when both are enabled.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from opentelemetry.context import create_key, get_value, set_value
@@ -47,13 +48,29 @@ class _ActiveAgentRef:
 
     agent: object
     invocation: LocalAgentInvocation | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-def _current_agent_invocation(instance: object) -> LocalAgentInvocation | None:
+def _record_agent_call(instance: object, *, is_tool: bool) -> None:
     ref = get_value(_ACTIVE_AGENT_KEY)
-    if isinstance(ref, _ActiveAgentRef) and ref.agent is instance:
-        return ref.invocation
-    return None
+    if not (isinstance(ref, _ActiveAgentRef) and ref.agent is instance):
+        return
+    with ref.lock:
+        agent_invocation = ref.invocation
+        if agent_invocation is None:
+            return
+        if is_tool:
+            agent_invocation.tool_calls = (
+                agent_invocation.tool_calls or 0
+            ) + 1
+            if agent_invocation.inference_calls is None:
+                agent_invocation.inference_calls = 0
+        else:
+            agent_invocation.inference_calls = (
+                agent_invocation.inference_calls or 0
+            ) + 1
+            if agent_invocation.tool_calls is None:
+                agent_invocation.tool_calls = 0
 
 
 class _AgentRunStreamWrapper(SyncStreamWrapper[Any]):
@@ -123,13 +140,7 @@ def wrap_agent_call_llm(
     kwargs: dict[str, Any],
 ) -> Any:
     """Wrapper for ``Agent._call_llm()`` counting inference calls on the active agent."""
-    agent_invocation = _current_agent_invocation(instance)
-    if agent_invocation is not None:
-        agent_invocation.inference_calls = (
-            agent_invocation.inference_calls or 0
-        ) + 1
-        if agent_invocation.tool_calls is None:
-            agent_invocation.tool_calls = 0
+    _record_agent_call(instance, is_tool=False)
     return wrapped(*args, **kwargs)
 
 
@@ -141,11 +152,7 @@ def wrap_agent_call_tool(
     handler: TelemetryHandler,
 ) -> Any:
     """Wrapper for ``Agent._call_tool()`` producing an ``execute_tool`` span."""
-    agent_invocation = _current_agent_invocation(instance)
-    if agent_invocation is not None:
-        agent_invocation.tool_calls = (agent_invocation.tool_calls or 0) + 1
-        if agent_invocation.inference_calls is None:
-            agent_invocation.inference_calls = 0
+    _record_agent_call(instance, is_tool=True)
     bound = bind_arguments(wrapped, args, kwargs)
     tool_name = str(bound.get("tool_name") or "")
     tool_args: Any = bound.get("tool_args")

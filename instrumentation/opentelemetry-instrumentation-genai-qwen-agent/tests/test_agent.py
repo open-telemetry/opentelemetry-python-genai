@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import threading
 from collections import UserList
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
@@ -21,6 +22,7 @@ from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
 from qwen_agent.memory import Memory
 from qwen_agent.tools.base import BaseTool, ToolServiceError, register_tool
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.qwen_agent import (
     QwenAgentInstrumentor,
@@ -1259,3 +1261,72 @@ def test_agent_call_count_metrics_uninstrument_unwraps_call_llm(
         instrumentor.uninstrument()
 
     assert not hasattr(Agent._call_llm, "__wrapped__")
+
+
+def test_agent_call_count_metrics_thread_safe_under_shared_context(
+    metric_reader, instrument_no_content
+):
+    """Concurrent worker threads sharing an agent context do not lose call counts."""
+    worker_count = 4
+    calls_per_worker = 25
+    barrier = threading.Barrier(worker_count * 2)
+    errors: list[BaseException] = []
+
+    class _ConcurrentAgent(Agent):
+        def _run(self, messages, **kwargs):
+            ctx = otel_context.get_current()
+
+            def _run_llm_worker():
+                token = otel_context.attach(ctx)
+                try:
+                    barrier.wait()
+                    for _ in range(calls_per_worker):
+                        list(self._call_llm(messages))
+                except (
+                    BaseException
+                ) as exc:  # pragma: no cover - assertion path
+                    errors.append(exc)
+                finally:
+                    otel_context.detach(token)
+
+            def _run_tool_worker():
+                token = otel_context.attach(ctx)
+                try:
+                    barrier.wait()
+                    for _ in range(calls_per_worker):
+                        self._call_tool("echo_test", "{}")
+                except (
+                    BaseException
+                ) as exc:  # pragma: no cover - assertion path
+                    errors.append(exc)
+                finally:
+                    otel_context.detach(token)
+
+            threads = [
+                threading.Thread(target=_run_llm_worker)
+                for _ in range(worker_count)
+            ] + [
+                threading.Thread(target=_run_tool_worker)
+                for _ in range(worker_count)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            yield [Message(role="assistant", content="done")]
+
+    agent = _ConcurrentAgent(
+        function_list=[_EchoTool()],
+        llm=_ScriptedChatModel(),
+        name="ConcurrentCounter",
+    )
+    list(agent.run([{"role": "user", "content": "go"}]))
+
+    assert errors == []
+    expected_total = worker_count * calls_per_worker
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ConcurrentCounter": (1, expected_total)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ConcurrentCounter": (1, expected_total)}
