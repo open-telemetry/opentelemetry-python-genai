@@ -26,7 +26,7 @@ class EmbeddingScenario(Scenario):
     expected_spans = {"embeddings": 1}
     expected_metrics = (
         "gen_ai.client.embeddings.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.embeddings.operation.input_tokens",
     )
     expected_violations = (
         ExpectedViolation(

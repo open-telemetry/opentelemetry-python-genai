@@ -21,6 +21,9 @@ try:
 except ImportError:
     import httpx as _http_lib
 
+from anthropic.types import RawMessageStartEvent
+from anthropic.types.beta import BetaRawMessageStartEvent
+
 from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
     AsyncStreamWrapper,
@@ -34,6 +37,7 @@ from .messages_extractors import (
     get_system_instruction,
     get_tool_definitions,
     set_invocation_response_attributes,
+    set_response_service_tier,
 )
 from .utils import (
     StreamBlockState,
@@ -375,6 +379,11 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         """Accumulate a final message snapshot from a streaming chunk."""
         global _accumulation_disabled
         self._track_partial_response(chunk)
+        if isinstance(chunk, (RawMessageStartEvent, BetaRawMessageStartEvent)):
+            # Set eagerly so streaming timing metrics carry it.
+            set_response_service_tier(
+                self._self_invocation, chunk.message.usage
+            )
         if self._adopt_sdk_snapshot():
             return
         stream = cast(_StreamWrapperWithStream, self).stream
