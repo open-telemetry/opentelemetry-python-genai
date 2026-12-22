@@ -43,6 +43,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     prepare_tool_definitions,
     resolve_response_model_and_id,
     response_fields_from_generation,
+    response_id_fallback_from_generation,
     to_input_messages,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -646,6 +647,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         served_model: str | None = None
         generation_model: str | None = None
         generation_response_id: str | None = None
+        generation_response_id_fallback: str | None = None
         for generation in getattr(response, "generations", []):
             for chat_generation in generation:
                 message = chat_generation.message
@@ -659,6 +661,13 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     generation_model = generation_model or gen_model
                     generation_response_id = (
                         generation_response_id or gen_response_id
+                    )
+                if (
+                    generation_response_id is None
+                    and generation_response_id_fallback is None
+                ):
+                    generation_response_id_fallback = (
+                        response_id_fallback_from_generation(chat_generation)
                     )
 
                 # Resolve finish_reason from generation_info or response
@@ -832,7 +841,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             llm_output=getattr(response, "llm_output", None),
             served_model=served_model,
             generation_model=generation_model,
-            generation_response_id=generation_response_id,
+            generation_response_id=(
+                generation_response_id
+                if generation_response_id is not None
+                else generation_response_id_fallback
+            ),
         )
         if response_model is not None:
             llm_invocation.response_model_name = response_model

@@ -1390,37 +1390,141 @@ async def test_chat_response_model_and_id_resolution(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("metadata", "generation_info", "expected_model", "expected_id"),
+    ("first_message", "first_gen_info", "second_gen_info", "expected_id"),
     [
         (
+            AIMessage(content="first", id="item_1"),
+            {},
+            {"id": "chatcmpl-real"},
+            "chatcmpl-real",
+        ),
+        (
+            AIMessage(
+                content="first",
+                response_metadata={"response_id": "resp_1"},
+            ),
+            {},
+            {"id": "chatcmpl-real"},
+            "chatcmpl-real",
+        ),
+        (
+            AIMessage(content="first", id="item_1"),
+            {},
+            {},
+            "item_1",
+        ),
+    ],
+)
+async def test_chat_response_id_checks_all_choices_for_primary_id(
+    asynchronous: bool,
+    first_message: AIMessage,
+    first_gen_info: dict[str, object],
+    second_gen_info: dict[str, object],
+    expected_id: str,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        generations=[
+            ChatGeneration(
+                message=first_message,
+                generation_info={"finish_reason": "stop", **first_gen_info},
+            ),
+            ChatGeneration(
+                message=AIMessage(content="second"),
+                generation_info={"finish_reason": "stop", **second_gen_info},
+            ),
+        ],
+    )
+    await invoke(model, "Hello", asynchronous)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get(GenAI.GEN_AI_RESPONSE_ID) == expected_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    (
+        "message_id",
+        "metadata",
+        "generation_info",
+        "expected_model",
+        "expected_id",
+    ),
+    [
+        (
+            None,
             {"model_name": "message-model", "id": "msg_123"},
             {},
             "message-model",
             "msg_123",
         ),
         (
+            None,
             {},
             {"model_name": "generation-model", "id": "gen_123"},
             "generation-model",
             "gen_123",
         ),
         (
+            "chatcmpl-stream-msg",
+            {"model_name": "message-model"},
+            {},
+            "message-model",
+            "chatcmpl-stream-msg",
+        ),
+        (
+            None,
+            {"model_name": "message-model", "response_id": "resp_stream_meta"},
+            {},
+            "message-model",
+            "resp_stream_meta",
+        ),
+        (
+            None,
+            {},
+            {
+                "model_name": "generation-model",
+                "response_id": "resp_stream_gen",
+            },
+            "generation-model",
+            "resp_stream_gen",
+        ),
+        (
+            "lc_run--00000000-0000-0000-0000-000000000000",
+            {"model_name": "message-model"},
+            {},
+            "message-model",
+            None,
+        ),
+        (
+            "run-00000000-0000-0000-0000-000000000000",
+            {"model_name": "message-model"},
+            {},
+            "message-model",
+            None,
+        ),
+        (
+            None,
             {"model_name": "message-model"},
             {"model_name": "generation-model"},
             "message-model",
             None,
         ),
         (
+            None,
             {"headers": {"x-ms-served-model": "served"}},
             {"model_name": "generation-model"},
             "served",
             None,
         ),
-        ({}, {}, None, None),
+        (None, {}, {}, None, None),
     ],
 )
 async def test_streamed_chat_response(
     asynchronous: bool,
+    message_id: str | None,
     metadata: dict[str, object],
     generation_info: dict[str, object],
     expected_model: str | None,
@@ -1434,7 +1538,9 @@ async def test_streamed_chat_response(
         chunks=[
             ChatGenerationChunk(
                 message=AIMessageChunk(
-                    content="hello", response_metadata=metadata
+                    content="hello",
+                    id=message_id,
+                    response_metadata=metadata,
                 ),
                 generation_info={"finish_reason": "stop", **generation_info},
             )
@@ -1448,7 +1554,10 @@ async def test_streamed_chat_response(
     assert "".join(str(chunk.content) for chunk in chunks) == "hello"
     attrs = finished_chat(span_exporter).attributes
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == expected_model
-    assert attrs.get(GenAI.GEN_AI_RESPONSE_ID) == expected_id
+    if expected_id is None:
+        assert GenAI.GEN_AI_RESPONSE_ID not in attrs
+    else:
+        assert attrs.get(GenAI.GEN_AI_RESPONSE_ID) == expected_id
     assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
@@ -3332,84 +3441,3 @@ def test_instrumentor_shares_handler_across_callback_managers(
         assert len(async_handlers) == 1
         assert sync_handlers[0] is async_handlers[0]
         assert async_handlers[0].run_inline is False
-
-
-def test_response_fields_from_generation_falls_back_to_message_id() -> None:
-    from langchain_core.outputs import ChatGeneration
-
-    from opentelemetry.instrumentation.genai.langchain.utils import (
-        response_fields_from_generation,
-    )
-
-    openai_gen = ChatGeneration(
-        message=AIMessage(
-            content="ok",
-            id="chatcmpl-abc123",
-            response_metadata={"model_name": "gpt-4o"},
-        )
-    )
-    assert response_fields_from_generation(openai_gen) == (
-        "gpt-4o",
-        "chatcmpl-abc123",
-    )
-
-    anthropic_gen = ChatGeneration(
-        message=AIMessage(
-            content="ok",
-            id="msg_01XYZ",
-            response_metadata={"model": "claude-3-5-sonnet-20241022"},
-        )
-    )
-    assert response_fields_from_generation(anthropic_gen) == (
-        "claude-3-5-sonnet-20241022",
-        "msg_01XYZ",
-    )
-
-    metadata_response_id_gen = ChatGeneration(
-        message=AIMessage(
-            content="ok",
-            response_metadata={"model": "gpt-4o", "response_id": "resp_999"},
-        )
-    )
-    assert response_fields_from_generation(metadata_response_id_gen) == (
-        "gpt-4o",
-        "resp_999",
-    )
-
-    for synthetic_id in (
-        "lc_run--00000000-0000-0000-0000-000000000000",
-        "run-00000000-0000-0000-0000-000000000000",
-        "run-00000000-0000-0000-0000-000000000000-0",
-    ):
-        synthetic_lc_id_gen = ChatGeneration(
-            message=AIMessage(
-                content="ok",
-                id=synthetic_id,
-                response_metadata={"model_name": "gpt-4o"},
-            )
-        )
-        assert response_fields_from_generation(synthetic_lc_id_gen) == (
-            "gpt-4o",
-            None,
-        )
-
-    gen_info_response_id_gen = ChatGeneration(
-        message=AIMessage(content="ok", response_metadata={"model": "gpt-4o"}),
-        generation_info={"response_id": "resp_gen_info"},
-    )
-    assert response_fields_from_generation(gen_info_response_id_gen) == (
-        "gpt-4o",
-        "resp_gen_info",
-    )
-
-    primary_id_priority_gen = ChatGeneration(
-        message=AIMessage(
-            content="ok",
-            response_metadata={"model": "gpt-4o", "response_id": "resp_meta"},
-        ),
-        generation_info={"id": "gen_primary_id"},
-    )
-    assert response_fields_from_generation(primary_id_priority_gen) == (
-        "gpt-4o",
-        "gen_primary_id",
-    )

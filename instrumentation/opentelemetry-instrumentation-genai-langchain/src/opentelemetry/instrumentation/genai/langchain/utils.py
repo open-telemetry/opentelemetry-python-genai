@@ -584,7 +584,7 @@ _LANGCHAIN_RUN_ID_RE = re.compile(
 def response_fields_from_generation(
     chat_generation: Any,
 ) -> tuple[str | None, str | None]:
-    """Return the ``(response_model, response_id)`` a generation carries."""
+    """Return the ``(response_model, primary_response_id)`` a generation carries."""
     message = getattr(chat_generation, "message", None)
     response_metadata: Mapping[str, Any] = (
         getattr(message, "response_metadata", None) or {}
@@ -599,19 +599,34 @@ def response_fields_from_generation(
         generation_info.get("model_name"),
         generation_info.get("model"),
     )
+    response_id = _first_string(
+        response_metadata.get("id"),
+        generation_info.get("id"),
+    )
+    return response_model, response_id
+
+
+def response_id_fallback_from_generation(
+    chat_generation: Any,
+) -> str | None:
+    """Return a fallback response ID when no choice provides a primary ``id``."""
+    message = getattr(chat_generation, "message", None)
+    response_metadata: Mapping[str, Any] = (
+        getattr(message, "response_metadata", None) or {}
+    )
+    generation_info: Mapping[str, Any] = (
+        getattr(chat_generation, "generation_info", None) or {}
+    )
     raw_message_id = message.id if isinstance(message, BaseMessage) else None
     if isinstance(raw_message_id, str) and _LANGCHAIN_RUN_ID_RE.match(
         raw_message_id
     ):
         raw_message_id = None
-    response_id = _first_string(
-        response_metadata.get("id"),
-        generation_info.get("id"),
+    return _first_string(
         response_metadata.get("response_id"),
         generation_info.get("response_id"),
         raw_message_id,
     )
-    return response_model, response_id
 
 
 def resolve_response_model_and_id(
