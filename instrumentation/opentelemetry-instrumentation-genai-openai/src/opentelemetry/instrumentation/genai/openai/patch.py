@@ -9,7 +9,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from openai import AsyncStream, Stream
 from openai.types import Completion, CreateEmbeddingResponse
@@ -293,15 +293,32 @@ def async_embeddings_create(handler: TelemetryHandler):
     return traced_method
 
 
+_ResponseT = TypeVar("_ResponseT", ChatCompletion, Completion)
+
+
+def _parse_sync_response(
+    result: _ResponseT | ParsableResponse,
+) -> _ResponseT | None:
+    if isinstance(result, ParsableResponse):
+        if inspect.iscoroutinefunction(result.parse):
+            # Async with_streaming_response: the caller awaits parse(), which
+            # reads the body, so there is nothing to record yet.
+            return None
+        # with_raw_response: parse() memoizes its result, so the caller's own
+        # parse() returns the same object.
+        return result.parse()
+    return result
+
+
 def _set_response_properties(
     chat_invocation: InferenceInvocation,
     result: ChatCompletion | ParsableResponse,
     capture_content: bool,
 ) -> InferenceInvocation:
-    if isinstance(result, ParsableResponse):
-        # with_raw_response: safe to parse() here since this is the
-        # non-streaming path, so it has no side effects on the caller's stream.
-        result = result.parse()
+    parsed = _parse_sync_response(result)
+    if parsed is None:
+        return chat_invocation
+    result = parsed
 
     if getattr(result, "model", None):
         chat_invocation.response_model_name = result.model
@@ -337,24 +354,16 @@ def _stop_completion(
     invocation: InferenceInvocation,
     result: Completion | ParsableResponse,
 ) -> None:
-    if isinstance(result, ParsableResponse):
-        if inspect.iscoroutinefunction(result.parse):
-            # Async with_streaming_response: the caller awaits parse(), which
-            # reads the body, so there is nothing to record yet.
-            invocation.stop()
-            return
-        # with_raw_response: parse() memoizes its result, so the caller's own
-        # parse() returns the same object.
-        result = result.parse()
-    if isinstance(result, Completion):
-        invocation.response_model_name = result.model
+    parsed = _parse_sync_response(result)
+    if isinstance(parsed, Completion):
+        invocation.response_model_name = parsed.model
         set_completion_response(
             invocation,
-            response_id=result.id,
-            system_fingerprint=result.system_fingerprint,
-            usage=result.usage,
-            finish_reasons=[choice.finish_reason for choice in result.choices],
-            texts=[choice.text for choice in result.choices]
+            response_id=parsed.id,
+            system_fingerprint=parsed.system_fingerprint,
+            usage=parsed.usage,
+            finish_reasons=[choice.finish_reason for choice in parsed.choices],
+            texts=[choice.text for choice in parsed.choices]
             if invocation.should_capture_content
             else None,
         )

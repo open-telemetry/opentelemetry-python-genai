@@ -3,6 +3,7 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import gc
 import json
 
 import openai._base_client as base_client
@@ -2290,3 +2291,74 @@ async def test_async_chat_completion_response_processing_error_ends_span(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+
+
+async def _run_async_chat_completion_with_streaming_response(
+    span_exporter,
+    recwarn,
+    *,
+    capture_content: bool,
+):
+    async def respond(_request):
+        return httpx.Response(200, json=_ASYNC_GENERATOR_TEST_COMPLETION)
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    async with client.chat.completions.with_streaming_response.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+    ) as response:
+        parsed = await response.parse()
+        assert isinstance(parsed, ChatCompletion)
+        assert parsed.choices[0].message.content == "Hi!"
+    gc.collect()
+
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME] == "chat"
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == "gpt-4o-mini"
+    )
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    if capture_content:
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+            [
+                {
+                    "role": "user",
+                    "parts": [{"type": "text", "content": "hello"}],
+                }
+            ],
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_with_streaming_response_non_streaming(
+    span_exporter,
+    instrument_with_content,
+    recwarn,
+):
+    await _run_async_chat_completion_with_streaming_response(
+        span_exporter,
+        recwarn,
+        capture_content=True,
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_with_streaming_response_non_streaming_no_content(
+    span_exporter,
+    instrument_no_content,
+    recwarn,
+):
+    await _run_async_chat_completion_with_streaming_response(
+        span_exporter,
+        recwarn,
+        capture_content=False,
+    )
