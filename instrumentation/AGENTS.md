@@ -313,10 +313,8 @@ Instrumentation runs on every call of the instrumented library.
   stream is drained. Assert both re-raise unchanged.
   - If the SDK stream supports `with`, raise the caller error inside `with …stream(…) as stream:`
     and assert the span gets its `error.type`.
-  - If it doesn't (generators, botocore event streams), use the patterns an uninstrumented caller
-    would: `contextlib.closing` / `aclosing` or `close()`. The wrapper can't see the caller's error
-    there, so the span ends without `error.type`. A stream dropped before it's drained ends with
-    `error.type` `_OTHER`.
+  - If it doesn't (generators, botocore event streams), cover a caller that closes the stream
+    (`closing` / `aclosing` / `close()`) and one that drops it, and assert the span ends in both.
 - Use test fakes that match the real SDK stream's protocols: add `__enter__` / `__exit__` only
   when the SDK stream has them.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.

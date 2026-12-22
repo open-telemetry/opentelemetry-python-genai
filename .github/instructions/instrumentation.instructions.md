@@ -233,7 +233,8 @@ Flag, with a link to the rule:
 - Cover happy path and error scenarios. For error scenarios, at minimum include: provider error /
   endpoint unavailable, stream interrupted by network, stream closed early by the caller, and a
   caller-side exception raised before the stream is drained - inside `with …stream(…) as stream:`
-  when the SDK stream supports `with`, otherwise inside `contextlib.closing` / `aclosing`.
+  when the SDK stream supports `with`, otherwise both with the caller closing the stream and
+  dropping it.
 - Use recorded VCR cassettes for provider calls. No live-key-only tests; skipping on missing key
   is not acceptable.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
