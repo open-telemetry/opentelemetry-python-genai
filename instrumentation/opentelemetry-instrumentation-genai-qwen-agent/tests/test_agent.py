@@ -14,10 +14,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from qwen_agent.agent import Agent
-from qwen_agent.agents import Assistant
+from qwen_agent.agents import ArticleAgent, Assistant
 from qwen_agent.llm import base as qwen_llm_base
 from qwen_agent.llm.base import BaseChatModel
 from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
+from qwen_agent.memory import Memory
 from qwen_agent.tools.base import BaseTool, ToolServiceError, register_tool
 
 from opentelemetry import trace
@@ -205,7 +206,9 @@ def _register_weather_tool(
     " qwen-agent version does not support",
 )
 @pytest.mark.vcr()
-def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
+def test_agent_run_with_tool_call(
+    span_exporter, metric_reader, instrument_with_content
+):
     """A tool-calling agent run nests execute_tool spans."""
     tool_name = _register_weather_tool()
 
@@ -255,6 +258,15 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
     # The tool span is nested (transitively) under the invoke_agent span.
     assert tool_span.context.trace_id == agent_span.context.trace_id
     assert tool_span.parent is not None
+
+    # WeatherAgent makes 3 LLM calls and 2 tool calls; its internal Memory
+    # sub-agent never calls _call_llm/_call_tool and omits the counts.
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"WeatherAgent": (1, 3)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"WeatherAgent": (1, 2)}
 
 
 @pytest.mark.skipif(
@@ -845,70 +857,6 @@ class _EchoTool(BaseTool):
         return "ok"
 
 
-@pytest.mark.skipif(
-    not _SUPPORTS_RAW_API,
-    reason="tool-call cassette requires qwen-agent raw API support",
-)
-def test_agent_call_count_metrics_with_tool_call_vcr(
-    metric_reader, instrument_no_content, vcr
-):
-    """VCR tool-calling run records inference_calls and tool_calls even with capture off."""
-
-    @register_tool("get_current_weather_test", allow_overwrite=True)
-    class _WeatherTool(BaseTool):
-        description = "Get the current weather for a given city."
-        parameters = [
-            {
-                "name": "city",
-                "type": "string",
-                "description": "The city name.",
-                "required": True,
-            }
-        ]
-
-        def call(self, params, **kwargs):
-            if isinstance(params, str):
-                try:
-                    params = json.loads(params)
-                except ValueError:
-                    params = {"city": params}
-            city = (
-                params.get("city", "unknown")
-                if isinstance(params, dict)
-                else "unknown"
-            )
-            return f"The weather in {city} is sunny and 22 degrees Celsius."
-
-    bot = Assistant(
-        llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
-        name="WeatherAgent",
-        function_list=["get_current_weather_test"],
-    )
-    with vcr.use_cassette("test_agent_run_with_tool_call.yaml"):
-        responses = list(
-            bot.run(
-                [
-                    {
-                        "role": "user",
-                        "content": "What is the weather in Beijing right now?",
-                    }
-                ]
-            )
-        )
-    assert responses
-
-    inference_pts = _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.inference_calls"
-    )
-    tool_pts = _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.tool_calls"
-    )
-    assert inference_pts["WeatherAgent"] == (1, 3)
-    assert tool_pts["WeatherAgent"] == (1, 2)
-    assert inference_pts["Memory"] == (1, 0)
-    assert tool_pts["Memory"] == (1, 0)
-
-
 def test_agent_call_count_metrics_nested_agents_isolated(
     metric_reader, instrument_no_content
 ):
@@ -1200,24 +1148,86 @@ def test_agent_call_count_metrics_on_early_close(
     assert tool_pts["EarlyCloseCounter"] == (1, 0)
 
 
-def test_agent_call_count_metrics_zero_when_no_calls(
+def test_agent_call_count_metrics_omitted_for_memory_direct_retrieval(
+    metric_reader, instrument_no_content, tmp_path
+):
+    """Memory invokes retrieval directly bypassing _call_tool and omits call counts."""
+
+    class _LocalRetrievalTool(BaseTool):
+        name = "retrieval"
+        description = "Local retrieval tool for test files."
+        parameters = []
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def call(self, params, **kwargs):
+            self.calls += 1
+            return "OpenTelemetry tracks GenAI agent telemetry."
+
+    doc_path = tmp_path / "notes.txt"
+    doc_path.write_text(
+        "OpenTelemetry tracks GenAI agent telemetry.", encoding="utf-8"
+    )
+    retrieval_tool = _LocalRetrievalTool()
+    memory = Memory(
+        function_list=[retrieval_tool],
+        llm=_ScriptedChatModel(),
+        rag_cfg={"rag_keygen_strategy": "None"},
+    )
+    responses = list(
+        memory.run(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"text": "What does OpenTelemetry track?"},
+                        {"file": str(doc_path)},
+                    ],
+                }
+            ]
+        )
+    )
+    assert responses
+    assert retrieval_tool.calls == 1
+    assert "OpenTelemetry" in str(responses[-1][-1]["content"])
+    assert (
+        _agent_metric_points(
+            metric_reader, "gen_ai.invoke_agent.inference_calls"
+        )
+        == {}
+    )
+    assert (
+        _agent_metric_points(metric_reader, "gen_ai.invoke_agent.tool_calls")
+        == {}
+    )
+
+
+def test_agent_call_count_metrics_omitted_for_delegation_only_article_agent(
     metric_reader, instrument_no_content
 ):
-    """An agent that makes no LLM or tool calls records zero for both metrics."""
-    agent = _StubAgent.create(name="ZeroCounter", llm=_StubLLM())
+    """Delegation-only agents like ArticleAgent omit call counts while leaf agents record theirs."""
+    article_agent = ArticleAgent(
+        llm=_ScriptedChatModel(),
+        name="DelegatorArticleAgent",
+    )
+    responses = list(
+        article_agent.run([{"role": "user", "content": "Write a short note."}])
+    )
+    assert responses
 
-    def fake_run(self, messages, **kwargs):
-        yield [Message(role="assistant", content="cached")]
-
-    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
-        list(agent.run([Message(role="user", content="hi")]))
-
-    assert _agent_metric_points(
+    inference_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"ZeroCounter": (1, 0)}
-    assert _agent_metric_points(
+    )
+    tool_pts = _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"ZeroCounter": (1, 0)}
+    )
+    assert "DelegatorArticleAgent" not in inference_pts
+    assert "DelegatorArticleAgent" not in tool_pts
+    # ContinueWriting is unnamed, so its counts are keyed without gen_ai.agent.name.
+    assert inference_pts == {"": (1, 1)}
+    assert tool_pts == {"": (1, 0)}
 
 
 def test_agent_call_count_metrics_uninstrument_unwraps_call_llm(

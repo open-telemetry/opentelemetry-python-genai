@@ -106,8 +106,10 @@ def wrap_agent_run(
         messages,
         context=set_value(_ACTIVE_AGENT_KEY, ref),
     )
-    invocation.inference_calls = 0
-    invocation.tool_calls = 0
+    # Leave inference_calls and tool_calls unset until this agent invokes
+    # _call_llm() or _call_tool() so delegation-only agents (e.g. ArticleAgent)
+    # and agents that invoke tools directly bypassing _call_tool() (e.g. Memory)
+    # omit the metrics instead of reporting misleading zeros.
     ref.invocation = invocation
     return _AgentRunStreamWrapper(
         result, invocation, handler.should_capture_content()
@@ -126,6 +128,8 @@ def wrap_agent_call_llm(
         agent_invocation.inference_calls = (
             agent_invocation.inference_calls or 0
         ) + 1
+        if agent_invocation.tool_calls is None:
+            agent_invocation.tool_calls = 0
     return wrapped(*args, **kwargs)
 
 
@@ -140,6 +144,8 @@ def wrap_agent_call_tool(
     agent_invocation = _current_agent_invocation(instance)
     if agent_invocation is not None:
         agent_invocation.tool_calls = (agent_invocation.tool_calls or 0) + 1
+        if agent_invocation.inference_calls is None:
+            agent_invocation.inference_calls = 0
     bound = bind_arguments(wrapped, args, kwargs)
     tool_name = str(bound.get("tool_name") or "")
     tool_args: Any = bound.get("tool_args")
