@@ -340,14 +340,15 @@ async def test_async_embeddings_with_raw_response_without_parse(
         assert raw_response.headers
     parse.assert_not_called()
 
-    body = raw_response.http_response.json()
     (span,) = span_exporter.get_finished_spans()
-    assert (
-        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL] == body["model"]
+    assert_embedding_attributes(
+        span,
+        DEFAULT_EMBEDDING_MODEL,
+        is_experimental_mode(),
+        raw_response.parse(),
     )
+    # The helper skips the dimension check when the attribute is missing.
     assert (
-        span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS]
-        == body["usage"]["prompt_tokens"]
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 1536
     )
-    # Both cassettes hold 1536-dimension vectors; base64 decodes to float32.
-    assert span.attributes["gen_ai.embeddings.dimension.count"] == 1536

@@ -280,7 +280,7 @@ def embeddings_create(handler: TelemetryHandler):
         ) as invocation:
             result = wrapped(*args, **kwargs)
             _safe_set_embeddings_response_properties(
-                invocation, result, kwargs
+                invocation, result, is_streamed_raw_response(kwargs)
             )
         return result
 
@@ -296,7 +296,7 @@ def async_embeddings_create(handler: TelemetryHandler):
         ) as invocation:
             result = await wrapped(*args, **kwargs)
             _safe_set_embeddings_response_properties(
-                invocation, result, kwargs
+                invocation, result, is_streamed_raw_response(kwargs)
             )
         return result
 
@@ -404,7 +404,7 @@ def _set_embeddings_response_properties(
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
-    request_kwargs: dict[str, Any],
+    streamed_raw_response: bool,
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 
@@ -415,9 +415,7 @@ def _safe_set_embeddings_response_properties(
     try:
         # with_raw_response: build only what telemetry reads (model, usage and
         # the first vector) from the buffered body, without calling parse().
-        if isinstance(
-            result, RawResponseLike
-        ) and not is_streamed_raw_response(request_kwargs):
+        if isinstance(result, RawResponseLike) and not streamed_raw_response:
             payload = json.loads(result.http_response.content)
             payload["data"] = payload.get("data", [])[:1]
             result = CreateEmbeddingResponse.model_construct(**payload)
