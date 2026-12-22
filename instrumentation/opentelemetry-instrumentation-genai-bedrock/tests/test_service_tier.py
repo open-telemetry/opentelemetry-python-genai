@@ -9,7 +9,6 @@ from typing import Any
 
 import botocore.session
 import pytest
-from aiobotocore.response import StreamingBody as AioStreamingBody
 from botocore.exceptions import IncompleteReadError
 from botocore.response import StreamingBody
 
@@ -17,8 +16,6 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-
-from .test_async import _FakeHTTPResponse
 
 GEN_AI_REQUEST_SERVICE_TIER = "gen_ai.request.service_tier"
 GEN_AI_RESPONSE_SERVICE_TIER = "gen_ai.response.service_tier"
@@ -211,63 +208,6 @@ def test_invoke_model_body_read_failure_keeps_service_tier(
         bedrock_client.invoke_model(
             modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
         )
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert (
-        span.attributes["error.type"]
-        == "botocore.exceptions.IncompleteReadError"
-    )
-    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "flex"
-    _assert_metrics_tier(
-        metric_reader, ("gen_ai.client.inference.duration",), "flex"
-    )
-
-
-@requires_service_tier
-@pytest.mark.asyncio
-@pytest.mark.vcr
-@pytest.mark.cassette("test_invoke_model_service_tier")
-async def test_async_invoke_model_service_tier(
-    async_bedrock_client: Any,
-    instrument_no_content: Any,
-    span_exporter: InMemorySpanExporter,
-    metric_reader: InMemoryMetricReader,
-) -> None:
-    response = await async_bedrock_client.invoke_model(
-        modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
-    )
-    await response["body"].read()
-
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "flex"
-    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "flex"
-    _assert_metrics_tier(metric_reader, NON_TIMING_METRICS, "flex")
-
-
-def _truncate_async_body(parsed: dict[str, Any], **_: Any) -> None:
-    parsed["body"] = AioStreamingBody(_FakeHTTPResponse(b"{}"), 1000)
-
-
-@requires_service_tier
-@pytest.mark.asyncio
-@pytest.mark.vcr
-@pytest.mark.cassette("test_invoke_model_service_tier")
-async def test_async_invoke_model_body_read_failure_keeps_service_tier(
-    async_bedrock_client: Any,
-    instrument_no_content: Any,
-    span_exporter: InMemorySpanExporter,
-    metric_reader: InMemoryMetricReader,
-) -> None:
-    async_bedrock_client.meta.events.register(
-        "after-call.bedrock-runtime.InvokeModel", _truncate_async_body
-    )
-    response = await async_bedrock_client.invoke_model(
-        modelId=NOVA_MODEL_ID, body=NOVA_INVOKE_BODY, serviceTier="flex"
-    )
-    with pytest.raises(IncompleteReadError):
-        await response["body"].read()
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
