@@ -320,10 +320,10 @@ def _apply_response_identity(
 
 def _apply_response_service_tier(
     invocation: InferenceInvocation | FetchResponseInvocation,
-    interaction: Interaction,
+    interaction: Interaction | None,
 ) -> None:
     service_tier = _get_field(interaction, "service_tier")
-    if isinstance(service_tier, str):
+    if isinstance(service_tier, str) and service_tier:
         invocation.response_service_tier = service_tier
 
 
@@ -1508,8 +1508,10 @@ def _apply_interaction_request_attributes(
     if isinstance(previous_interaction_id, str) and previous_interaction_id:
         invocation.previous_response_id = previous_interaction_id
     service_tier = _get_field(request, "service_tier")
-    if isinstance(invocation, InferenceInvocation) and isinstance(
-        service_tier, str
+    if (
+        isinstance(invocation, InferenceInvocation)
+        and isinstance(service_tier, str)
+        and service_tier
     ):
         invocation.request_service_tier = service_tier
 
