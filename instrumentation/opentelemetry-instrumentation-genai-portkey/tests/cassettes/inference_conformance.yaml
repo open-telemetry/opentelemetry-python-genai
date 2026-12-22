@@ -9,7 +9,8 @@ interactions:
           }
         ],
         "model": "gemini-3.5-flash",
-        "stream": false
+        "stream": false,
+        "service_tier": "flex"
       }
     headers:
       accept:
@@ -21,7 +22,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '103'
+      - '125'
       content-type:
       - application/json
       host:
