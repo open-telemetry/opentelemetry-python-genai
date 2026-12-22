@@ -414,6 +414,11 @@ def test_shutdown_stops_open_invocations() -> None:
     assert len(processor._invocations) == 0
     assert not processor._agent_spans
 
+    processor.on_trace_start(_Trace("t2", "wf2"))
+    processor.on_span_start(_Span(AgentSpanData(name="agent2")))
+    assert handler.workflow.call_count == 1
+    assert handler.invoke_local_agent.call_count == 1
+
 
 def test_tool_content_captured_from_span_end(
     tracer_provider: TracerProvider,

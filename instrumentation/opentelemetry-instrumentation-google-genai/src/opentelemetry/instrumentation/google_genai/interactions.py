@@ -315,6 +315,16 @@ def _apply_response_identity(
         invocation.response_model_name = interaction.model
         if interaction.id:
             invocation.response_id = interaction.id
+        _apply_response_service_tier(invocation, interaction)
+
+
+def _apply_response_service_tier(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    interaction: Interaction | None,
+) -> None:
+    service_tier = _get_field(interaction, "service_tier")
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 def _apply_usage(
@@ -757,6 +767,7 @@ def _apply_fetched_interaction_attributes(
             interaction itself carries no content.
     """
     invocation.response_model_name = _get_field(response, "model")
+    _apply_response_service_tier(invocation, response)
     status = _get_field(response, "status")
     invocation.response_status = _interaction_response_status(status)
     finish_reason = _interaction_finish_reason(status)
@@ -885,6 +896,12 @@ class _CreateStreamMixin(_InteractionStreamMixin):
         # hop ever completing.
         if _get_field(chunk, "event_type") == "interaction.created":
             self._close_hop(None)
+            # Set eagerly so the streaming timing metrics carry
+            # gen_ai.response.service_tier.
+            if isinstance(self._self_invocation, InferenceInvocation):
+                _apply_response_service_tier(
+                    self._self_invocation, _get_field(chunk, "interaction")
+                )
 
     def _close_hop(self, completed: Interaction | None) -> None:
         """Keep the hop's output apart from the next hop's reused indices."""
@@ -1405,7 +1422,12 @@ def _explicit_request_fields(value: object) -> Mapping[str, object]:
 
 def _interaction_request(kwargs: dict[str, Any]) -> Mapping[str, object]:
     body = _get_field(kwargs.get("request"), "body")
-    return _explicit_request_fields(body) if body is not None else kwargs
+    request = _explicit_request_fields(body) if body is not None else kwargs
+    # The SDK merges extra_body over the serialized request body.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return {**request, "service_tier": extra_body["service_tier"]}
+    return request
 
 
 def _is_interaction_stream(
@@ -1490,6 +1512,13 @@ def _apply_interaction_request_attributes(
     previous_interaction_id = _get_field(request, "previous_interaction_id")
     if isinstance(previous_interaction_id, str) and previous_interaction_id:
         invocation.previous_response_id = previous_interaction_id
+    service_tier = _get_field(request, "service_tier")
+    if (
+        isinstance(invocation, InferenceInvocation)
+        and isinstance(service_tier, str)
+        and service_tier
+    ):
+        invocation.request_service_tier = service_tier
 
     config = _explicit_request_fields(_get_field(request, "generation_config"))
     invocation.temperature = _coerce_float(_get_field(config, "temperature"))
