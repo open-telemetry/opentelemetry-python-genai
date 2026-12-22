@@ -1803,6 +1803,57 @@ async def test_async_interactions_create_server_tool_dict_cycle_and_dataclass(
     )
 
 
+def test_sync_interactions_create_server_tool_output(
+    client: Client,
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    vcr: Any,
+) -> None:
+    cassette = (
+        Path(__file__).parent.parent
+        / "cassettes"
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with vcr.use_cassette(str(cassette)):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
+    assert span is not None
+    [message] = get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    calls = [p for p in message["parts"] if p["type"] == "server_tool_call"]
+    responses = [
+        p for p in message["parts"] if p["type"] == "server_tool_call_response"
+    ]
+    assert calls == [
+        {
+            "type": "server_tool_call",
+            "id": "zpsqtr34",
+            "name": "google_search",
+            "server_tool_call": {
+                "type": "google_search",
+                "search_type": "web_search",
+                "arguments": {"queries": ["OpenTelemetry"]},
+            },
+        }
+    ]
+    [response] = responses
+    assert response["id"] == "zpsqtr34"
+    payload = response["server_tool_call_response"]
+    assert payload["type"] == "google_search"
+    assert payload["is_error"] is False
+    assert len(payload["result"]) == 5
+    assert all(
+        "OpenTelemetry" in result["search_suggestions"]
+        for result in payload["result"]
+    )
+
+
 def _sdk_tool_serialization_failure_tools() -> list[Any]:
     cyclic_params: dict[str, Any] = {
         "type": "object",

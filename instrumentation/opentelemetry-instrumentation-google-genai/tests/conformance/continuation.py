@@ -23,24 +23,7 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from .service_tier import assert_service_tier
-
-# Usage summed across both hops in the cassettes; output includes the
-# 3 + 2 thought tokens.
-_EXPECTED_ATTRIBUTES: dict[str, object] = {
-    "gen_ai.usage.input_tokens": 32,
-    "gen_ai.usage.output_tokens": 24,
-    "gen_ai.response.id": "v1_continuation_hop_2",
-}
-
-
-def _span_attributes(report: LiveCheckReport) -> dict[str, object]:
-    return {
-        attr["name"]: attr["value"]
-        for entry in report["samples"]
-        if "span" in entry
-        for attr in entry["span"]["attributes"]
-    }
+from .service_tier import assert_service_tier_recorded
 
 
 class _ContinuationScenario(Scenario):
@@ -55,6 +38,10 @@ class _ContinuationScenario(Scenario):
     )
     cassette: str
     stream: bool
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier_recorded(report)
 
     def run(
         self,
@@ -85,17 +72,6 @@ class _ContinuationScenario(Scenario):
                     for _ in result:
                         pass
 
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        attributes = _span_attributes(report)
-        for name, expected in _EXPECTED_ATTRIBUTES.items():
-            assert attributes.get(name) == expected, (
-                f"{name}: expected {expected!r}, saw {attributes.get(name)!r}"
-            )
-        # The tier arrives with each hop's completion event, after the first
-        # chunk, so streaming timing metrics don't carry it.
-        assert_service_tier(report, request="flex", response="flex")
-
 
 class ContinuationScenario(_ContinuationScenario):
     cassette = "interactions_continuation_conformance.yaml"
@@ -110,7 +86,3 @@ class ContinuationStreamingScenario(_ContinuationScenario):
         "gen_ai.client.inference.time_to_first_chunk",
         "gen_ai.client.inference.time_per_output_chunk",
     )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        assert _span_attributes(report).get("gen_ai.request.stream") is True

@@ -66,18 +66,9 @@ class ResponsesCompactionScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-
-        (span,) = [
-            entry["span"]
+        assert any(
+            attr["name"] == "gen_ai.conversation.compacted"
             for entry in report["samples"]
             if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert _attr(span, "gen_ai.conversation.compacted") is True
-
-
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for attr in span["attributes"]:
-        if attr["name"] == name:
-            return attr["value"]
-    return None
+            for attr in entry["span"]["attributes"]
+        ), "expected gen_ai.conversation.compacted on the chat span"

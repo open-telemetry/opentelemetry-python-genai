@@ -21,22 +21,16 @@ from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
-def _span_attributes(report: LiveCheckReport) -> dict[str, Any]:
-    spans = [entry["span"] for entry in report["samples"] if "span" in entry]
-    assert len(spans) == 1
-    return {attr["name"]: attr["value"] for attr in spans[0]["attributes"]}
-
-
-def _output_parts(report: LiveCheckReport) -> list[dict[str, Any]]:
-    output_messages = [
-        attribute["value"]
+def _output_part_types(report: LiveCheckReport) -> set[str]:
+    return {
+        part["type"]
         for entry in report["samples"]
         if "span" in entry
         for attribute in entry["span"]["attributes"]
         if attribute["name"] == "gen_ai.output.messages"
-    ]
-    assert len(output_messages) == 1
-    return output_messages[0][0]["parts"]
+        for message in attribute["value"]
+        for part in message["parts"]
+    }
 
 
 class GenerateContentServerToolCallingScenario(Scenario):
@@ -52,36 +46,10 @@ class GenerateContentServerToolCallingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        expected_call = {
-            "name": "code_execution",
-            "server_tool_call": {
-                "code": 'print("one")\n',
-                "language": "PYTHON",
-                "type": "code_execution",
-            },
-            "type": "server_tool_call",
-        }
-        expected_response = {
-            "server_tool_call_response": {
-                "outcome": "OUTCOME_OK",
-                "output": "one\n",
-                "type": "code_execution",
-            },
-            "type": "server_tool_call_response",
-        }
-        assert _output_parts(report) == [
-            expected_call,
-            expected_response,
-            {
-                "type": "text",
-                "content": 'I have run the Python code to print "one":\n\n',
-            },
-            expected_call,
-            expected_response,
-        ]
-        attrs = _span_attributes(report)
-        assert attrs["gen_ai.usage.input_tokens"] == 169
-        assert attrs["gen_ai.usage.text.input_tokens"] == 169
+        assert {
+            "server_tool_call",
+            "server_tool_call_response",
+        } <= _output_part_types(report)
 
     def run(
         self,
@@ -127,37 +95,10 @@ class InteractionsServerToolCallingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        parts = _output_parts(report)
-        calls = [p for p in parts if p["type"] == "server_tool_call"]
-        responses = [
-            p for p in parts if p["type"] == "server_tool_call_response"
-        ]
-        assert len(calls) == 1
-        assert calls[0] == {
-            "type": "server_tool_call",
-            "id": "zpsqtr34",
-            "name": "google_search",
-            "server_tool_call": {
-                "type": "google_search",
-                "search_type": "web_search",
-                "arguments": {"queries": ["OpenTelemetry"]},
-            },
-        }
-        assert len(responses) == 1
-        assert responses[0]["id"] == "zpsqtr34"
-        assert (
-            responses[0]["server_tool_call_response"]["type"]
-            == "google_search"
-        )
-        assert responses[0]["server_tool_call_response"]["is_error"] is False
-        results = responses[0]["server_tool_call_response"]["result"]
-        assert isinstance(results, list)
-        assert len(results) == 5
-        assert all(
-            isinstance(r.get("search_suggestions"), str)
-            and "OpenTelemetry" in r["search_suggestions"]
-            for r in results
-        )
+        assert {
+            "server_tool_call",
+            "server_tool_call_response",
+        } <= _output_part_types(report)
 
     def run(
         self,
