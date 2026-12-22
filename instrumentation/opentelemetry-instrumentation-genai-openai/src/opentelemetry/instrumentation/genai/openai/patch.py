@@ -12,7 +12,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterator,
-    Mapping,
     MutableMapping,
 )
 from contextlib import contextmanager
@@ -47,13 +46,15 @@ from .completion_wrappers import (
     AsyncCompletionStreamWrapper,
     CompletionStreamWrapper,
 )
+from .response_extractors import (
+    is_streamed_raw_response,
+)
 from .utils import (
     _prepare_input_messages,
     _prepare_output_messages,
     _prepare_tool_definitions,
     create_chat_invocation,
     create_completion_invocation,
-    get_property_value,
     get_server_address_and_port,
     get_value,
     is_streaming,
@@ -285,7 +286,9 @@ def embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, kwargs
+            )
         return result
 
     return traced_method
@@ -299,7 +302,9 @@ def async_embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = await wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, kwargs
+            )
         return result
 
     return traced_method
@@ -373,21 +378,18 @@ def _stop_completion(
     invocation.stop()
 
 
-def _read_embeddings_payload(
+def _read_embeddings_response(
     result: CreateEmbeddingResponse | ParsableResponse,
-) -> Mapping[str, Any] | CreateEmbeddingResponse | None:
+    request_kwargs: dict[str, object] | None = None,
+) -> CreateEmbeddingResponse | None:
+    if is_streamed_raw_response(request_kwargs):
+        return None
     if isinstance(result, RawResponseLike):
-        http_response = result.http_response
-        if inspect.iscoroutinefunction(result.parse) or not getattr(
-            http_response, "is_stream_consumed", False
-        ):
-            # with_streaming_response: avoid buffering an unread stream.
-            return None
         try:
-            payload = json.loads(http_response.content)
-        except (TypeError, ValueError, AttributeError):
+            payload = json.loads(result.http_response.content)
+            return CreateEmbeddingResponse.model_construct(**payload)
+        except Exception:  # pylint: disable=broad-exception-caught
             return None
-        return payload if isinstance(payload, Mapping) else None
     if isinstance(result, ParsableResponse):
         return None
     return result
@@ -396,19 +398,19 @@ def _read_embeddings_payload(
 def _set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
+    request_kwargs: dict[str, object] | None = None,
 ) -> None:
-    payload = _read_embeddings_payload(result)
-    if payload is None:
+    parsed = _read_embeddings_response(result, request_kwargs)
+    if parsed is None:
         return
 
-    model = get_property_value(payload, "model")
-    if isinstance(model, str) and model:
-        invocation.response_model_name = model
+    if getattr(parsed, "model", None):
+        invocation.response_model_name = parsed.model
 
     # Set embeddings dimensions if we can determine it from the response
-    data = get_property_value(payload, "data")
-    if isinstance(data, list) and len(data) > 0:
-        embedding = get_property_value(data[0], "embedding")
+    data = getattr(parsed, "data", None)
+    if data and len(data) > 0:
+        embedding = getattr(data[0], "embedding", None)
         if embedding:
             if isinstance(embedding, str):
                 try:
@@ -424,17 +426,15 @@ def _set_embeddings_response_properties(
                 invocation.dimension_count = len(embedding)
 
     # Embeddings only have input tokens; output tokens are not applicable.
-    usage = get_property_value(payload, "usage")
-    prompt_tokens = (
-        get_property_value(usage, "prompt_tokens") if usage else None
-    )
-    if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
-        invocation.input_tokens = prompt_tokens
+    usage = getattr(parsed, "usage", None)
+    if usage is not None and usage.prompt_tokens is not None:
+        invocation.input_tokens = usage.prompt_tokens
 
 
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
+    request_kwargs: dict[str, object] | None = None,
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 
@@ -443,7 +443,7 @@ def _safe_set_embeddings_response_properties(
     rather than propagated.
     """
     try:
-        _set_embeddings_response_properties(invocation, result)
+        _set_embeddings_response_properties(invocation, result, request_kwargs)
     except Exception:  # pylint: disable=broad-except
         _logger.debug(
             "Failed to extract embeddings response properties",

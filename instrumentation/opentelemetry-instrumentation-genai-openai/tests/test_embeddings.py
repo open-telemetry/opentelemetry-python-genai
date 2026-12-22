@@ -440,7 +440,7 @@ def test_embeddings_with_raw_response(
         )
         # Headers-only caller: instrumentation must not have invoked SDK parse().
         assert raw_response.headers.get("content-type") is not None
-        assert not getattr(raw_response, "_parsed_by_type", {})
+        assert raw_response._parsed_by_type == {}
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
