@@ -21,6 +21,12 @@ from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
+def _span_attributes(report: LiveCheckReport) -> dict[str, Any]:
+    spans = [entry["span"] for entry in report["samples"] if "span" in entry]
+    assert len(spans) == 1
+    return {attr["name"]: attr["value"] for attr in spans[0]["attributes"]}
+
+
 def _output_parts(report: LiveCheckReport) -> list[dict[str, Any]]:
     output_messages = [
         attribute["value"]
@@ -73,6 +79,9 @@ class GenerateContentServerToolCallingScenario(Scenario):
             expected_call,
             expected_response,
         ]
+        attrs = _span_attributes(report)
+        assert attrs["gen_ai.usage.input_tokens"] == 169
+        assert attrs["gen_ai.usage.text.input_tokens"] == 169
 
     def run(
         self,

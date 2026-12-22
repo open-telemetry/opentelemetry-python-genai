@@ -99,7 +99,7 @@ custom ones, until ``uninstrument()`` restores them.
 The workflow span name comes from the Agents SDK's own
 ``Runner.run(..., run_config=RunConfig(workflow_name=...))`` knob. Content
 capture is controlled through
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` environment variable.
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` environment variable.
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -115,7 +115,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     )
 
 Prompts and completions can instead be uploaded to external storage via a
-completion hook: set ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` with
+completion hook: set ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` with
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` (install the ``upload`` extra:
 ``pip install opentelemetry-util-genai[upload]``), or pass a custom
 ``CompletionHook`` programmatically, which takes precedence over the

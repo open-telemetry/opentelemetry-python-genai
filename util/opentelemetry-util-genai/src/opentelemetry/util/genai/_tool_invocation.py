@@ -12,6 +12,7 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_context import get_ambient_agent_name
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
@@ -51,13 +52,15 @@ class ToolInvocation(GenAIInvocation):
 
     Use handler.tool(name) rather than constructing this directly.
 
-    Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-spans.md#execute-tool-span
+    Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md#span-gen_aiexecute_tool
 
     Semantic convention attributes for execute_tool spans:
     - gen_ai.operation.name: "execute_tool" (Required)
     - gen_ai.tool.name: Name of the tool (Recommended)
     - gen_ai.agent.name: Human-readable name of the agent executing the tool
-      (Conditionally Required "When applicable")
+      (Conditionally Required "When applicable"; set at span start from
+      ``agent_name`` or inherited from the enclosing ``invoke_agent`` or
+      ``invoke_workflow`` context)
     - gen_ai.conversation.id: Unique identifier for a conversation (Conditionally
       Required "If available"; span only, not set on metrics)
     - gen_ai.tool.call.id: Tool call identifier (Recommended if available)
@@ -94,18 +97,24 @@ class ToolInvocation(GenAIInvocation):
             ``invocation.tool_description`` on the returned invocation instead.
         """
         _operation_name = GenAI.GenAiOperationNameValues.EXECUTE_TOOL.value
+        resolved_agent_name = (
+            (agent_name or None)
+            if agent_name is not None
+            else get_ambient_agent_name(context)
+        )
         start_attributes: dict[str, AttributeValue] = {
             k: v
             for k, v in (
                 (GenAI.GEN_AI_TOOL_NAME, name),
                 (GenAI.GEN_AI_TOOL_TYPE, tool_type),
+                (GenAI.GEN_AI_AGENT_NAME, resolved_agent_name),
             )
             if v is not None
         }
         self._data: ToolData = ToolData(
             tool_name=name,
             tool_type=tool_type,
-            agent_name=agent_name,
+            agent_name=resolved_agent_name,
             tool_call_id=tool_call_id,
             tool_description=tool_description,
         )
@@ -127,7 +136,7 @@ class ToolInvocation(GenAIInvocation):
         )
         self._name: str = name
         self._tool_type: str | None = tool_type
-        self._agent_name: str | None = agent_name
+        self._agent_name: str | None = resolved_agent_name
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
 
@@ -196,7 +205,6 @@ class ToolInvocation(GenAIInvocation):
             (GenAI.GEN_AI_TOOL_TYPE, self._data.tool_type),
             (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
             (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
-            (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
             (GenAI.GEN_AI_CONVERSATION_ID, self.conversation_id or None),
             (
                 GenAI.GEN_AI_TOOL_CALL_ARGUMENTS,
