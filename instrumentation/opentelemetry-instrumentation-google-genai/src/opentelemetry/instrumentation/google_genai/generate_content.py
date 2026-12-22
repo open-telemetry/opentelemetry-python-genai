@@ -1100,8 +1100,19 @@ class _OuterAsyncGenerateContentStreamWrapper(
             outer_state, telemetry_handler, allow_list, model, contents
         )
 
-    async def aclose(self) -> None:
-        await self.__aexit__(None, None, None)
+    async def _close_stream(self) -> None:
+        # Closing the SDK's outer generator doesn't close the turn stream it's
+        # suspended in.
+        active_stream = cast(
+            AsyncGenerateContentStreamWrapper | None,
+            self._self_outer_state.active_stream,
+        )
+        self._self_outer_state.active_stream = None
+        try:
+            if active_stream is not None:
+                await active_stream.aclose()
+        finally:
+            await super()._close_stream()
 
     async def __aexit__(
         self,
