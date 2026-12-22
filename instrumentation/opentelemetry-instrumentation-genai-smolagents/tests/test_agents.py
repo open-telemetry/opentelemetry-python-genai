@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import inspect
 import pathlib
@@ -538,17 +539,17 @@ def test_streaming_run_close_finalizes_once(
     assert attr(agent_spans[0], GenAI.GEN_AI_OUTPUT_MESSAGES) is None
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_streaming_run_stopped_midway_preserves_close_error(
-    instrument_with_content, span_exporter, use_context_manager: bool
+    instrument_with_content, span_exporter, use_closing: bool
 ) -> None:
     # smolagents yields from a finally block, so its generator rejects an early
     # close. Instrumentation must preserve that exception.
     agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
     stream = agent.run("Test question", stream=True)
     with pytest.raises(RuntimeError, match="generator ignored GeneratorExit"):
-        if use_context_manager:
-            with stream:
+        if use_closing:
+            with contextlib.closing(stream):
                 for _ in stream:
                     break
         else:
@@ -590,15 +591,22 @@ def test_streaming_run_close_reraises_a_real_cleanup_error(
     assert lifecycle.leaked == []
 
 
-def test_caller_error_inside_stream_context(
+def test_caller_error_inside_closing(
     instrument_with_content, span_exporter, lifecycle
 ) -> None:
     agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+    caller_error = ValueError("caller exploded")
 
-    with pytest.raises(RuntimeError, match="caller exploded"):
-        with agent.run("Test question", stream=True) as stream:
+    # smolagents rejects the early close, which replaces the caller's error.
+    with pytest.raises(
+        RuntimeError, match="generator ignored GeneratorExit"
+    ) as raised:
+        with contextlib.closing(
+            agent.run("Test question", stream=True)
+        ) as stream:
             next(stream)
-            raise RuntimeError("caller exploded")
+            raise caller_error
+    assert raised.value.__context__ is caller_error
 
     agent_spans = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
