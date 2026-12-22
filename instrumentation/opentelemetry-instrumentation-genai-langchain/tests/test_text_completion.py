@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.fake import FakeListLLM
 from langchain_core.language_models.llms import LLM, BaseLLM
 from langchain_core.outputs import Generation, GenerationChunk, LLMResult
 from langchain_openai import OpenAI
@@ -60,6 +61,23 @@ class _StopListLLM(LLM):
             ("is.", {"finish_reason": ["END"], "done_reason": "stop"}),
         ):
             yield GenerationChunk(text=text, generation_info=info)
+
+
+class _FailingLLM(LLM):
+    """Has no model name and fails every call."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "failing"
+
+    def _call(
+        self,
+        prompt: str,
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> str:
+        raise ValueError("boom")
 
 
 class _NoChoicesLLM(BaseLLM):
@@ -373,6 +391,56 @@ def test_text_completion_reported_usage_without_generations(
     assert span.name == "text_completion no-choices-model"
     assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
     assert span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_text_completion_without_model_name(
+    instrument_langchain,
+    span_exporter,
+    streaming: bool,
+    asynchronous: bool,
+):
+    llm = FakeListLLM(responses=["Paris."])
+
+    async def acall() -> str:
+        if streaming:
+            return "".join([chunk async for chunk in llm.astream(_QUESTION)])
+        return await llm.ainvoke(_QUESTION)
+
+    if asynchronous:
+        result = asyncio.run(acall())
+    elif streaming:
+        result = "".join(llm.stream(_QUESTION))
+    else:
+        result = llm.invoke(_QUESTION)
+    assert result == "Paris."
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == _TEXT_COMPLETION
+    assert (
+        span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
+        == _TEXT_COMPLETION
+    )
+    assert gen_ai_attributes.GEN_AI_REQUEST_MODEL not in span.attributes
+    assert error_attributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_text_completion_without_model_name_error(
+    instrument_langchain, span_exporter, asynchronous: bool
+):
+    llm = _FailingLLM()
+    with pytest.raises(ValueError, match="boom"):
+        if asynchronous:
+            asyncio.run(llm.ainvoke(_QUESTION))
+        else:
+            llm.invoke(_QUESTION)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == _TEXT_COMPLETION
+    assert span.attributes[error_attributes.ERROR_TYPE] == "ValueError"
+    assert gen_ai_attributes.GEN_AI_REQUEST_MODEL not in span.attributes
 
 
 @pytest.mark.parametrize(
