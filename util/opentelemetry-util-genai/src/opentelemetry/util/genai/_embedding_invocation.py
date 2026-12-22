@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import ClassVar, Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -35,7 +35,12 @@ CLIENT_EMBEDDING_CONTEXT_KEY: Final[str] = (
 
 @dataclass
 class EmbeddingData(ContextData):
-    """Typed data passed from inner embedding invocations to the outer invocation."""
+    """Typed data passed from inner embedding invocations to the outer invocation.
+
+    When merged, ``response_cached`` stays ``True`` if either instance is ``True``.
+    """
+
+    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
 
     provider_name: str | None = None
     request_model: str | None = None
@@ -148,8 +153,8 @@ class EmbeddingInvocation(GenAIInvocation):
         hits. When ``True``, records ``gen_ai.response.cached`` as ``True`` on
         the span, duration, and input-token histograms, records ``0`` on the
         input-token histogram, and omits ``gen_ai.usage.input_tokens`` from the
-        span. Leave ``None`` when unknown; ``False`` is not emitted, but
-        overrides a nested invocation's ``True``.
+        span. ``False`` and ``None`` are not emitted; when nested invocations
+        merge, ``True`` from any layer wins.
         """
         return self._data.response_cached
 
@@ -186,13 +191,15 @@ class EmbeddingInvocation(GenAIInvocation):
     def _enrich_from_context(self, data: EmbeddingData) -> None:
         """Enrich invocation attributes from context data published by inner invocations.
 
-        Outer (root) attributes take precedence over inner values.
+        Outer (root) attributes take precedence over inner values, except
+        ``response_cached``, which is ``True`` if either layer sets it.
         """
         self._merge_cached_context_data(
             self._data,
             data,
-            outer_cached=self._data.response_cached,
-            inner_cached=data.response_cached,
+            effective_cached=bool(
+                self._data.response_cached or data.response_cached
+            ),
         )
 
     def _get_duration_histogram(self) -> Histogram:

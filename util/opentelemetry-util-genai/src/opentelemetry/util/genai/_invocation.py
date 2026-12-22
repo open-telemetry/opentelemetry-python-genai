@@ -81,6 +81,8 @@ __all__ = [
 class ContextData:
     """Base class for invocation context data containers."""
 
+    _sticky_true_fields: ClassVar[tuple[str, ...]] = ()
+
     capture_content: bool = False
     upload_completion: bool = False
     attributes: dict[str, AttributeValue] = field(
@@ -109,6 +111,11 @@ class ContextData:
             ):
                 continue
             val = getattr(other, f.name)
+            if f.name in self._sticky_true_fields and (
+                val or getattr(self, f.name)
+            ):
+                setattr(self, f.name, True)
+                continue
             if val is not None and (
                 overwrite or getattr(self, f.name) is None
             ):
@@ -411,44 +418,24 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         target: ContextData,
         source: ContextData,
         *,
-        outer_cached: bool | None,
-        inner_cached: bool | None,
+        effective_cached: bool,
     ) -> None:
-        """Merge context data while keeping ``response_cached`` precedence over inner raw keys."""
-        if not source.attributes and not source.metric_attributes:
+        """Merge context data while dropping inner raw usage tokens on cache hits."""
+        if not effective_cached or not source.attributes:
             self._merge_context_data(target, source)
             return
-        effective_cached = (
-            inner_cached if outer_cached is None else outer_cached
-        )
-        # Omitted typed keys are absent from _get_attributes()/_get_metric_attributes(),
-        # so track colliding inner raw keys explicitly before merging.
-        drop_usage = (
-            [
-                k
-                for k in source.attributes
-                if k.startswith("gen_ai.usage.")
-                and k.endswith("_tokens")
-                and k not in self.attributes
-            ]
-            if effective_cached
-            else ()
-        )
-        drop_cached_attr = (
-            outer_cached is False
-            and _GEN_AI_RESPONSE_CACHED not in self.attributes
-        )
-        drop_cached_metric = (
-            outer_cached is False
-            and _GEN_AI_RESPONSE_CACHED not in self.metric_attributes
-        )
+        # Cached invocations omit typed gen_ai.usage.* keys from
+        # _get_attributes(), so drop colliding inner raw token keys explicitly.
+        drop_usage = [
+            k
+            for k in source.attributes
+            if k.startswith("gen_ai.usage.")
+            and k.endswith("_tokens")
+            and k not in self.attributes
+        ]
         self._merge_context_data(target, source)
         for k in drop_usage:
             self.attributes.pop(k, None)
-        if drop_cached_attr:
-            self.attributes.pop(_GEN_AI_RESPONSE_CACHED, None)
-        if drop_cached_metric:
-            self.metric_attributes.pop(_GEN_AI_RESPONSE_CACHED, None)
 
     def _record_token_metrics(
         self, attributes: dict[str, AttributeValue]

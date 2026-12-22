@@ -6,7 +6,7 @@ from __future__ import annotations
 import timeit
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import ClassVar, Final
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
@@ -62,7 +62,12 @@ CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
 
 @dataclass
 class InferenceData(ContextData):
-    """Typed data passed from inner inference invocations to the outer invocation."""
+    """Typed data passed from inner inference invocations to the outer invocation.
+
+    When merged, ``response_cached`` stays ``True`` if either instance is ``True``.
+    """
+
+    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
 
     conversation_id: str | None = None
     conversation_compacted: bool | None = None
@@ -324,8 +329,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
         token histograms, and omits ``gen_ai.usage.*`` attributes and
         ``gen_ai.client.inference.usage.*`` counters.
 
-        Leave ``None`` when unknown; ``False`` is not emitted, but overrides a
-        nested invocation's ``True``. Streaming timing metrics are skipped only
+        ``False`` and ``None`` are not emitted; when nested invocations merge,
+        ``True`` from any layer wins. Streaming timing metrics are skipped only
         for chunks recorded while this is ``True``, so set it by the first
         chunk to omit them all; ``gen_ai.response.time_to_first_chunk`` is
         still recorded when a chunk arrives.
@@ -537,7 +542,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
     def _enrich_from_context(self, data: InferenceData) -> None:
         """Enrich invocation attributes from context data published by inner invocations.
 
-        Outer (root) attributes take precedence over inner values. Inner
+        Outer (root) attributes take precedence over inner values, except
+        ``response_cached``, which is ``True`` if either layer sets it. Inner
         invocations never override content capture fields unless explicitly enabled.
         """
         input_messages = self.data.input_messages
@@ -549,8 +555,9 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self._merge_cached_context_data(
             self.data,
             data,
-            outer_cached=self.data.response_cached,
-            inner_cached=data.response_cached,
+            effective_cached=bool(
+                self.data.response_cached or data.response_cached
+            ),
         )
 
         if data.capture_content:
