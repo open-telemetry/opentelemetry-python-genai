@@ -964,6 +964,94 @@ async def test_runner_counts_client_side_tools(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
+async def test_handoff_records_call_counts_per_agent(
+    streaming: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    specialist = agents.Agent(
+        name="weather_specialist",
+        model=_mock_model(
+            [
+                {
+                    "type": "function_call",
+                    "id": "fc_weather",
+                    "call_id": "call_weather",
+                    "name": _get_weather.name,
+                    "arguments": '{"city":"Barcelona"}',
+                }
+            ],
+            [_FINAL_MESSAGE],
+        ),
+        tools=[_get_weather],
+    )
+    triage = agents.Agent(
+        name="triage",
+        model=_mock_model(
+            [
+                {
+                    "type": "function_call",
+                    "id": "fc_handoff",
+                    "call_id": "call_handoff",
+                    "name": agents.Handoff.default_tool_name(specialist),
+                    "arguments": "{}",
+                }
+            ]
+        ),
+        handoffs=[specialist],
+    )
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if streaming:
+            result = agents.Runner.run_streamed(triage, "weather?")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await agents.Runner.run(triage, "weather?")
+
+    agent_names = sorted(
+        (span.attributes or {})[GenAI.GEN_AI_AGENT_NAME]
+        for span in span_exporter.get_finished_spans()
+        if span.name.startswith("invoke_agent ")
+    )
+    assert agent_names == ["triage", "weather_specialist"]
+
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+    metrics = {
+        metric.name: metric
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    for name, expected in (
+        (
+            "gen_ai.invoke_agent.inference_calls",
+            {"triage": (1, 1), "weather_specialist": (1, 2)},
+        ),
+        (
+            "gen_ai.invoke_agent.tool_calls",
+            {"triage": (1, 0), "weather_specialist": (1, 1)},
+        ),
+    ):
+        assert {
+            (point.attributes or {})[GenAI.GEN_AI_AGENT_NAME]: (
+                point.count,
+                point.sum,
+            )
+            for point in metrics[name].data.data_points
+        } == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
 async def test_spans_are_current_only_inside_their_work(
     streaming: bool,
     tracer_provider: TracerProvider,

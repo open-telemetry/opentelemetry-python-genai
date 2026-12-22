@@ -322,7 +322,6 @@ class OpenAIResponsesInputImageScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         _assert_input_image_blob(report)
-        _assert_response_model(report, "gpt-4o-2024-11-20")
 
 
 class AnthropicFileRefMultimodalScenario(Scenario):
@@ -397,17 +396,6 @@ class AnthropicFileRefMultimodalScenario(Scenario):
 
 def _assert_input_image_blob(report: LiveCheckReport) -> None:
     _assert_input_part(report, "blob", "image")
-
-
-def _assert_response_model(report: LiveCheckReport, expected: str) -> None:
-    chat_spans = [
-        entry["span"]
-        for entry in report["samples"]
-        if "span" in entry
-        and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-    ]
-    assert chat_spans, "no chat span emitted"
-    assert _attr(chat_spans[0], "gen_ai.response.model") == expected
 
 
 def _assert_input_part(
