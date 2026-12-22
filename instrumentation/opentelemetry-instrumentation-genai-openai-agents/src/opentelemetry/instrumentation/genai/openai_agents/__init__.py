@@ -89,15 +89,17 @@ __all__ = ["OpenAIAgentsInstrumentor"]
 logger = logging.getLogger(__name__)
 
 
-def _fallback_get_trace_processors() -> tuple[TracingProcessor, ...]:
+def _fallback_get_trace_processors() -> tuple[TracingProcessor, ...] | None:
     trace_provider = get_trace_provider()
     current = getattr(
-        getattr(trace_provider, "_multi_processor", None), "_processors", ()
+        getattr(trace_provider, "_multi_processor", None), "_processors", None
     )
+    if current is None:
+        return None
     return tuple(current)
 
 
-def _get_trace_processors() -> tuple[TracingProcessor, ...]:
+def _get_trace_processors() -> tuple[TracingProcessor, ...] | None:
     if _get_sdk_trace_processors is not None:
         try:
             return _get_sdk_trace_processors()
@@ -113,9 +115,14 @@ def _remove_trace_processor(processor: TracingProcessor) -> None:
             return
         except NotImplementedError:
             pass
-    set_trace_processors(
-        [p for p in _get_trace_processors() if p is not processor]
-    )
+    current = _get_trace_processors()
+    if current is None:
+        logger.debug(
+            "Skipping trace processor reset on uninstrument because the "
+            "active trace provider does not expose registered processors."
+        )
+        return
+    set_trace_processors([p for p in current if p is not processor])
 
 
 def _get_openai_agents_disable_trace_export() -> bool:
@@ -196,6 +203,12 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         previous_processors: tuple[TracingProcessor, ...] | None = None
         if disable_openai_trace_export:
             previous_processors = _get_trace_processors()
+            if previous_processors is None:
+                logger.debug(
+                    "Active trace provider does not expose registered "
+                    "processors; previous processors cannot be restored on "
+                    "uninstrument."
+                )
             set_trace_processors([processor])
         else:
             add_trace_processor(processor)

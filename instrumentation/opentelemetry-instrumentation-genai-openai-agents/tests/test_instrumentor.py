@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import nullcontext
 from typing import Any
@@ -1430,27 +1431,59 @@ def test_custom_trace_provider_uses_public_processor_apis(
 @pytest.mark.parametrize("disable_openai_trace_export", [False, True])
 def test_custom_trace_provider_without_inspection_falls_back_cleanly(
     disable_openai_trace_export: bool,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     original_provider = agents.tracing.get_trace_provider()
     runner_methods = {
         name: agents.Runner.__dict__[name]
         for name in ("run", "run_sync", "run_streamed")
     }
-    provider = _MinimalTraceProvider([])
+    existing = MagicMock(spec=agents.tracing.TracingProcessor)
+    provider = _MinimalTraceProvider([existing])
     agents.tracing.set_trace_provider(provider)
     instrumentor = OpenAIAgentsInstrumentor()
-    try:
-        instrumentor.instrument(
-            disable_openai_trace_export=disable_openai_trace_export
-        )
-        assert len(provider.processors) == 1
-        assert isinstance(provider.processors[0], GenAITracingProcessor)
-    finally:
-        instrumentor.uninstrument()
-        agents.tracing.set_trace_provider(original_provider)
+    processor: GenAITracingProcessor | None = None
+    with caplog.at_level(
+        logging.DEBUG,
+        logger="opentelemetry.instrumentation.genai.openai_agents",
+    ):
+        try:
+            instrumentor.instrument(
+                tracer_provider=tracer_provider,
+                logger_provider=logger_provider,
+                meter_provider=meter_provider,
+                disable_openai_trace_export=disable_openai_trace_export,
+            )
+            if disable_openai_trace_export:
+                assert len(provider.processors) == 1
+            else:
+                assert len(provider.processors) == 2
+                assert provider.processors[0] is existing
+            assert isinstance(provider.processors[-1], GenAITracingProcessor)
+            processor = provider.processors[-1]
+        finally:
+            instrumentor.uninstrument()
+            agents.tracing.set_trace_provider(original_provider)
 
-    assert provider.processors == []
+    assert processor is not None
+    expected = (
+        [processor] if disable_openai_trace_export else [existing, processor]
+    )
+    assert provider.processors == expected
+    assert "Skipping trace processor reset on uninstrument" in caplog.text
     assert all(
         agents.Runner.__dict__[name] is method
         for name, method in runner_methods.items()
     )
+
+    after_trace = agents.tracing.trace("after-uninstrument")
+    after_span = agents.tracing.agent_span("after-agent", parent=after_trace)
+    processor.on_trace_start(after_trace)
+    processor.on_span_start(after_span)
+    processor.on_span_end(after_span)
+    processor.on_trace_end(after_trace)
+    assert span_exporter.get_finished_spans() == ()
