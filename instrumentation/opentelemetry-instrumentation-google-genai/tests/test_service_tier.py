@@ -507,6 +507,41 @@ def test_interactions_service_tier(
 
 
 @interactions_only
+@pytest.mark.parametrize(
+    "service_tier,extra_body,expected",
+    [
+        pytest.param(
+            "standard", {"service_tier": "flex"}, "flex", id="override"
+        ),
+        pytest.param(None, {"service_tier": "flex"}, "flex", id="extra-only"),
+        pytest.param("standard", {"service_tier": None}, None, id="null"),
+        pytest.param(
+            "standard", {"thinking": True}, "standard", id="unrelated"
+        ),
+    ],
+)
+def test_interactions_extra_body_service_tier(
+    instrumented: None,
+    requests: list[dict[str, object]],
+    span_exporter: InMemorySpanExporter,
+    service_tier: str | None,
+    extra_body: dict[str, object],
+    expected: str | None,
+) -> None:
+    client = _client(
+        requests,
+        _interaction(None, status="completed", usage=_INTERACTION_USAGE),
+    )
+    kwargs: dict[str, object] = {"extra_body": extra_body}
+    if service_tier is not None:
+        kwargs["service_tier"] = service_tier
+    client.interactions.create(model=_MODEL, input="Hello", **kwargs)
+
+    assert requests[0].get("service_tier") == expected
+    assert _span_tiers(span_exporter) == (expected, None)
+
+
+@interactions_only
 def test_interactions_without_service_tier(
     instrumented: None,
     requests: list[dict[str, object]],

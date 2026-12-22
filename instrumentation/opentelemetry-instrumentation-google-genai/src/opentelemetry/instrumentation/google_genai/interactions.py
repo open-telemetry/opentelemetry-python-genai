@@ -1422,7 +1422,12 @@ def _explicit_request_fields(value: object) -> Mapping[str, object]:
 
 def _interaction_request(kwargs: dict[str, Any]) -> Mapping[str, object]:
     body = _get_field(kwargs.get("request"), "body")
-    return _explicit_request_fields(body) if body is not None else kwargs
+    request = _explicit_request_fields(body) if body is not None else kwargs
+    # The SDK merges extra_body over the serialized request body.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return {**request, "service_tier": extra_body["service_tier"]}
+    return request
 
 
 def _is_interaction_stream(
