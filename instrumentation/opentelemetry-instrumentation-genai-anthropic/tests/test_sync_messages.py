@@ -545,6 +545,47 @@ def test_sync_messages_create_captures_multimodal_content(
     assert_multimodal_input(spans[0])
 
 
+def test_sync_messages_create_captures_file_content(
+    span_exporter,
+    anthropic_client,
+    instrument_with_content,
+    vcr,
+):
+    with vcr.use_cassette(
+        "test_chat_anthropic_multimodal_image_llm_call.yaml"
+    ):
+        anthropic_client.messages.create(
+            model="claude-sonnet-5-5",
+            max_tokens=100,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "file", "file_id": "file_img"},
+                        },
+                        {
+                            "type": "document",
+                            "source": {"type": "file", "file_id": "file_pdf"},
+                        },
+                    ],
+                }
+            ],
+            extra_headers={"anthropic-beta": "files-api-2025-04-14"},
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    input_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert input_messages[0]["parts"] == [
+        {"type": "file", "modality": "image", "file_id": "file_img"},
+        {"type": "file", "modality": "document", "file_id": "file_pdf"},
+    ]
+
+
 def test_sync_messages_create_preserves_generator_document_content(
     instrument_with_content,
     span_exporter,
@@ -922,6 +963,7 @@ def test_sync_messages_create_streaming(  # pylint: disable=too-many-locals
         if stop_reason
         else None,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.vcr()
@@ -1060,6 +1102,7 @@ def test_sync_messages_stream(  # pylint: disable=too-many-locals
         if stop_reason
         else None,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.vcr()
@@ -1468,11 +1511,14 @@ def test_sync_messages_create_captures_tool_use_content(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
 
-    assert any(
-        part.get("type") == "tool_call"
-        for message in output_messages
-        for part in message.get("parts", [])
-    )
+    assert output_messages[0]["parts"] == [
+        {
+            "type": "tool_call",
+            "id": "toolu_01WGV3utH3RoDies15romx23",
+            "name": "get_weather",
+            "arguments": {"city": "San Francisco"},
+        }
+    ]
     _assert_weather_tool_definitions(span)
 
 
@@ -4185,6 +4231,7 @@ def test_sync_beta_messages_create_streaming(
         output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.skipif(
@@ -4220,6 +4267,129 @@ def test_sync_beta_messages_stream(
         output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+
+@pytest.mark.skipif(
+    not _beta_supported or not _has_tools_param,
+    reason="anthropic SDK does not support beta.messages or tools",
+)
+def test_sync_beta_messages_create_captures_tool_use_content(
+    span_exporter, anthropic_client, instrument_with_content, vcr
+):
+    with vcr.use_cassette("tool_calling_beta_conformance.yaml"):
+        anthropic_client.beta.messages.create(
+            model="claude-sonnet-5-5",
+            max_tokens=256,
+            messages=[
+                {"role": "user", "content": "What is the weather in SF?"}
+            ],
+            tools=[_WEATHER_TOOL],
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    output_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert output_messages[0]["parts"] == [
+        {
+            "type": "tool_call",
+            "id": "toolu_01KxCn7TWECDPTFAuwN3uJ2S",
+            "name": "get_weather",
+            "arguments": {"city": "San Francisco"},
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+@pytest.mark.parametrize(
+    ("beta", "cassette", "tool_call_id"),
+    [
+        pytest.param(
+            False,
+            "server_tool_calling_conformance.yaml",
+            "srvtoolu_012xr2gm6choezHECLKxENA3",
+            id="messages",
+        ),
+        pytest.param(
+            True,
+            "inference_beta_server_tool_calling_conformance.yaml",
+            "srvtoolu_01PKGW51KPFgUP7K4kSeMtPw",
+            id="beta",
+            marks=pytest.mark.skipif(
+                not _beta_supported,
+                reason="anthropic SDK does not support beta.messages",
+            ),
+        ),
+    ],
+)
+def test_sync_messages_create_captures_server_tool_content(
+    span_exporter,
+    anthropic_client,
+    instrument_with_content,
+    vcr,
+    beta,
+    cassette,
+    tool_call_id,
+):
+    messages_api = (
+        anthropic_client.beta.messages if beta else anthropic_client.messages
+    )
+    with vcr.use_cassette(cassette):
+        messages_api.create(
+            model="claude-sonnet-5-5",
+            max_tokens=256,
+            messages=[
+                {"role": "user", "content": "Search for OpenTelemetry."}
+            ],
+            tools=[
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 1,
+                }
+            ],
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    output_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert len(output_messages) == 1
+    parts = output_messages[0]["parts"]
+    calls = [p for p in parts if p["type"] == "server_tool_call"]
+    assert calls == [
+        {
+            "type": "server_tool_call",
+            "id": tool_call_id,
+            "name": "web_search",
+            "server_tool_call": {
+                "type": "web_search",
+                "input": {"query": "OpenTelemetry"},
+            },
+        }
+    ]
+    responses = [p for p in parts if p["type"] == "server_tool_call_response"]
+    assert len(responses) == 1
+    assert responses[0]["id"] == tool_call_id
+    response = responses[0]["server_tool_call_response"]
+    assert response["type"] == "web_search"
+    results = response["content"]
+    assert len(results) == 10
+    assert all(r["type"] == "web_search_result" for r in results)
+    assert results[0]["title"] == "What is OpenTelemetry?"
+    assert (
+        results[0]["url"]
+        == "https://cloud.google.com/learn/what-is-opentelemetry"
+    )
+    assert results[0]["page_age"] == "2166 days ago"
+    assert isinstance(results[0]["encrypted_content"], str)
+    assert results[0]["encrypted_content"]
 
 
 @pytest.mark.skipif(
@@ -4289,6 +4459,7 @@ def test_sync_beta_messages_with_streaming_response(
         output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.skipif(

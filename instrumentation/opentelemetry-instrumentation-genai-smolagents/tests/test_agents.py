@@ -88,6 +88,7 @@ def test_tool_calling_agent_with_image(
     # OpenAI SDK instrumentation is disabled, so only the agent emits a span.
     assert sorted(filter(None, _operations(spans))) == ["invoke_agent"]
     assert agent_span.name == "invoke_agent ToolCallingAgent"
+    assert agent_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "ToolCallingAgent"
 
     agent_inputs = parse_messages(agent_span, GenAI.GEN_AI_INPUT_MESSAGES)
     assert agent_inputs[0]["role"] == "user"
