@@ -51,12 +51,12 @@ Configuration
 -------------
 
 By default, prompts and completions are not captured. To capture message content, set the
-environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY
 
 Agent and tool spans record content as span attributes only; they emit no
 content events, so ``EVENT_ONLY`` captures nothing for this instrumentation.
@@ -75,7 +75,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     )
 
 Captured content can also be forwarded to external storage with a completion
-hook. Set ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` together with
+hook. Set ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` together with
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH``, or pass a hook directly, which
 takes precedence over the environment variable:
 

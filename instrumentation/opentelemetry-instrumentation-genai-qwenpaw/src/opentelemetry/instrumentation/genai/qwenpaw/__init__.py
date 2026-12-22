@@ -35,12 +35,12 @@ Configuration
 -------------
 
 Message content capture is enabled by setting the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``.
 
 Captured content can be uploaded to external storage instead of being
 recorded inline by configuring a completion hook, either through
-``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` or by passing
+``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` or by passing
 ``instrument(completion_hook=...)``.
 
 API
