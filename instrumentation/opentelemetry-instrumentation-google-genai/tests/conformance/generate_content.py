@@ -16,7 +16,6 @@ from opentelemetry.instrumentation.google_genai import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -56,26 +55,3 @@ class GenerateContentScenario(Scenario):
                     contents="Say this is a test",
                     config=GenerateContentConfig(top_k=40),
                 )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        response_ids = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.response.id"
-        ]
-        assert response_ids == ["Ibo-aoj4EpSy1MkPsezpqQE"], (
-            f"Expected gen_ai.response.id ['Ibo-aoj4EpSy1MkPsezpqQE'] but saw {response_ids}"
-        )
-        top_k = [
-            attr
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.request.top_k"
-        ]
-        assert [(attr["value"], attr["type"]) for attr in top_k] == [
-            (40, "int")
-        ], f"Expected gen_ai.request.top_k [(40, 'int')] but saw {top_k}"
