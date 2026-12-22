@@ -581,8 +581,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             metadata=metadata,
             kwargs=kwargs,
         )
-        if llm_invocation is None:
-            return
 
         # ``messages`` from on_chat_model_start is ``list[list[BaseMessage]]``
         # (one inner list per generation request). Flatten and let
@@ -615,8 +613,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             kwargs=kwargs,
             operation_name=OperationName.TEXT_COMPLETION,
         )
-        if llm_invocation is None:
-            return
 
         input_messages: list[InputMessage] = []
         if self._telemetry_handler.should_capture_content():
@@ -637,7 +633,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         metadata: dict[str, Any] | None,
         kwargs: dict[str, Any],
         operation_name: str | None = None,
-    ) -> InferenceInvocation | None:
+    ) -> InferenceInvocation:
         if "invocation_params" in kwargs:
             params = (
                 kwargs["invocation_params"].get("params")
@@ -664,11 +660,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if model := metadata.get("ls_model_name"):
                 request_model = str(model)
 
-        # Skip telemetry for unsupported request models
-        if request_model is None:
-            return None
-
-        request_model = request_model.removeprefix("models/")
+        if request_model is not None:
+            request_model = request_model.removeprefix("models/")
 
         # Initialize variables with default values to avoid "possibly unbound" errors
         request_choice_count = None
