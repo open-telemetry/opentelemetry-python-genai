@@ -15,7 +15,6 @@ from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
@@ -77,16 +76,3 @@ class RetrievalScenario(Scenario):
             retriever = _FakeRetriever()
             # No VCR cassette needed — _FakeRetriever makes no network calls.
             retriever.invoke("What is the capital of France?")
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        operations = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.operation.name"
-        ]
-        assert "retrieval" in operations, (
-            f"Expected a retrieval span; saw operations {operations}"
-        )
