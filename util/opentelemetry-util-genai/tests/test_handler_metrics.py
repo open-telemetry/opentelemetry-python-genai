@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 from unittest.mock import patch
 
+from opentelemetry.sdk.metrics.export import (
+    HistogramDataPoint,
+    NumberDataPoint,
+)
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from opentelemetry.semconv._incubating.attributes import (
@@ -14,6 +19,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 from opentelemetry.util.genai.types import Error
+from opentelemetry.util.types import AttributeValue
 
 SCOPE = "opentelemetry.util.genai.handler"
 
@@ -669,14 +675,17 @@ class TelemetryHandlerMetricsTest(TestBase):
             duration.attributes["gen_ai.response.service_tier"], "default"
         )
 
-    def _assert_no_usage_attributes(self, attrs: Any) -> None:
+    def _assert_no_usage_attributes(
+        self, attrs: Mapping[str, AttributeValue] | None
+    ) -> None:
+        assert attrs is not None
         self.assertEqual(
             [key for key in attrs if key.startswith("gen_ai.usage.")], []
         )
 
     def _assert_cached_inference_metrics(
         self,
-        metrics: dict[str, list[Any]],
+        metrics: Mapping[str, Sequence[HistogramDataPoint | NumberDataPoint]],
         *,
         expected_points: int = 1,
         expected_duration: float | None = None,
@@ -693,6 +702,8 @@ class TelemetryHandlerMetricsTest(TestBase):
         duration_points = metrics["gen_ai.client.inference.duration"]
         self.assertEqual(len(duration_points), expected_points)
         for point in duration_points:
+            assert isinstance(point, HistogramDataPoint)
+            assert point.attributes is not None
             self.assertEqual(point.count, 1)
             if expected_duration is not None:
                 self.assertAlmostEqual(point.sum, expected_duration, places=6)
@@ -706,6 +717,8 @@ class TelemetryHandlerMetricsTest(TestBase):
             ]
             self.assertEqual(len(points), expected_points)
             for point in points:
+                assert isinstance(point, HistogramDataPoint)
+                assert point.attributes is not None
                 self.assertEqual(point.count, 1)
                 self.assertEqual(point.sum, 0)
                 self.assertIs(point.attributes["gen_ai.response.cached"], True)
