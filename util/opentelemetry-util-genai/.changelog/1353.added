@@ -1,0 +1,1 @@
+Add `response_cached` to `InferenceInvocation` and `EmbeddingInvocation` to record `gen_ai.response.cached` on full-response cache hits, record zero on per-operation token histograms, and omit token usage attributes, usage counters, and streaming timing metrics.
