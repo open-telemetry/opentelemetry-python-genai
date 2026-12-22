@@ -6,7 +6,9 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import sys
 
+import openai
 import pytest
 
 try:
@@ -61,6 +63,8 @@ from .test_utils import (
     EXPECTED_TOOL_DEFINITIONS,
     EXPECTED_TOOL_LOOP_INPUT_MESSAGES,
     GEN_AI_CONVERSATION_COMPACTED,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     GEN_AI_RESPONSE_STATUS,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
@@ -275,6 +279,119 @@ def _assert_request_attrs(
         )
 
 
+def _statusless_reasoning_transport(stream: bool) -> httpx.MockTransport:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        payload = {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0.0,
+            "model": DEFAULT_MODEL,
+            "status": "completed",
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": [
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "Thought step"}
+                    ],
+                },
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Done",
+                            "annotations": [],
+                        },
+                    ],
+                },
+            ],
+        }
+        if stream:
+            event = {
+                "type": "response.completed",
+                "sequence_number": 0,
+                "response": payload,
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"event: response.completed\ndata: {json.dumps(event)}\n\n",
+            )
+        return httpx.Response(200, json=payload)
+
+    return httpx.MockTransport(respond)
+
+
+def _assert_statusless_reasoning_content(
+    span_exporter, log_exporter, mode: str
+) -> None:
+    expected = [
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "Thought step"}],
+            "finish_reason": "stop",
+        },
+        *format_simple_expected_output_message("Done"),
+    ]
+    (span,) = span_exporter.get_finished_spans()
+    output_key = GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    if mode in ("span_only", "span_and_event"):
+        assert_messages_attribute(span.attributes[output_key], expected)
+    else:
+        assert output_key not in span.attributes
+
+    if mode == "disabled":
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+    logs = log_exporter.get_finished_logs()
+    if mode in ("event_only", "span_and_event"):
+        (log,) = logs
+        assert_messages_attribute(
+            log.log_record.attributes[output_key], expected
+        )
+    else:
+        assert_inference_event_without_content(logs)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("capture_content", [False, True])
+def test_responses_create_with_statusless_reasoning(
+    request, span_exporter, log_exporter, content_mode, stream, capture_content
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_content
+        else "instrument_no_content"
+    )
+    with OpenAI(
+        api_key="test_openai_api_key",
+        http_client=httpx.Client(
+            transport=_statusless_reasoning_transport(stream)
+        ),
+    ) as client:
+        if stream:
+            _collect_completed_response(
+                client.responses.create(
+                    model=DEFAULT_MODEL, input="Think", stream=True
+                )
+            )
+        else:
+            client.responses.create(model=DEFAULT_MODEL, input="Think")
+
+    _assert_statusless_reasoning_content(
+        span_exporter,
+        log_exporter,
+        content_mode[1] if capture_content else "disabled",
+    )
+
+
 def _collect_completed_response(stream):
     response = None
     for event in stream:
@@ -304,9 +421,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
     """
     metrics = _collect_metrics(metric_reader)
 
-    ttfc = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-    )
+    ttfc = metrics.get("gen_ai.client.inference.time_to_first_chunk")
     assert ttfc is not None
     ttfc_point = ttfc.data.data_points[0]
     assert ttfc_point.count == 1
@@ -316,9 +431,7 @@ def assert_responses_streaming_timing_metrics(metric_reader):
         == GenAIAttributes.GenAiOperationNameValues.CHAT.value
     )
 
-    per_chunk = metrics.get(
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-    )
+    per_chunk = metrics.get("gen_ai.client.inference.time_per_output_chunk")
     assert per_chunk is not None
     per_chunk_point = per_chunk.data.data_points[0]
     assert per_chunk_point.count >= 1
@@ -400,6 +513,46 @@ def test_responses_create_basic(
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GEN_AI_CONVERSATION_COMPACTED not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "variant, tier_kwargs",
+    [
+        ("kwarg", {"service_tier": "auto"}),
+        ("extra_body", {"extra_body": {"service_tier": "auto"}}),
+        (
+            "extra_body_overrides_kwarg",
+            {
+                "service_tier": "default",
+                "extra_body": {"service_tier": "auto"},
+            },
+        ),
+    ],
+)
+def test_responses_create_records_auto_service_tier(
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    variant,
+    tier_kwargs,
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(
+        f"test_responses_create_auto_service_tier_{variant}.yaml"
+    ):
+        openai_client.responses.create(
+            model=DEFAULT_MODEL,
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=USER_ONLY_PROMPT[0]["content"],
+            stream=False,
+            **tier_kwargs,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 @pytest.mark.cassette("test_responses_create_basic[content_mode0]")
@@ -1019,7 +1172,7 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
         openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
     metrics = _collect_metrics(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
+    assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
 
     duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
     (point,) = duration.data.data_points
@@ -1286,6 +1439,52 @@ def test_responses_create_streaming(
         request_service_tier="default",
         response_service_tier=getattr(response, "service_tier", None),
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="openai SDK too old to support 'tools' parameter on Responses.create",
+)
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15) and openai.__version__.startswith("1."),
+    reason="openai 1.x SDK bug: setting __discriminator__ on typing.Union fails on Python 3.15",
+)
+def test_responses_create_records_server_tool_call(
+    span_exporter, openai_client, instrument_with_content, vcr
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("responses_server_tool_calling_conformance.yaml"):
+        response = openai_client.responses.create(
+            model="gpt-4o-mini",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "web_search"}],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    tool_message, text_message = _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert tool_message["parts"] == [
+        {
+            "type": "server_tool_call",
+            "id": "ws_06c917418b3ed119006af335ca865487d28a7b3cc64c107d7b",
+            "name": "web_search",
+            "server_tool_call": {
+                "type": "web_search",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "OpenTelemetry overview and features",
+                    "queries": ["OpenTelemetry overview and features"],
+                },
+            },
+        },
+    ]
+    assert text_message["parts"] == [
+        {"type": "text", "content": response.output_text}
+    ]
 
 
 def test_responses_with_raw_response_streaming(

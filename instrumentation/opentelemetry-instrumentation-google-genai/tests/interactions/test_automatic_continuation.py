@@ -13,9 +13,11 @@ tests run on every SDK that has the Interactions API.
 from __future__ import annotations
 
 import json
+import os
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 try:
@@ -436,6 +438,10 @@ async def test_two_hops_produce_one_span_with_summed_usage(
     assert attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
+    if stream:
+        assert attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    else:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attributes
     if content_mode == "NO_CONTENT":
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attributes
     else:
@@ -632,17 +638,16 @@ async def test_output_tokens_include_thought_tokens(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
-    output_sums = [
-        point.sum
+    (output_point,) = [
+        point
         for resource_metrics in metrics_data.resource_metrics
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
-        if metric.name == "gen_ai.client.token.usage"
+        if metric.name == "gen_ai.client.inference.operation.output_tokens"
         for point in metric.data.data_points
-        if point.attributes is not None
-        and point.attributes["gen_ai.token.type"] == "output"
     ]
-    assert output_sums == [28 + 222]
+    assert output_point.count == 1
+    assert output_point.sum == 28 + 222
 
 
 # Each continuation hop numbers its steps from 0 again, so the second hop
@@ -1228,3 +1233,97 @@ async def test_untyped_content_blocks_are_recorded_as_text(
             ),
         },
     )
+
+
+@requires_continuation
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.usefixtures("instrumented")
+async def test_summed_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    hops: list[dict[str, Any]] = [
+        {
+            "id": "v1_tool_hop_1",
+            "status": "requires_continuation",
+            "continuation_token": "token-tool-1",
+            "text": "Calling tool",
+            "usage": {
+                "total_input_tokens": 10,
+                "total_tool_use_tokens": 7,
+                "total_output_tokens": 5,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 10}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 5}
+                ],
+            },
+        },
+        {
+            "id": "v1_tool_hop_2",
+            "status": "completed",
+            "text": "Done",
+            "usage": {
+                "total_input_tokens": 15,
+                "total_tool_use_tokens": 11,
+                "total_output_tokens": 7,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 15}
+                ],
+                "tool_use_tokens_by_modality": [
+                    {"modality": "text", "tokens": 11}
+                ],
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 7}
+                ],
+            },
+        },
+    ]
+    await _create(
+        _Server(hops=hops),
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="run tool",
+        stream=stream,
+    )
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 10 + 15 input tokens plus 7 + 11 tool-use tokens across both hops.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 43
+    assert attrs["gen_ai.usage.text.input_tokens"] == 43
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+
+
+@pytest.mark.usefixtures("instrumented")
+def test_single_hop_server_tool_calling_tool_use_tokens(
+    span_exporter: InMemorySpanExporter,
+    vcr: Any,
+) -> None:
+    cassette = str(
+        Path(__file__).resolve().parents[1]
+        / "cassettes"
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with vcr.use_cassette(cassette):
+        client = Client(
+            api_key=os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key"),
+            vertexai=False,
+        )
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    attrs = _only_span(span_exporter).attributes
+    assert attrs is not None
+    # 6 prompt + 65 tool-use tokens in interactions_server_tool_calling_conformance.yaml.
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 71
+    assert attrs["gen_ai.usage.text.input_tokens"] == 71

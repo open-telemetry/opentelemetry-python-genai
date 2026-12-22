@@ -81,6 +81,7 @@ class MessageRequestParams:
     top_p: float | None = None
     stop_sequences: Sequence[str] | None = None
     stream: bool | None = None
+    service_tier: str | None = None
     messages: Iterable[MessageParam | BetaMessageParam] | None = None
     system: str | Iterable[TextBlockParam | BetaTextBlockParam] | None = None
     tools: Iterable[ToolUnionParam | BetaToolUnionParam] | None = None
@@ -250,9 +251,19 @@ def set_invocation_response_attributes(
     invocation.thinking_tokens = tokens.thinking_tokens
     invocation.cache_write_input_tokens = tokens.cache_creation_input_tokens
     invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
+    set_response_service_tier(invocation, message.usage)
 
     if capture_content:
         invocation.output_messages = get_output_messages_from_message(message)
+
+
+def set_response_service_tier(
+    invocation: InferenceInvocation, usage: Usage | BetaUsage
+) -> None:
+    # Not present on Usage in the oldest supported SDK versions.
+    service_tier = getattr(usage, "service_tier", None)
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 _T = TypeVar("_T")
@@ -292,6 +303,7 @@ def extract_params(  # pylint: disable=too-many-locals
     temperature = _none_if_unset(temperature)
     top_k = _none_if_unset(top_k)
     top_p = _none_if_unset(top_p)
+    service_tier = _none_if_unset(service_tier)
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
@@ -319,6 +331,11 @@ def extract_params(  # pylint: disable=too-many-locals
         ):
             top_k = body_top_k
 
+        # The SDK merges extra_body over the request body, so it wins.
+        body_service_tier = body.get("service_tier")
+        if isinstance(body_service_tier, str):
+            service_tier = body_service_tier
+
     return MessageRequestParams(
         model=model,
         max_tokens=max_tokens,
@@ -327,6 +344,7 @@ def extract_params(  # pylint: disable=too-many-locals
         top_k=top_k,
         stop_sequences=stop_sequences,
         stream=stream,
+        service_tier=service_tier,
         messages=messages,
         system=system,
         tools=tools,
