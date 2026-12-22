@@ -776,3 +776,221 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_finish_reasons", "expected_output"),
+    [
+        pytest.param(
+            [
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "content": "Par",
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": "is"},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                                "amazon-bedrock-invocationMetrics": {
+                                    "inputTokenCount": 12,
+                                    "outputTokenCount": 3,
+                                },
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+            ],
+            ("stop",),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "stop",
+                    "parts": ({"type": "text", "content": "Paris"},),
+                },
+            ),
+            id="openai_text_deltas",
+        ),
+        pytest.param(
+            [
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-tool-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "content": "",
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "call_weather_1",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "get_weather",
+                                                        "arguments": '{"city":',
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-tool-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "function": {
+                                                        "arguments": ' "Paris"}',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+                {
+                    "chunk": {
+                        "bytes": json.dumps(
+                            {
+                                "id": "chatcmpl-stream-tool-1",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ],
+                                "amazon-bedrock-invocationMetrics": {
+                                    "inputTokenCount": 18,
+                                    "outputTokenCount": 9,
+                                },
+                            }
+                        ).encode("utf-8")
+                    }
+                },
+            ],
+            ("tool_call",),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "tool_call",
+                    "parts": (
+                        {
+                            "type": "tool_call",
+                            "id": "call_weather_1",
+                            "name": "get_weather",
+                            "arguments": {"city": "Paris"},
+                        },
+                    ),
+                },
+            ),
+            id="openai_tool_call_deltas",
+        ),
+    ],
+)
+def test_invoke_model_with_response_stream_choices(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+    events: list[dict[str, object]],
+    expected_finish_reasons: tuple[str, ...],
+    expected_output: tuple[dict[str, object], ...],
+) -> None:
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+    model_id = "openai.gpt-oss-20b-1:0"
+    request_body = {
+        "messages": [{"role": "user", "content": "Capital of France?"}]
+    }
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={
+            "contentType": "application/json",
+            "body": events,
+        },
+        expected_params={
+            "modelId": model_id,
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId=model_id,
+            body=json.dumps(request_body),
+        )
+        assert isinstance(response["body"], BedrockInvokeModelStreamWrapper)
+        assert len(list(response["body"])) == len(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+        == expected_finish_reasons
+    )
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+            == expected_output
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
