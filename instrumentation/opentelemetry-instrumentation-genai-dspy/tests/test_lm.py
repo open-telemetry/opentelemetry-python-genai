@@ -15,6 +15,7 @@ from typing import Any
 import dspy
 import pytest
 from dspy.utils import DummyLM
+from tests.stream_program import StreamProgram
 
 try:
     from litellm.types.utils import (
@@ -1934,33 +1935,6 @@ async def test_lm_cached_explicit_request_omits_usage(
         assert key not in hit_span.attributes
 
 
-class _StreamProgram(dspy.Module):
-    def __init__(
-        self,
-        lm: dspy.LM,
-        done_event: threading.Event | None = None,
-    ) -> None:
-        super().__init__()
-        self.lm = lm
-        self.done_event = done_event
-
-    def forward(self, question: str) -> dspy.Prediction:
-        try:
-            outputs = self.lm(question)
-            return dspy.Prediction(answer=outputs[0])
-        finally:
-            if self.done_event is not None:
-                self.done_event.set()
-
-    async def aforward(self, question: str) -> dspy.Prediction:
-        try:
-            outputs = await self.lm.acall(question)
-            return dspy.Prediction(answer=outputs[0])
-        finally:
-            if self.done_event is not None:
-                self.done_event.set()
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "mode",
@@ -2053,7 +2027,7 @@ async def test_lm_streamify_completion(
         meter_provider=meter_provider,
         content_capture=content_capture,
     ):
-        program = _StreamProgram(lm)
+        program = StreamProgram(lm)
         if mode == "sync_generator":
             stream_fn = dspy.streamify(
                 program, is_async_program=False, async_streaming=False
@@ -2168,7 +2142,7 @@ async def test_lm_streamify_interruption(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        program = _StreamProgram(lm)
+        program = StreamProgram(lm)
         with pytest.raises(dspy.utils.exceptions.LMProviderError):
             if mode == "sync_generator":
                 stream_fn = dspy.streamify(
@@ -2270,7 +2244,7 @@ async def test_lm_streamify_early_closure(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        program = _StreamProgram(lm, done_event=program_done)
+        program = StreamProgram(lm, done_event=program_done)
         if mode == "sync_generator":
             stream_fn = dspy.streamify(
                 program, is_async_program=False, async_streaming=False

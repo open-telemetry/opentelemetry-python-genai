@@ -183,15 +183,6 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
     from dspy.retrievers.retrieve import Retrieve
     from dspy.utils.callback import BaseCallback
 
-    # DSPy 3.5.1 exports ReActV2 lazily, and DSPy 3.6 removes it.
-    react_v2_cls: type[ReAct] | None
-    try:
-        from dspy.predict.react_v2 import ReActV2
-
-        react_v2_cls = ReActV2
-    except ImportError:
-        react_v2_cls = None
-
     typed_settings = cast(_SettingsWithRM, dspy_settings)
 
     class _DSPyCallback(BaseCallback):
@@ -312,12 +303,6 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
             self, call_id: str, instance: Any, inputs: dict[str, Any]
         ) -> None:
             if isinstance(instance, ReAct):
-                agent_name = (
-                    "dspy.ReActV2"
-                    if react_v2_cls is not None
-                    and isinstance(instance, react_v2_cls)
-                    else "dspy.ReAct"
-                )
                 raw_args: tuple[Any, ...] = inputs["args"]
                 raw_kwargs: dict[str, Any] = inputs["kwargs"]
                 if raw_args:
@@ -339,7 +324,7 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
                 else:
                     agent_inputs = raw_kwargs
                 agent_invocation = _start_agent_invocation(
-                    handler, instance, agent_inputs, agent_name
+                    handler, instance, agent_inputs
                 )
                 self._enter_entry(
                     self._module_entries,
@@ -723,11 +708,8 @@ def _start_agent_invocation(
     handler: TelemetryHandler,
     instance: ReAct,
     agent_inputs: Mapping[str, object],
-    agent_name: str,
 ) -> LocalAgentInvocation:
-    invocation = handler.invoke_local_agent(
-        agent_name=agent_name, _attach_to_context=False
-    )
+    invocation = handler.invoke_local_agent(_attach_to_context=False)
     if invocation.should_capture_content and agent_inputs:
         content_str = extract_input_content(agent_inputs)
         invocation.input_messages = [

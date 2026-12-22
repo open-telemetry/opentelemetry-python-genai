@@ -14,6 +14,7 @@ import dspy
 import pytest
 from dspy.utils.exceptions import LMInvalidRequestError
 from tests.conftest import MockServer
+from tests.stream_program import StreamProgram
 
 from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
@@ -26,6 +27,7 @@ from opentelemetry.trace import StatusCode
 MODEL = "openai/gpt-4o-mini"
 PROMPT = "Describe the weather."
 ANSWER = "This is a response from the mock server."
+STREAM_ANSWER = "This is a mock streamed response."
 ENGINES = ["lm15"]
 if importlib.util.find_spec("litellm"):
     ENGINES.append("litellm")
@@ -175,6 +177,47 @@ def test_http_inference(
     assert outputs[0]["role"] == "assistant"
     assert outputs[0]["parts"] == ({"type": "text", "content": ANSWER},)
     assert outputs[0]["finish_reason"] == "stop"
+
+
+def test_http_streaming(
+    mock_server: MockServer,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+) -> None:
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        stream_fn = dspy.streamify(
+            StreamProgram(make_lm(mock_server, model_type="chat")),
+            is_async_program=False,
+            async_streaming=False,
+        )
+        items = list(stream_fn(question=PROMPT))
+
+    assert items[-1].answer == STREAM_ANSWER
+    assert mock_server.requests[0]["body"].get("stream") is True
+    (span,) = span_exporter.get_finished_spans()
+    attributes = span.attributes
+    assert attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-stream-001"
+    assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
+    assert attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
+    assert attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
+    assert attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {"role": "user", "parts": ({"type": "text", "content": PROMPT},)},
+    )
+    assert attributes[GenAI.GEN_AI_OUTPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": STREAM_ANSWER},),
+            "finish_reason": "stop",
+        },
+    )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
