@@ -301,7 +301,7 @@ Update every import. Verify zero `openinference` references remain in
   `using_attributes(...)` examples, `OpenInferenceTracer` / `TraceConfig`
   configuration, and any "OpenInference semconv" links. Include a usage snippet
   importing from `opentelemetry.instrumentation.genai.<lib>`, a pointer to
-  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`, and a pointer to
+  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`, and a pointer to
   `tests/conformance/` and the package's minimal usage examples.
 
 ### 4. Drop OpenInference plumbing

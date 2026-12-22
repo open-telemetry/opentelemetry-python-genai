@@ -13,7 +13,6 @@ This module defines the `CompletionHook` type that custom implementations should
 from __future__ import annotations
 
 import logging
-from os import environ
 from typing import Any, Protocol, runtime_checkable
 
 from opentelemetry.logs import LogRecord
@@ -23,6 +22,7 @@ from opentelemetry.util._importlib_metadata import (
 )
 from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+    OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK,
 )
 from opentelemetry.util.genai.types import (
     InputMessage,
@@ -30,6 +30,7 @@ from opentelemetry.util.genai.types import (
     OutputMessage,
     ToolDefinition,
 )
+from opentelemetry.util.genai.utils import _resolve_envvar
 
 _logger = logging.getLogger(__name__)
 
@@ -114,15 +115,22 @@ def load_completion_hook() -> CompletionHook:
 
     This function loads an completion hook from the entry point group
     ``opentelemetry_genai_completion_hook`` with name coming from
-    :envvar:`OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`. If the configured name cannot be
-    resolved to a valid hook, a warning is logged and a no-op implementation is returned.
+    :envvar:`OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` (falling back to the
+    deprecated :envvar:`OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` when unset
+    or empty). If the configured name cannot be resolved to a valid hook, a
+    warning is logged and a no-op implementation is returned.
 
     The returned hook wraps the user-provided implementation so any exception
     raised by ``on_completion`` is logged and swallowed.
     """
-    hook_name = environ.get(OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK, None)
-    if not hook_name:
+    resolved = _resolve_envvar(
+        OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK,
+        OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+        log=_logger,
+    )
+    if resolved is None:
         return _NoOpCompletionHook()
+    envvar_name, hook_name = resolved
 
     hook_names: list[str] = []
     for entry_point in entry_points(
@@ -153,7 +161,7 @@ def load_completion_hook() -> CompletionHook:
         _logger.warning(
             "%s is not a valid option for %s. Must be one of %s. Using noop.",
             hook_name,
-            OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK,
+            envvar_name,
             ", ".join(hook_names) or "none",
         )
     return _NoOpCompletionHook()
