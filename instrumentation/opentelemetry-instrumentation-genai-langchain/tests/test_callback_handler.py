@@ -1513,6 +1513,7 @@ async def test_chat_error(
         ),
         ({"service_tier": "flex", "extra_body": {"seed": 1}}, "flex"),
         ({"service_tier": "flex", "extra_body": {"service_tier": None}}, None),
+        ({"service_tier": ""}, None),
         ({}, None),
     ],
 )
@@ -1537,6 +1538,7 @@ async def test_chat_request_service_tier(
         ({"usage": {"service_tier": "priority"}}, None, "priority"),
         ({"serviceTier": {"type": "flex"}}, None, "flex"),
         ({"usage": {"input_tokens": 1}}, {"usage": {}}, None),
+        ({"service_tier": ""}, None, None),
     ],
 )
 async def test_chat_response_service_tier(

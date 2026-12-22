@@ -186,7 +186,7 @@ def _extract_prompt_context(
 
 def _service_tier(source: Mapping[str, Any] | None) -> str | None:
     tier = source.get("service_tier") if source else None
-    return tier if isinstance(tier, str) else None
+    return tier if isinstance(tier, str) and tier else None
 
 
 def _request_service_tier(params: Mapping[str, Any]) -> str | None:
@@ -211,7 +211,7 @@ def _response_service_tier(source: Mapping[str, Any] | None) -> str | None:
     bedrock_tier = source.get("serviceTier")
     if isinstance(bedrock_tier, Mapping):
         tier = cast(Mapping[str, Any], bedrock_tier).get("type")
-        if isinstance(tier, str):
+        if isinstance(tier, str) and tier:
             return tier
     return None
 
@@ -362,7 +362,8 @@ def _record_inference_result(
         invocation.response_model_name = response_model
     if response_id is not None:
         invocation.response_id = response_id
-    invocation.response_service_tier = service_tier
+    if service_tier is not None:
+        invocation.response_service_tier = service_tier
 
     _record_reported_token_usage(invocation, response, None)
 
