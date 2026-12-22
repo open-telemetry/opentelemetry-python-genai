@@ -81,6 +81,7 @@ def test_converse_stream_with_content(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
         "|",
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert (
         span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
         is not None

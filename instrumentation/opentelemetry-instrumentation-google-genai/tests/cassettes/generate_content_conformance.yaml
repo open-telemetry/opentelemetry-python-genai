@@ -1,6 +1,7 @@
 interactions:
 - request:
-    body: '{"contents": [{"parts": [{"text": "Say this is a test"}], "role": "user"}]}'
+    body: '{"contents": [{"parts": [{"text": "Say this is a test"}], "role": "user"}],
+      "generationConfig": {"topK": 40.0}, "serviceTier": "flex"}'
     headers:
       accept:
       - '*/*'
@@ -9,7 +10,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '75'
+      - '134'
       content-type:
       - application/json
       host:
@@ -30,11 +31,11 @@ interactions:
         \     \"index\": 0\n    }\n  ],\n  \"usageMetadata\": {\n    \"promptTokenCount\":
         6,\n    \"candidatesTokenCount\": 5,\n    \"totalTokenCount\": 31,\n    \"promptTokensDetails\":
         [\n      {\n        \"modality\": \"TEXT\",\n        \"tokenCount\": 6\n      }\n
-        \   ],\n    \"thoughtsTokenCount\": 20,\n    \"serviceTier\": \"standard\"\n
+        \   ],\n    \"thoughtsTokenCount\": 20,\n    \"serviceTier\": \"flex\"\n
         \ },\n  \"modelVersion\": \"gemini-2.5-flash\",\n  \"responseId\": \"Ibo-aoj4EpSy1MkPsezpqQE\"\n}\n"
     headers:
       content-length:
-      - '585'
+      - '581'
       content-type:
       - application/json; charset=UTF-8
       date:
@@ -54,7 +55,7 @@ interactions:
       x-frame-options:
       - SAMEORIGIN
       x-gemini-service-tier:
-      - standard
+      - flex
       x-xss-protection:
       - '0'
     status:

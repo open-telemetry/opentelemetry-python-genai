@@ -100,9 +100,11 @@ def create_mock_interaction(
     mock_usage.total_output_tokens = output_tokens
     mock_usage.total_thought_tokens = 0
     mock_usage.total_cached_tokens = 0
+    mock_usage.total_tool_use_tokens = None
     mock_usage.input_tokens_by_modality = input_tokens_by_modality
     mock_usage.output_tokens_by_modality = output_tokens_by_modality
     mock_usage.cached_tokens_by_modality = cached_tokens_by_modality
+    mock_usage.tool_use_tokens_by_modality = None
 
     mock_user_step = unittest.mock.MagicMock()
     mock_user_step.type = "user_input"
