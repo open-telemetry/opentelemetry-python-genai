@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -126,7 +127,7 @@ class _AgentStreamMixin:
     _self_is_team: bool = False
     _self_team_run_id: str | None = None
     _self_model: Any = None
-    _self_models: tuple[Any, ...] = ()
+    _self_models: Mapping[str, Sequence[Any]] = MappingProxyType({})
 
     def _process_chunk(self, chunk: Any) -> None:
         session_id = getattr(chunk, "session_id", None)
@@ -290,7 +291,7 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         provider_fallback: str | None = None,
         is_team: bool = False,
         model: Any = None,
-        models: Sequence[Any] | None = None,
+        models: Mapping[str, Sequence[Any]] | None = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -303,14 +304,14 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
         self._self_models = (
-            tuple(models)
+            dict(models)
             if models is not None
-            else ((model,) if model is not None else ())
+            else ({"model": (model,)} if model is not None else {})
         )
         self._self_model = (
             model
             if model is not None
-            else (self._self_models[0] if self._self_models else None)
+            else next(iter(self._self_models.get("model", ())), None)
         )
 
 
@@ -327,7 +328,7 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         provider_fallback: str | None = None,
         is_team: bool = False,
         model: Any = None,
-        models: Sequence[Any] | None = None,
+        models: Mapping[str, Sequence[Any]] | None = None,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
@@ -340,14 +341,14 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         self._self_model_provider = provider_fallback
         self._self_is_team = is_team
         self._self_models = (
-            tuple(models)
+            dict(models)
             if models is not None
-            else ((model,) if model is not None else ())
+            else ({"model": (model,)} if model is not None else {})
         )
         self._self_model = (
             model
             if model is not None
-            else (self._self_models[0] if self._self_models else None)
+            else next(iter(self._self_models.get("model", ())), None)
         )
 
 
@@ -789,7 +790,13 @@ class AgnoOuterSyncStreamWrapper(_OuterStreamMixin, SyncStreamWrapper[Any]):
     def _on_stream_error(self, error: BaseException) -> None:
         inner = self._self_inner_stream
         if inner is not None and not inner._self_finalized:
-            inner.__exit__(type(error), error, error.__traceback__)
+            # The outer generator won't resume the inner one, and this wrapper
+            # keeps it alive, so close it here. Activating first keeps the inner
+            # span current during cleanup, after it's been failed.
+            with inner._execution_context():
+                super()._on_stream_error(error)
+                with contextlib.suppress(Exception):
+                    inner.close()
 
 
 class AsyncAgnoOuterStreamWrapper(_OuterStreamMixin, AsyncStreamWrapper[Any]):

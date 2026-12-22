@@ -997,7 +997,7 @@ def _set_invocation_output(
     result: object | None,
     capture_content: bool,
     baseline: UsageBaseline | UnobservableUsage | None = None,
-    models: Sequence[Model] | None = None,
+    models: Mapping[str, Sequence[Model]] | None = None,
 ) -> None:
     if capture_content and result is not None:
         output_str = _extract_output_content(result)

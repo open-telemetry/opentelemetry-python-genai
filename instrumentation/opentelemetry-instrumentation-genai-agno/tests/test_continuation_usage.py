@@ -586,3 +586,193 @@ def test_stream_parser_model_usage_uses_parser_adapter_policy(
         span.attributes.get("gen_ai.usage.input_tokens"),
         span.attributes.get("gen_ai.usage.output_tokens"),
     ) == (132, 10)
+
+
+@pytest.mark.parametrize("secondary_role", ["output_model", "parser_model"])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_shared_provider_and_model_id_resolves_usage_by_role(
+    instrument_agno, span_exporter, secondary_role: str, use_async: bool
+) -> None:
+    """Different adapter classes may deliberately share a provider and ID."""
+    from agno.agent import RunOutput
+    from agno.models.openai.like import OpenAILike
+    from tests.mock_model import ScriptedModel
+
+    RunMetrics, details = _usage_details(
+        **{
+            "model": [
+                dict(
+                    id="same-model",
+                    provider="Anthropic",
+                    input=12,
+                    output=3,
+                    cache=1000,
+                )
+            ],
+            secondary_role: [
+                dict(
+                    id="same-model",
+                    provider="Anthropic",
+                    input=112,
+                    output=8,
+                    cache=100,
+                )
+            ],
+        }
+    )
+    primary = ScriptedModel([], provider="Anthropic", model_id="same-model")
+    secondary = OpenAILike(
+        id="same-model", provider="Anthropic", base_url="http://localhost:1"
+    )
+    agent = Agent(
+        name="shared-role-usage-agent",
+        model=primary,
+        **{secondary_role: secondary},
+    )
+    metrics = RunMetrics(
+        input_tokens=124, output_tokens=11, cache_read_tokens=1100
+    )
+    metrics.details = details
+    output = RunOutput(
+        content="done", model_provider="Anthropic", metrics=metrics
+    )
+    if use_async:
+        with patch(
+            "agno.agent._run.arun_dispatch", new=AsyncMock(return_value=output)
+        ):
+            asyncio.run(agent.arun("hello"))
+    else:
+        with _patch_run(output):
+            agent.run("hello")
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    attrs = span.attributes
+    assert type(attrs.get("gen_ai.usage.input_tokens")) is int
+    assert type(attrs.get("gen_ai.usage.output_tokens")) is int
+    assert (
+        attrs.get("gen_ai.usage.input_tokens"),
+        attrs.get("gen_ai.usage.output_tokens"),
+    ) == (1124, 11)
+
+
+def test_ambiguous_same_role_fallback_usage_omits_uncertain_input(
+    instrument_agno, span_exporter
+) -> None:
+    """Identical metadata cannot identify which fallback adapter ran."""
+    from agno.agent import RunOutput
+    from agno.models.openai.like import OpenAILike
+    from tests.mock_model import ScriptedModel
+
+    RunMetrics, details = _usage_details(
+        model=[
+            dict(
+                id="same-model",
+                provider="Anthropic",
+                input=112,
+                output=8,
+                cache=100,
+            )
+        ]
+    )
+    agent = Agent(
+        name="ambiguous-fallback-usage",
+        model=ScriptedModel([], provider="Anthropic", model_id="same-model"),
+        fallback_models=[
+            OpenAILike(
+                id="same-model",
+                provider="Anthropic",
+                base_url="http://localhost:1",
+            )
+        ],
+    )
+    metrics = RunMetrics(
+        input_tokens=112, output_tokens=8, cache_read_tokens=100
+    )
+    metrics.details = details
+    with _patch_run(
+        RunOutput(content="done", model_provider="Anthropic", metrics=metrics)
+    ):
+        agent.run("hello")
+    attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert attrs.get("gen_ai.usage.output_tokens") == 8
+    assert type(attrs.get("gen_ai.usage.output_tokens")) is int
+
+
+@pytest.mark.parametrize("is_team", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("content_mode", ["NO_CONTENT", "SPAN_ONLY"])
+def test_usage_across_public_run_paths_and_capture_modes(
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    span_exporter,
+    is_team: bool,
+    use_async: bool,
+    stream: bool,
+    content_mode: str,
+) -> None:
+    """Public Agent and Team APIs report exact counts independent of capture."""
+    from agno.team import Team
+    from tests.mock_model import ScriptedModel, message_metrics_cls
+
+    from opentelemetry.instrumentation.genai.agno import AgnoInstrumentor
+    from opentelemetry.test_util_genai.instrumentor import instrument
+
+    model = ScriptedModel(
+        [
+            ModelResponse(
+                content="answer",
+                response_usage=message_metrics_cls()(
+                    input_tokens=12,
+                    output_tokens=8,
+                    cache_read_tokens=1000,
+                    total_tokens=1020,
+                ),
+            )
+        ]
+    )
+    subject = (
+        Team(
+            name="usage-path",
+            members=[Agent(name="member", model=MockModel(id="member-model"))],
+            model=model,
+        )
+        if is_team
+        else Agent(name="usage-path", model=model)
+    )
+
+    async def run_async() -> None:
+        if stream:
+            async for _ in subject.arun(
+                "hello", stream=True, stream_events=True
+            ):
+                pass
+        else:
+            await subject.arun("hello")
+
+    with instrument(
+        AgnoInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=content_mode,
+    ):
+        if use_async:
+            asyncio.run(run_async())
+        elif stream:
+            list(subject.run("hello", stream=True, stream_events=True))
+        else:
+            subject.run("hello")
+    attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
+    assert type(attrs.get("gen_ai.usage.input_tokens")) is int
+    assert type(attrs.get("gen_ai.usage.output_tokens")) is int
+    assert (
+        attrs.get("gen_ai.usage.input_tokens"),
+        attrs.get("gen_ai.usage.output_tokens"),
+    ) == (1012, 8)
+    if content_mode == "NO_CONTENT":
+        assert "gen_ai.input.messages" not in attrs
+        assert "gen_ai.output.messages" not in attrs
+    else:
+        assert "gen_ai.output.messages" in attrs

@@ -183,7 +183,7 @@ def record_token_usage(
     baseline: UsageBaseline | UnobservableUsage | None = None,
     messages: Sequence[Message] | None = None,
     model: Model | None = None,
-    models: Sequence[Model] | None = None,
+    models: Mapping[str, Sequence[Model]] | None = None,
 ) -> None:
     """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
 
@@ -216,7 +216,8 @@ def record_token_usage(
     ):
         return
     candidate_models = _model_candidates(model, models)
-    primary_model = candidate_models[0] if candidate_models else None
+    primary_models = candidate_models.get("model", ())
+    primary_model = primary_models[0] if primary_models else None
     if (
         isinstance(baseline, UsageBaseline)
         and _run_metrics_details(metrics) is None
@@ -305,14 +306,14 @@ def _run_usage(
     provider: str | None,
     baseline: UsageBaseline | None = None,
     model: Model | None = None,
-    models: Sequence[Model] = (),
+    models: Mapping[str, Sequence[Model]] | None = None,
 ) -> tuple[int | None, int | None]:
     """The run's input and output tokens, normalized per model when possible."""
-    per_model_input, per_model_output = _per_model_totals(
+    per_model_usage = _per_model_totals(
         _run_metrics_details(metrics), baseline, models
     )
-    if per_model_input is not None and per_model_output is not None:
-        return per_model_input, per_model_output
+    if per_model_usage is not None:
+        return per_model_usage
     input_tokens = safe_int(metrics.input_tokens)
     cache_read = safe_int(metrics.cache_read_tokens)
     cache_write = safe_int(metrics.cache_write_tokens)
@@ -473,29 +474,32 @@ def usage_baseline(
 
 def _model_candidates(
     model: Model | None,
-    models: Sequence[Model] | None,
-) -> tuple[Model, ...]:
-    """Distinct model adapters in primary-first order."""
-    candidates: list[Model] = []
-    for candidate in (model, *(models or ())):
-        if candidate is not None and not any(
-            candidate is existing for existing in candidates
-        ):
-            candidates.append(candidate)
-    return tuple(candidates)
+    models: Mapping[str, Sequence[Model]] | None,
+) -> dict[str, tuple[Model, ...]]:
+    """Preserve adapters by the role Agno uses in RunMetrics.details."""
+    result = {
+        role: tuple(candidates) for role, candidates in (models or {}).items()
+    }
+    primary = result.get("model", ())
+    if model is not None and not any(
+        model is existing for existing in primary
+    ):
+        result["model"] = (model, *primary)
+    return result
 
 
-def models_for_agent(instance: Any) -> tuple[Model, ...]:
-    """The distinct model adapters an agent or team can use in a run."""
-    candidates: list[Model] = []
+def models_for_agent(instance: Any) -> dict[str, tuple[Model, ...]]:
+    """Adapters by run role; fallback adapters share the primary role."""
+    candidates: dict[str, list[Model]] = {}
 
-    def add(value: Any) -> None:
+    def add(role: str, value: Any) -> None:
         if value is None or isinstance(value, str):
             return
         if not callable(getattr(value, "get_provider", None)):
             return
-        if not any(value is existing for existing in candidates):
-            candidates.append(cast("Model", value))
+        adapters = candidates.setdefault(role, [])
+        if not any(value is existing for existing in adapters):
+            adapters.append(cast("Model", value))
 
     for attribute in (
         "model",
@@ -505,34 +509,31 @@ def models_for_agent(instance: Any) -> tuple[Model, ...]:
         "followup_model",
         "memory_model",
     ):
-        add(getattr(instance, attribute, None))
+        add(attribute, getattr(instance, attribute, None))
 
     fallback_config = getattr(instance, "fallback_config", None)
     for attribute in ("on_error", "on_rate_limit", "on_context_overflow"):
         fallbacks = getattr(fallback_config, attribute, None)
         if isinstance(fallbacks, (list, tuple)):
             for fallback in cast("Sequence[Any]", fallbacks):
-                add(fallback)
+                add("model", fallback)
     fallback_models = getattr(instance, "fallback_models", None)
     if isinstance(fallback_models, (list, tuple)):
         for fallback in cast("Sequence[Any]", fallback_models):
-            add(fallback)
-    return tuple(candidates)
+            add("model", fallback)
+    return {role: tuple(adapters) for role, adapters in candidates.items()}
 
 
-def _model_for_usage_entry(
-    models: Sequence[Model],
+def _models_for_usage_entry(
+    models: Mapping[str, Sequence[Model]],
+    role: str,
     provider: str,
     model_id: str,
-) -> Model | None:
-    """The adapter that produced a per-model details entry.
-
-    The entry only records provider and id. The ``model`` details role also
-    includes fallback models, and parser or output models have their own
-    adapters, so match provider and id across every adapter the agent can use.
-    """
+) -> tuple[Model, ...]:
+    """Resolve the Agno role before matching provider and model ID."""
     entry_provider = _normalize_provider(provider)
-    for candidate in models:
+    matches: list[Model] = []
+    for candidate in models.get(role, ()):
         get_provider = getattr(candidate, "get_provider", None)
         candidate_provider = (
             str(get_provider())
@@ -543,15 +544,15 @@ def _model_for_usage_entry(
         if candidate_id is None or str(candidate_id) != str(model_id):
             continue
         if _normalize_provider(candidate_provider) == entry_provider:
-            return candidate
-    return None
+            matches.append(candidate)
+    return tuple(matches)
 
 
 def _per_model_totals(
     details: dict[str, list[ModelMetrics]] | None,
     baseline: UsageBaseline | None = None,
-    models: Sequence[Model] | None = None,
-) -> tuple[int | None, int | None]:
+    models: Mapping[str, Sequence[Model]] | None = None,
+) -> tuple[int | None, int | None] | None:
     """Sum input and output tokens per model, normalizing with each adapter.
 
     With ``baseline``, only the tokens a model added since the baseline run are
@@ -559,11 +560,11 @@ def _per_model_totals(
     the paused part was already recorded on the first span.
     """
     if not details:
-        return None, None
+        return None
     known = baseline.model_counters() if baseline is not None else {}
-    candidates = tuple(models or ())
-    input_total = 0
-    output_total = 0
+    candidates = models or {}
+    input_total: int | None = 0
+    output_total: int | None = 0
     counted = False
     for key, provider, counters in _iter_model_counters(details):
         previous = known.get(key, (0, 0, 0, 0, 0))
@@ -573,24 +574,44 @@ def _per_model_totals(
         output_tokens = max(counters[3] - previous[3], 0)
         reasoning_tokens = max(counters[4] - previous[4], 0)
         counted = True
-        entry_model = _model_for_usage_entry(candidates, provider, key[2])
-        input_total += (
+        entry_models = _models_for_usage_entry(
+            candidates, key[0], provider, key[2]
+        )
+        # Agno identifies fallback and primary entries alike by role, provider
+        # and model ID. If candidates with identical metadata disagree about
+        # token accounting, the affected dimension is unobservable. Do not
+        # guess and do not fall back to a potentially misleading aggregate.
+        options: Sequence[Model | None] = entry_models or (None,)
+        normalized_inputs = {
             total_input_tokens(
-                input_tokens,
-                cache_read,
-                cache_write,
-                provider,
-                entry_model,
+                input_tokens, cache_read, cache_write, provider, entry_model
             )
             or 0
-        )
-        output_total += output_tokens
-        if reasoning_tokens > 0 and _provider_excludes_reasoning(
-            provider, entry_model
-        ):
-            output_total += reasoning_tokens
+            for entry_model in options
+        }
+        normalized_outputs = {
+            output_tokens
+            + (
+                reasoning_tokens
+                if _provider_excludes_reasoning(provider, entry_model)
+                else 0
+            )
+            for entry_model in options
+        }
+        if input_total is not None:
+            input_total = (
+                input_total + next(iter(normalized_inputs))
+                if len(normalized_inputs) == 1
+                else None
+            )
+        if output_total is not None:
+            output_total = (
+                output_total + next(iter(normalized_outputs))
+                if len(normalized_outputs) == 1
+                else None
+            )
     if not counted:
-        return None, None
+        return None
     return input_total, output_total
 
 

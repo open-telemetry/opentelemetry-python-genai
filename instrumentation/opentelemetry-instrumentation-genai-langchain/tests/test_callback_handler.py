@@ -14,7 +14,10 @@ from unittest import mock
 import langchain.agents
 import pytest
 from langchain_core.documents import Document
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,
+    FakeListChatModelError,
+)
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -128,7 +131,7 @@ def _run_id():
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("native_agent", [False, True])
-def test_chat_model_start_does_not_count_untraced_calls(
+def test_chat_model_start_counts_only_traced_calls(
     enabled: bool, native_agent: bool
 ) -> None:
     handler, telemetry, _, agent = _make_handler()
@@ -150,9 +153,12 @@ def test_chat_model_start_does_not_count_untraced_calls(
             {}, [], run_id=_run_id(), parent_run_id=parent_run_id
         )
 
-    assert agent.inference_calls == initial_count
+    traced_calls = 2 if enabled else 0
+    assert agent.inference_calls == (
+        initial_count + traced_calls if native_agent else None
+    )
     assert agent.tool_calls == initial_count
-    telemetry.inference.assert_not_called()
+    assert telemetry.inference.call_count == traced_calls
 
 
 class TestExtractPromptContext:
@@ -1182,6 +1188,74 @@ async def test_chat_reported_usage_without_generations(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+async def test_chat_model_without_model_name(
+    asynchronous: bool,
+    streaming: bool,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_langchain: None,
+) -> None:
+    model = FakeListChatModel(responses=["hi"])
+    if streaming:
+        chunks = (
+            [chunk async for chunk in model.astream("Hello")]
+            if asynchronous
+            else list(model.stream("Hello"))
+        )
+        assert "".join(str(chunk.content) for chunk in chunks) == "hi"
+    else:
+        assert (await invoke(model, "Hello", asynchronous)).content == "hi"
+
+    span = finished_span(span_exporter, "chat")
+    assert span.status.status_code == StatusCode.UNSET
+    attrs = span.attributes
+    assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "chat"
+    assert GenAI.GEN_AI_REQUEST_MODEL not in attrs
+    if streaming:
+        assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+    (point,) = [
+        point
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "gen_ai.client.inference.duration"
+        for point in metric.data.data_points
+    ]
+    assert point.attributes[GenAI.GEN_AI_OPERATION_NAME] == "chat"
+    assert GenAI.GEN_AI_REQUEST_MODEL not in point.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_chat_model_without_model_name_stream_error(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeListChatModel(responses=["hi"], error_on_chunk_number=1)
+    with pytest.raises(FakeListChatModelError):
+        if asynchronous:
+            async for _ in model.astream("Hello"):
+                pass
+        else:
+            for _ in model.stream("Hello"):
+                pass
+
+    span = finished_span(span_exporter, "chat")
+    assert span.status.status_code == StatusCode.ERROR
+    attrs = span.attributes
+    assert attrs[error_attributes.ERROR_TYPE] == (
+        "langchain_core.language_models.fake_chat_models.FakeListChatModelError"
+    )
+    assert GenAI.GEN_AI_REQUEST_MODEL not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("message_first", [False, True])
 async def test_chat_message_usage_precedes_fallbacks(
     asynchronous: bool,
@@ -1425,6 +1499,164 @@ async def test_chat_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        ({"service_tier": "flex"}, "flex"),
+        ({"extra_body": {"service_tier": "priority"}}, "priority"),
+        (
+            {
+                "service_tier": "flex",
+                "extra_body": {"service_tier": "priority"},
+            },
+            "priority",
+        ),
+        ({"service_tier": "flex", "extra_body": {"seed": 1}}, "flex"),
+        ({"service_tier": "flex", "extra_body": {"service_tier": None}}, None),
+        ({"service_tier": ""}, None),
+        ({"model_kwargs": {"service_tier": "standard_only"}}, "standard_only"),
+        (
+            {
+                "service_tier": "auto",
+                "model_kwargs": {"service_tier": "standard_only"},
+            },
+            "auto",
+        ),
+        ({}, None),
+    ],
+)
+async def test_chat_request_service_tier(
+    bound: dict[str, object],
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="hello")])
+    await invoke(model.bind(**bound), "Hello", False)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get("gen_ai.request.service_tier") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "llm_output", "expected"),
+    [
+        ({"service_tier": "default"}, None, "default"),
+        ({}, {"usage": {"service_tier": "standard"}}, "standard"),
+        ({"usage": {"service_tier": "priority"}}, None, "priority"),
+        ({"serviceTier": {"type": "flex"}}, None, "flex"),
+        ({"usage": {"input_tokens": 1}}, {"usage": {}}, None),
+        ({"service_tier": ""}, None, None),
+    ],
+)
+async def test_chat_response_service_tier(
+    metadata: dict[str, object],
+    llm_output: dict[str, object] | None,
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="hello", response_metadata=metadata)],
+        llm_output=llm_output,
+    )
+    await invoke(model, "Hello", False)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get("gen_ai.response.service_tier") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_stream_error_records_partial_response(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    error = ConnectionError("stream dropped")
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="Hi ",
+                    response_metadata={
+                        "model_name": "served-model",
+                        "id": "resp_123",
+                        "service_tier": "default",
+                    },
+                    usage_metadata={
+                        "input_tokens": 5,
+                        "output_tokens": 2,
+                        "total_tokens": 7,
+                    },
+                ),
+                generation_info={"finish_reason": "length"},
+            ),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+        ],
+        stream_error=error,
+    )
+    with pytest.raises(ConnectionError) as raised:
+        if asynchronous:
+            async for _ in model.astream("Hello"):
+                pass
+        else:
+            list(model.stream("Hello"))
+    assert raised.value is error
+
+    span = finished_span(span_exporter, "chat test-model")
+    assert span.status.status_code == StatusCode.ERROR
+    attrs = span.attributes
+    assert attrs[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert attrs["gen_ai.response.service_tier"] == "default"
+    assert attrs[GenAI.GEN_AI_RESPONSE_MODEL] == "served-model"
+    assert attrs[GenAI.GEN_AI_RESPONSE_ID] == "resp_123"
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("length",)
+    assert attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 5
+    assert attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert list(output["parts"]) == [
+            {"type": "text", "content": "Hi there"}
+        ]
+    else:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_stream_close_records_interrupted_finish_reason(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(message=AIMessageChunk(content="Hi ")),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+            ChatGenerationChunk(message=AIMessageChunk(content="!")),
+        ],
+    )
+    # langchain-core < 1 adds a chunk to the partial result only once the
+    # next one is requested.
+    if asynchronous:
+        stream = model.astream("Hello")
+        await anext(stream)
+        await anext(stream)
+        await stream.aclose()
+    else:
+        stream = model.stream("Hello")
+        next(stream)
+        next(stream)
+        stream.close()
+
+    attrs = finished_span(span_exporter, "chat test-model").attributes
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     "metadata",
@@ -1640,7 +1872,7 @@ class TestPromptContextLifecycle:
             is None
         )
 
-    def test_unsupported_model_does_not_consume_prompt_context(self):
+    def test_model_without_name_consumes_prompt_context(self):
         handler, telemetry, _, _ = _make_handler()
         telemetry.should_capture_content.return_value = True
         sequence_id = _run_id()
@@ -1661,26 +1893,20 @@ class TestPromptContextLifecycle:
         handler.on_chain_end(outputs={"text": "Hello Ada"}, run_id=prompt_id)
 
         handler.on_chat_model_start(
-            serialized={"name": "UnsupportedModel"},
+            serialized={"name": "CustomChatModel"},
             messages=[[HumanMessage(content="Hello Ada")]],
             run_id=_run_id(),
             parent_run_id=sequence_id,
         )
 
-        telemetry.inference.assert_not_called()
-
-        handler.on_chat_model_start(
-            serialized={"name": "ChatOpenAI"},
-            messages=[[HumanMessage(content="Hello Ada")]],
-            run_id=_run_id(),
-            parent_run_id=sequence_id,
-            metadata={"ls_provider": "openai"},
-            invocation_params={"model_name": "gpt-4"},
-        )
-
+        assert telemetry.inference.call_args.kwargs["request_model"] is None
         invocation = telemetry.inference.return_value
         assert invocation.prompt_name == "greeting"
         assert invocation.prompt_variables == {"name": "Ada"}
+        assert (
+            handler._invocation_manager.consume_prompt_context(sequence_id)
+            is None
+        )
 
     def test_prompt_variables_are_not_processed_when_content_disabled(self):
         handler, telemetry, _, _ = _make_handler()

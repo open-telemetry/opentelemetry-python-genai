@@ -100,9 +100,11 @@ def create_mock_interaction(
     mock_usage.total_output_tokens = output_tokens
     mock_usage.total_thought_tokens = 0
     mock_usage.total_cached_tokens = 0
+    mock_usage.total_tool_use_tokens = None
     mock_usage.input_tokens_by_modality = input_tokens_by_modality
     mock_usage.output_tokens_by_modality = output_tokens_by_modality
     mock_usage.cached_tokens_by_modality = cached_tokens_by_modality
+    mock_usage.tool_use_tokens_by_modality = None
 
     mock_user_step = unittest.mock.MagicMock()
     mock_user_step.type = "user_input"
@@ -197,6 +199,12 @@ class FakeStream:
         if self._close_error is not None:
             raise self._close_error
 
+    def __enter__(self) -> FakeStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
 
 class FakeAsyncStream:
     """Minimal stand-in for the SDK's ``AsyncStream``."""
@@ -222,6 +230,12 @@ class FakeAsyncStream:
         self.closed = True
         if self._close_error is not None:
             raise self._close_error
+
+    async def __aenter__(self) -> FakeAsyncStream:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
 
 def create_mock_sse_completed_event(interaction: Any) -> Any:

@@ -14,6 +14,7 @@ from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
+    Generation,
     GenerationChunk,
     LLMResult,
 )
@@ -183,6 +184,45 @@ def _extract_prompt_context(
     return _PromptContext(name=name, variables=effective_variables)
 
 
+def _service_tier(source: Mapping[str, Any] | None) -> str | None:
+    tier = source.get("service_tier") if source else None
+    return tier if isinstance(tier, str) and tier else None
+
+
+def _request_service_tier(params: Mapping[str, Any]) -> str | None:
+    # The OpenAI SDK merges extra_body over the request body, so it wins.
+    extra_body = params.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return _service_tier(cast(Mapping[str, Any], extra_body))
+    if "service_tier" in params:
+        return _service_tier(params)
+    # langchain-anthropic keeps constructor model_kwargs nested, under
+    # per-call parameters.
+    model_kwargs = params.get("model_kwargs")
+    if isinstance(model_kwargs, Mapping):
+        return _service_tier(cast(Mapping[str, Any], model_kwargs))
+    return None
+
+
+def _response_service_tier(source: Mapping[str, Any] | None) -> str | None:
+    if not source:
+        return None
+    if tier := _service_tier(source):
+        return tier
+    # Anthropic reports the tier inside usage.
+    usage = source.get("usage")
+    if isinstance(usage, Mapping):
+        if tier := _service_tier(cast(Mapping[str, Any], usage)):
+            return tier
+    # Bedrock Converse keeps the raw response: {"serviceTier": {"type": ...}}.
+    bedrock_tier = source.get("serviceTier")
+    if isinstance(bedrock_tier, Mapping):
+        tier = cast(Mapping[str, Any], bedrock_tier).get("type")
+        if isinstance(tier, str) and tier:
+            return tier
+    return None
+
+
 def _conversation_id(metadata: dict[str, Any] | None) -> str | None:
     """Return the conversation id from a run's own metadata."""
     if not metadata:
@@ -303,13 +343,14 @@ def _generation_response_fields(
     return generation_model, generation_response_id
 
 
-def _finish_inference(
+def _record_inference_result(
     invocation: InferenceInvocation,
     response: LLMResult,
     output_messages: list[OutputMessage],
     finish_reasons: list[str],
     *,
     served_model: str | None,
+    service_tier: str | None,
 ) -> None:
     invocation.output_messages = output_messages
     if finish_reasons:
@@ -328,9 +369,10 @@ def _finish_inference(
         invocation.response_model_name = response_model
     if response_id is not None:
         invocation.response_id = response_id
+    if service_tier is not None:
+        invocation.response_service_tier = service_tier
 
     _record_reported_token_usage(invocation, response, None)
-    invocation.stop()
 
 
 def _document_to_retrieval_document(doc: object) -> RetrievalDocument:
@@ -581,8 +623,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             metadata=metadata,
             kwargs=kwargs,
         )
-        if llm_invocation is None:
-            return
 
         # ``messages`` from on_chat_model_start is ``list[list[BaseMessage]]``
         # (one inner list per generation request). Flatten and let
@@ -615,8 +655,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             kwargs=kwargs,
             operation_name=OperationName.TEXT_COMPLETION,
         )
-        if llm_invocation is None:
-            return
 
         input_messages: list[InputMessage] = []
         if self._telemetry_handler.should_capture_content():
@@ -637,7 +675,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         metadata: dict[str, Any] | None,
         kwargs: dict[str, Any],
         operation_name: str | None = None,
-    ) -> InferenceInvocation | None:
+    ) -> InferenceInvocation:
         if "invocation_params" in kwargs:
             params = (
                 kwargs["invocation_params"].get("params")
@@ -664,11 +702,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if model := metadata.get("ls_model_name"):
                 request_model = str(model)
 
-        # Skip telemetry for unsupported request models
-        if request_model is None:
-            return None
-
-        request_model = request_model.removeprefix("models/")
+        if request_model is not None:
+            request_model = request_model.removeprefix("models/")
 
         # Initialize variables with default values to avoid "possibly unbound" errors
         request_choice_count = None
@@ -680,6 +715,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         seed = None
         temperature = None
         max_tokens = None
+        request_service_tier = None
 
         if params is not None:
             request_choice_count = params.get("n")
@@ -696,6 +732,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                 )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
             seed = params.get("seed")
+            request_service_tier = _request_service_tier(params)
             temperature = params.get("temperature")
             max_tokens = (
                 params.get("max_completion_tokens")
@@ -735,6 +772,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation.presence_penalty = presence_penalty
         llm_invocation.stop_sequences = stop_sequences
         llm_invocation.seed = seed
+        llm_invocation.request_service_tier = request_service_tier
         llm_invocation.temperature = temperature
         llm_invocation.max_tokens = max_tokens
         if params is not None:
@@ -790,13 +828,22 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             for generations in response.generations
             for generation in generations
         ):
-            self._end_text_completion(llm_invocation, response)
-            self._invocation_manager.delete_invocation_state(run_id=run_id)
-            return
+            self._record_text_completion(llm_invocation, response)
+        else:
+            self._record_response(llm_invocation, response)
+        llm_invocation.stop()
+        self._invocation_manager.delete_invocation_state(run_id=run_id)
 
+    def _record_response(
+        self,
+        llm_invocation: InferenceInvocation,
+        response: LLMResult,
+        missing_finish_reason: str = "error",
+    ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
         served_model: str | None = None
+        response_service_tier = _response_service_tier(response.llm_output)
         for generation in getattr(response, "generations", []):
             for chat_generation in generation:
                 message = chat_generation.message
@@ -817,6 +864,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     finish_reason = generation_info.get(
                         "finish_reason"
                     ) or generation_info.get("done_reason")
+                if response_service_tier is None:
+                    response_service_tier = _response_service_tier(
+                        generation_info
+                    ) or _response_service_tier(message.response_metadata)
 
                 if chat_generation.message:
                     # Responses API (RAPI) may include the served model in the
@@ -863,7 +914,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 "done_reason"
                             )
                         )
-                    finish_reason = finish_reason or "error"
+                    finish_reason = finish_reason or missing_finish_reason
 
                     name_str = _message_name(chat_generation.message)
 
@@ -946,16 +997,16 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             llm_invocation, response, generation_info
                         )
 
-        _finish_inference(
+        _record_inference_result(
             llm_invocation,
             response,
             output_messages,
             finish_reasons,
             served_model=served_model,
+            service_tier=response_service_tier,
         )
-        self._invocation_manager.delete_invocation_state(run_id=run_id)
 
-    def _end_text_completion(
+    def _record_text_completion(
         self, invocation: InferenceInvocation, response: LLMResult
     ) -> None:
         capture_content = self._telemetry_handler.should_capture_content()
@@ -992,12 +1043,13 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         # A partial list would misalign reasons with their generations.
         if len(finish_reasons) != generation_count:
             finish_reasons = []
-        _finish_inference(
+        _record_inference_result(
             invocation,
             response,
             output_messages,
             finish_reasons,
             served_model=None,
+            service_tier=None,
         )
 
     def on_llm_error(
@@ -1016,7 +1068,28 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             # If the invocation does not exist, we cannot set attributes or end it
             return
 
-        llm_invocation.fail(error)
+        # langchain-core passes the partial result of a failed or closed stream
+        # as chunks. Plain generations only carry the error's HTTP metadata.
+        response = kwargs.get("response")
+        if isinstance(response, LLMResult):
+            streamed: list[list[Generation]] = [
+                [g for g in gens if isinstance(g, ChatGenerationChunk)]
+                for gens in response.generations
+            ]
+            if streamed := [gens for gens in streamed if gens]:
+                self._record_response(
+                    llm_invocation,
+                    LLMResult(generations=streamed),
+                    # The caller closed the stream before it finished.
+                    missing_finish_reason="interrupted"
+                    if isinstance(error, GeneratorExit)
+                    else "error",
+                )
+        # LangChain reports a stream closed by the caller as an error.
+        if isinstance(error, GeneratorExit):
+            llm_invocation.stop()
+        else:
+            llm_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_start(
