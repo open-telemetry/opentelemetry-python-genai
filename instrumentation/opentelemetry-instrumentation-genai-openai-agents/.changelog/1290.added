@@ -1,0 +1,1 @@
+Add opt-in content capture for ``RealtimeSession`` ``realtime_inference`` spans and ``execute_tool`` spans.

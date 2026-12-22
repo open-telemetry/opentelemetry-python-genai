@@ -31,11 +31,30 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+_SYSTEM_INSTRUCTIONS = "Answer weather questions using get_weather."
+_TOOL_DESCRIPTION = "Return a canned weather forecast for the requested city."
+_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+_USER_TRANSCRIPT = "What is the weather in Barcelona?"
+_TOOL_RESULT_TEXT = "The forecast for Barcelona is sunny with a high of 24C."
+_ASSISTANT_TEXT = "Sunny and 24C in Barcelona."
+_ASSISTANT_TRANSCRIPT = "It is sunny in Barcelona with a high of 24C."
+
 
 @function_tool
 def get_weather(city: str) -> str:
     """Return a canned weather forecast for the requested city."""
     return f"The forecast for {city} is sunny with a high of 24C."
+
+
+def _attr(span: dict[str, Any], name: str) -> Any:
+    for attribute in span["attributes"]:
+        if attribute["name"] == name:
+            return attribute["value"]
+    return None
 
 
 class _ConformanceFakeWebSocket:
@@ -53,6 +72,15 @@ class _ConformanceFakeWebSocket:
                     "id": "sess_conformance_1",
                     "type": "realtime",
                     "model": "gpt-realtime",
+                    "instructions": _SYSTEM_INSTRUCTIONS,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "get_weather",
+                            "description": _TOOL_DESCRIPTION,
+                            "parameters": _TOOL_PARAMETERS,
+                        }
+                    ],
                 },
             },
             {
@@ -66,6 +94,19 @@ class _ConformanceFakeWebSocket:
                 "event_id": "evt_3",
                 "audio_end_ms": 500,
                 "item_id": "item_user_1",
+            },
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "event_id": "evt_3b",
+                "item_id": "item_user_1",
+                "content_index": 0,
+                "transcript": _USER_TRANSCRIPT,
+                "usage": {
+                    "type": "tokens",
+                    "total_tokens": 10,
+                    "input_tokens": 4,
+                    "output_tokens": 6,
+                },
             },
             {
                 "type": "response.created",
@@ -132,6 +173,16 @@ class _ConformanceFakeWebSocket:
             self._turn_two_sent = True
             for msg in (
                 {
+                    "type": "conversation.item.created",
+                    "event_id": "evt_6b",
+                    "item": {
+                        "id": "item_fco_1",
+                        "type": "function_call_output",
+                        "call_id": "call_conf_1",
+                        "output": _TOOL_RESULT_TEXT,
+                    },
+                },
+                {
                     "type": "response.created",
                     "event_id": "evt_7",
                     "response": {
@@ -149,7 +200,24 @@ class _ConformanceFakeWebSocket:
                         "id": "resp_conf_2",
                         "conversation_id": "conv_conf_1",
                         "status": "completed",
-                        "output": [],
+                        "output": [
+                            {
+                                "id": "item_asst_2",
+                                "type": "message",
+                                "role": "assistant",
+                                "status": "completed",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": _ASSISTANT_TEXT,
+                                    },
+                                    {
+                                        "type": "output_audio",
+                                        "transcript": _ASSISTANT_TRANSCRIPT,
+                                    },
+                                ],
+                            }
+                        ],
                         "usage": {
                             "input_tokens": 80,
                             "output_tokens": 35,
@@ -257,6 +325,7 @@ class RealtimeScenario(Scenario):
             tracer_provider=tracer_provider,
             logger_provider=logger_provider,
             meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
         ):
             asyncio.run(_drive_realtime_session())
 
@@ -269,3 +338,94 @@ class RealtimeScenario(Scenario):
         ]
         assert "gen_ai.client.realtime_session.started" in event_names
         assert "gen_ai.client.realtime_session.ended" in event_names
+
+        inf_spans = {
+            _attr(entry["span"], "gen_ai.response.id"): entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and _attr(entry["span"], "gen_ai.operation.name")
+            == "realtime_inference"
+        }
+        assert set(inf_spans) == {"resp_conf_1", "resp_conf_2"}
+
+        expected_instructions = [
+            {"type": "text", "content": _SYSTEM_INSTRUCTIONS}
+        ]
+        expected_tool_defs = [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": _TOOL_DESCRIPTION,
+                "parameters": _TOOL_PARAMETERS,
+            }
+        ]
+        for span in inf_spans.values():
+            assert (
+                _attr(span, "gen_ai.system_instructions")
+                == expected_instructions
+            )
+            assert _attr(span, "gen_ai.tool.definitions") == expected_tool_defs
+
+        turn_one = inf_spans["resp_conf_1"]
+        assert _attr(turn_one, "gen_ai.input.messages") == [
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "transcription", "content": _USER_TRANSCRIPT}
+                ],
+            }
+        ]
+        assert _attr(turn_one, "gen_ai.output.messages") == [
+            {
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool_call",
+                        "id": "call_conf_1",
+                        "name": "get_weather",
+                        "arguments": {"city": "Barcelona"},
+                    }
+                ],
+            }
+        ]
+
+        turn_two = inf_spans["resp_conf_2"]
+        assert _attr(turn_two, "gen_ai.input.messages") == [
+            {
+                "role": "tool",
+                "parts": [
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_conf_1",
+                        "response": _TOOL_RESULT_TEXT,
+                    }
+                ],
+            }
+        ]
+        assert _attr(turn_two, "gen_ai.output.messages") == [
+            {
+                "role": "assistant",
+                "parts": [
+                    {"type": "text", "content": _ASSISTANT_TEXT},
+                    {
+                        "type": "transcription",
+                        "content": _ASSISTANT_TRANSCRIPT,
+                    },
+                ],
+            }
+        ]
+
+        tool_spans = [
+            entry["span"]
+            for entry in report["samples"]
+            if "span" in entry
+            and _attr(entry["span"], "gen_ai.operation.name") == "execute_tool"
+        ]
+        assert len(tool_spans) == 1
+        assert _attr(tool_spans[0], "gen_ai.tool.call.arguments") == {
+            "city": "Barcelona"
+        }
+        assert (
+            _attr(tool_spans[0], "gen_ai.tool.call.result")
+            == _TOOL_RESULT_TEXT
+        )

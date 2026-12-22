@@ -22,7 +22,10 @@ into spans that mirror the structure of your agent run:
   ``gen_ai.client.realtime_session.started`` and
   ``gen_ai.client.realtime_session.ended`` lifecycle events alongside
   ``user_speech``, ``realtime_inference`` (with token usage), and
-  ``execute_tool`` spans.
+  ``execute_tool`` spans. When content capture is enabled, Realtime spans also
+  record text messages, audio transcripts, system instructions, tool
+  definitions, and tool call arguments and results (raw audio bytes are omitted
+  inline).
 
 The spans nest to reflect the run, so a single ``Runner.run`` produces a
 workflow span with the agent and tool calls it triggered as children.
