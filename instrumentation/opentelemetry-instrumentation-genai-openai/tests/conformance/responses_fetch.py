@@ -23,18 +23,25 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..test_utils import assert_fetch_usage_details, with_fetch_usage_details
+from ..test_utils import assert_fetch_usage_details
 
 RESPONSE_ID = "resp_0a7ce3756805d7b1006af3356ea88087d2a5d9d1c9f9a62de4"
 STREAM_RESPONSE_ID = "resp_00ee3bff4090fb05006af335712cc087d29d67d187fd25e890"
 STREAM_CURSOR = 3
 
 
-def _fetch_attributes(report: LiveCheckReport) -> dict[str, Any]:
+def _assert_fetch_usage(report: LiveCheckReport) -> None:
     (span,) = (
         sample["span"] for sample in report["samples"] if "span" in sample
     )
-    return {attr["name"]: attr["value"] for attr in span["attributes"]}
+    attributes = {attr["name"]: attr["value"] for attr in span["attributes"]}
+    for key, expected in (
+        (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, 23),
+        (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, 6),
+    ):
+        assert type(attributes[key]) is int
+        assert attributes[key] == expected
+    assert_fetch_usage_details(attributes)
 
 
 class ResponsesFetchScenario(Scenario):
@@ -48,9 +55,7 @@ class ResponsesFetchScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        assert_fetch_usage_details(
-            _fetch_attributes(report), cache_read=8, cache_write=2, reasoning=3
-        )
+        _assert_fetch_usage(report)
 
     def run(
         self,
@@ -68,9 +73,7 @@ class ResponsesFetchScenario(Scenario):
             content_capture="SPAN_ONLY",
         ):
             with vcr.use_cassette(
-                "responses_fetch_conformance.yaml",
-                record_mode="none",
-                before_record_response=with_fetch_usage_details,
+                "responses_fetch_conformance.yaml", record_mode="none"
             ):
                 OpenAI().responses.retrieve(RESPONSE_ID)
 
@@ -84,14 +87,7 @@ class ResponsesFetchStreamingScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         assert_span_only_streaming(report, "streaming fetch_response")
-        attributes = _fetch_attributes(report)
-        for key, expected in (
-            (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, 23),
-            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, 6),
-        ):
-            assert type(attributes[key]) is int
-            assert attributes[key] == expected
-        assert_fetch_usage_details(attributes)
+        _assert_fetch_usage(report)
 
     def run(
         self,
