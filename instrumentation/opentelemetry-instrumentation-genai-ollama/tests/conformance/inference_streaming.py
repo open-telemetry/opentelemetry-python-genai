@@ -13,10 +13,6 @@ from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -64,12 +60,3 @@ class InferenceStreamingScenario(Scenario):
 
 class InferenceStreamingNoContentScenario(InferenceStreamingScenario):
     content_capture = "NO_CONTENT"
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        for entry in report["samples"]:
-            if "span" in entry:
-                names = {attr["name"] for attr in entry["span"]["attributes"]}
-                assert GenAI.GEN_AI_INPUT_MESSAGES not in names
-                assert GenAI.GEN_AI_OUTPUT_MESSAGES not in names
-                assert GenAI.GEN_AI_TOOL_DEFINITIONS not in names

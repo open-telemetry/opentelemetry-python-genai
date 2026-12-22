@@ -181,6 +181,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import decode_base64
 
+from .generate_content import merge_modality_tokens
+
 _logger = logging.getLogger(__name__)
 
 
@@ -313,6 +315,16 @@ def _apply_response_identity(
         invocation.response_model_name = interaction.model
         if interaction.id:
             invocation.response_id = interaction.id
+        _apply_response_service_tier(invocation, interaction)
+
+
+def _apply_response_service_tier(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    interaction: Interaction | None,
+) -> None:
+    service_tier = _get_field(interaction, "service_tier")
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 def _apply_usage(
@@ -327,7 +339,13 @@ def _apply_usage(
     if not hop_usages:
         return
     invocation.input_tokens = _sum_tokens(
-        usage.total_input_tokens for usage in hop_usages
+        _sum_tokens(
+            (
+                usage.total_input_tokens,
+                _get_field(usage, "total_tool_use_tokens"),
+            )
+        )
+        for usage in hop_usages
     )
     # total_output_tokens excludes thoughts; output_tokens must be the full
     # output count including reasoning tokens.
@@ -344,7 +362,11 @@ def _apply_usage(
             usage.total_thought_tokens for usage in hop_usages
         )
         invocation.set_input_tokens(
-            _modality_tokens(hop_usages, "input_tokens_by_modality")
+            _modality_tokens(
+                hop_usages,
+                "input_tokens_by_modality",
+                "tool_use_tokens_by_modality",
+            )
         )
         invocation.set_output_tokens(
             _modality_tokens(hop_usages, "output_tokens_by_modality")
@@ -360,25 +382,24 @@ def _sum_tokens(counts: Iterable[int | None]) -> int | None:
 
 
 def _modality_tokens(
-    hop_usages: Sequence[Usage], name: str
+    hop_usages: Sequence[Usage], *names: str
 ) -> ModalityTokens | None:
-    totals: dict[str, int | None] = {}
-    reported = False
+    groups: list[ModalityTokens | None] = []
     for usage in hop_usages:
-        entries = _get_field(usage, name)
-        if entries is None:
-            continue
-        reported = True
-        for entry in entries:
-            modality = _get_field(entry, "modality") or ""
-            tokens = _get_field(entry, "tokens")
-            if modality not in totals:
-                totals[modality] = tokens
-            else:
-                totals[modality] = _sum_tokens((totals[modality], tokens))
-    if not reported:
-        return None
-    return list(totals.items())
+        for name in names:
+            entries = _get_field(usage, name)
+            if entries is None:
+                continue
+            groups.append(
+                [
+                    (
+                        _get_field(entry, "modality") or "",
+                        _get_field(entry, "tokens"),
+                    )
+                    for entry in entries
+                ]
+            )
+    return merge_modality_tokens(*groups)
 
 
 def _get_field(obj: Any, name: str) -> Any:
@@ -746,6 +767,7 @@ def _apply_fetched_interaction_attributes(
             interaction itself carries no content.
     """
     invocation.response_model_name = _get_field(response, "model")
+    _apply_response_service_tier(invocation, response)
     status = _get_field(response, "status")
     invocation.response_status = _interaction_response_status(status)
     finish_reason = _interaction_finish_reason(status)
@@ -874,6 +896,12 @@ class _CreateStreamMixin(_InteractionStreamMixin):
         # hop ever completing.
         if _get_field(chunk, "event_type") == "interaction.created":
             self._close_hop(None)
+            # Set eagerly so the streaming timing metrics carry
+            # gen_ai.response.service_tier.
+            if isinstance(self._self_invocation, InferenceInvocation):
+                _apply_response_service_tier(
+                    self._self_invocation, _get_field(chunk, "interaction")
+                )
 
     def _close_hop(self, completed: Interaction | None) -> None:
         """Keep the hop's output apart from the next hop's reused indices."""
@@ -1394,7 +1422,12 @@ def _explicit_request_fields(value: object) -> Mapping[str, object]:
 
 def _interaction_request(kwargs: dict[str, Any]) -> Mapping[str, object]:
     body = _get_field(kwargs.get("request"), "body")
-    return _explicit_request_fields(body) if body is not None else kwargs
+    request = _explicit_request_fields(body) if body is not None else kwargs
+    # The SDK merges extra_body over the serialized request body.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return {**request, "service_tier": extra_body["service_tier"]}
+    return request
 
 
 def _is_interaction_stream(
@@ -1479,6 +1512,13 @@ def _apply_interaction_request_attributes(
     previous_interaction_id = _get_field(request, "previous_interaction_id")
     if isinstance(previous_interaction_id, str) and previous_interaction_id:
         invocation.previous_response_id = previous_interaction_id
+    service_tier = _get_field(request, "service_tier")
+    if (
+        isinstance(invocation, InferenceInvocation)
+        and isinstance(service_tier, str)
+        and service_tier
+    ):
+        invocation.request_service_tier = service_tier
 
     config = _explicit_request_fields(_get_field(request, "generation_config"))
     invocation.temperature = _coerce_float(_get_field(config, "temperature"))
