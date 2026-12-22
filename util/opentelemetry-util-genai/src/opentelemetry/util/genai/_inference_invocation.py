@@ -6,7 +6,7 @@ from __future__ import annotations
 import timeit
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, Final
+from typing import Final
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
@@ -62,12 +62,7 @@ CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
 
 @dataclass
 class InferenceData(ContextData):
-    """Typed data passed from inner inference invocations to the outer invocation.
-
-    When merged, ``response_cached`` stays ``True`` if either instance is ``True``.
-    """
-
-    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
+    """Typed data passed from inner inference invocations to the outer invocation."""
 
     conversation_id: str | None = None
     conversation_compacted: bool | None = None
@@ -319,7 +314,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.response_service_tier = value
 
     @property
-    def response_cached(self) -> bool | None:
+    def response_cached(self) -> bool:
         """Whether the entire response was served from a response cache.
 
         Set to ``True`` only for full-response cache hits, not partial hits or
@@ -329,17 +324,19 @@ class InferenceInvocation(_BaseInferenceInvocation):
         token histograms, and omits ``gen_ai.usage.*`` attributes and
         ``gen_ai.client.inference.usage.*`` counters.
 
-        ``False`` and ``None`` are not emitted; when nested invocations merge,
-        ``True`` from any layer wins. Streaming timing metrics are skipped only
-        for chunks recorded while this is ``True``, so set it by the first
-        chunk to omit them all; ``gen_ai.response.time_to_first_chunk`` is
-        still recorded when a chunk arrives.
+        ``False`` and ``None`` are not emitted and do not override a nested
+        invocation's ``True``. Streaming timing metrics are skipped only for
+        chunks recorded while this is ``True``, so set it by the first chunk
+        to omit them all; ``gen_ai.response.time_to_first_chunk`` is still
+        recorded when a chunk arrives.
         """
-        return self.data.response_cached
+        return bool(self.data.response_cached)
 
     @response_cached.setter
     def response_cached(self, value: bool | None) -> None:
-        self.data.response_cached = value
+        # Store None for False so ContextData.merge never lets an outer or
+        # middle cache miss overwrite an inner cache hit.
+        self.data.response_cached = True if value else None
 
     @property
     def ttfc_seconds(self) -> float | None:
@@ -542,8 +539,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
     def _enrich_from_context(self, data: InferenceData) -> None:
         """Enrich invocation attributes from context data published by inner invocations.
 
-        Outer (root) attributes take precedence over inner values, except
-        ``response_cached``, which is ``True`` if either layer sets it. Inner
+        Outer (root) attributes take precedence over inner values. Inner
         invocations never override content capture fields unless explicitly enabled.
         """
         input_messages = self.data.input_messages
@@ -552,13 +548,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
         prompt_variable = self.data.prompt_variable
         tool_definitions = self.data.tool_definitions
 
-        self._merge_cached_context_data(
-            self.data,
-            data,
-            effective_cached=bool(
-                self.data.response_cached or data.response_cached
-            ),
-        )
+        self._merge_context_data(self.data, data)
 
         if data.capture_content:
             self.data.input_messages = (

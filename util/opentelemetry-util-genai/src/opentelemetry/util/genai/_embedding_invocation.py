@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Final
+from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -35,12 +35,7 @@ CLIENT_EMBEDDING_CONTEXT_KEY: Final[str] = (
 
 @dataclass
 class EmbeddingData(ContextData):
-    """Typed data passed from inner embedding invocations to the outer invocation.
-
-    When merged, ``response_cached`` stays ``True`` if either instance is ``True``.
-    """
-
-    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
+    """Typed data passed from inner embedding invocations to the outer invocation."""
 
     provider_name: str | None = None
     request_model: str | None = None
@@ -146,21 +141,23 @@ class EmbeddingInvocation(GenAIInvocation):
         self._data.response_model = value
 
     @property
-    def response_cached(self) -> bool | None:
+    def response_cached(self) -> bool:
         """Whether the entire response was served from a response cache.
 
         Set to ``True`` only for full-response cache hits, not partial batch
         hits. When ``True``, records ``gen_ai.response.cached`` as ``True`` on
         the span, duration, and input-token histograms, records ``0`` on the
         input-token histogram, and omits ``gen_ai.usage.input_tokens`` from the
-        span. ``False`` and ``None`` are not emitted; when nested invocations
-        merge, ``True`` from any layer wins.
+        span. ``False`` and ``None`` are not emitted and do not override a
+        nested invocation's ``True``.
         """
-        return self._data.response_cached
+        return bool(self._data.response_cached)
 
     @response_cached.setter
     def response_cached(self, value: bool | None) -> None:
-        self._data.response_cached = value
+        # Store None for False so ContextData.merge never lets an outer or
+        # middle cache miss overwrite an inner cache hit.
+        self._data.response_cached = True if value else None
 
     @property
     def dimension_count(self) -> int | None:
@@ -191,16 +188,9 @@ class EmbeddingInvocation(GenAIInvocation):
     def _enrich_from_context(self, data: EmbeddingData) -> None:
         """Enrich invocation attributes from context data published by inner invocations.
 
-        Outer (root) attributes take precedence over inner values, except
-        ``response_cached``, which is ``True`` if either layer sets it.
+        Outer (root) attributes take precedence over inner values.
         """
-        self._merge_cached_context_data(
-            self._data,
-            data,
-            effective_cached=bool(
-                self._data.response_cached or data.response_cached
-            ),
-        )
+        self._merge_context_data(self._data, data)
 
     def _get_duration_histogram(self) -> Histogram:
         return self._instruments.embeddings_duration

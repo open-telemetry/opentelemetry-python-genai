@@ -55,7 +55,7 @@ exempt because those are usually legitimately nested.
 When using ``TelemetryHandler`` directly, you get this behavior for free—the outer invocation
 places its typed dataclass onto the context, inner invocations suppress telemetry and publish
 their attributes into it, and the outer invocation enriches its span and metrics on finish
-(outer values take precedence, except ``response_cached``, which is ``True`` if any layer sets it).
+(outer values take precedence).
 
 Alternatively, you can manage suppression and enrichment directly using OpenTelemetry's
 context API with the exported context key and dataclass.

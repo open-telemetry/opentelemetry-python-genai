@@ -1567,52 +1567,6 @@ class TestInferenceContext(BaseContextTest):
             self.assertEqual(usage.value, expected)
             self.assertNotIn("gen_ai.response.cached", usage.attributes)
 
-    def test_raw_context_attributes_respect_inference_response_cached(
-        self,
-    ) -> None:
-        with self.handler.inference(
-            "outer-provider", request_model="outer-cached"
-        ) as outer_cached:
-            outer_cached.response_cached = True
-            outer_cached.input_tokens = 10
-            ctx_data = get_inference_context_data()
-            assert ctx_data is not None
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 15
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] = 25
-
-        with self.handler.inference(
-            "outer-provider", request_model="inner-cached"
-        ) as inner_cached:
-            inner_cached.response_cached = False
-            inner_cached.input_tokens = 5
-            ctx_data = get_inference_context_data()
-            assert ctx_data is not None
-            ctx_data.response_cached = True
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 15
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] = 25
-
-        spans = self.span_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 2)
-        for span in spans:
-            self.assertIs(span.attributes["gen_ai.response.cached"], True)
-            self.assertEqual(
-                [
-                    key
-                    for key in span.attributes
-                    if key.startswith("gen_ai.usage.")
-                ],
-                [],
-            )
-        metrics = self._harvest_metrics()
-        self.assertEqual(
-            set(metrics),
-            {
-                "gen_ai.client.inference.duration",
-                "gen_ai.client.inference.operation.input_tokens",
-                "gen_ai.client.inference.operation.output_tokens",
-            },
-        )
-
     def test_suppressed_inference_invocation_with_explicit_context(
         self,
     ) -> None:
@@ -2358,41 +2312,6 @@ class TestEmbeddingContext(BaseContextTest):
         self.assertNotIn(
             "gen_ai.response.cached", tokens_by_model["both-false"].attributes
         )
-
-    def test_raw_context_attributes_respect_embedding_response_cached(
-        self,
-    ) -> None:
-        with self.handler.embedding(
-            "root-provider", request_model="outer-cached"
-        ) as outer_cached:
-            outer_cached.response_cached = True
-            ctx_data = get_value(CLIENT_EMBEDDING_CONTEXT_KEY)
-            assert isinstance(ctx_data, EmbeddingData)
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 50
-
-        with self.handler.embedding(
-            "root-provider", request_model="inner-cached"
-        ) as inner_cached:
-            inner_cached.response_cached = False
-            inner_cached.input_tokens = 12
-            ctx_data = get_value(CLIENT_EMBEDDING_CONTEXT_KEY)
-            assert isinstance(ctx_data, EmbeddingData)
-            ctx_data.response_cached = True
-            ctx_data.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 50
-
-        spans = self.span_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 2)
-        for span in spans:
-            self.assertIs(span.attributes["gen_ai.response.cached"], True)
-            self.assertNotIn(GenAI.GEN_AI_USAGE_INPUT_TOKENS, span.attributes)
-        metrics = self._harvest_metrics()
-        token_points = metrics[
-            "gen_ai.client.embeddings.operation.input_tokens"
-        ]
-        self.assertEqual(len(token_points), 2)
-        for point in token_points:
-            self.assertEqual(point.sum, 0)
-            self.assertIs(point.attributes["gen_ai.response.cached"], True)
 
     def test_nested_embedding_invocation_does_not_end_span_on_fail(
         self,

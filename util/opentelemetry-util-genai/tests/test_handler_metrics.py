@@ -812,11 +812,12 @@ class TelemetryHandlerMetricsTest(TestBase):
             ("model-false", True),
         ):
             invocation = handler.inference("prov", request_model=model)
-            self.assertIsNone(invocation.response_cached)
+            self.assertIs(invocation.response_cached, False)
             invocation.input_tokens = 5
             invocation.output_tokens = 7
             if set_false:
                 invocation.response_cached = False
+                self.assertIs(invocation.response_cached, False)
             invocation.record_stream_chunk()
             invocation.record_stream_chunk()
             invocation.stop()
@@ -1389,10 +1390,11 @@ class TelemetryHandlerMetricsTest(TestBase):
         )
         for model, cached, tokens in cases:
             invocation = handler.embedding("embed-prov", request_model=model)
-            self.assertIsNone(invocation.response_cached)
+            self.assertIs(invocation.response_cached, False)
             invocation.input_tokens = tokens
             if cached is not None:
                 invocation.response_cached = cached
+                self.assertIs(invocation.response_cached, False)
             invocation.stop()
 
         spans = self.get_finished_spans()
