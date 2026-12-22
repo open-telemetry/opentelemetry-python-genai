@@ -248,7 +248,11 @@ Flag, with a link to the rule:
   `opentelemetry.test_util_genai.conformance.Scenario` that sets
   `expected_spans`, `expected_metrics`, and implements `run(...)`) and a
   `tests/test_conformance.py` that runs them via
-  `opentelemetry.test_util_genai.conformance.run_conformance`.
+  `opentelemetry.test_util_genai.conformance.run_conformance`. Flag
+  `Scenario.validate()` overrides that duplicate unit tests: exact attribute
+  values, message payloads, metric sums, attribute types, or span counts
+  already in `expected_spans`. Keep `validate()` for checking that optional
+  semconv attributes or message part types appeared so Weaver validates them.
 
 ## 7. Examples
 
