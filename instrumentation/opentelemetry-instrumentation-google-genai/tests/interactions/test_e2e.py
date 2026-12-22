@@ -383,7 +383,10 @@ def _instrument_with_content_capture(
         content_capture=mode,
         # A completion hook left configured elsewhere in the session would
         # turn content capture back on.
-        extra_env={"OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": ""},
+        extra_env={
+            "OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK": "",
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
     ):
         yield
     # The autouse fixture expects instrumentation to be active at teardown.
