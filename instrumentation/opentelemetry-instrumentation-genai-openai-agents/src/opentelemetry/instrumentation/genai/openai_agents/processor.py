@@ -32,12 +32,8 @@ the openai SDK directly and produces those.
 
 from __future__ import annotations
 
-import sys
 import weakref
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from types import TracebackType
+from typing import Any
 
 from agents import Agent, ModelResponse, RunContextWrapper, RunHooks, Usage
 from agents.tracing import Span, Trace, TracingProcessor, get_current_span
@@ -85,9 +81,6 @@ class GenAITracingProcessor(TracingProcessor):
         self._agent_spans: weakref.WeakValueDictionary[str, Span[Any]] = (
             weakref.WeakValueDictionary()
         )
-        self._trace_start_exceptions: weakref.WeakKeyDictionary[
-            Trace, tuple[BaseException, TracebackType | None]
-        ] = weakref.WeakKeyDictionary()
         self._shutdown = False
 
     def on_trace_start(self, trace: Trace) -> None:
@@ -106,24 +99,11 @@ class GenAITracingProcessor(TracingProcessor):
             conversation_id=group_id,
         )
         self._invocations[trace] = invocation
-        _, start_exc, start_tb = sys.exc_info()
-        if start_exc is not None:
-            self._trace_start_exceptions[trace] = (start_exc, start_tb)
 
     def on_trace_end(self, trace: Trace) -> None:
-        start_exc_info = self._trace_start_exceptions.pop(trace, None)
         invocation = self._invocations.pop(trace, None)
-        if invocation is None:
-            return
-        _, exc, tb = sys.exc_info()
-        if exc is not None and (
-            start_exc_info is None
-            or exc is not start_exc_info[0]
-            or tb is not start_exc_info[1]
-        ):
-            invocation.fail(exc)
-            return
-        invocation.stop()
+        if invocation is not None:
+            invocation.stop()
 
     def on_span_start(self, span: Span[Any]) -> None:
         if self._shutdown:
@@ -219,7 +199,6 @@ class GenAITracingProcessor(TracingProcessor):
                 pass
         self._invocations.clear()
         self._agent_spans.clear()
-        self._trace_start_exceptions.clear()
 
     def force_flush(self) -> None:  # pragma: no cover - nothing to flush
         pass
