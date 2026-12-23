@@ -9,7 +9,7 @@ import importlib
 from collections.abc import Callable, Collection
 from typing import Any
 
-from crewai import Agent
+from crewai import Agent, Crew, Flow
 from crewai.tools.base_tool import BaseTool, Tool
 from crewai.tools.structured_tool import CrewStructuredTool
 from wrapt import wrap_function_wrapper
@@ -45,6 +45,16 @@ def _tool_usage_class() -> type | None:
     return _resolve("crewai.tools.tool_usage", "ToolUsage")
 
 
+def _internal_flow_classes() -> tuple[type, ...]:
+    executor = _agent_executor_class()
+    return (executor,) if executor is not None else ()
+
+
+def _defining_class(cls: type, method: str) -> type | None:
+    """Return the class in ``cls``'s MRO that defines ``method``."""
+    return next((c for c in cls.__mro__ if method in c.__dict__), None)
+
+
 class CrewAIInstrumentor(BaseInstrumentor):
     """An instrumentor for CrewAI."""
 
@@ -67,6 +77,13 @@ class CrewAIInstrumentor(BaseInstrumentor):
         )
 
         patches: list[tuple[type | None, str, Callable[..., Any]]] = [
+            (Crew, "kickoff", patch.crew_kickoff(handler)),
+            (Crew, "akickoff", patch.crew_akickoff(handler)),
+            (
+                _defining_class(Flow, "kickoff_async"),
+                "kickoff_async",
+                patch.flow_kickoff_async(handler, _internal_flow_classes()),
+            ),
             (Agent, "execute_task", patch.agent_execute_task(handler)),
             (Agent, "aexecute_task", patch.agent_aexecute_task(handler)),
             (Agent, "kickoff", patch.agent_kickoff(handler)),

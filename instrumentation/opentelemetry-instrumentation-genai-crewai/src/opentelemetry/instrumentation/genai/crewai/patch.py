@@ -3,6 +3,8 @@
 
 """wrapt wrapper factories for CrewAI instrumentation.
 
+- ``Crew.kickoff`` / ``akickoff`` and ``Flow.kickoff_async`` -> ``invoke_workflow``
+  span. The other kickoff variants delegate to these.
 - ``Agent.execute_task`` / ``aexecute_task`` / ``kickoff`` / ``kickoff_async``
   -> ``invoke_agent`` span.
 - ``BaseTool.run`` / ``arun``, ``Tool.run`` / ``arun`` (native function calling
@@ -20,6 +22,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
+from crewai import Crew
 from crewai.llms.base_llm import BaseLLM
 from crewai.task import Task
 from crewai.tools.base_tool import Tool
@@ -35,6 +38,7 @@ from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     LocalAgentInvocation,
     ToolInvocation,
+    WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import Error
 from opentelemetry.util.genai.utils import (
@@ -54,7 +58,7 @@ from ._messages import (
 )
 
 if TYPE_CHECKING:
-    from crewai import Agent
+    from crewai import Agent, Flow
     from crewai.agents.agent_executor import AgentExecutor
     from crewai.tools.base_tool import BaseTool
     from crewai.tools.tool_usage import ToolUsage
@@ -263,6 +267,102 @@ def agent_kickoff_async(handler: TelemetryHandler) -> _Wrapper[Agent]:
         return result
 
     return wrapper
+
+
+_DEFAULT_CREW_NAME = Crew.model_fields["name"].default
+
+
+def _crew_name(crew: Crew) -> str | None:
+    name = crew.name
+    return name if name and name != _DEFAULT_CREW_NAME else None
+
+
+def _skips_workflow(instance: Crew | Flow[Any], bound: dict[str, Any]) -> bool:
+    # A streaming or checkpoint-restoring kickoff calls kickoff again
+    # internally; only that inner call is recorded.
+    return instance.stream or _restores_checkpoint(bound)
+
+
+def _start_workflow(
+    handler: TelemetryHandler, name: str | None
+) -> WorkflowInvocation:
+    return handler.workflow(name, _attach_to_context=False)
+
+
+def crew_kickoff(handler: TelemetryHandler) -> _Wrapper[Crew]:
+    def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Crew,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if _skips_workflow(instance, bind_arguments(wrapped, args, kwargs)):
+            return wrapped(*args, **kwargs)
+        with _start_workflow(handler, _crew_name(instance)):
+            return wrapped(*args, **kwargs)
+
+    return wrapper
+
+
+def crew_akickoff(handler: TelemetryHandler) -> _Wrapper[Crew]:
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Crew,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if _skips_workflow(instance, bind_arguments(wrapped, args, kwargs)):
+            return await wrapped(*args, **kwargs)
+        with _start_workflow(handler, _crew_name(instance)):
+            return await wrapped(*args, **kwargs)
+
+    return wrapper
+
+
+def flow_kickoff_async(
+    handler: TelemetryHandler, internal_flows: tuple[type, ...]
+) -> _Wrapper[Flow[Any]]:
+    """``internal_flows`` are CrewAI's own ``Flow`` subclasses, such as the
+    agent executor, which are part of an ``invoke_agent`` span."""
+
+    async def wrapper(
+        wrapped: Callable[..., Any],
+        instance: Flow[Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if isinstance(instance, internal_flows) or _skips_workflow(
+            instance, bind_arguments(wrapped, args, kwargs)
+        ):
+            return await wrapped(*args, **kwargs)
+        with _start_workflow(handler, instance.name):
+            return await wrapped(*args, **kwargs)
+
+    return wrapper
+
+
+def flow_resume(
+    wrapped: Callable[..., Any],
+    instance: Flow[Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """TBD: ``Flow.resume`` semantics are pending semconv-genai#445."""
+    return wrapped(*args, **kwargs)
+
+
+async def flow_resume_async(
+    wrapped: Callable[..., Any],
+    instance: Flow[Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """TBD: ``Flow.resume_async`` semantics are pending semconv-genai#445."""
+    return await wrapped(*args, **kwargs)
+
+
+def on_checkpoint_restore(instance: Crew | Flow[Any]) -> None:
+    """TBD: checkpoint restore semantics are pending semconv-genai#445."""
 
 
 @contextmanager

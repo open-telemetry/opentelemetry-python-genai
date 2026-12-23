@@ -39,7 +39,11 @@ def _agent(llm: ScriptedLLM) -> Agent:
 class CrewAgentScenario(Scenario):
     """An agent run by a crew calls a tool through the ReAct executor."""
 
-    expected_spans = {"invoke_agent": 1, "execute_tool": 1}
+    expected_spans = {
+        "invoke_workflow": 1,
+        "invoke_agent": 1,
+        "execute_tool": 1,
+    }
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
         "gen_ai.execute_tool.duration",
