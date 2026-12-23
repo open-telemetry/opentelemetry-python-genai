@@ -2,11 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # tests/test_invocation_manager.py
+import sys
 import uuid
 from unittest import mock
 
 import pytest
+from langsmith import Client, tracing_context
+from langsmith.run_trees import RunTree
 
+from opentelemetry.instrumentation.genai.langchain import (
+    invocation_manager as invocation_manager_module,
+)
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
     _PromptContext,
@@ -408,3 +414,119 @@ def test_unpublished_prompt_context_is_discarded_on_delete(invocation_manager):
     invocation_manager.delete_invocation_state(prompt_id)
 
     assert invocation_manager.consume_prompt_context(parent_id) is None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "direct",
+        "root",
+        "no_langsmith_loaded",
+        "langsmith_only_root",
+        "nested_wrappers",
+        "detached",
+        "descendant",
+        "malformed_descendant",
+        "repeated_parent",
+        "short_segment",
+        "malformed_ancestor",
+        "unrelated",
+        "no_tree",
+        "empty_dotted_order",
+        "malformed",
+        "error",
+    ],
+)
+def test_resolve_parent_run_id(
+    invocation_manager: _InvocationManager,
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = mock.Mock(spec=Client)
+    root = RunTree(name="root", ls_client=client)
+    nearest = root.create_child(name="nearest")
+    wrapper = nearest.create_child(name="wrapper")
+    inner_wrapper = wrapper.create_child(name="inner_wrapper")
+    descendant = inner_wrapper.create_child(name="descendant")
+
+    if scenario != "langsmith_only_root":
+        invocation_manager.add_invocation_state(root.id, None, None)
+        invocation_manager.add_invocation_state(nearest.id, root.id, None)
+        invocation_manager.add_invocation_state(
+            descendant.id, nearest.id, None
+        )
+
+    parent_id: uuid.UUID | None = inner_wrapper.id
+    tree: RunTree | None = inner_wrapper
+    lookup_mock: mock.Mock | None = None
+
+    if scenario in ("direct", "root"):
+        lookup_mock = mock.Mock(
+            side_effect=AssertionError("fast path must not query LangSmith")
+        )
+        monkeypatch.setattr(
+            invocation_manager_module, "_get_current_run_tree", lookup_mock
+        )
+        if scenario == "direct":
+            parent_id = nearest.id
+            tree = RunTree(name="unrelated", ls_client=client)
+        else:
+            parent_id = None
+    elif scenario == "no_langsmith_loaded":
+        monkeypatch.setitem(sys.modules, "langsmith.run_helpers", None)
+    elif scenario == "detached":
+        # LangSmith reconstructs trees from dotted order across callback boundaries.
+        tree = RunTree.from_dotted_order(
+            inner_wrapper.dotted_order, client=client
+        )
+        assert tree.parent_run is None
+    elif scenario == "descendant":
+        tree = descendant
+    elif scenario == "malformed_descendant":
+        tree.dotted_order = f"{inner_wrapper.dotted_order}.invalid"
+    elif scenario == "repeated_parent":
+        parts = inner_wrapper.dotted_order.split(".")
+        # [root, inner_wrapper, nearest, inner_wrapper] -> nearest ancestor is nearest.
+        tree.dotted_order = ".".join(
+            (parts[0], parts[-1], parts[1], parts[-1])
+        )
+    elif scenario == "short_segment":
+        parent_id = uuid.UUID(int=0)
+        tree.dotted_order = "0" * 32
+    elif scenario == "malformed_ancestor":
+        tree.dotted_order = (
+            f"invalid.{inner_wrapper.dotted_order.split('.')[-1]}"
+        )
+    elif scenario == "unrelated":
+        parent_id = uuid.uuid4()
+    elif scenario == "no_tree":
+        tree = None
+    elif scenario == "empty_dotted_order":
+        tree.dotted_order = ""
+    elif scenario == "malformed":
+        tree.dotted_order = "invalid"
+    elif scenario == "error":
+        monkeypatch.setattr(
+            invocation_manager_module,
+            "_get_current_run_tree",
+            mock.Mock(side_effect=RuntimeError("unavailable context")),
+        )
+
+    with tracing_context(parent=tree, enabled=False):
+        resolved = invocation_manager.resolve_parent_run_id(parent_id)
+
+    if scenario in (
+        "nested_wrappers",
+        "detached",
+        "descendant",
+        "malformed_descendant",
+        "repeated_parent",
+    ):
+        assert resolved == nearest.id
+    elif scenario == "langsmith_only_root":
+        assert resolved is None
+    else:
+        assert resolved == parent_id
+
+    if lookup_mock is not None:
+        lookup_mock.assert_not_called()
