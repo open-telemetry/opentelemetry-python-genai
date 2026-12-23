@@ -18,8 +18,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from types import TracebackType
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from google.genai.models import AsyncModels, Models
 from google.genai.models import t as transformers
@@ -1059,28 +1058,6 @@ class _OuterGenerateContentStreamWrapper(
         finally:
             super().close()
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> Literal[False]:
-        if exc_val is not None:
-            active_stream = cast(
-                GenerateContentStreamWrapper | None,
-                self._self_outer_state.active_stream,
-            )
-            self._self_outer_state.active_stream = None
-            if active_stream is not None:
-                try:
-                    active_stream.__exit__(exc_type, exc_val, exc_tb)
-                except Exception:  # pylint: disable=broad-exception-caught
-                    _logger.debug(
-                        "Failed to close active turn stream after caller error",
-                        exc_info=True,
-                    )
-        return super().__exit__(exc_type, exc_val, exc_tb)
-
 
 class _OuterAsyncGenerateContentStreamWrapper(
     _OuterStreamMixin,
@@ -1100,38 +1077,19 @@ class _OuterAsyncGenerateContentStreamWrapper(
             outer_state, telemetry_handler, allow_list, model, contents
         )
 
-    async def aclose(self) -> None:
-        await self.__aexit__(None, None, None)
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> Literal[False]:
+    async def _close_stream(self) -> None:
+        # Closing the SDK's outer generator doesn't close the turn stream it's
+        # suspended in.
         active_stream = cast(
             AsyncGenerateContentStreamWrapper | None,
             self._self_outer_state.active_stream,
         )
         self._self_outer_state.active_stream = None
-        close_error: BaseException | None = None
-        if active_stream is not None:
-            try:
-                await active_stream.__aexit__(exc_type, exc_val, exc_tb)
-            except BaseException as err:  # pylint: disable=broad-exception-caught
-                if exc_val is None:
-                    close_error = err
-                else:
-                    _logger.debug(
-                        "Failed to close active turn stream after caller error",
-                        exc_info=True,
-                    )
-        if close_error is not None:
-            await super().__aexit__(
-                type(close_error), close_error, close_error.__traceback__
-            )
-            raise close_error
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            if active_stream is not None:
+                await active_stream.aclose()
+        finally:
+            await super()._close_stream()
 
 
 @contextmanager

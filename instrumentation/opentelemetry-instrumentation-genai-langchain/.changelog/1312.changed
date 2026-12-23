@@ -1,0 +1,1 @@
+Streamed LangChain chat model responses no longer support `with` when instrumented, matching the library: use `contextlib.closing(stream)` (or `aclosing`) instead. Errors raised by the caller while reading no longer fail the span.
