@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import sys
 from unittest.mock import patch
 
 import openai
@@ -2020,6 +2021,10 @@ def _assert_fetch_replay_skipped_tracking(
     assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15) and openai.__version__.startswith("1."),
+    reason="openai 1.x SDK bug: setting __discriminator__ on typing.Union fails on Python 3.15",
+)
 def test_responses_retrieve_streaming_skips_chunk_output_tracking(
     span_exporter, metric_reader, instrument_no_content
 ):
@@ -2047,6 +2052,10 @@ def test_responses_retrieve_streaming_skips_chunk_output_tracking(
     _assert_fetch_replay_skipped_tracking(stream, span_exporter, metric_reader)
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15) and openai.__version__.startswith("1."),
+    reason="openai 1.x SDK bug: setting __discriminator__ on typing.Union fails on Python 3.15",
+)
 @pytest.mark.asyncio()
 async def test_async_responses_retrieve_streaming_skips_chunk_output_tracking(
     span_exporter, metric_reader, instrument_no_content
