@@ -20,6 +20,13 @@ streaming | provider error | stream closed early | content capture on | content 
   client public API.
 - Flag changes that drop coverage of a previously tested code path (deleted cassettes, removed
   branches, fixtures forced onto a different API mode).
+- Flag tests that use `with` / `async with` on a stream the SDK doesn't make a context manager
+  (generators, botocore event streams), and stream fakes with protocols the real SDK stream lacks.
+
+**Stream parity.** Flag stream wrappers whose behavior differs from the uninstrumented stream:
+protocols or methods the SDK stream lacks (e.g. `__enter__` on a generator wrapper), closing the
+stream on paths where the application didn't close it, or changed iteration, `close()`, or
+exception behavior. See [streaming responses](../../instrumentation/AGENTS.md#streaming-responses).
 
 **Types and speculative code.**
 - Flag `Any`/`object` in signatures and `getattr`/`hasattr` on known SDK types. Flag reads of
@@ -160,8 +167,8 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   in `pyproject.toml`). Flag hand-rolled stream wrappers, and
   invocation-backed wrappers that do not pass the invocation to `super().__init__(stream, invocation)`
   or do not `invocation.suspend()` before the stream is returned. Flag an `_execution_context()`
-  override on an invocation-backed wrapper: the base wrapper already activates a suspended
-  invocation during reads, and an override bypasses that guard.
+  override that doesn't enter `super()._execution_context()` on a wrapper with an invocation:
+  the base wrapper activates the invocation during reads, and skipping it bypasses that guard.
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
   Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
@@ -225,7 +232,9 @@ Flag, with a link to the rule:
 - Flag missing iterator tests for nested values, partial reads, errors, or file-backed content.
 - Cover happy path and error scenarios. For error scenarios, at minimum include: provider error /
   endpoint unavailable, stream interrupted by network, stream closed early by the caller, and a
-  caller-side exception raised inside the `with …stream(…) as stream:` block before the stream is drained.
+  caller-side exception raised before the stream is drained - inside `with …stream(…) as stream:`
+  when the SDK stream supports `with`, otherwise both with the caller closing the stream and
+  dropping it.
 - Use recorded VCR cassettes for provider calls. No live-key-only tests; skipping on missing key
   is not acceptable.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
