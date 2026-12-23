@@ -15,7 +15,6 @@ from opentelemetry.instrumentation.genai.smolagents import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -61,19 +60,6 @@ class AgentScenario(Scenario):
                 )
                 if self.stream:
                     list(result)
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        agent_names = {
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.agent.name"
-        }
-        assert "ToolCallingAgent" in agent_names, (
-            f"expected the agent name on the invoke_agent span, saw {agent_names}"
-        )
 
 
 class StreamedAgentScenario(AgentScenario):

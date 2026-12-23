@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
+import gc
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 import httpx
 import portkey_ai
 import pytest
+from portkey_ai.api_resources.streaming import Stream as _PortkeyStream
 
 from opentelemetry.instrumentation.genai.portkey.utils import (
     set_usage_properties,
@@ -22,6 +24,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from ._http_fake import json_response, patch_transport, sse_response
 
 _TOTALS = {
     "prompt_tokens": 100,
@@ -109,47 +113,14 @@ def asynchronous(request: pytest.FixtureRequest) -> bool:
     return request.param
 
 
-class _ResponseStream(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self, chunks: list[bytes], error: Exception | None) -> None:
-        self._chunks = chunks
-        self._error = error
-
-    def __iter__(self) -> Iterator[bytes]:
-        yield from self._chunks
-        if self._error is not None:
-            raise self._error
-        yield b"data: [DONE]\n\n"
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for chunk in self:
-            yield chunk
-
-
-def _portkey_needs_response_envelope() -> bool:
-    """portkey-ai 1.x parses non-streaming HTTP bodies into a GenericResponse
-    pydantic model that requires ``success``/``data``/``warning`` fields;
-    portkey-ai 2.x switched to parsing the OpenAI-shaped body directly via
-    ``cast_to``. Wrap the mocked body in the 1.x envelope only on that major
-    version so the oldest-env and latest-env both stay green."""
-    try:
-        from importlib.metadata import version as _pkg_version
-
-        return _pkg_version("portkey-ai").split(".", 1)[0] == "1"
-    except Exception:
-        return False
-
-
-_PORTKEY_NEEDS_ENVELOPE = _portkey_needs_response_envelope()
-
-
 def _mock_http(
     monkeypatch: pytest.MonkeyPatch,
     usages: list[dict[str, object] | None],
     error: Exception | None = None,
 ) -> None:
-    def response(request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "portkey.test"
-        body = {
+        body: dict[str, object] = {
             "id": "completion-test",
             "object": "chat.completion",
             "created": 1,
@@ -164,63 +135,28 @@ def _mock_http(
             "usage": usages[0],
         }
         if not json.loads(request.content).get("stream"):
-            if _PORTKEY_NEEDS_ENVELOPE:
-                # portkey-ai 1.x parses non-streaming prompt completions into a
-                # GenericResponse model that requires ``success``/``data``/
-                # ``warning``. The model has ``extra="allow"``, so spread the
-                # OpenAI-shaped completion fields at top level (for ``.id`` /
-                # ``.usage`` access) while satisfying the required envelope.
-                body = {"success": True, "data": body, "warning": None, **body}
-            return httpx.Response(200, json=body, request=request)
-
-        def _sse_payload(usage):
-            payload = {
-                **body,
-                "object": "chat.completion.chunk",
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"content": "reply"},
-                        "finish_reason": None,
-                    }
-                ],
-                "usage": usage,
-            }
-            if _PORTKEY_NEEDS_ENVELOPE:
-                payload = {
-                    "success": True,
-                    "data": payload,
-                    "warning": None,
-                    **payload,
+            return json_response(request, body)
+        return sse_response(
+            request,
+            [
+                {
+                    **body,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "reply"},
+                            "finish_reason": None,
+                        }
+                    ],
+                    "usage": usage,
                 }
-            return payload
-
-        chunks = [
-            ("data: " + json.dumps(_sse_payload(usage)) + "\n\n").encode()
-            for usage in usages
-        ]
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            stream=_ResponseStream(chunks, error),
-            request=request,
+                for usage in usages
+            ],
+            error,
         )
 
-    def handle_request(
-        _transport: httpx.HTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        return response(request)
-
-    async def handle_async_request(
-        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        return response(request)
-
-    # Older Portkey versions do not accept an injected HTTP client.
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
-    monkeypatch.setattr(
-        httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
-    )
+    patch_transport(monkeypatch, respond)
 
 
 def _usage_attributes(
@@ -335,6 +271,10 @@ async def test_sdk_detailed_usage(
     )
 
 
+# portkey-ai sync streams before 1.11.2 have neither ``with`` nor ``close()``.
+_SYNC_STREAM_SUPPORTS_WITH = hasattr(_PortkeyStream, "__enter__")
+
+
 @pytest.mark.parametrize("error_source", ["sdk", "caller"])
 @pytest.mark.parametrize(
     "usage,expected",
@@ -390,17 +330,29 @@ async def test_stream_errors_preserve_detailed_usage(
                 async for _ in stream:
                     if error_source == "caller":
                         raise error
-        else:
+        elif _SYNC_STREAM_SUPPORTS_WITH:
             with stream:
                 for _ in stream:
                     if error_source == "caller":
                         raise error
+        else:
+            for _ in stream:
+                if error_source == "caller":
+                    raise error
 
     assert raised.value is error
+    abandoned = error_source == "caller" and not (
+        asynchronous or _SYNC_STREAM_SUPPORTS_WITH
+    )
+    if abandoned:
+        del stream
+        gc.collect()
     assert _usage_attributes(span_exporter) == expected
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[ERROR_TYPE] == (
+        "_OTHER" if abandoned else "ConnectionError"
+    )
 
 
 @pytest.mark.parametrize("invalid", [None, -1, True, False, "12", 1.5, {}, []])

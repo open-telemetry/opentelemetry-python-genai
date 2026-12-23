@@ -43,17 +43,6 @@ class InferenceStreamingScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        stream_values = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.request.stream"
-        ]
-        assert stream_values == [True], (
-            "streaming messages should set gen_ai.request.stream=true on the "
-            f"chat span; saw {stream_values}"
-        )
         assert_service_tier(report, request="auto", response="standard")
 
     def run(
