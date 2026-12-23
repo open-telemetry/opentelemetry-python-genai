@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from importlib.metadata import version
 from types import AsyncGeneratorType
 from typing import Any
@@ -625,23 +625,34 @@ async def test_close_after_error_envelope(
 
 
 @pytest.mark.asyncio
-async def test_caller_error(
+async def test_caller_error_in_aclosing(
     instrument_with_content: Any, span_exporter: Any
 ) -> None:
     error = ValueError("caller failed")
     stream = make_runtime().run(runtime_request())
-    with pytest.raises(ValueError) as raised:
-        async with stream:
+    v2_0_0 = version("qwenpaw") == "2.0.0"
+    with pytest.raises(RuntimeError if v2_0_0 else ValueError) as raised:
+        async with aclosing(stream):
             await anext(stream)
             await anext(stream)
             raise error
-    assert raised.value is error
-    if version("qwenpaw") == "2.0.0":
+    if v2_0_0:
+        # QwenPaw 2.0.0 rejects aclose(), which replaces the caller's error.
+        assert raised.value.__context__ is error
         with suppress(GeneratorExit):
             await anext(stream.__wrapped__)
+    else:
+        assert raised.value is error
     assert stream.ag_frame is None
     (span,) = span_exporter.get_finished_spans()
-    assert span.attributes[ERROR_TYPE] == "ValueError"
+    # The caller's error only reaches the stream as aclose(), an early end.
+    assert span.status.status_code is (
+        StatusCode.ERROR if v2_0_0 else StatusCode.UNSET
+    )
+    if v2_0_0:
+        assert span.attributes[ERROR_TYPE] == "RuntimeError"
+    else:
+        assert ERROR_TYPE not in span.attributes
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
     assert output_text(span) == ["Runtime reply."]
 

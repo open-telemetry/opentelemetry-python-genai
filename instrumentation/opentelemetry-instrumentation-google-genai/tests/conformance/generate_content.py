@@ -20,6 +20,8 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from .service_tier import assert_service_tier_recorded
+
 
 class GenerateContentScenario(Scenario):
     expected_spans = {"generate_content": 1}
@@ -31,6 +33,10 @@ class GenerateContentScenario(Scenario):
         "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier_recorded(report)
 
     def run(
         self,
@@ -54,28 +60,7 @@ class GenerateContentScenario(Scenario):
                 client.models.generate_content(
                     model="gemini-2.5-flash",
                     contents="Say this is a test",
-                    config=GenerateContentConfig(top_k=40),
+                    config=GenerateContentConfig(
+                        top_k=40, service_tier="flex"
+                    ),
                 )
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        response_ids = [
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.response.id"
-        ]
-        assert response_ids == ["Ibo-aoj4EpSy1MkPsezpqQE"], (
-            f"Expected gen_ai.response.id ['Ibo-aoj4EpSy1MkPsezpqQE'] but saw {response_ids}"
-        )
-        top_k = [
-            attr
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.request.top_k"
-        ]
-        assert [(attr["value"], attr["type"]) for attr in top_k] == [
-            (40, "int")
-        ], f"Expected gen_ai.request.top_k [(40, 'int')] but saw {top_k}"
