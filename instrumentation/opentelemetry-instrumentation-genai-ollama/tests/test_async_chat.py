@@ -13,12 +13,15 @@ import ollama
 import pytest
 
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.content import get_content_attribute
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 from .conftest import CHAT_MODEL, HOST
 
@@ -159,27 +162,66 @@ async def test_async_chat_stream_error_is_recorded(
 
 @pytest.mark.asyncio
 async def test_async_chat_stream_closed_after_caller_error_ends_span(
-    instrument_no_content, span_exporter, vcr
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    vcr,
+    content_capture,
 ):
-    with vcr.use_cassette(
-        "test_async_chat_stream_records_the_drained_response.yaml"
+    with (
+        instrument(
+            OllamaInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture.name,
+        ),
+        vcr.use_cassette(
+            "test_async_chat_stream_records_the_drained_response.yaml"
+        ),
     ):
         stream = await ollama.AsyncClient(host=HOST).chat(
             model=CHAT_MODEL, messages=MESSAGES, stream=True
         )
+        first_chunk = None
         with pytest.raises(ValueError):
-            async for _ in stream:
+            async for chunk in stream:
+                first_chunk = chunk
                 raise ValueError("boom")
         assert span_exporter.get_finished_spans() == ()
         await stream.aclose()
 
     # An error raised in the loop body never reaches the stream, so closing
     # it ends the span like any other early close.
+    assert first_chunk is not None
+    assert first_chunk.message.content == "Hello"
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
-    assert span.attributes["gen_ai.response.finish_reasons"] == (
+    assert error_attributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "interrupted",
     )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert get_content_attribute(
+            span.attributes, GenAI.GEN_AI_INPUT_MESSAGES
+        ) == [
+            {
+                "role": "user",
+                "parts": [{"type": "text", "content": MESSAGES[0]["content"]}],
+            }
+        ]
+        assert get_content_attribute(
+            span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
+        ) == [
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello"}],
+            }
+        ]
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.asyncio
