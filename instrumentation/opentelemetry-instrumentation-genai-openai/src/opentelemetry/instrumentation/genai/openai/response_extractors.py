@@ -39,6 +39,11 @@ if TYPE_CHECKING:
     from openai.types.responses.response_usage import ResponseUsage
     from openai.types.responses.tool_param import ToolParam
 
+    from opentelemetry.util.genai.invocation import (
+        FetchResponseInvocation,
+        InferenceInvocation,
+    )
+
 try:
     from openai.types.responses.response import Response
     from openai.types.responses.response_function_tool_call import (
@@ -972,7 +977,10 @@ def _parse_raw_response(
         return None
 
 
-def _set_response_usage(invocation, response: Response) -> None:
+def _set_response_usage(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    response: Response,
+) -> None:
     tokens = extract_usage_tokens(response.usage)
     invocation.input_tokens = tokens.input_tokens
     invocation.output_tokens = tokens.output_tokens
