@@ -1,1 +1,0 @@
-Allow disabling OpenAI Agents native trace export with the ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT`` environment variable.

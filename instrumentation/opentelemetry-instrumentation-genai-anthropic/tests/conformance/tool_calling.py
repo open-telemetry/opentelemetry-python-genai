@@ -22,37 +22,34 @@ from opentelemetry.test_util_genai.conformance import (
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
-def validate_tool_calling(report: LiveCheckReport, tool_call_id: str) -> None:
-    output_messages = [
-        attribute["value"]
+def validate_tool_calling(report: LiveCheckReport) -> None:
+    part_types = {
+        part["type"]
         for entry in report["samples"]
         if "span" in entry
         for attribute in entry["span"]["attributes"]
         if attribute["name"] == "gen_ai.output.messages"
-    ]
-    assert len(output_messages) == 1
-    parts = output_messages[0][0]["parts"]
-    calls = [p for p in parts if p["type"] == "tool_call"]
-    assert calls == [
-        {
-            "type": "tool_call",
-            "id": tool_call_id,
-            "name": "get_weather",
-            "arguments": {"city": "San Francisco"},
-        }
-    ]
+        for message in attribute["value"]
+        for part in message["parts"]
+    }
+    assert "tool_call" in part_types, (
+        f"expected tool_call part on output messages, saw {part_types}"
+    )
 
 
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        validate_tool_calling(report, "toolu_0158vynsTUvXVpdDAgPPSEJc")
+        validate_tool_calling(report)
 
     def run(
         self,

@@ -169,11 +169,10 @@ def wrap_agent_call_tool(
     tool_name = str(bound.get("tool_name") or "")
     tool_args: Any = bound.get("tool_args")
     function_map = instance.function_map
-    has_tool = tool_name in function_map
     tool = function_map.get(tool_name)
 
     invocation = _active_invocation(instance)
-    if has_tool and invocation is not None:
+    if tool is not None and invocation is not None:
         invocation.tool_calls = (invocation.tool_calls or 0) + 1
         if invocation.inference_calls is None:
             invocation.inference_calls = 0
