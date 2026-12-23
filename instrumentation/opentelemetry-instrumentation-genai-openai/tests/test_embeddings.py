@@ -15,6 +15,11 @@ from openai import (
 from openai._legacy_response import LegacyAPIResponse
 
 try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
+
+try:
     from openai import not_given  # pylint: disable=no-name-in-module
 except ImportError:
     not_given = NOT_GIVEN
@@ -473,3 +478,33 @@ def test_embeddings_with_raw_response_without_parse(
         span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
         == 1536
     )
+
+
+def test_embeddings_with_raw_response_null_data(
+    span_exporter, instrument_no_content
+):
+    """A null ``data`` must not drop the model and token usage."""
+    body = {
+        "object": "list",
+        "data": None,
+        "model": DEFAULT_EMBEDDING_MODEL,
+        "usage": {"prompt_tokens": 7, "total_tokens": 7},
+    }
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json=body)
+    )
+    with httpx.Client(transport=transport) as http_client:
+        OpenAI(
+            api_key="test", http_client=http_client
+        ).embeddings.with_raw_response.create(
+            model=DEFAULT_EMBEDDING_MODEL, input="test"
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    attributes = span.attributes
+    assert (
+        attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL]
+        == DEFAULT_EMBEDDING_MODEL
+    )
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
+    assert GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT not in attributes

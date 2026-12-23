@@ -417,7 +417,7 @@ def _safe_set_embeddings_response_properties(
         # the first vector) from the buffered body, without calling parse().
         if isinstance(result, RawResponseLike) and not streamed_raw_response:
             payload = json.loads(result.http_response.content)
-            payload["data"] = payload.get("data", [])[:1]
+            payload["data"] = (payload.get("data") or [])[:1]
             result = CreateEmbeddingResponse.model_construct(**payload)
         _set_embeddings_response_properties(
             invocation, cast(CreateEmbeddingResponse, result)
