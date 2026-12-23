@@ -82,8 +82,6 @@ __all__ = [
 class ContextData:
     """Base class for invocation context data containers."""
 
-    _sticky_true_fields: ClassVar[tuple[str, ...]] = ()
-
     capture_content: bool = False
     upload_completion: bool = False
     attributes: dict[str, AttributeValue] = field(
@@ -112,13 +110,6 @@ class ContextData:
             ):
                 continue
             val = getattr(other, f.name)
-            if f.name in self._sticky_true_fields:
-                setattr(
-                    self,
-                    f.name,
-                    True if (val or getattr(self, f.name)) else None,
-                )
-                continue
             if val is not None and (
                 overwrite or getattr(self, f.name) is None
             ):

@@ -1567,42 +1567,6 @@ class TestInferenceContext(BaseContextTest):
             self.assertEqual(usage.value, expected)
             self.assertNotIn("gen_ai.response.cached", usage.attributes)
 
-    def test_inference_data_merge_preserves_response_cached(self) -> None:
-        for overwrite in (False, True):
-            # Direct construction: False must not block or overwrite True.
-            dest = InferenceData(response_cached=False)
-            dest.merge(
-                InferenceData(response_cached=True), overwrite=overwrite
-            )
-            self.assertIs(dest.response_cached, True)
-
-            dest = InferenceData(response_cached=True)
-            dest.merge(
-                InferenceData(response_cached=False), overwrite=overwrite
-            )
-            self.assertIs(dest.response_cached, True)
-
-            dest = InferenceData(response_cached=False)
-            dest.merge(
-                InferenceData(response_cached=False), overwrite=overwrite
-            )
-            self.assertIsNone(dest.response_cached)
-
-            # Post-construction mutation behaves identically.
-            dest = InferenceData()
-            dest.response_cached = False
-            src = InferenceData()
-            src.response_cached = True
-            dest.merge(src, overwrite=overwrite)
-            self.assertIs(dest.response_cached, True)
-
-            dest = InferenceData()
-            dest.response_cached = True
-            src = InferenceData()
-            src.response_cached = False
-            dest.merge(src, overwrite=overwrite)
-            self.assertIs(dest.response_cached, True)
-
     def test_cached_inference_filters_raw_usage_attributes(self) -> None:
         log_exporter = InMemoryLogRecordExporter()
         logger_provider = LoggerProvider()
@@ -1633,11 +1597,11 @@ class TestInferenceContext(BaseContextTest):
                 }
             )
 
-        # Inner marks cached directly on ctx_data (with outer data.response_cached=False).
+        # Inner marks cached directly on ctx_data while outer sets False via setter.
         with handler.inference(
             "outer-provider", request_model="inner-cached"
         ) as root:
-            root.data.response_cached = False
+            root.response_cached = False
             root.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] = 40
             ctx_data = get_inference_context_data()
             assert ctx_data is not None
@@ -2431,40 +2395,6 @@ class TestEmbeddingContext(BaseContextTest):
             "gen_ai.response.cached", tokens_by_model["both-false"].attributes
         )
 
-    def test_embedding_data_merge_preserves_response_cached(self) -> None:
-        for overwrite in (False, True):
-            dest = EmbeddingData(response_cached=False)
-            dest.merge(
-                EmbeddingData(response_cached=True), overwrite=overwrite
-            )
-            self.assertIs(dest.response_cached, True)
-
-            dest = EmbeddingData(response_cached=True)
-            dest.merge(
-                EmbeddingData(response_cached=False), overwrite=overwrite
-            )
-            self.assertIs(dest.response_cached, True)
-
-            dest = EmbeddingData(response_cached=False)
-            dest.merge(
-                EmbeddingData(response_cached=False), overwrite=overwrite
-            )
-            self.assertIsNone(dest.response_cached)
-
-            dest = EmbeddingData()
-            dest.response_cached = False
-            src = EmbeddingData()
-            src.response_cached = True
-            dest.merge(src, overwrite=overwrite)
-            self.assertIs(dest.response_cached, True)
-
-            dest = EmbeddingData()
-            dest.response_cached = True
-            src = EmbeddingData()
-            src.response_cached = False
-            dest.merge(src, overwrite=overwrite)
-            self.assertIs(dest.response_cached, True)
-
     def test_cached_embedding_filters_raw_usage_attributes(self) -> None:
         with self.handler.embedding(
             "root-provider", request_model="outer-cached"
@@ -2483,7 +2413,7 @@ class TestEmbeddingContext(BaseContextTest):
         with self.handler.embedding(
             "root-provider", request_model="inner-cached"
         ) as root:
-            root._data.response_cached = False
+            root.response_cached = False
             root.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 88
             ctx_data = get_value(CLIENT_EMBEDDING_CONTEXT_KEY)
             assert isinstance(ctx_data, EmbeddingData)

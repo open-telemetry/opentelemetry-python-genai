@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Final
+from typing import Final, Literal
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -38,8 +38,6 @@ CLIENT_EMBEDDING_CONTEXT_KEY: Final[str] = (
 class EmbeddingData(ContextData):
     """Typed data passed from inner embedding invocations to the outer invocation."""
 
-    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
-
     provider_name: str | None = None
     request_model: str | None = None
     response_model: str | None = None
@@ -48,7 +46,7 @@ class EmbeddingData(ContextData):
     embeddings_dimension_count: int | None = None
     request_encoding_formats: list[str] | None = None
     usage_input_tokens: int | None = None
-    response_cached: bool | None = None
+    response_cached: Literal[True] | None = None
 
 
 class EmbeddingInvocation(GenAIInvocation):

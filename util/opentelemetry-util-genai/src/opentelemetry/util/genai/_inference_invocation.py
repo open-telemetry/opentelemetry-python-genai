@@ -6,7 +6,7 @@ from __future__ import annotations
 import timeit
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, Final
+from typing import Final, Literal
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
@@ -65,8 +65,6 @@ CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
 class InferenceData(ContextData):
     """Typed data passed from inner inference invocations to the outer invocation."""
 
-    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
-
     conversation_id: str | None = None
     conversation_compacted: bool | None = None
     error_type: str | None = None
@@ -117,7 +115,7 @@ class InferenceData(ContextData):
     usage_text_output_tokens: int | None = None
     request_service_tier: str | None = None
     response_service_tier: str | None = None
-    response_cached: bool | None = None
+    response_cached: Literal[True] | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
