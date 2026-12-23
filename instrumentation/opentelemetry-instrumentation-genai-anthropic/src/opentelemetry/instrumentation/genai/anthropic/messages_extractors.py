@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast, get_origin
 from urllib.parse import urlparse
 
 try:
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         Message,
         MessageParam,
         MetadataParam,
+        OutputConfigParam,
         TextBlockParam,
         ThinkingConfigParam,
         ToolChoiceParam,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
         BetaMessage,
         BetaMessageParam,
         BetaMetadataParam,
+        BetaOutputConfigParam,
         BetaTextBlockParam,
         BetaThinkingConfigParam,
         BetaToolChoiceParam,
@@ -82,6 +84,7 @@ class MessageRequestParams:
     stop_sequences: Sequence[str] | None = None
     stream: bool | None = None
     service_tier: str | None = None
+    output_type: str | None = None
     messages: Iterable[MessageParam | BetaMessageParam] | None = None
     system: str | Iterable[TextBlockParam | BetaTextBlockParam] | None = None
     tools: Iterable[ToolUnionParam | BetaToolUnionParam] | None = None
@@ -275,12 +278,32 @@ def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
 
 
+def _output_type_from_format_mapping(format_spec: object) -> str | None:
+    format_spec = _none_if_unset(format_spec)
+    if isinstance(format_spec, Mapping):
+        format_type = cast("Mapping[object, object]", format_spec).get("type")
+        if format_type == "json_schema":
+            return GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    return None
+
+
+def _extract_output_type_from_config(output_config: object) -> str | None:
+    config = _none_if_unset(output_config)
+    if isinstance(config, Mapping):
+        return _output_type_from_format_mapping(
+            cast("Mapping[object, object]", config).get("format")
+        )
+    return None
+
+
 def extract_params(  # pylint: disable=too-many-locals
     *,
     max_tokens: int | None = None,
     messages: Iterable[MessageParam | BetaMessageParam] | None = None,
     model: str | None = None,
     metadata: MetadataParam | BetaMetadataParam | None = None,
+    output_config: OutputConfigParam | BetaOutputConfigParam | None = None,
+    output_format: object | None = None,
     service_tier: str | None = None,
     stop_sequences: Sequence[str] | None = None,
     stream: bool | None = None,
@@ -304,6 +327,14 @@ def extract_params(  # pylint: disable=too-many-locals
     top_k = _none_if_unset(top_k)
     top_p = _none_if_unset(top_p)
     service_tier = _none_if_unset(service_tier)
+    output_type = _extract_output_type_from_config(output_config)
+    if output_type is None:
+        resolved_output_format = _none_if_unset(output_format)
+        if (
+            isinstance(resolved_output_format, type)
+            or get_origin(resolved_output_format) is not None
+        ):
+            output_type = GenAIAttributes.GenAiOutputTypeValues.JSON.value
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
@@ -336,6 +367,16 @@ def extract_params(  # pylint: disable=too-many-locals
         if isinstance(body_service_tier, str):
             service_tier = body_service_tier
 
+        body_output_type = _extract_output_type_from_config(
+            body.get("output_config")
+        )
+        if body_output_type is None:
+            body_output_type = _output_type_from_format_mapping(
+                body.get("output_format")
+            )
+        if body_output_type is not None:
+            output_type = body_output_type
+
     return MessageRequestParams(
         model=model,
         max_tokens=max_tokens,
@@ -345,6 +386,7 @@ def extract_params(  # pylint: disable=too-many-locals
         stop_sequences=stop_sequences,
         stream=stream,
         service_tier=service_tier,
+        output_type=output_type,
         messages=messages,
         system=system,
         tools=tools,

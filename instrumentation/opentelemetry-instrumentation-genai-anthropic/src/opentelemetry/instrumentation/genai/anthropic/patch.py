@@ -331,6 +331,7 @@ def _create_invocation(
     )
     invocation.attributes = attributes
     invocation.request_service_tier = params.service_tier
+    invocation.output_type = params.output_type
     return invocation
 
 

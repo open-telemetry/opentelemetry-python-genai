@@ -80,8 +80,8 @@ def _normalize_to_list_if_tuple(value: Any) -> Any:
     # The SDK automatically coerces tuples to lists during model instantiation,
     # but `transformers.t_contents` bypasses this and fails on tuples.
     # Normalizing defensively prevents `ValueError` cascades for valid tuple inputs.
-    if isinstance(value, tuple):
-        return list(value)
+    if isinstance(value, (tuple, list)):
+        return [_normalize_to_list_if_tuple(item) for item in value]
     return value
 
 

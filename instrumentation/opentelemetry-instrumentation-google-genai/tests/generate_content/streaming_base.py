@@ -38,11 +38,11 @@ class StreamingTestCase(TestCase):
     def expected_function_name(self):
         raise NotImplementedError("Must implement 'expected_function_name'.")
 
-    def test_tuple_contents(self):
+    def _assert_hello_world_contents(self, contents):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
             model="gemini-2.0-flash",
-            contents=("Hello", "world"),
+            contents=contents,
             config={"automatic_function_calling": {"disable": True}},
         )
         for _ in response:
@@ -60,6 +60,9 @@ class StreamingTestCase(TestCase):
                 },
             ),
         )
+
+    def test_tuple_contents(self):
+        self._assert_hello_world_contents(("Hello", "world"))
 
     def test_empty_tuple_contents_mimics_sdk_error(self):
         with self.assertRaises(ValueError):
@@ -85,29 +88,17 @@ class StreamingTestCase(TestCase):
         )
 
     def test_mixed_tuple_contents(self):
-        self.configure_valid_response(text="Yep, it works!")
         from google.genai.types import Part
 
-        response = self.generate_content(
-            model="gemini-2.0-flash",
-            contents=("Hello", Part.from_text(text="world")),
-            config={"automatic_function_calling": {"disable": True}},
+        self._assert_hello_world_contents(
+            ("Hello", Part.from_text(text="world"))
         )
-        for _ in response:
-            pass
-        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
-        self.assertEqual(
-            span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            (
-                {
-                    "role": "user",
-                    "parts": (
-                        {"content": "Hello", "type": "text"},
-                        {"content": "world", "type": "text"},
-                    ),
-                },
-            ),
-        )
+
+    def test_nested_tuple_in_list_contents(self):
+        self._assert_hello_world_contents([("Hello", "world")])
+
+    def test_nested_tuple_in_tuple_contents(self):
+        self._assert_hello_world_contents((("Hello", "world"),))
 
     def test_instrumentation_does_not_break_core_functionality(self):
         self.configure_valid_response(text="Yep, it works!")

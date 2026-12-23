@@ -295,10 +295,10 @@ def _extract_desc(tool: Any) -> str | None:
 
 
 def prepare_tool_definitions(
-    tools: Iterable[Any] | None,
+    tools: Iterable[Any] | Callable[..., Any] | None,
 ) -> list[ToolDefinition] | None:
     """Extract tool definitions from Agno Agent tools."""
-    if not tools:
+    if not tools or callable(tools):
         return None
 
     seen_names: set[str] = set()

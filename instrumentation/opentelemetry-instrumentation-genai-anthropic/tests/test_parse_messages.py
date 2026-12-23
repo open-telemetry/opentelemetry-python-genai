@@ -84,6 +84,10 @@ def _assert_parse_span(span, *, model: str, response) -> None:
         GenAIAttributes.GenAiProviderNameValues.ANTHROPIC.value
     )
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE]
+        == GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    )
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == response.id
     assert (
         span.attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL]

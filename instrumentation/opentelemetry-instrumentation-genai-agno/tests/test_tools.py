@@ -53,9 +53,35 @@ _RAISE_OR_BREAK = pytest.mark.parametrize(
 )
 
 
+def _supports_callable_tools() -> bool:
+    def _factory() -> list[object]:
+        return []
+
+    try:
+        Agent(tools=_factory)
+    except TypeError:
+        return False
+    return True
+
+
+_SUPPORTS_CALLABLE_TOOLS = _supports_callable_tools()
+
+
 def test_prepare_tool_definitions_returns_none_for_empty() -> None:
     assert prepare_tool_definitions([]) is None
     assert prepare_tool_definitions(None) is None
+
+
+def test_prepare_tool_definitions_skips_callable_factory() -> None:
+    called = False
+
+    def factory():
+        nonlocal called
+        called = True
+        return []
+
+    assert prepare_tool_definitions(factory) is None
+    assert not called
 
 
 def test_prepare_tool_definitions_dict_tools() -> None:
@@ -259,6 +285,93 @@ def test_agent_arun_with_tools(
     assert tool_defs[0]["description"] == "Get weather for location."
     assert tool_defs[0]["type"] == "function"
     assert isinstance(tool_defs[0]["parameters"], dict)
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_CALLABLE_TOOLS,
+    reason="installed agno does not accept callable Agent.tools factories",
+)
+def test_agent_run_with_callable_tool_factory(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Agent.run with a sync callable tools factory must not raise TypeError."""
+
+    def sample_tool(location: str) -> str:
+        """Get weather for location."""
+        return "sunny"
+
+    factory_calls = 0
+
+    def tool_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return [sample_tool]
+
+    agent = Agent(
+        name="test-callable-tools-sync-agent",
+        model=MockModel(id="mock-model"),
+        tools=tool_factory,
+    )
+    mock_output = ModelResponse(content="The weather is sunny.")
+
+    with patch("agno.models.base.Model.response", return_value=mock_output):
+        res = agent.run("what is the weather in Seattle?")
+        assert res is not None
+
+    # Instrumentation must not eagerly invoke the factory; only Agno calls it.
+    assert factory_calls <= 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.name == "invoke_agent test-callable-tools-sync-agent"
+    assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_CALLABLE_TOOLS,
+    reason="installed agno does not accept callable Agent.tools factories",
+)
+def test_agent_arun_with_async_callable_tool_factory(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Agent.arun with an async callable tools factory must not raise TypeError."""
+
+    def sample_tool(location: str) -> str:
+        """Get weather for location."""
+        return "sunny"
+
+    factory_calls = 0
+
+    async def tool_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return [sample_tool]
+
+    agent = Agent(
+        name="test-callable-tools-async-agent",
+        model=MockModel(id="mock-model"),
+        tools=tool_factory,
+    )
+    mock_output = ModelResponse(content="The weather is sunny.")
+
+    async def _run_async() -> None:
+        with patch(
+            "agno.models.base.Model.aresponse", return_value=mock_output
+        ):
+            res = await agent.arun("what is the weather in San Francisco?")
+            assert res is not None
+
+    asyncio.run(_run_async())
+
+    # Instrumentation must not eagerly invoke the factory; only Agno calls it.
+    assert factory_calls <= 1
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.name == "invoke_agent test-callable-tools-async-agent"
+    assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
 
 
 def test_agent_run_without_tools(

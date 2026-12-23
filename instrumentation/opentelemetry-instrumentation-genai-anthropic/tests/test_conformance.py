@@ -37,6 +37,9 @@ from .conformance.inference_streaming import InferenceStreamingScenario
 from .conformance.inference_streaming_beta import (
     InferenceBetaStreamingScenario,
 )
+from .conformance.inference_structured_output import (
+    InferenceStructuredOutputScenario,
+)
 from .conformance.multimodal import MultimodalScenario
 from .conformance.server_tool_calling import ServerToolCallingScenario
 from .conformance.tool_calling import ToolCallingScenario
@@ -47,6 +50,7 @@ from .conformance.tool_calling_beta import ToolCallingBetaScenario
     "scenario",
     [
         InferenceScenario(),
+        InferenceStructuredOutputScenario(),
         MultimodalScenario(),
         InferenceStreamingScenario(),
         InferenceRawResponseScenario(),
