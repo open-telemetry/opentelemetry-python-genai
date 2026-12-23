@@ -360,20 +360,41 @@ def test_embeddings_usage_total_tokens_fallback(
     monkeypatch: pytest.MonkeyPatch,
     instrument_portkey: object,
     span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
 ) -> None:
-    patch_transport(
-        monkeypatch,
-        lambda req: json_response(
-            req,
+    responses = iter(
+        [
             _embedding_body(usage={"total_tokens": 9}),
-        ),
+            # Portkey's Google embed transform returns -1 sentinel token counts.
+            _embedding_body(usage={"prompt_tokens": -1, "total_tokens": -1}),
+        ]
+    )
+    patch_transport(
+        monkeypatch, lambda req: json_response(req, next(responses))
     )
     client = _make_client(provider="openai")
     client.embeddings.create(input="hello", model="text-embedding-3-small")
+    client.embeddings.create(input="hello", model="gemini-embedding-001")
 
-    (span,) = span_exporter.get_finished_spans()
-    assert span.attributes is not None
-    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 9
+    span_fallback, span_negative = span_exporter.get_finished_spans()
+    assert span_fallback.attributes is not None
+    assert (
+        span_fallback.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == 9
+    )
+    assert span_negative.attributes is not None
+    assert (
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+        not in span_negative.attributes
+    )
+
+    metrics = _metric_points(metric_reader)
+    by_model = {
+        dp.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL]: dp
+        for dp in metrics["gen_ai.client.embeddings.operation.input_tokens"]
+    }
+    assert by_model["text-embedding-3-small"].sum == 9
+    assert by_model["gemini-embedding-001"].sum == 0
 
 
 @pytest.mark.parametrize(
