@@ -327,14 +327,9 @@ def extract_params(  # pylint: disable=too-many-locals
     top_k = _none_if_unset(top_k)
     top_p = _none_if_unset(top_p)
     service_tier = _none_if_unset(service_tier)
-    output_type = _extract_output_type_from_config(output_config)
-    if output_type is None:
-        resolved_output_format = _none_if_unset(output_format)
-        if (
-            isinstance(resolved_output_format, type)
-            or get_origin(resolved_output_format) is not None
-        ):
-            output_type = GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    effective_output_config: object = output_config
+    effective_extra_output_format: object = None
+    output_config_overridden = False
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
@@ -367,15 +362,27 @@ def extract_params(  # pylint: disable=too-many-locals
         if isinstance(body_service_tier, str):
             service_tier = body_service_tier
 
-        body_output_type = _extract_output_type_from_config(
-            body.get("output_config")
+        # The SDK shallow-merges extra_body over the body dict, so an
+        # output_config key in extra_body replaces any named output_config or
+        # parsed output_format completely.
+        if "output_config" in body:
+            effective_output_config = body["output_config"]
+            output_config_overridden = True
+        if "output_format" in body:
+            effective_extra_output_format = body["output_format"]
+
+    output_type = _extract_output_type_from_config(effective_output_config)
+    if output_type is None and not output_config_overridden:
+        resolved_output_format = _none_if_unset(output_format)
+        if (
+            isinstance(resolved_output_format, type)
+            or get_origin(resolved_output_format) is not None
+        ):
+            output_type = GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    if output_type is None:
+        output_type = _output_type_from_format_mapping(
+            effective_extra_output_format
         )
-        if body_output_type is None:
-            body_output_type = _output_type_from_format_mapping(
-                body.get("output_format")
-            )
-        if body_output_type is not None:
-            output_type = body_output_type
 
     return MessageRequestParams(
         model=model,

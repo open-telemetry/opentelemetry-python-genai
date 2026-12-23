@@ -192,6 +192,34 @@ def test_sync_messages_create_records_output_type_from_extra_body(
     )
 
 
+@pytest.mark.skipif(
+    not _HAS_OUTPUT_CONFIG,
+    reason="installed anthropic does not accept output_config",
+)
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        pytest.param({"output_config": {"effort": "low"}}, id="effort_only"),
+        pytest.param({"output_config": {"format": None}}, id="format_none"),
+        pytest.param({"output_config": None}, id="config_none"),
+    ],
+)
+def test_extra_body_output_config_override_clears_output_type(
+    extra_body, span_exporter, anthropic_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("inference_conformance.yaml"):
+        anthropic_client.messages.create(
+            model=MODEL,
+            max_tokens=100,
+            messages=MESSAGES,
+            output_config=JSON_OUTPUT_CONFIG,
+            extra_body=extra_body,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAIAttributes.GEN_AI_OUTPUT_TYPE not in span.attributes
+
+
 @pytest.mark.asyncio
 async def test_async_messages_create_records_output_type_from_extra_body(
     span_exporter, async_anthropic_client, instrument_no_content, vcr
