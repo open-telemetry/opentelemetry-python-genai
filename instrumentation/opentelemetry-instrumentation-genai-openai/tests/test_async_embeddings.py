@@ -321,10 +321,12 @@ async def test_async_embeddings_with_streaming_response_does_not_buffer_stream(
     input_text = "This is a test for async embeddings token metrics"
 
     with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
-        async with async_openai_client.embeddings.with_streaming_response.create(
-            model=DEFAULT_EMBEDDING_MODEL,
-            input=input_text,
-        ) as stream_response:
+        async with (
+            async_openai_client.embeddings.with_streaming_response.create(
+                model=DEFAULT_EMBEDDING_MODEL,
+                input=input_text,
+            ) as stream_response
+        ):
             assert stream_response.http_response.is_stream_consumed is False
             response = await stream_response.parse()
             assert stream_response.http_response.is_stream_consumed is True
