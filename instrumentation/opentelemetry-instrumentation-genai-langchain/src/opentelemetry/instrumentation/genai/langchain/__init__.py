@@ -106,6 +106,7 @@ class LangChainInstrumentor(BaseInstrumentor):
             handler.on_tool_error,
             handler.on_retriever_error,
             callback_manager_wrapper.refresh_handlers,
+            handler,
         )
         self._execution_context.instrument()
         self._instrument_agent_entry_points()
