@@ -326,10 +326,11 @@ class InferenceInvocation(_BaseInferenceInvocation):
         ``gen_ai.client.inference.usage.*`` counters.
 
         ``False`` and ``None`` are not emitted and do not override a nested
-        invocation's ``True``. Streaming timing metrics are skipped only for
-        chunks recorded while this is ``True``, so set it by the first chunk
-        to omit them all; ``gen_ai.response.time_to_first_chunk`` is still
-        recorded when a chunk arrives.
+        invocation's ``True``. Streaming timing metrics are skipped for chunks
+        recorded while this (or the active inference context) is ``True``, so
+        set it by the first chunk to omit them all;
+        ``gen_ai.response.time_to_first_chunk`` is still recorded when a chunk
+        arrives.
         """
         return bool(self.data.response_cached)
 
@@ -450,7 +451,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.request_stream = True
         self.data.response_time_to_first_chunk = self._ttfc_seconds
 
-        if not self._start_span or self.data.response_cached:
+        if not self._start_span or self._is_response_cached():
             return
 
         attributes = self._get_metric_attributes()
@@ -473,6 +474,16 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 attributes=attributes,
                 context=self._span_context,
             )
+
+    def _is_response_cached(self) -> bool:
+        if self.data.response_cached:
+            return True
+        ctx_data = get_value(
+            CLIENT_INFERENCE_CONTEXT_KEY, context=self._span_context
+        )
+        return isinstance(ctx_data, InferenceData) and bool(
+            ctx_data.response_cached
+        )
 
     def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
         if self.data.response_cached:
@@ -836,6 +847,20 @@ class SuppressedInferenceInvocation(InferenceInvocation):
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
+
+    @property
+    def response_cached(self) -> bool:
+        return super().response_cached
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self.data.response_cached = True if value else None
+        if value:
+            ctx_data = get_value(
+                CLIENT_INFERENCE_CONTEXT_KEY, context=self._span_context
+            )
+            if isinstance(ctx_data, InferenceData):
+                ctx_data.response_cached = True
 
     def _on_stream_chunk(self, chunk_at: float) -> None:
         super()._on_stream_chunk(chunk_at)

@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from opentelemetry.context import attach, detach
+from opentelemetry.context import attach, detach, get_value
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
@@ -30,6 +30,8 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.trace import get_current_span, set_span_in_context
 from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai._inference_invocation import (
+    CLIENT_INFERENCE_CONTEXT_KEY,
+    InferenceData,
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
@@ -1356,6 +1358,86 @@ def test_wrapper_skips_chunk_metrics_when_cached_in_first_chunk(is_async):
 
     with patch("timeit.default_timer", return_value=100.2):
         invocation.stop()
+
+    metric_names = _metric_names(reader)
+    assert "gen_ai.client.inference.duration" in metric_names
+    assert not metric_names & _CHUNK_METRICS
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.cached"] is True
+    assert span.attributes[
+        GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "source",
+    ["context_data", "finished_suppressed", "open_suppressed"],
+    ids=["context-data", "finished-suppressed", "open-suppressed"],
+)
+def test_wrapper_skips_chunk_metrics_when_inner_marks_cached(is_async, source):
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reader = InMemoryMetricReader()
+    handler = TelemetryHandler(
+        tracer_provider=tracer_provider,
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    with patch("timeit.default_timer", return_value=100.0):
+        outer = handler.inference(
+            "outer-prov", request_model="model", _attach_to_context=False
+        )
+
+    inner = None
+    if source == "finished_suppressed":
+        with handler.inference(
+            "inner-prov", request_model="model", context=outer.context
+        ) as finished_inner:
+            assert isinstance(finished_inner, SuppressedInferenceInvocation)
+            finished_inner.response_cached = True
+    elif source == "open_suppressed":
+        inner = handler.inference(
+            "inner-prov", request_model="model", context=outer.context
+        )
+        assert isinstance(inner, SuppressedInferenceInvocation)
+
+    def mark_cached() -> None:
+        if source == "context_data":
+            ctx_data = get_value(
+                CLIENT_INFERENCE_CONTEXT_KEY, context=outer.context
+            )
+            assert isinstance(ctx_data, InferenceData)
+            ctx_data.response_cached = True
+        elif source == "open_suppressed":
+            assert inner is not None
+            # Inner stream stays open while outer records chunks.
+            inner.response_cached = True
+
+    with patch("timeit.default_timer", side_effect=iter([100.05, 100.1])):
+        if is_async:
+
+            async def drain():
+                wrapper = _TimingAsyncWrapper(
+                    _FakeAsyncStream(chunks=["a", "b"]),
+                    invocation=outer,
+                    process_hook=mark_cached,
+                )
+                return [chunk async for chunk in wrapper]
+
+            assert asyncio.run(drain()) == ["a", "b"]
+        else:
+            wrapper = _TimingSyncWrapper(
+                _FakeSyncStream(chunks=["a", "b"]),
+                invocation=outer,
+                process_hook=mark_cached,
+            )
+            assert list(wrapper) == ["a", "b"]
+
+    if inner is not None:
+        inner.stop()
+    with patch("timeit.default_timer", return_value=100.2):
+        outer.stop()
 
     metric_names = _metric_names(reader)
     assert "gen_ai.client.inference.duration" in metric_names
