@@ -39,9 +39,9 @@ _SUPPORTS_ASYNC = hasattr(portkey_ai, "AsyncPortkey")
 _SUPPORTS_EMBEDDING_PARAMS = (
     "dimensions" in inspect.signature(Embeddings.create).parameters
 )
-_DEFAULT_MODEL = inspect.signature(Embeddings.create).parameters[
-    "model"
-].default
+_DEFAULT_MODEL = (
+    inspect.signature(Embeddings.create).parameters["model"].default
+)
 
 
 def _embedding_body(
@@ -307,7 +307,9 @@ def test_embeddings_base64_and_dimensions(
             ),
         ]
     )
-    patch_transport(monkeypatch, lambda req: json_response(req, next(responses)))
+    patch_transport(
+        monkeypatch, lambda req: json_response(req, next(responses))
+    )
 
     client = _make_client(provider="openai")
     # Omit ``dimensions`` so dimension_count must come from base64 decoding.
@@ -330,10 +332,13 @@ def test_embeddings_base64_and_dimensions(
 
     span_b64, span_bad_b64, span_zero = span_exporter.get_finished_spans()
     assert span_b64.attributes is not None
-    assert span_b64.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT] == 6
-    assert span_b64.attributes[GenAIAttributes.GEN_AI_REQUEST_ENCODING_FORMATS] == (
-        "base64",
+    assert (
+        span_b64.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 6
     )
+    assert span_b64.attributes[
+        GenAIAttributes.GEN_AI_REQUEST_ENCODING_FORMATS
+    ] == ("base64",)
 
     assert span_bad_b64.attributes is not None
     assert (
@@ -534,7 +539,9 @@ def test_embeddings_suppressed_under_outer_embedding_context(
         span.attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL]
         == "text-embedding-3-small-2025"
     )
-    assert span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT] == 3
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT] == 3
+    )
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
 
 
