@@ -6,7 +6,7 @@ from __future__ import annotations
 import timeit
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import ClassVar, Final
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
@@ -30,6 +30,7 @@ from opentelemetry.util.genai._invocation import (
     Error,
     _is_active_completion_hook,
     _resolve_suppressed_content_and_hook,
+    _strip_cached_usage_attributes,
     get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
@@ -63,6 +64,8 @@ CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
 @dataclass
 class InferenceData(ContextData):
     """Typed data passed from inner inference invocations to the outer invocation."""
+
+    _sticky_true_fields: ClassVar[tuple[str, ...]] = ("response_cached",)
 
     conversation_id: str | None = None
     conversation_compacted: bool | None = None
@@ -737,6 +740,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attributes.update(self._get_attributes())
         attributes.update(self._get_message_attributes(for_span=True))
         attributes.update(self.attributes)
+        if self.data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
         start_keys = set(self._start_attributes)
         span_attributes = {
             k: v for k, v in attributes.items() if k not in start_keys
@@ -768,6 +773,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attributes.update(self._get_attributes())
         attributes.update(self._get_message_attributes(for_span=False))
         attributes.update(self.attributes)
+        if self.data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
         if _is_active_completion_hook(self._completion_hook):
             # Hooks run before emission and may mutate the content models.
             attributes = dict(BoundedAttributes(attributes=attributes))

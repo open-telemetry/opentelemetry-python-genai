@@ -73,6 +73,7 @@ __all__ = [
     "GenAIInvocation",
     "_is_active_completion_hook",
     "_resolve_suppressed_content_and_hook",
+    "_strip_cached_usage_attributes",
     "get_content_attributes",
 ]
 
@@ -80,6 +81,8 @@ __all__ = [
 @dataclass
 class ContextData:
     """Base class for invocation context data containers."""
+
+    _sticky_true_fields: ClassVar[tuple[str, ...]] = ()
 
     capture_content: bool = False
     upload_completion: bool = False
@@ -109,6 +112,13 @@ class ContextData:
             ):
                 continue
             val = getattr(other, f.name)
+            if f.name in self._sticky_true_fields:
+                setattr(
+                    self,
+                    f.name,
+                    True if (val or getattr(self, f.name)) else None,
+                )
+                continue
             if val is not None and (
                 overwrite or getattr(self, f.name) is None
             ):
@@ -122,6 +132,17 @@ class ContextData:
                 self.attributes.setdefault(k, v)
             for k, v in other.metric_attributes.items():
                 self.metric_attributes.setdefault(k, v)
+
+
+def _strip_cached_usage_attributes(
+    attributes: dict[str, AttributeValue],
+) -> dict[str, AttributeValue]:
+    """Drop raw ``gen_ai.usage.*`` attributes on cached invocations."""
+    return {
+        k: v
+        for k, v in attributes.items()
+        if not k.startswith("gen_ai.usage.")
+    }
 
 
 def _is_active_completion_hook(hook: CompletionHook | None) -> bool:

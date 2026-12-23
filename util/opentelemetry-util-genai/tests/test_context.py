@@ -1567,6 +1567,124 @@ class TestInferenceContext(BaseContextTest):
             self.assertEqual(usage.value, expected)
             self.assertNotIn("gen_ai.response.cached", usage.attributes)
 
+    def test_inference_data_merge_preserves_response_cached(self) -> None:
+        for overwrite in (False, True):
+            # Direct construction: False must not block or overwrite True.
+            dest = InferenceData(response_cached=False)
+            dest.merge(
+                InferenceData(response_cached=True), overwrite=overwrite
+            )
+            self.assertIs(dest.response_cached, True)
+
+            dest = InferenceData(response_cached=True)
+            dest.merge(
+                InferenceData(response_cached=False), overwrite=overwrite
+            )
+            self.assertIs(dest.response_cached, True)
+
+            dest = InferenceData(response_cached=False)
+            dest.merge(
+                InferenceData(response_cached=False), overwrite=overwrite
+            )
+            self.assertIsNone(dest.response_cached)
+
+            # Post-construction mutation behaves identically.
+            dest = InferenceData()
+            dest.response_cached = False
+            src = InferenceData()
+            src.response_cached = True
+            dest.merge(src, overwrite=overwrite)
+            self.assertIs(dest.response_cached, True)
+
+            dest = InferenceData()
+            dest.response_cached = True
+            src = InferenceData()
+            src.response_cached = False
+            dest.merge(src, overwrite=overwrite)
+            self.assertIs(dest.response_cached, True)
+
+    def test_cached_inference_filters_raw_usage_attributes(self) -> None:
+        log_exporter = InMemoryLogRecordExporter()
+        logger_provider = LoggerProvider()
+        logger_provider.add_log_record_processor(
+            SimpleLogRecordProcessor(log_exporter)
+        )
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+            logger_provider=logger_provider,
+        )
+
+        # Outer marks cached; both outer raw attributes and inner ctx_data.attributes
+        # carry gen_ai.usage.* keys alongside a custom non-usage attribute.
+        with handler.inference(
+            "outer-provider", request_model="outer-cached"
+        ) as root:
+            root.response_cached = True
+            root.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 99
+            ctx_data = get_inference_context_data()
+            assert ctx_data is not None
+            ctx_data.attributes.update(
+                {
+                    GenAI.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                    GenAI.GEN_AI_USAGE_OUTPUT_TOKENS: 25,
+                    "gen_ai.usage.cache_read.input_tokens": 5,
+                    "litellm.call.id": "call-outer",
+                }
+            )
+
+        # Inner marks cached directly on ctx_data (with outer data.response_cached=False).
+        with handler.inference(
+            "outer-provider", request_model="inner-cached"
+        ) as root:
+            root.data.response_cached = False
+            root.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] = 40
+            ctx_data = get_inference_context_data()
+            assert ctx_data is not None
+            ctx_data.response_cached = True
+            ctx_data.attributes.update(
+                {
+                    GenAI.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                    "litellm.call.id": "call-inner",
+                }
+            )
+
+        spans = self.span_exporter.get_finished_spans()
+        logs = log_exporter.get_finished_logs()
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(len(logs), 2)
+
+        for span, log_entry, expected_call_id in zip(
+            spans, logs, ("call-outer", "call-inner"), strict=True
+        ):
+            self.assertIs(span.attributes["gen_ai.response.cached"], True)
+            self.assertEqual(
+                span.attributes.get("litellm.call.id"), expected_call_id
+            )
+            self.assertEqual(
+                [
+                    key
+                    for key in span.attributes
+                    if key.startswith("gen_ai.usage.")
+                ],
+                [],
+            )
+
+            event_attrs = log_entry.log_record.attributes
+            assert event_attrs is not None
+            self.assertIs(event_attrs["gen_ai.response.cached"], True)
+            self.assertEqual(
+                event_attrs.get("litellm.call.id"), expected_call_id
+            )
+            self.assertEqual(
+                [
+                    key
+                    for key in event_attrs
+                    if key.startswith("gen_ai.usage.")
+                ],
+                [],
+            )
+
     def test_suppressed_inference_invocation_with_explicit_context(
         self,
     ) -> None:
@@ -2312,6 +2430,84 @@ class TestEmbeddingContext(BaseContextTest):
         self.assertNotIn(
             "gen_ai.response.cached", tokens_by_model["both-false"].attributes
         )
+
+    def test_embedding_data_merge_preserves_response_cached(self) -> None:
+        for overwrite in (False, True):
+            dest = EmbeddingData(response_cached=False)
+            dest.merge(
+                EmbeddingData(response_cached=True), overwrite=overwrite
+            )
+            self.assertIs(dest.response_cached, True)
+
+            dest = EmbeddingData(response_cached=True)
+            dest.merge(
+                EmbeddingData(response_cached=False), overwrite=overwrite
+            )
+            self.assertIs(dest.response_cached, True)
+
+            dest = EmbeddingData(response_cached=False)
+            dest.merge(
+                EmbeddingData(response_cached=False), overwrite=overwrite
+            )
+            self.assertIsNone(dest.response_cached)
+
+            dest = EmbeddingData()
+            dest.response_cached = False
+            src = EmbeddingData()
+            src.response_cached = True
+            dest.merge(src, overwrite=overwrite)
+            self.assertIs(dest.response_cached, True)
+
+            dest = EmbeddingData()
+            dest.response_cached = True
+            src = EmbeddingData()
+            src.response_cached = False
+            dest.merge(src, overwrite=overwrite)
+            self.assertIs(dest.response_cached, True)
+
+    def test_cached_embedding_filters_raw_usage_attributes(self) -> None:
+        with self.handler.embedding(
+            "root-provider", request_model="outer-cached"
+        ) as root:
+            root.response_cached = True
+            root.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 99
+            ctx_data = get_value(CLIENT_EMBEDDING_CONTEXT_KEY)
+            assert isinstance(ctx_data, EmbeddingData)
+            ctx_data.attributes.update(
+                {
+                    GenAI.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                    "custom.keep": "outer",
+                }
+            )
+
+        with self.handler.embedding(
+            "root-provider", request_model="inner-cached"
+        ) as root:
+            root._data.response_cached = False
+            root.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] = 88
+            ctx_data = get_value(CLIENT_EMBEDDING_CONTEXT_KEY)
+            assert isinstance(ctx_data, EmbeddingData)
+            ctx_data.response_cached = True
+            ctx_data.attributes.update(
+                {
+                    GenAI.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                    "custom.keep": "inner",
+                }
+            )
+
+        spans = self.span_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        for span, expected_keep in zip(spans, ("outer", "inner"), strict=True):
+            self.assertIs(span.attributes["gen_ai.response.cached"], True)
+            self.assertEqual(span.attributes.get("custom.keep"), expected_keep)
+            self.assertEqual(
+                [
+                    key
+                    for key in span.attributes
+                    if key.startswith("gen_ai.usage.")
+                ],
+                [],
+            )
 
     def test_nested_embedding_invocation_does_not_end_span_on_fail(
         self,
