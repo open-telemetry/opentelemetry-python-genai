@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.metadata
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -560,7 +561,7 @@ def test_model_stream_error_caller_side(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller-side errors inside context manager mark the span with ERROR status and preserve reported finish reasons."""
+    """Test that a caller error inside 'with closing(stream):' re-raises, ends the span without error, and keeps reported finish reasons."""
 
     class InfiniteStreamModel(MockModel):
         def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -577,8 +578,10 @@ def test_model_stream_error_caller_side(
     model = InfiniteStreamModel(id="caller-err-model", provider="OpenAI")
 
     with pytest.raises(RuntimeError, match="Caller aborted"):
-        with model.response_stream(
-            messages=[Message(role="user", content="Hi")],
+        with contextlib.closing(
+            model.response_stream(
+                messages=[Message(role="user", content="Hi")],
+            )
         ) as stream:
             for chunk in stream:
                 if chunk.content is not None:
@@ -588,8 +591,8 @@ def test_model_stream_error_caller_side(
     assert len(spans) == 1
     span = spans[0]
 
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ERROR_TYPE) == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in span.attributes
     assert span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     ) == ("length",)
@@ -722,7 +725,7 @@ def test_model_aresponse_stream_error_caller_side(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller-side errors inside async context manager mark the span with ERROR status and preserve reported finish reasons."""
+    """Test that a caller error inside 'async with aclosing(stream):' re-raises, ends the span without error, and keeps reported finish reasons."""
 
     class AsyncInfiniteStreamModel(MockModel):
         async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -741,8 +744,10 @@ def test_model_aresponse_stream_error_caller_side(
     )
 
     async def _run() -> None:
-        async with model.aresponse_stream(
-            messages=[Message(role="user", content="Hi")],
+        async with contextlib.aclosing(
+            model.aresponse_stream(
+                messages=[Message(role="user", content="Hi")],
+            )
         ) as stream:
             async for chunk in stream:
                 if chunk.content is not None:
@@ -755,8 +760,8 @@ def test_model_aresponse_stream_error_caller_side(
     assert len(spans) == 1
     span = spans[0]
 
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ERROR_TYPE) == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in span.attributes
     assert span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     ) == ("length",)
@@ -3318,12 +3323,15 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
     """Test that stream.throw() and stream.athrow() on response_stream/aresponse_stream finalize and close the inner stream."""
     import gc
 
+    from opentelemetry.trace import get_current_span
+
     sync_closed = False
     async_closed = False
+    sync_cleanup_span = None
 
     class _ThrowStreamModel(MockModel):
         def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
-            nonlocal sync_closed
+            nonlocal sync_closed, sync_cleanup_span
             try:
                 yield ModelResponse(
                     content="chunk 1",
@@ -3335,6 +3343,7 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
                 yield ModelResponse(content="chunk 2")
             finally:
                 sync_closed = True
+                sync_cleanup_span = get_current_span()
 
         async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
             nonlocal async_closed
@@ -3369,6 +3378,10 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
 
     (sync_span,) = span_exporter.get_finished_spans()
     assert sync_span.status.status_code == StatusCode.ERROR
+    assert (
+        sync_cleanup_span.get_span_context().span_id
+        == sync_span.context.span_id
+    )
     assert sync_span.attributes.get(ERROR_TYPE) == "ValueError"
     assert sync_span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
@@ -5255,11 +5268,11 @@ def test_model_stream_abandoned_after_caller_error_in_bare_iteration(
     assert duration_counts_by_error_type == {ErrorTypeValues.OTHER.value: 4}
 
 
-def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
+def test_model_async_stream_aclosing_cleanup_error_and_cancellation(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """In async with model.aresponse_stream(...), regular delegate cleanup Exceptions are swallowed while CancelledError propagates."""
+    """In async with aclosing(model.aresponse_stream(...)), regular delegate cleanup Exceptions are swallowed while CancelledError propagates."""
     from agno.models.base import Model
 
     events: list[str] = []
@@ -5316,8 +5329,10 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         model = _OuterDelegateModel(id="ctx-exc-body", provider="Custom")
         model.close_error = RuntimeError("delegate close failed")
         with pytest.raises(ValueError, match="caller body failure"):
-            async with model.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream:
                 async for chunk in stream:
                     if getattr(chunk, "content", None):
@@ -5325,15 +5340,17 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         assert events == ["base_close_error", "outer_closed"]
 
         # 2. Body raises ValueError while delegate cleanup raises CancelledError:
-        #    CancelledError propagates instead of being swallowed, while the span records ValueError.
+        #    CancelledError propagates instead of being swallowed.
         events.clear()
         model2 = _OuterDelegateModel(id="ctx-cancel-body", provider="Custom")
         model2.close_error = asyncio.CancelledError("delegate close cancelled")
         with pytest.raises(
             asyncio.CancelledError, match="delegate close cancelled"
         ):
-            async with model2.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model2.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream2:
                 async for chunk in stream2:
                     if getattr(chunk, "content", None):
@@ -5347,8 +5364,10 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         with pytest.raises(
             asyncio.CancelledError, match="delegate close cancelled"
         ):
-            async with model3.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model3.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream3:
                 async for chunk in stream3:
                     if getattr(chunk, "content", None):
@@ -5359,15 +5378,14 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 3
-    assert spans[0].status.status_code == StatusCode.ERROR
-    assert spans[0].attributes.get(ERROR_TYPE) == "ValueError"
-    assert spans[1].status.status_code == StatusCode.ERROR
-    assert spans[1].attributes.get(ERROR_TYPE) == "ValueError"
-    assert spans[2].status.status_code == StatusCode.ERROR
-    assert (
-        spans[2].attributes.get(ERROR_TYPE)
-        == "asyncio.exceptions.CancelledError"
-    )
+    assert spans[0].status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in spans[0].attributes
+    for span in spans[1:]:
+        assert span.status.status_code == StatusCode.ERROR
+        assert (
+            span.attributes.get(ERROR_TYPE)
+            == "asyncio.exceptions.CancelledError"
+        )
 
 
 def test_recorded_openai_chat_streaming_and_cached_tokens(

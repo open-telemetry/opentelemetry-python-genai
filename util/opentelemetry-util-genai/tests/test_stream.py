@@ -276,16 +276,29 @@ def test_sync_stream_wrapper_close_fails_with_base_exception():
     assert wrapper._self_stop_count == 0
 
 
-def test_sync_stream_wrapper_exit_closes_and_propagates_user_errors():
+def test_sync_stream_wrapper_exit_leaves_non_context_stream_open():
     stream = _FakeSyncStream(chunks=["chunk"])
     wrapper = _TestSyncStreamWrapper(stream)
     error = RuntimeError("user failure")
 
     assert wrapper.__exit__(RuntimeError, error, None) is False
 
-    assert stream.close_count == 1
+    assert stream.close_count == 0
     assert wrapper._self_stop_count == 0
     assert wrapper._self_failures == [error]
+
+
+def test_sync_stream_wrapper_rejects_with_on_non_context_stream():
+    stream = _FakeSyncStream(chunks=["chunk"])
+    wrapper = _TestSyncStreamWrapper(stream)
+
+    with pytest.raises(TypeError, match="context manager protocol"):
+        with wrapper:
+            pass
+
+    assert stream.close_count == 0
+    assert wrapper._self_failures == []
+    assert wrapper._self_stop_count == 0
 
 
 class _FakeSyncContextStream(_FakeSyncStream):
@@ -294,6 +307,26 @@ class _FakeSyncContextStream(_FakeSyncStream):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
+
+def test_sync_stream_wrapper_with_enters_and_exits_wrapped_stream():
+    entered = []
+
+    class _Stream(_FakeSyncContextStream):
+        def __enter__(self):
+            entered.append(True)
+            return super().__enter__()
+
+    stream = _Stream(chunks=["chunk"])
+    wrapper = _TestSyncStreamWrapper(stream)
+
+    with wrapper as entered_wrapper:
+        assert entered_wrapper is wrapper
+        assert list(entered_wrapper) == ["chunk"]
+
+    assert entered == [True]
+    assert stream.close_count == 1
+    assert wrapper._self_stop_count == 1
 
 
 def test_sync_stream_wrapper_exit_propagates_close_error_like_wrapped_stream():
@@ -311,19 +344,22 @@ def test_sync_stream_wrapper_exit_propagates_close_error_like_wrapped_stream():
     assert wrapper._self_failures == [user_error]
 
 
-def test_sync_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
-    stream = _FakeSyncStream(
-        chunks=["chunk"], close_error=RuntimeError("close failure")
-    )
-    wrapper = _TestSyncStreamWrapper(stream)
-    user_error = ValueError("user failure")
+class _FakeSuppressingSyncStream(_FakeSyncContextStream):
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        super().__exit__(exc_type, exc_val, exc_tb)
+        return True
 
-    with pytest.raises(ValueError, match="user failure"):
-        with wrapper:
-            raise user_error
+
+def test_sync_stream_wrapper_exit_follows_wrapped_stream_suppression():
+    stream = _FakeSuppressingSyncStream(chunks=["chunk"])
+    wrapper = _TestSyncStreamWrapper(stream)
+
+    with wrapper:
+        raise ValueError("user failure")
 
     assert stream.close_count == 1
-    assert wrapper._self_failures == [user_error]
+    assert wrapper._self_failures == []
+    assert wrapper._self_stop_count == 1
 
 
 def test_sync_stream_wrapper_getattr_passthrough():
@@ -644,7 +680,7 @@ def test_async_stream_wrapper_close_fails_with_base_exception():
     asyncio.run(exercise())
 
 
-def test_async_stream_wrapper_exit_closes_and_propagates_user_errors():
+def test_async_stream_wrapper_exit_leaves_non_context_stream_open():
     async def exercise():
         stream = _FakeAsyncStream(chunks=["chunk"])
         wrapper = _TestAsyncStreamWrapper(stream)
@@ -652,9 +688,25 @@ def test_async_stream_wrapper_exit_closes_and_propagates_user_errors():
 
         assert await wrapper.__aexit__(RuntimeError, error, None) is False
 
-        assert stream.close_count == 1
+        assert stream.close_count == 0
         assert wrapper._self_stop_count == 0
         assert wrapper._self_failures == [error]
+
+    asyncio.run(exercise())
+
+
+def test_async_stream_wrapper_rejects_async_with_on_non_context_stream():
+    async def exercise():
+        stream = _FakeAsyncStream(chunks=["chunk"])
+        wrapper = _TestAsyncStreamWrapper(stream)
+
+        with pytest.raises(TypeError, match="context manager protocol"):
+            async with wrapper:
+                pass
+
+        assert stream.close_count == 0
+        assert wrapper._self_failures == []
+        assert wrapper._self_stop_count == 0
 
     asyncio.run(exercise())
 
@@ -685,19 +737,217 @@ def test_async_stream_wrapper_exit_propagates_close_error_like_wrapped_stream():
     asyncio.run(exercise())
 
 
-def test_async_stream_wrapper_exit_keeps_user_error_for_non_context_stream():
+class _FakeSuppressingAsyncStream(_FakeAsyncContextStream):
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await super().__aexit__(exc_type, exc_val, exc_tb)
+        return True
+
+
+def test_async_stream_wrapper_exit_follows_wrapped_stream_suppression():
     async def exercise():
-        stream = _FakeAsyncStream(
-            chunks=["chunk"], close_error=RuntimeError("close failure")
-        )
+        stream = _FakeSuppressingAsyncStream(chunks=["chunk"])
         wrapper = _TestAsyncStreamWrapper(stream)
+
+        async with wrapper:
+            raise ValueError("user failure")
+
+        assert stream.close_count == 1
+        assert wrapper._self_failures == []
+        assert wrapper._self_stop_count == 1
+
+    asyncio.run(exercise())
+
+
+class _FakeEnterFailingSyncStream(_FakeSyncContextStream):
+    def __init__(self, enter_error, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_error = enter_error
+        self.exit_count = 0
+
+    def __enter__(self):
+        raise self.enter_error
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.exit_count += 1
+
+
+def test_sync_stream_wrapper_enter_failure_finalizes_once():
+    invocation = _suspended_tool_invocation()
+    caller_span = get_current_span()
+    error = ValueError("enter failure")
+    stream = _FakeEnterFailingSyncStream(error, chunks=["chunk"])
+    wrapper = _TestSyncStreamWrapper(stream, invocation)
+
+    with pytest.raises(ValueError) as raised:
+        with wrapper:
+            pass
+
+    assert raised.value is error
+    assert wrapper._self_failures == [error]
+    assert stream.exit_count == 0
+    assert get_current_span() is caller_span
+
+
+class _FakeEnterFailingAsyncStream(_FakeAsyncContextStream):
+    def __init__(self, enter_error, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_error = enter_error
+        self.exit_count = 0
+
+    async def __aenter__(self):
+        raise self.enter_error
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.exit_count += 1
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError("enter failure"), asyncio.CancelledError()]
+)
+def test_async_stream_wrapper_enter_failure_finalizes_once(error):
+    async def exercise():
+        invocation = _suspended_tool_invocation()
+        caller_span = get_current_span()
+        stream = _FakeEnterFailingAsyncStream(error, chunks=["chunk"])
+        wrapper = _TestAsyncStreamWrapper(stream, invocation)
+
+        with pytest.raises(type(error)) as raised:
+            async with wrapper:
+                pass
+
+        assert raised.value is error
+        assert wrapper._self_failures == [error]
+        assert stream.exit_count == 0
+        assert get_current_span() is caller_span
+
+    asyncio.run(exercise())
+
+
+def test_async_stream_wrapper_async_with_enters_wrapped_stream_once():
+    entered = []
+
+    class _Stream(_FakeAsyncContextStream):
+        async def __aenter__(self):
+            entered.append(True)
+            return await super().__aenter__()
+
+    async def exercise():
+        stream = _Stream(chunks=["chunk"])
+        wrapper = _TestAsyncStreamWrapper(stream)
+
+        async with wrapper as entered_wrapper:
+            assert entered_wrapper is wrapper
+            assert [chunk async for chunk in entered_wrapper] == ["chunk"]
+
+        assert entered == [True]
+        assert stream.close_count == 1
+        assert wrapper._self_stop_count == 1
+
+    asyncio.run(exercise())
+
+
+class _Untestable:
+    def __bool__(self):
+        raise AssertionError("truth-tested")
+
+
+def test_sync_stream_wrapper_clean_exit_ignores_exit_result():
+    class _Stream(_FakeSyncContextStream):
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            super().__exit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    wrapper = _TestSyncStreamWrapper(_Stream(chunks=["chunk"]))
+
+    with wrapper:
+        pass
+
+    assert wrapper._self_stop_count == 1
+
+
+def test_async_stream_wrapper_clean_exit_ignores_exit_result():
+    class _Stream(_FakeAsyncContextStream):
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            await super().__aexit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    async def exercise():
+        wrapper = _TestAsyncStreamWrapper(_Stream(chunks=["chunk"]))
+
+        async with wrapper:
+            pass
+
+        assert wrapper._self_stop_count == 1
+
+    asyncio.run(exercise())
+
+
+def test_sync_stream_wrapper_exit_result_truth_test_failure_finalizes():
+    class _Stream(_FakeSyncContextStream):
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            super().__exit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    wrapper = _TestSyncStreamWrapper(_Stream(chunks=["chunk"]))
+    user_error = ValueError("user failure")
+
+    with pytest.raises(AssertionError, match="truth-tested"):
+        with wrapper:
+            raise user_error
+
+    assert wrapper._self_failures == [user_error]
+
+
+def test_async_stream_wrapper_exit_result_truth_test_failure_finalizes():
+    class _Stream(_FakeAsyncContextStream):
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            await super().__aexit__(exc_type, exc_val, exc_tb)
+            return _Untestable()
+
+    async def exercise():
+        wrapper = _TestAsyncStreamWrapper(_Stream(chunks=["chunk"]))
         user_error = ValueError("user failure")
 
-        with pytest.raises(ValueError, match="user failure"):
+        with pytest.raises(AssertionError, match="truth-tested"):
             async with wrapper:
                 raise user_error
 
-        assert stream.close_count == 1
+        assert wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+class _FalsyError(Exception):
+    def __bool__(self):
+        return False
+
+
+def test_sync_stream_wrapper_exit_error_keeps_falsy_caller_error():
+    close_error = RuntimeError("close failure")
+    wrapper = _TestSyncStreamWrapper(
+        _FakeSyncContextStream(chunks=["chunk"], close_error=close_error)
+    )
+    user_error = _FalsyError("user failure")
+
+    with pytest.raises(RuntimeError, match="close failure"):
+        with wrapper:
+            raise user_error
+
+    assert wrapper._self_failures == [user_error]
+
+
+def test_async_stream_wrapper_exit_error_keeps_falsy_caller_error():
+    async def exercise():
+        close_error = RuntimeError("close failure")
+        wrapper = _TestAsyncStreamWrapper(
+            _FakeAsyncContextStream(chunks=["chunk"], close_error=close_error)
+        )
+        user_error = _FalsyError("user failure")
+
+        with pytest.raises(RuntimeError, match="close failure"):
+            async with wrapper:
+                raise user_error
+
         assert wrapper._self_failures == [user_error]
 
     asyncio.run(exercise())
@@ -1259,7 +1509,7 @@ class _FakeSyncCloseAsyncStream:
             raise self._close_error
 
 
-def test_async_stream_wrapper_sync_close_direct_and_context_manager():
+def test_async_stream_wrapper_sync_close():
     async def exercise():
         stream = _FakeSyncCloseAsyncStream(chunks=["a"])
         wrapper = _TestAsyncStreamWrapper(stream)
@@ -1268,14 +1518,6 @@ def test_async_stream_wrapper_sync_close_direct_and_context_manager():
 
         assert stream.close_count == 1
         assert wrapper._self_stop_count == 1
-
-        stream2 = _FakeSyncCloseAsyncStream(chunks=["b"])
-        wrapper2 = _TestAsyncStreamWrapper(stream2)
-        async with wrapper2:
-            pass
-
-        assert stream2.close_count == 1
-        assert wrapper2._self_stop_count == 1
 
     asyncio.run(exercise())
 
@@ -1297,8 +1539,7 @@ def test_async_stream_wrapper_prefers_aclose_over_sync_close():
         stream = _FakeBothCloseStream(chunks=["a"])
         wrapper = _TestAsyncStreamWrapper(stream)
 
-        async with wrapper:
-            pass
+        await wrapper.aclose()
 
         assert stream.aclose_count == 1
         assert stream.close_count == 0
@@ -1658,6 +1899,41 @@ def test_sync_manager_wrapper_finalizes_stream_when_exit_is_cancelled():
     assert stream_wrapper._self_failures == [manager_error]
 
 
+def test_sync_manager_wrapper_exit_error_keeps_caller_error():
+    manager_error = RuntimeError("manager failure")
+    manager = _FakeSyncManager(_FakeSyncStream(), exit_error=manager_error)
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+    user_error = _FalsyError("user failure")
+
+    with pytest.raises(RuntimeError, match="manager failure"):
+        with wrapper as stream_wrapper:
+            raise user_error
+
+    assert stream_wrapper._self_failures == [user_error]
+
+
+def test_sync_manager_wrapper_exit_result_truth_test_failure_finalizes():
+    manager = _FakeSyncManager(_FakeSyncStream(), suppressed=_Untestable())
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+    user_error = ValueError("user failure")
+
+    with pytest.raises(AssertionError, match="truth-tested"):
+        with wrapper as stream_wrapper:
+            raise user_error
+
+    assert stream_wrapper._self_failures == [user_error]
+
+
+def test_sync_manager_wrapper_clean_exit_ignores_exit_result():
+    manager = _FakeSyncManager(_FakeSyncStream(), suppressed=_Untestable())
+    wrapper = _TestSyncManagerWrapper(manager, _FakeInvocation)
+
+    with wrapper as stream_wrapper:
+        pass
+
+    assert stream_wrapper._self_stop_count == 1
+
+
 def test_sync_manager_wrapper_fails_invocation_when_exit_raises_before_enter():
     manager_error = RuntimeError("manager failure")
     invocation = _FakeInvocation()
@@ -1959,6 +2235,56 @@ def test_async_manager_wrapper_fails_factory_invocation_on_caller_error():
 
         assert invocation.failures == [error]
         assert invocation.stop_count == 0
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_exit_error_keeps_caller_error():
+    async def exercise():
+        manager_error = RuntimeError("manager failure")
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), exit_error=manager_error
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+        user_error = _FalsyError("user failure")
+
+        with pytest.raises(RuntimeError, match="manager failure"):
+            async with wrapper as stream_wrapper:
+                raise user_error
+
+        assert stream_wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_exit_result_truth_test_failure_finalizes():
+    async def exercise():
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), suppressed=_Untestable()
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+        user_error = ValueError("user failure")
+
+        with pytest.raises(AssertionError, match="truth-tested"):
+            async with wrapper as stream_wrapper:
+                raise user_error
+
+        assert stream_wrapper._self_failures == [user_error]
+
+    asyncio.run(exercise())
+
+
+def test_async_manager_wrapper_clean_exit_ignores_exit_result():
+    async def exercise():
+        manager = _FakeAsyncManager(
+            _FakeAsyncStream(), suppressed=_Untestable()
+        )
+        wrapper = _TestAsyncManagerWrapper(manager, _FakeInvocation)
+
+        async with wrapper as stream_wrapper:
+            pass
+
+        assert stream_wrapper._self_stop_count == 1
 
     asyncio.run(exercise())
 
@@ -2283,7 +2609,7 @@ def test_sync_tool_stream_wrapper_finalizes_failure_on_del():
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].status.status_code is StatusCode.ERROR
-    assert spans[0].attributes["error.type"] == "GeneratorExit"
+    assert spans[0].attributes["error.type"] == "_OTHER"
 
 
 def test_async_tool_stream_wrapper_finalizes_failure_on_del():
@@ -2298,7 +2624,7 @@ def test_async_tool_stream_wrapper_finalizes_failure_on_del():
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         assert spans[0].status.status_code is StatusCode.ERROR
-        assert spans[0].attributes["error.type"] == "GeneratorExit"
+        assert spans[0].attributes["error.type"] == "_OTHER"
 
     asyncio.run(exercise())
 
@@ -2582,14 +2908,10 @@ def _suspended_tool_invocation():
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls, expected_error_type",
-    [
-        (_TestSyncStreamWrapper, "_OTHER"),
-        (SyncToolStreamWrapper, "GeneratorExit"),
-    ],
+    "wrapper_cls", [_TestSyncStreamWrapper, SyncToolStreamWrapper]
 )
 def test_abandoned_sync_stream_finalizes_without_leaking_context(
-    wrapper_cls, expected_error_type
+    wrapper_cls,
 ):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
@@ -2613,18 +2935,14 @@ def test_abandoned_sync_stream_finalizes_without_leaking_context(
     span = invocation.span
     assert span.end_time is not None
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes["error.type"] == expected_error_type
+    assert span.attributes["error.type"] == "_OTHER"
 
 
 @pytest.mark.parametrize(
-    "wrapper_cls, expected_error_type",
-    [
-        (_TestAsyncStreamWrapper, "_OTHER"),
-        (AsyncToolStreamWrapper, "GeneratorExit"),
-    ],
+    "wrapper_cls", [_TestAsyncStreamWrapper, AsyncToolStreamWrapper]
 )
 def test_abandoned_async_stream_finalizes_without_leaking_context(
-    wrapper_cls, expected_error_type
+    wrapper_cls,
 ):
     invocation = _suspended_tool_invocation()
     spans_at_finalize = []
@@ -2653,7 +2971,7 @@ def test_abandoned_async_stream_finalizes_without_leaking_context(
     span = invocation.span
     assert span.end_time is not None
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes["error.type"] == expected_error_type
+    assert span.attributes["error.type"] == "_OTHER"
 
 
 def test_default_execution_context_leaves_suppressed_inference_invocation_alone():

@@ -121,8 +121,11 @@ Copy the shape from an existing package — paths in `tox.ini` are repo-root-rel
 ## Commands
 
 ```sh
-# Install all packages and dev tools
+# Install all workspace packages, dev tools, and non-conflicting target libraries
 uv sync --frozen --all-packages
+# Or sync the workspace venv to a single package whose instruments extra conflicts
+# (crewai, openai-agents, or qwenpaw)
+uv sync --frozen --package opentelemetry-instrumentation-genai-openai-agents --extra instruments
 
 # All pre-commit hooks (ruff, ruff-format, uv-lock, rstcheck) — the CI lint gate
 uv run tox -e precommit

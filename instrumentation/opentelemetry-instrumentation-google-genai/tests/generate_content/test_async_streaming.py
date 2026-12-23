@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import gc
+from contextlib import nullcontext
 
+from opentelemetry import context
 from opentelemetry.trace import StatusCode
 
 from .base import TestCase
@@ -86,3 +89,40 @@ class TestGenerateContentAsyncStreamingAbandoned(TestCase):
         self.assertEqual(
             span.attributes["gen_ai.response.finish_reasons"], ("interrupted",)
         )
+
+    def _drop_mid_iteration(self, caller_error):
+        self.configure_valid_response(text="First response")
+        self.configure_valid_response(text="Second response")
+        error = ValueError("boom")
+
+        async def _run():
+            before = context.get_current()
+            stream = await self.client.aio.models.generate_content_stream(
+                model="gemini-2.0-flash", contents="Does this work?"
+            )
+            with (
+                self.assertRaises(ValueError)
+                if caller_error
+                else nullcontext()
+            ) as raised:
+                async for _ in stream:
+                    if caller_error:
+                        raise error
+                    break
+            if caller_error:
+                self.assertIs(raised.exception, error)
+            del stream
+            gc.collect()
+            self.assertIs(context.get_current(), before)
+
+        asyncio.run(_run())
+
+        (span,) = self.otel.get_finished_spans()
+        self.assertEqual(span.status.status_code, StatusCode.ERROR)
+        self.assertEqual(span.attributes["error.type"], "_OTHER")
+
+    def test_caller_error_then_drop_ends_span_as_abandoned(self):
+        self._drop_mid_iteration(caller_error=True)
+
+    def test_break_then_drop_ends_span_as_abandoned(self):
+        self._drop_mid_iteration(caller_error=False)

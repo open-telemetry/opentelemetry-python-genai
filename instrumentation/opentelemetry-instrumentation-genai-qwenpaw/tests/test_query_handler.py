@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 from collections.abc import AsyncIterator
 from types import AsyncGeneratorType
@@ -221,7 +222,7 @@ async def test_stream_side_error_reraises_and_fails_span(
 
 
 @pytest.mark.asyncio
-async def test_caller_side_error_reraises_and_fails_span(
+async def test_caller_side_error_in_aclosing_reraises_and_ends_span(
     instrument_with_content,
     runner_module,
     span_exporter,
@@ -232,18 +233,18 @@ async def test_caller_side_error_reraises_and_fails_span(
         runner_module, fake_run_command_path("partial", last=False)
     ):
         with pytest.raises(ValueError, match="caller bug") as raised:
-            async with runner.query_handler(
-                user_command_msgs(), make_request()
+            async with contextlib.aclosing(
+                runner.query_handler(user_command_msgs(), make_request())
             ) as stream:
                 await anext(stream)
                 raise error
     assert raised.value is error
 
     (span,) = span_exporter.get_finished_spans()
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     attributes = dict(span.attributes or {})
-    assert attributes[error_attributes.ERROR_TYPE] == "ValueError"
-    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
+    assert error_attributes.ERROR_TYPE not in attributes
+    assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
     output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "partial"
     assert output_messages[0].get("finish_reason") is None
@@ -255,7 +256,7 @@ async def test_caller_side_error_closes_the_underlying_generator(
     runner_module,
     span_exporter,
 ):
-    """Leaving the ``async with`` block early must not leave the turn running."""
+    """Leaving ``aclosing`` early must not leave the turn running."""
     del span_exporter
     runner = runner_module.AgentRunner(agent_id="entry-agent")
     with patched_command_path(
@@ -263,7 +264,7 @@ async def test_caller_side_error_closes_the_underlying_generator(
     ):
         stream = runner.query_handler(user_command_msgs(), make_request())
         with pytest.raises(ValueError, match="caller bug"):
-            async with stream:
+            async with contextlib.aclosing(stream):
                 await anext(stream)
                 raise ValueError("caller bug")
 
