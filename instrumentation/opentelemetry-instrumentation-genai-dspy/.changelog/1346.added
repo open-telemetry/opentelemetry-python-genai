@@ -1,0 +1,1 @@
+Emit `execute_tool` spans and `gen_ai.tool.definitions` entries for tools named `finish` (only `submit` remains excluded).
