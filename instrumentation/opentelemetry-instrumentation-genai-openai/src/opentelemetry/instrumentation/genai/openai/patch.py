@@ -6,7 +6,6 @@ from __future__ import annotations
 import array
 import base64
 import inspect
-import json
 import logging
 from collections.abc import (
     Awaitable,
@@ -33,7 +32,6 @@ from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
 from ._raw_response import (
     ParsableResponse,
-    RawResponseLike,
     wrap_stream_result,
 )
 from .chat_wrappers import (
@@ -47,7 +45,7 @@ from .completion_wrappers import (
     CompletionStreamWrapper,
 )
 from .response_extractors import (
-    is_streamed_raw_response,
+    _parse_raw_response,
 )
 from .utils import (
     _prepare_input_messages,
@@ -378,30 +376,15 @@ def _stop_completion(
     invocation.stop()
 
 
-def _read_embeddings_response(
-    result: CreateEmbeddingResponse | ParsableResponse,
-    request_kwargs: dict[str, object] | None = None,
-) -> CreateEmbeddingResponse | None:
-    if is_streamed_raw_response(request_kwargs):
-        return None
-    if isinstance(result, RawResponseLike):
-        try:
-            payload = json.loads(result.http_response.content)
-            return CreateEmbeddingResponse.model_construct(**payload)
-        except Exception:  # pylint: disable=broad-exception-caught
-            return None
-    if isinstance(result, ParsableResponse):
-        return None
-    return result
-
-
 def _set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
     request_kwargs: dict[str, object] | None = None,
 ) -> None:
-    parsed = _read_embeddings_response(result, request_kwargs)
-    if parsed is None:
+    parsed = _parse_raw_response(
+        result, request_kwargs, CreateEmbeddingResponse
+    )
+    if not isinstance(parsed, CreateEmbeddingResponse):
         return
 
     if getattr(parsed, "model", None):

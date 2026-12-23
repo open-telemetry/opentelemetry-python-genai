@@ -223,6 +223,9 @@ async def test_async_embeddings_token_metrics(
                     input=input_text,
                 )
             )
+            # Headers-only caller: instrumentation must not have invoked SDK parse().
+            assert raw_response.headers.get("content-type") is not None
+            assert raw_response._parsed_by_type == {}
             response = raw_response.parse()
         else:
             response = await async_openai_client.embeddings.create(
@@ -239,6 +242,12 @@ async def test_async_embeddings_token_metrics(
         latest_experimental_enabled,
         response,
     )
+    if with_raw_response and latest_experimental_enabled:
+        assert spans[0].attributes is not None
+        assert (
+            spans[0].attributes.get("gen_ai.embeddings.dimension.count")
+            == 1536
+        )
 
     # Verify metrics
     metrics = metric_reader.get_metrics_data().resource_metrics
@@ -302,42 +311,3 @@ async def test_async_embeddings_with_encoding_format(
         in spans[0].attributes
     )
     assert isinstance(response.data[0].embedding, str)
-
-
-@pytest.mark.asyncio
-async def test_async_embeddings_with_raw_response(
-    span_exporter,
-    async_openai_client,
-    instrument_no_content,
-    vcr,
-):
-    """Test that async embeddings.with_raw_response.create records response attributes."""
-    latest_experimental_enabled = is_experimental_mode()
-    input_text = "This is a test for async embeddings token metrics"
-
-    with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
-        raw_response = (
-            await async_openai_client.embeddings.with_raw_response.create(
-                model=DEFAULT_EMBEDDING_MODEL,
-                input=input_text,
-            )
-        )
-        # Headers-only caller: instrumentation must not have invoked SDK parse().
-        assert raw_response.headers.get("content-type") is not None
-        assert raw_response._parsed_by_type == {}
-
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    if latest_experimental_enabled:
-        assert spans[0].attributes is not None
-        assert (
-            spans[0].attributes.get("gen_ai.embeddings.dimension.count")
-            == 1536
-        )
-    response = raw_response.parse()
-    assert_embedding_attributes(
-        spans[0],
-        DEFAULT_EMBEDDING_MODEL,
-        latest_experimental_enabled,
-        response,
-    )

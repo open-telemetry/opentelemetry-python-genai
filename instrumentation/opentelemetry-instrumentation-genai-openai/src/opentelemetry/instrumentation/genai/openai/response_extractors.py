@@ -954,6 +954,7 @@ def is_streamed_raw_response(
 def _parse_raw_response(
     response: object,
     request_kwargs: dict[str, object] | None,
+    model_cls: type[object] | None = None,
 ) -> object:
     """Return the payload of a non-streaming ``with_raw_response`` result."""
     if is_streamed_raw_response(request_kwargs) or not isinstance(
@@ -964,10 +965,11 @@ def _parse_raw_response(
         payload = json.loads(response.http_response.content)
     except (TypeError, ValueError, AttributeError):
         return None
-    if Response is None:
+    target_cls = Response if model_cls is None else model_cls
+    if target_cls is None:
         return None
     try:
-        return Response.model_construct(**payload)
+        return target_cls.model_construct(**payload)
     except Exception:  # pylint: disable=broad-exception-caught
         return None
 

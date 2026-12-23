@@ -375,6 +375,9 @@ def test_embeddings_token_metrics(
                 model=DEFAULT_EMBEDDING_MODEL,
                 input=input_text,
             )
+            # Headers-only caller: instrumentation must not have invoked SDK parse().
+            assert raw_response.headers.get("content-type") is not None
+            assert raw_response._parsed_by_type == {}
             response = raw_response.parse()
         else:
             response = openai_client.embeddings.create(
@@ -391,6 +394,12 @@ def test_embeddings_token_metrics(
         latest_experimental_enabled,
         response,
     )
+    if with_raw_response and latest_experimental_enabled:
+        assert spans[0].attributes is not None
+        assert (
+            spans[0].attributes.get("gen_ai.embeddings.dimension.count")
+            == 1536
+        )
 
     # Verify metrics
     metrics = metric_reader.get_metrics_data().resource_metrics
@@ -424,39 +433,6 @@ def test_embeddings_token_metrics(
 
     # Verify the token counts match what was reported in the response
     assert input_token_point.sum == response.usage.prompt_tokens
-
-
-def test_embeddings_with_raw_response(
-    span_exporter, openai_client, instrument_no_content, vcr
-):
-    """Test that embeddings.with_raw_response.create records telemetry without calling parse()."""
-    latest_experimental_enabled = is_experimental_mode()
-    input_text = "This is a test for embeddings token metrics"
-
-    with vcr.use_cassette("test_embeddings_token_metrics.yaml"):
-        raw_response = openai_client.embeddings.with_raw_response.create(
-            model=DEFAULT_EMBEDDING_MODEL,
-            input=input_text,
-        )
-        # Headers-only caller: instrumentation must not have invoked SDK parse().
-        assert raw_response.headers.get("content-type") is not None
-        assert raw_response._parsed_by_type == {}
-
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    if latest_experimental_enabled:
-        assert spans[0].attributes is not None
-        assert (
-            spans[0].attributes.get("gen_ai.embeddings.dimension.count")
-            == 1536
-        )
-    response = raw_response.parse()
-    assert_embedding_attributes(
-        spans[0],
-        DEFAULT_EMBEDDING_MODEL,
-        latest_experimental_enabled,
-        response,
-    )
 
 
 def test_embeddings_with_streaming_response_does_not_buffer_stream(
