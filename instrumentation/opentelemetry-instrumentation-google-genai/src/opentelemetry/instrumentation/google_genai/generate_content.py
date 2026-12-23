@@ -32,6 +32,7 @@ from google.genai.types import (
     GenerateContentResponse,
     GenerateContentResponseUsageMetadata,
     HttpOptions,
+    Language,
     ModalityTokenCount,
     Part,
     Tool,
@@ -907,8 +908,12 @@ def _part_has_output(part: Part) -> bool:
         return True
     if part.file_data is not None and part.file_data.file_uri:
         return True
-    if part.executable_code is not None and part.executable_code.code:
-        return True
+    if part.executable_code is not None:
+        language = part.executable_code.language
+        if part.executable_code.code or (
+            bool(language) and language != Language.LANGUAGE_UNSPECIFIED
+        ):
+            return True
     return False
 
 

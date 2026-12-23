@@ -6,8 +6,10 @@ from unittest.mock import patch
 
 from google.genai import types as genai_types
 from google.genai.types import (
+    ExecutableCode,
     GenerateContentConfig,
     GenerateContentResponseUsageMetadata,
+    Language,
     MediaModality,
     ModalityTokenCount,
     Part,
@@ -476,6 +478,96 @@ class StreamingTestCase(TestCase):
         )[0].data.data_points
         self.assertEqual(tpoc.count, 1)
         self.assertAlmostEqual(tpoc.sum, 0.1, places=6)
+
+    def test_streaming_executable_code_language_counts_as_output(self):
+        self.configure_valid_response(
+            part=Part(
+                executable_code=ExecutableCode(
+                    language=Language.LANGUAGE_UNSPECIFIED,
+                    code="",
+                )
+            )
+        )
+        self.configure_valid_response(
+            part=Part(
+                executable_code=ExecutableCode(
+                    language=Language.LANGUAGE_UNSPECIFIED,
+                )
+            )
+        )
+        self.configure_valid_response(
+            part=Part(
+                executable_code=ExecutableCode(
+                    language=Language.PYTHON,
+                    code="",
+                )
+            )
+        )
+        self.configure_valid_response(
+            part=Part(
+                executable_code=ExecutableCode(
+                    language=Language.LANGUAGE_UNSPECIFIED,
+                    code="print(1)",
+                )
+            )
+        )
+
+        # start=100.0; 4 chunks at 100.1..100.4 -> qualifying outputs at idx 2
+        # (100.3, specified language with empty code) and idx 3 (100.4, code);
+        # idx 0 and idx 1 (LANGUAGE_UNSPECIFIED without code) are excluded;
+        # stop=101.0.
+        clock = iter([100.0, 100.1, 100.2, 100.3, 100.4, 101.0])
+        with patch("timeit.default_timer", side_effect=clock):
+            self.generate_content(model="gemini-2.0-flash", contents="Hi")
+
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertAlmostEqual(
+            span.attributes["gen_ai.response.time_to_first_chunk"],
+            0.3,
+            places=6,
+        )
+        (ttfc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.inference.time_to_first_chunk"
+        )[0].data.data_points
+        self.assertEqual(ttfc.count, 1)
+        self.assertAlmostEqual(ttfc.sum, 0.3, places=6)
+        (tpoc,) = self.otel.get_metrics_data_named(
+            "gen_ai.client.inference.time_per_output_chunk"
+        )[0].data.data_points
+        self.assertEqual(tpoc.count, 1)
+        self.assertAlmostEqual(tpoc.sum, 0.1, places=6)
+
+    def test_streaming_executable_code_unspecified_language_only_omits_ttfc_and_tpoc(
+        self,
+    ):
+        self.configure_valid_response(
+            part=Part(
+                executable_code=ExecutableCode(
+                    language=Language.LANGUAGE_UNSPECIFIED,
+                    code="",
+                )
+            )
+        )
+
+        self.generate_content(model="gemini-2.0-flash", contents="Hi")
+
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertIs(span.attributes["gen_ai.request.stream"], True)
+        self.assertNotIn(
+            "gen_ai.response.time_to_first_chunk", span.attributes
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.inference.time_to_first_chunk"
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.otel.get_metrics_data_named(
+                "gen_ai.client.inference.time_per_output_chunk"
+            ),
+            [],
+        )
 
     def test_log_has_extra_genai_attributes(self):
         self.configure_valid_response(text="Yep, it works!")

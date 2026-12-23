@@ -196,6 +196,16 @@ def _digest_sequence(digests: Sequence[bytes]) -> bytes:
     return hashlib.sha256(b"".join(digests)).digest()
 
 
+def _fold_part_digests(
+    kind: str,
+    part_digests: Sequence[bytes],
+    fold_parts: Callable[[str, Sequence[bytes]], bytes] | None,
+) -> bytes:
+    if fold_parts is not None:
+        return fold_parts(kind, part_digests)
+    return _digest_sequence(part_digests)
+
+
 def _response_content_part_payload_digests(part: object) -> dict[str, bytes]:
     digests: dict[str, bytes] = {}
     text = _get_attr(part, "text")
@@ -226,7 +236,11 @@ def _web_search_action_payload(action: object) -> tuple[object, ...] | None:
     return None
 
 
-def _response_item_payload_digests(item: object) -> dict[str, bytes]:
+def _response_item_payload_digests(
+    item: object,
+    *,
+    fold_parts: Callable[[str, Sequence[bytes]], bytes] | None = None,
+) -> dict[str, bytes]:
     item_type = _get_attr(item, "type")
     digests: dict[str, bytes] = {}
     if item_type in ("function_call", "mcp_call", "mcp_approval_request"):
@@ -299,8 +313,8 @@ def _response_item_payload_digests(item: object) -> dict[str, bytes]:
                 if _is_non_empty_str(text := _get_attr(block, "text"))
             ]
             if summary_digests:
-                digests["reasoning_summary"] = _digest_sequence(
-                    summary_digests
+                digests["reasoning_summary"] = _fold_part_digests(
+                    "reasoning_summary", summary_digests, fold_parts
                 )
         content = _get_attr(item, "content")
         if isinstance(content, Iterable):
@@ -310,7 +324,9 @@ def _response_item_payload_digests(item: object) -> dict[str, bytes]:
                 if _is_non_empty_str(text := _get_attr(block, "text"))
             ]
             if content_digests:
-                digests["reasoning_text"] = _digest_sequence(content_digests)
+                digests["reasoning_text"] = _fold_part_digests(
+                    "reasoning_text", content_digests, fold_parts
+                )
     elif item_type == "message":
         content = _get_attr(item, "content")
         if isinstance(content, Iterable):
@@ -322,7 +338,9 @@ def _response_item_payload_digests(item: object) -> dict[str, bytes]:
                 ) in _response_content_part_payload_digests(part).items():
                     per_kind.setdefault(kind, []).append(part_digest)
             for kind, part_digests in per_kind.items():
-                digests[kind] = _digest_sequence(part_digests)
+                digests[kind] = _fold_part_digests(
+                    kind, part_digests, fold_parts
+                )
     return digests
 
 
@@ -399,17 +417,21 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_chunk_has_output = self._track_chunk_output(chunk)
         self.process_event(chunk)
 
-    def _record_part_digest(
-        self, output_index: int | None, kind: str, part_digest: bytes
+    def _record_part_digests(
+        self,
+        output_index: int | None,
+        kind: str,
+        part_digests: Sequence[bytes],
     ) -> bytes:
         if output_index is None:
-            return _digest_sequence((part_digest,))
+            return _digest_sequence(part_digests)
         key = (output_index, kind)
         hasher = self._self_output_item_part_hashers.get(key)
         if hasher is None:
             hasher = hashlib.sha256()
             self._self_output_item_part_hashers[key] = hasher
-        hasher.update(part_digest)
+        for part_digest in part_digests:
+            hasher.update(part_digest)
         return hasher.digest()
 
     def _track_chunk_output(
@@ -444,24 +466,33 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
                     kind,
                     part_digest,
                 ) in _response_content_part_payload_digests(part).items():
-                    payload_digests[kind] = self._record_part_digest(
-                        output_index, kind, part_digest
+                    payload_digests[kind] = self._record_part_digests(
+                        output_index, kind, (part_digest,)
                     )
         elif event_type == "response.reasoning_summary_part.added":
             part = getattr(chunk, "part", None)
             text = _get_attr(part, "text") if part is not None else None
             if _is_non_empty_str(text):
                 payload_digests["reasoning_summary"] = (
-                    self._record_part_digest(
+                    self._record_part_digests(
                         output_index,
                         "reasoning_summary",
-                        _digest_payload(text),
+                        (_digest_payload(text),),
                     )
                 )
         elif event_type == "response.output_item.added":
             item = getattr(chunk, "item", None)
             if item is not None:
-                payload_digests.update(_response_item_payload_digests(item))
+                payload_digests.update(
+                    _response_item_payload_digests(
+                        item,
+                        fold_parts=lambda kind, part_digests: (
+                            self._record_part_digests(
+                                output_index, kind, part_digests
+                            )
+                        ),
+                    )
+                )
         elif event_type == "response.output_item.done":
             item = getattr(chunk, "item", None)
             if item is not None:
@@ -595,13 +626,14 @@ class ResponseStreamWrapper(
 
 
 class _FetchResponseStreamMixin(Generic[TextFormatT]):
-    """Finalization overrides for a streamed ``responses.retrieve``.
+    """Stream overrides for a streamed ``responses.retrieve``.
 
     The stream replays a response generated by an earlier operation, so the
-    fetch-response attributes are recorded instead of the inference ones, and a
+    fetch-response attributes are recorded instead of the inference ones, a
     replayed ``response.failed`` describes that original generation rather than
-    a failure of this fetch. Replayed items, compaction included, likewise
-    belong to that generation.
+    a failure of this fetch, and chunk-output tracking is skipped because chunk
+    timing applies only to inference. Replayed items, compaction included,
+    likewise belong to that generation.
     """
 
     _self_invocation: FetchResponseInvocation
@@ -623,6 +655,11 @@ class _FetchResponseStreamMixin(Generic[TextFormatT]):
         self, response: ParsedResponse[TextFormatT] | Response | None
     ) -> None:
         self._stop(response)
+
+    def _track_chunk_output(
+        self, chunk: ResponseStreamEvent[TextFormatT]
+    ) -> bool:
+        return False
 
 
 class FetchResponseStreamWrapper(

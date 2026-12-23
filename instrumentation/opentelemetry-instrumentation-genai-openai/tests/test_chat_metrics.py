@@ -14,6 +14,7 @@ from tests.test_utils import (
     REASONING_MODEL,
     REASONING_PROMPT,
     USER_ONLY_PROMPT,
+    assert_fetch_response_attributes,
 )
 
 from opentelemetry.semconv._incubating.attributes import (
@@ -1677,6 +1678,401 @@ async def test_async_responses_streaming_populated_part_added_recaps_excluded(
             assert len([event async for event in stream]) == len(events)
 
     _assert_populated_part_added_timing(span_exporter, metric_reader)
+
+
+def _populated_item_then_part_added_events() -> list[dict[str, object]]:
+    base_response = _base_responses_payload("resp_item_then_part")
+    return [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Step 1"}],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_part.added",
+            "sequence_number": 2,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 1,
+            "part": {"type": "summary_text", "text": "Step 2"},
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "Step 1"},
+                    {"type": "summary_text", "text": "Step 2"},
+                ],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 4,
+            "output_index": 1,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Hello",
+                        "annotations": [],
+                    }
+                ],
+            },
+        },
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 5,
+            "item_id": "msg_1",
+            "output_index": 1,
+            "content_index": 1,
+            "part": {
+                "type": "output_text",
+                "text": " world",
+                "annotations": [],
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 6,
+            "output_index": 1,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Hello",
+                        "annotations": [],
+                    },
+                    {
+                        "type": "output_text",
+                        "text": " world",
+                        "annotations": [],
+                    },
+                ],
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 7,
+            "output_index": 2,
+            "item": {
+                "id": "rs_2",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Part A"}],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_part.added",
+            "sequence_number": 8,
+            "item_id": "rs_2",
+            "output_index": 2,
+            "summary_index": 1,
+            "part": {"type": "summary_text", "text": "Part B"},
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 9,
+            "output_index": 2,
+            "item": {
+                "id": "rs_2",
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "Part A"},
+                    {"type": "summary_text", "text": "Part B"},
+                    {"type": "summary_text", "text": "Part C"},
+                ],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 10,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+
+
+def _assert_populated_item_then_part_added_timing(
+    span_exporter, metric_reader
+):
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+    ] == pytest.approx(0.2)
+    metrics = _metrics_by_name(metric_reader)
+    (ttfc,) = metrics[
+        "gen_ai.client.inference.time_to_first_chunk"
+    ].data.data_points
+    assert ttfc.count == 1
+    assert ttfc.sum == pytest.approx(0.2)
+    (tpoc,) = metrics[
+        "gen_ai.client.inference.time_per_output_chunk"
+    ].data.data_points
+    # Outputs at idx 1 (100.2), idx 2 (100.3), idx 4 (100.5), idx 5 (100.6),
+    # idx 7 (100.8), idx 8 (100.9), and idx 9 (101.0, newly added Part C);
+    # matching terminal recaps at idx 3 and idx 6 must not add intervals.
+    # Gaps: 0.1 + 0.2 + 0.1 + 0.2 + 0.1 + 0.1 = 0.8.
+    assert tpoc.count == 6
+    assert tpoc.sum == pytest.approx(0.8)
+
+
+def test_responses_streaming_populated_item_then_part_added_recaps_excluded(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _populated_item_then_part_added_events()
+    clock = iter([100.0 + 0.1 * i for i in range(12)] + [102.0])
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    _assert_populated_item_then_part_added_timing(span_exporter, metric_reader)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_streaming_populated_item_then_part_added_recaps_excluded(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.AsyncOpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _populated_item_then_part_added_events()
+    clock = iter([100.0 + 0.1 * i for i in range(12)] + [102.0])
+    async with openai.AsyncOpenAI(
+        api_key="test-key",
+        http_client=_httpx.AsyncClient(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch("timeit.default_timer", side_effect=clock):
+            stream = await client.responses.create(
+                model="gpt-4o-mini", input="Hi", stream=True
+            )
+            assert len([event async for event in stream]) == len(events)
+
+    _assert_populated_item_then_part_added_timing(span_exporter, metric_reader)
+
+
+def _fetch_replay_events() -> list[dict[str, object]]:
+    base_response = _base_responses_payload("resp_fetch_replay")
+    return [
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": base_response,
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Step 1"}],
+                "encrypted_content": None,
+            },
+        },
+        {
+            "type": "response.reasoning_summary_part.added",
+            "sequence_number": 2,
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 1,
+            "part": {"type": "summary_text", "text": "Step 2"},
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 3,
+            "output_index": 1,
+            "item": {
+                "id": "ig_1",
+                "type": "image_generation_call",
+                "status": "in_progress",
+                "result": None,
+            },
+        },
+        {
+            "type": "response.image_generation_call.partial_image",
+            "sequence_number": 4,
+            "item_id": "ig_1",
+            "output_index": 1,
+            "partial_image_index": 0,
+            "partial_image_b64": "cHJldmlldw==",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": {
+                "id": "ig_1",
+                "type": "image_generation_call",
+                "status": "completed",
+                "result": "ZmluYWw=",
+            },
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 6,
+            "output_index": 2,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            },
+        },
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 7,
+            "item_id": "msg_1",
+            "output_index": 2,
+            "content_index": 0,
+            "delta": "Hello",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 8,
+            "output_index": 2,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Hello",
+                        "annotations": [],
+                    }
+                ],
+            },
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 9,
+            "response": {**base_response, "status": "completed"},
+        },
+    ]
+
+
+def _assert_fetch_replay_skipped_tracking(
+    stream, span_exporter, metric_reader
+):
+    assert stream._self_output_item_payloads == {}
+    assert stream._self_output_item_part_hashers == {}
+    assert stream._self_chunk_has_output is False
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id="resp_fetch_replay",
+        response_model="gpt-4o-mini-2024-07-18",
+        response_status="completed",
+        finish_reasons=("stop",),
+        request_stream=True,
+    )
+    assert (
+        GenAIAttributes.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK
+        not in span.attributes
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    metrics = _metrics_by_name(metric_reader)
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
+
+
+def test_responses_retrieve_streaming_skips_chunk_output_tracking(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.OpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _fetch_replay_events()
+    with openai.OpenAI(
+        api_key="test-key",
+        http_client=_httpx.Client(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch(
+            "opentelemetry.instrumentation.genai.openai.response_wrappers.hashlib.sha256",
+            side_effect=AssertionError("fetch replay must not hash payloads"),
+        ):
+            stream = client.responses.retrieve(
+                "resp_fetch_replay", stream=True
+            )
+            assert len(list(stream)) == len(events)
+
+    _assert_fetch_replay_skipped_tracking(stream, span_exporter, metric_reader)
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_retrieve_streaming_skips_chunk_output_tracking(
+    span_exporter, metric_reader, instrument_no_content
+):
+    if not is_experimental_mode():
+        pytest.skip("streaming timing metrics require experimental semconv")
+    if not hasattr(openai.AsyncOpenAI, "responses"):
+        pytest.skip("Responses API not available in this openai version")
+
+    events = _fetch_replay_events()
+    async with openai.AsyncOpenAI(
+        api_key="test-key",
+        http_client=_httpx.AsyncClient(
+            transport=_sse_transport(_responses_sse_body(events))
+        ),
+    ) as client:
+        with patch(
+            "opentelemetry.instrumentation.genai.openai.response_wrappers.hashlib.sha256",
+            side_effect=AssertionError("fetch replay must not hash payloads"),
+        ):
+            stream = await client.responses.retrieve(
+                "resp_fetch_replay", stream=True
+            )
+            assert len([event async for event in stream]) == len(events)
+
+    _assert_fetch_replay_skipped_tracking(stream, span_exporter, metric_reader)
 
 
 _REASONING_STREAM_KWARGS = {
