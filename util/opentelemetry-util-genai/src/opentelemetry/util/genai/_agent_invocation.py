@@ -533,15 +533,6 @@ class LocalAgentInvocation(AgentInvocation):
             call_attributes[GenAI.GEN_AI_AGENT_NAME] = self._agent_name
         self._record_call_metrics(call_attributes)
 
-    @property
-    def workflow_name(self) -> str | None:
-        """The workflow name provided at construction time.
-
-        .. deprecated:: 1.4b0
-            Use :attr:`agent_name` instead.
-        """
-        return self.agent_name
-
 
 WorkflowInvocation = LocalAgentInvocation
 
