@@ -521,6 +521,33 @@ def models_for_agent(instance: Any) -> dict[str, tuple[Model, ...]]:
         manager = getattr(instance, manager_name, None)
         add(role, getattr(manager, "model", None))
 
+    # LearningMachine keeps explicit per-store configuration separate from
+    # its default adapter. Inspect only configured stores (not the lazy
+    # ``stores`` property, which can initialize dependencies).
+    learning = getattr(instance, "learning", None)
+    for store_name in (
+        "user_profile",
+        "user_memory",
+        "session_context",
+        "entity_memory",
+        "learned_knowledge",
+        "decision_log",
+    ):
+        store = getattr(learning, store_name, None)
+        add("learning_model", getattr(store, "model", None))
+        add(
+            "learning_model",
+            getattr(getattr(store, "config", None), "model", None),
+        )
+    custom_stores = getattr(learning, "custom_stores", None)
+    if isinstance(custom_stores, Mapping):
+        for store in cast("Mapping[str, Any]", custom_stores).values():
+            add("learning_model", getattr(store, "model", None))
+            add(
+                "learning_model",
+                getattr(getattr(store, "config", None), "model", None),
+            )
+
     fallback_config = getattr(instance, "fallback_config", None)
     for attribute in ("on_error", "on_rate_limit", "on_context_overflow"):
         fallbacks = getattr(fallback_config, attribute, None)
@@ -679,6 +706,10 @@ _UNCACHED_INPUT_CLASSES = frozenset(
 
 _CUMULATIVE_STREAM_USAGE_CLASSES = frozenset({"Gemini", "Google"})
 
+_CACHE_INCLUSIVE_GOOGLE_CLASSES = frozenset(
+    {"Gemini", "Google", "GeminiInteractions"}
+)
+
 _EXCLUDED_REASONING_OUTPUT_CLASSES = frozenset(
     {"Gemini", "Google", "GeminiInteractions"}
 )
@@ -741,7 +772,10 @@ def _cache_tokens_outside_input(
     when it is configured with an Anthropic/Google provider label.
     """
     if model is not None:
-        if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
+        if _has_mro_class(
+            model,
+            _OPENAI_SCHEMA_USAGE_CLASSES | _CACHE_INCLUSIVE_GOOGLE_CLASSES,
+        ):
             return False
         if _has_mro_class(model, _UNCACHED_INPUT_CLASSES):
             return True

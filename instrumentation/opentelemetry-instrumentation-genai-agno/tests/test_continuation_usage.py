@@ -841,3 +841,88 @@ def test_nested_manager_usage_uses_configured_adapter_policy(
     assert type(attrs.get("gen_ai.usage.input_tokens")) is int
     assert attrs.get("gen_ai.usage.input_tokens") == 112
     assert attrs.get("gen_ai.usage.output_tokens") == 8
+
+
+@pytest.mark.parametrize("store_form", ["config", "store", "custom"])
+def test_learning_store_adapter_policy(
+    instrument_agno, span_exporter, store_form
+):
+    """Store-specific models override the learning machine's default adapter."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.learn.config import UserProfileConfig
+    from agno.learn.machine import LearningMachine
+    from agno.learn.stores import UserProfileStore
+    from agno.metrics import ModelType, accumulate_model_metrics
+    from agno.models.openai.like import OpenAILike
+    from tests.mock_model import message_metrics_cls
+
+    adapter = OpenAILike(
+        id="profile-model", provider="Anthropic", base_url="http://localhost:1"
+    )
+    default = OpenAILike(
+        id="default-learning", provider="OpenAI", base_url="http://localhost:1"
+    )
+    config = UserProfileConfig(model=adapter)
+    store = UserProfileStore(config=config)
+    kwargs = (
+        {"user_profile": config if store_form == "config" else store}
+        if store_form != "custom"
+        else {"custom_stores": {"profile": store}}
+    )
+    learning = LearningMachine(model=default, **kwargs)
+    agent = Agent(
+        name="profile-usage", model=MockModel(id="primary"), learning=learning
+    )
+    metrics = _run_metrics_cls()()
+    response = ModelResponse(
+        response_usage=message_metrics_cls()(
+            input_tokens=112,
+            output_tokens=8,
+            cache_read_tokens=100,
+            total_tokens=120,
+        )
+    )
+    accumulate_model_metrics(
+        response, adapter, ModelType.LEARNING_MODEL, metrics
+    )
+    with _patch_run(
+        RunOutput(content="done", model_provider="OpenAI", metrics=metrics)
+    ):
+        agent.run("hello")
+    attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
+    assert attrs.get("gen_ai.usage.input_tokens") == 112
+    assert attrs.get("gen_ai.usage.output_tokens") == 8
+
+
+def test_gemini_overridden_provider_cache_usage(
+    instrument_agno, span_exporter
+):
+    """Actual Gemini usage parser reports inclusive prompt tokens."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.metrics import ModelType, accumulate_model_metrics
+    from agno.models.google.gemini import Gemini
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    adapter = Gemini(id="gemini-2.5-flash", provider="Anthropic")
+    usage = adapter._get_metrics(
+        GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000,
+            cached_content_token_count=800,
+            candidates_token_count=8,
+            thoughts_token_count=3,
+        )
+    )
+    metrics = _run_metrics_cls()()
+    accumulate_model_metrics(
+        ModelResponse(response_usage=usage), adapter, ModelType.MODEL, metrics
+    )
+    agent = Agent(name="gemini-override", model=adapter)
+    with _patch_run(
+        RunOutput(content="done", model_provider="Anthropic", metrics=metrics)
+    ):
+        agent.run("hello")
+    attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
+    assert attrs.get("gen_ai.usage.input_tokens") == 1000
+    assert attrs.get("gen_ai.usage.output_tokens") == 11
