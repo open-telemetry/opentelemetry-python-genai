@@ -1,0 +1,1 @@
+Dropped tool streams wrapped with `SyncToolStreamWrapper` / `AsyncToolStreamWrapper` now end with `error.type` `_OTHER`, like other abandoned streams, instead of `GeneratorExit`.

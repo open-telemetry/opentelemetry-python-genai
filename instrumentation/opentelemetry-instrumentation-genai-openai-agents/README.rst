@@ -16,8 +16,8 @@ into spans that mirror the structure of your agent run:
   set to something other than the SDK default (``"Agent workflow"``).
 * **Agent spans** for each agent invoked within the workflow, including the
   agent name and token usage.
-* **Tool spans** for function tool calls, capturing the tool arguments and
-  result.
+* **Tool spans** for function tool calls, capturing the tool call ID (with
+  ``openai-agents >= 0.28.0``), arguments, and result.
 
 The spans nest to reflect the run, so a single ``Runner.run`` produces a
 workflow span with the agent and tool calls it triggered as children.

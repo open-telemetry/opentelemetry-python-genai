@@ -70,6 +70,7 @@ class InferenceScenario(Scenario):
                     presence_penalty=0.5,
                     stop_sequences=["\n", "Human:", "AI:"],
                     seed=100,
+                    service_tier="auto",
                 )
                 with vcr.use_cassette("inference_conformance.yaml"):
                     llm.invoke(
