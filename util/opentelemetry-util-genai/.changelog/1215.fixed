@@ -1,0 +1,1 @@
+Make the ``upload`` hook deduplication cache thread-safe, coalesce in-flight duplicate uploads, fix system instruction and binary tool definition hashing, and fall back to uploading if existence checks fail.
