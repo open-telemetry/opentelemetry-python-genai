@@ -386,6 +386,46 @@ class TestVersionUtilsBump(_WorkspaceTestCase):
         )
         self.assertEqual(ret, 1)
 
+    def test_bump_repo_wide_release_after_util_already_released(self):
+        self.write_root_pyproject(
+            release_packages=[UTIL_GENAI, "pkg-a", "pkg-b"]
+        )
+        self.create_util_package("1.5b0.dev")
+        self.create_mock_package(
+            "pkg-a",
+            "src/pkg_a/version.py",
+            '__version__ = "1.5b0.dev"\n',
+            deps=[f"{UTIL_GENAI} >= 1.5b0.dev, <1.6"],
+        )
+        self.create_mock_package(
+            "pkg-b",
+            "src/pkg_b/version.py",
+            '__version__ = "1.5b1"\n',
+        )
+
+        # Prepare util-genai first, then run repository-wide --release.
+        ret, _, _ = self.run_cli(
+            ["bump", "--package", UTIL_GENAI, "--release"]
+        )
+        self.assertEqual(ret, 0)
+        self.assertEqual(get_repo_version(self.repo_root), "1.5b0")
+
+        ret, _, _ = self.run_cli(["bump", "--release"])
+        self.assertEqual(ret, 0)
+        self.assertIn(
+            '__version__ = "1.5b0"',
+            self.get_version_file_content("pkg-a", "src/pkg_a/version.py"),
+        )
+        self.assertIn(
+            '__version__ = "1.5b1"',
+            self.get_version_file_content("pkg-b", "src/pkg_b/version.py"),
+        )
+
+        # Re-running when no package has .dev is a no-op.
+        ret, _, stderr = self.run_cli(["bump", "--release"])
+        self.assertEqual(ret, 0)
+        self.assertIn("Nothing to do", stderr)
+
 
 class TestBumpPinsUtilGenai(_WorkspaceTestCase):
     UTIL = UTIL_GENAI

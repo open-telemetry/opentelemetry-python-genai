@@ -468,7 +468,7 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
         return 1
 
     if args.release:
-        if not current_version.endswith(".dev"):
+        if version_file is not None and not current_version.endswith(".dev"):
             print(
                 f"Version {current_version} does not have .dev suffix. Nothing to do.",
                 file=sys.stderr,
@@ -482,35 +482,54 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
     else:  # --major
         next_version = bump_major(current_version)
 
+    updated = False
     if version_file is not None:
         print(
             f"Updating package '{args.package}' version from {current_version} to {next_version}"
         )
         set_version_in_file(version_file, next_version)
+        updated = True
     else:
-        print(
-            f"Updating repository-wide version from {current_version} to {next_version}"
-        )
+        if not args.release:
+            print(
+                f"Updating repository-wide version from {current_version} to {next_version}"
+            )
         for pkg_dir in workspace_package_dirs(repo_root):
             try:
                 pkg_version_file = get_version_file_path(pkg_dir)
                 if pkg_version_file is None:
                     continue
+                if args.release:
+                    pkg_version = get_version_from_file(pkg_version_file)
+                    if not pkg_version.endswith(".dev"):
+                        continue
+                    target_version = pkg_version.removesuffix(".dev")
+                else:
+                    target_version = next_version
                 print(
-                    f"Updating {pkg_version_file.relative_to(repo_root)} to {next_version}"
+                    f"Updating {pkg_version_file.relative_to(repo_root)} to {target_version}"
                 )
-                set_version_in_file(pkg_version_file, next_version)
+                set_version_in_file(pkg_version_file, target_version)
+                updated = True
             except Exception as err:
                 print(
                     f"Warning: failed to update {pkg_dir / 'pyproject.toml'}: {err}",
                     file=sys.stderr,
                 )
 
+    pinned: list[Path] = []
     if not args.patch and args.package in (None, UTIL_GENAI):
-        for path in pin_util_genai(repo_root, next_version):
+        pinned = pin_util_genai(repo_root, next_version)
+        for path in pinned:
             print(
                 f"Pinned {UTIL_GENAI} to {util_genai_specifier(next_version)} in {path.relative_to(repo_root)}"
             )
+
+    if args.release and not updated and not pinned:
+        print(
+            "No packages have a .dev suffix. Nothing to do.",
+            file=sys.stderr,
+        )
 
     return 0
 
