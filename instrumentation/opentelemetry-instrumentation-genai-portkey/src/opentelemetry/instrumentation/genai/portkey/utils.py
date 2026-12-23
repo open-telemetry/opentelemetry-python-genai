@@ -109,13 +109,17 @@ def is_streaming(kwargs: dict[str, Any]) -> bool:
     return bool(stream)
 
 
-def get_provider(client_instance: APIClient | AsyncAPIClient) -> str:
+def get_provider(
+    client_instance: APIClient | AsyncAPIClient,
+    *,
+    default: str = "portkey",
+) -> str:
     """Derive the provider name from the Portkey client instance."""
     provider = getattr(client_instance, "provider", None)
     if provider and isinstance(provider, str):
         provider_lower = provider.lower()
         return _PROVIDER_NAME_OVERRIDES.get(provider_lower, provider_lower)
-    return "portkey"
+    return default
 
 
 def get_server_address_and_port(
@@ -468,7 +472,7 @@ def create_embedding_invocation(
 ) -> EmbeddingInvocation:
     """Create an EmbeddingInvocation for an embeddings request."""
     client = instance._client
-    provider = get_provider(client)
+    provider = get_provider(client, default="unknown")
     address, port = get_server_address_and_port(client)
 
     if "model" in kwargs:

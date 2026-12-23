@@ -223,6 +223,7 @@ def test_embeddings_default_model_and_provider_mapping(
     monkeypatch: pytest.MonkeyPatch,
     instrument_portkey: object,
     span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
 ) -> None:
     patch_transport(
         monkeypatch,
@@ -273,8 +274,22 @@ def test_embeddings_default_model_and_provider_mapping(
     assert span_default.attributes is not None
     assert (
         span_default.attributes[GenAIAttributes.GEN_AI_PROVIDER_NAME]
-        == "portkey"
+        == "unknown"
     )
+
+    metrics = _metric_points(metric_reader)
+    for metric_name in (
+        "gen_ai.client.embeddings.duration",
+        "gen_ai.client.embeddings.operation.input_tokens",
+    ):
+        providers = {
+            dp.attributes[GenAIAttributes.GEN_AI_PROVIDER_NAME]
+            for dp in metrics[metric_name]
+        }
+        assert providers == {
+            GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
+            "unknown",
+        }
 
 
 @pytest.mark.skipif(
