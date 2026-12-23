@@ -667,7 +667,13 @@ def raw_usage_matches_message_usage(
             return False
     thoughts = raw_usage.get("thoughts_token_count")
     if _is_int(thoughts) and _is_int(msg_total):
-        if input_tokens + output_tokens + thoughts != msg_total:
+        tool_use_prompt = raw_usage.get("tool_use_prompt_token_count")
+        if tool_use_prompt is not None and not _is_int(tool_use_prompt):
+            return False
+        if (
+            input_tokens + output_tokens + thoughts + (tool_use_prompt or 0)
+            != msg_total
+        ):
             return False
     return True
 

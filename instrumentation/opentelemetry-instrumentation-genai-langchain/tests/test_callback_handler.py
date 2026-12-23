@@ -3614,12 +3614,27 @@ async def test_same_generation_message_usage_precedes_raw_usage(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("tool_use_prompt_tokens", "total_tokens"),
+    [(None, 45), (7, 52)],
+    ids=["no_tool_use_prompt", "with_tool_use_prompt"],
+)
 async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
     asynchronous: bool,
+    tool_use_prompt_tokens: int | None,
+    total_tokens: int,
     span_exporter: InMemorySpanExporter,
     metric_reader: InMemoryMetricReader,
     instrument_langchain: None,
 ) -> None:
+    raw_usage = {
+        "prompt_token_count": 10,
+        "candidates_token_count": 5,
+        "thoughts_token_count": 30,
+        "total_token_count": total_tokens,
+    }
+    if tool_use_prompt_tokens is not None:
+        raw_usage["tool_use_prompt_token_count"] = tool_use_prompt_tokens
     model = _VertexFakeChatModel(
         responses=[
             AIMessage(
@@ -3627,18 +3642,11 @@ async def test_raw_vertex_thoughts_records_reasoning_tokens_and_output_metric(
                 usage_metadata={
                     "input_tokens": 10,
                     "output_tokens": 5,
-                    "total_tokens": 45,
+                    "total_tokens": total_tokens,
                 },
             )
         ],
-        generation_info={
-            "usage_metadata": {
-                "prompt_token_count": 10,
-                "candidates_token_count": 5,
-                "thoughts_token_count": 30,
-                "total_token_count": 45,
-            }
-        },
+        generation_info={"usage_metadata": raw_usage},
     )
     if asynchronous:
         await model.ainvoke("Hello")
