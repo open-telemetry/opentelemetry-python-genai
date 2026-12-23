@@ -1,6 +1,8 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -10,7 +12,99 @@ from pathlib import Path
 repo_root = Path(__file__).resolve().parent.parent.parent.parent
 sys.path.insert(0, str(repo_root / "scripts"))
 
-from version_utils import bump_major, bump_minor, bump_patch, parse_major_minor
+from version_utils import (
+    UTIL_GENAI,
+    bump_major,
+    bump_minor,
+    bump_patch,
+    get_repo_version,
+    parse_major_minor,
+    run_check,
+)
+from version_utils import main as version_utils_main
+
+
+class _WorkspaceTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.temp_dir.name)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def write_root_pyproject(
+        self,
+        release_packages: list[str] | None = None,
+        members: list[str] | None = None,
+    ) -> None:
+        workspace_members = (
+            members if members is not None else ["instrumentation/*", "util/*"]
+        )
+        members_toml = ", ".join(f'"{m}"' for m in workspace_members)
+        content = f"[tool.uv.workspace]\nmembers = [{members_toml}]\n"
+        if release_packages is not None:
+            pkgs_toml = ", ".join(f'"{p}"' for p in release_packages)
+            content += (
+                f"\n[tool.opentelemetry.release]\npackages = [{pkgs_toml}]\n"
+            )
+        (self.repo_root / "pyproject.toml").write_text(
+            content, encoding="utf-8"
+        )
+
+    def create_mock_package(
+        self,
+        name: str,
+        relative_version_path: str | None,
+        version_content: str | None = None,
+        parent: str = "instrumentation",
+        deps: list[str] | None = None,
+        classifiers: list[str] | None = None,
+    ) -> Path:
+        pkg_dir = self.repo_root / parent / name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+
+        lines = ["[project]", f'name = "{name}"']
+        if deps is not None:
+            deps_toml = ", ".join(f'"{d}"' for d in deps)
+            lines.append(f"dependencies = [{deps_toml}]")
+        if classifiers is not None:
+            cls_toml = ", ".join(f'"{c}"' for c in classifiers)
+            lines.append(f"classifiers = [{cls_toml}]")
+        if relative_version_path:
+            lines.extend(
+                [
+                    "[tool.hatch.version]",
+                    f'path = "{relative_version_path}"',
+                ]
+            )
+
+        pyproject_path = pkg_dir / "pyproject.toml"
+        pyproject_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        if relative_version_path and version_content is not None:
+            version_file = pkg_dir / relative_version_path
+            version_file.parent.mkdir(parents=True, exist_ok=True)
+            version_file.write_text(version_content, encoding="utf-8")
+
+        return pyproject_path
+
+    def create_util_package(self, version: str) -> Path:
+        return self.create_mock_package(
+            UTIL_GENAI,
+            "src/opentelemetry/util/genai/version.py",
+            f'__version__ = "{version}"\n',
+            parent="util",
+        )
+
+    def run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            ret = version_utils_main(argv=argv, repo_root=self.repo_root)
+        return ret, stdout.getvalue(), stderr.getvalue()
 
 
 class TestVersionUtils(unittest.TestCase):
@@ -54,117 +148,159 @@ class TestVersionUtils(unittest.TestCase):
             bump_patch("invalid")
 
 
-class TestVersionUtilsCheck(unittest.TestCase):
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.temp_dir.name)
-        self.ini_path = self.repo_root / "eachdist.ini"
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
-
-    def write_eachdist_ini(self, version: str):
-        content = f"""[prerelease]
-version={version}
-"""
-        self.ini_path.write_text(content, encoding="utf-8")
-
-    def create_mock_package(
-        self,
-        name: str,
-        relative_version_path: str | None,
-        version_content: str | None = None,
-    ):
-        pkg_dir = self.repo_root / "instrumentation" / name
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-
-        pyproject_content = f'[project]\nname = "{name}"\n'
-        if relative_version_path:
-            pyproject_content += (
-                f'[tool.hatch.version]\npath = "{relative_version_path}"\n'
-            )
-
-        (pkg_dir / "pyproject.toml").write_text(
-            pyproject_content, encoding="utf-8"
-        )
-
-        if relative_version_path and version_content is not None:
-            version_file = pkg_dir / relative_version_path
-            version_file.parent.mkdir(parents=True, exist_ok=True)
-            version_file.write_text(version_content, encoding="utf-8")
-
+class TestVersionUtilsCheck(_WorkspaceTestCase):
     def test_run_check_happy_path(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-a"])
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package(
             "pkg-a", "src/pkg_a/version.py", '__version__ = "1.1b0.dev"'
         )
+        # Unreleased workspace package still checked for major.minor alignment.
         self.create_mock_package(
             "pkg-b", "src/pkg_b/version.py", '__version__ = "1.1.5b1"'
         )
         self.create_mock_package("pkg-c", None)
 
-        from version_utils import run_check
-
-        self.assertEqual(run_check(self.repo_root, self.ini_path), 0)
+        self.assertEqual(run_check(self.repo_root), 0)
 
     def test_run_check_mismatched_minor(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-a"])
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package(
             "pkg-a", "src/pkg_a/version.py", '__version__ = "1.2.0"'
         )
 
-        from version_utils import run_check
-
-        self.assertEqual(run_check(self.repo_root, self.ini_path), 1)
+        self.assertEqual(run_check(self.repo_root), 1)
 
     def test_run_check_missing_version_file(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-a"])
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package("pkg-a", "src/pkg_a/version.py", None)
 
-        from version_utils import run_check
+        self.assertEqual(run_check(self.repo_root), 1)
 
-        self.assertEqual(run_check(self.repo_root, self.ini_path), 1)
+    def test_run_check_rejects_unknown_release_package(self):
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "missing-pkg"])
+        self.create_util_package("1.1b0.dev")
 
+        ret, _, stderr = self.run_cli(["check"])
+        self.assertEqual(ret, 1)
+        self.assertIn("missing-pkg", stderr)
 
-class TestVersionUtilsBump(unittest.TestCase):
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.temp_dir.name)
-        self.ini_path = self.repo_root / "eachdist.ini"
+    def test_run_check_rejects_duplicate_release_package(self):
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, UTIL_GENAI])
+        self.create_util_package("1.1b0.dev")
 
-    def tearDown(self):
-        self.temp_dir.cleanup()
+        ret, _, stderr = self.run_cli(["check"])
+        self.assertEqual(ret, 1)
+        self.assertIn("Duplicate", stderr)
 
-    def write_eachdist_ini(self, version: str):
-        content = f"""[prerelease]
-version={version}
-"""
-        self.ini_path.write_text(content, encoding="utf-8")
-
-    def create_mock_package(
-        self,
-        name: str,
-        relative_version_path: str | None,
-        version_content: str | None = None,
-    ):
-        pkg_dir = self.repo_root / "instrumentation" / name
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-
-        pyproject_content = f'[project]\nname = "{name}"\n'
-        if relative_version_path:
-            pyproject_content += (
-                f'[tool.hatch.version]\npath = "{relative_version_path}"\n'
-            )
-
-        (pkg_dir / "pyproject.toml").write_text(
-            pyproject_content, encoding="utf-8"
+    def test_run_check_rejects_private_release_package(self):
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-priv"])
+        self.create_util_package("1.1b0.dev")
+        self.create_mock_package(
+            "pkg-priv",
+            "src/pkg_priv/version.py",
+            '__version__ = "1.1b0.dev"',
+            classifiers=["Private :: Do Not Upload"],
         )
 
-        if relative_version_path and version_content is not None:
-            version_file = pkg_dir / relative_version_path
-            version_file.parent.mkdir(parents=True, exist_ok=True)
-            version_file.write_text(version_content, encoding="utf-8")
+        ret, _, stderr = self.run_cli(["check"])
+        self.assertEqual(ret, 1)
+        self.assertIn("Private :: Do Not Upload", stderr)
 
+    def test_run_check_rejects_static_version_release_package(self):
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-static"])
+        self.create_util_package("1.1b0.dev")
+        self.create_mock_package("pkg-static", None)
+
+        ret, _, stderr = self.run_cli(["check"])
+        self.assertEqual(ret, 1)
+        self.assertIn("[tool.hatch.version].path", stderr)
+
+    def test_run_check_rejects_missing_release_section(self):
+        self.write_root_pyproject(release_packages=None)
+        self.create_util_package("1.1b0.dev")
+
+        ret, _, stderr = self.run_cli(["check"])
+        self.assertEqual(ret, 1)
+        self.assertIn("[tool.opentelemetry.release].packages", stderr)
+
+
+class TestVersionUtilsQuery(_WorkspaceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_root_pyproject(release_packages=["pkg-a", UTIL_GENAI])
+        self.create_util_package("1.5b0.dev")
+        self.create_mock_package(
+            "pkg-a", "src/pkg_a/version.py", '__version__ = "1.5b2"'
+        )
+        self.create_mock_package("pkg-internal", None, parent="util")
+
+    def test_version_subcommand(self):
+        ret, stdout, _ = self.run_cli(["version", "--package", "pkg-a"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.strip(), "1.5b2")
+
+        ret, stdout, _ = self.run_cli(["version"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.strip(), "1.5b0.dev")
+
+        ret, _, stderr = self.run_cli(["version", "--package", "unknown"])
+        self.assertEqual(ret, 1)
+        self.assertIn("not found", stderr)
+
+        ret, _, stderr = self.run_cli(["version", "--package", "pkg-internal"])
+        self.assertEqual(ret, 1)
+        self.assertIn("dynamic versioning", stderr)
+
+    def test_find_package_subcommand(self):
+        ret, stdout, _ = self.run_cli(["find-package", "--package", "pkg-a"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.strip(), "instrumentation/pkg-a")
+
+        ret, stdout, _ = self.run_cli(
+            ["find-package", "--package", UTIL_GENAI]
+        )
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.strip(), f"util/{UTIL_GENAI}")
+
+        ret, _, stderr = self.run_cli(["find-package", "--package", "unknown"])
+        self.assertEqual(ret, 1)
+        self.assertIn("not found", stderr)
+
+    def test_list_release_packages_subcommand(self):
+        ret, stdout, _ = self.run_cli(["list-release-packages"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.splitlines(), ["pkg-a", UTIL_GENAI])
+
+        self.write_root_pyproject(release_packages=None)
+        ret, _, stderr = self.run_cli(["list-release-packages"])
+        self.assertEqual(ret, 1)
+        self.assertIn("[tool.opentelemetry.release].packages", stderr)
+
+    def test_real_repo_release_configuration(self):
+        self.assertEqual(run_check(repo_root), 0)
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            ret = version_utils_main(
+                argv=["list-release-packages"], repo_root=repo_root
+            )
+        self.assertEqual(ret, 0)
+        self.assertIn(UTIL_GENAI, stdout.getvalue().splitlines())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            ret = version_utils_main(
+                argv=["find-package", "--package", UTIL_GENAI],
+                repo_root=repo_root,
+            )
+        self.assertEqual(ret, 0)
+        self.assertEqual(stdout.getvalue().strip(), f"util/{UTIL_GENAI}")
+
+
+class TestVersionUtilsBump(_WorkspaceTestCase):
     def get_version_file_content(
         self, name: str, relative_version_path: str
     ) -> str:
@@ -174,16 +310,16 @@ version={version}
         return version_file.read_text(encoding="utf-8")
 
     def test_bump_single_package(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(
+            release_packages=[UTIL_GENAI, "pkg-a", "pkg-b"]
+        )
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package(
             "pkg-a", "src/pkg_a/version.py", '__version__ = "1.1b0.dev"'
         )
         self.create_mock_package(
             "pkg-b", "src/pkg_b/version.py", '__version__ = "1.1b0.dev"'
         )
-
-        from version_utils import get_repo_version
-        from version_utils import main as version_utils_main
 
         # Bump only pkg-a
         ret = version_utils_main(
@@ -198,17 +334,18 @@ version={version}
         )
         self.assertIn('__version__ = "1.1b1"', pkg_a_content)
 
-        # pkg-b should remain unchanged
+        # pkg-b and util-genai should remain unchanged
         pkg_b_content = self.get_version_file_content(
             "pkg-b", "src/pkg_b/version.py"
         )
         self.assertIn('__version__ = "1.1b0.dev"', pkg_b_content)
-
-        # eachdist.ini version should NOT be updated
-        self.assertEqual(get_repo_version(self.ini_path), "1.1b0.dev")
+        self.assertEqual(get_repo_version(self.repo_root), "1.1b0.dev")
 
     def test_bump_repo_wide(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(
+            release_packages=[UTIL_GENAI, "pkg-a", "pkg-b"]
+        )
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package(
             "pkg-a", "src/pkg_a/version.py", '__version__ = "1.1b0.dev"'
         )
@@ -219,17 +356,13 @@ version={version}
             "pkg-c", None
         )  # Ignored non-dynamically versioned package
 
-        from version_utils import get_repo_version
-        from version_utils import main as version_utils_main
-
         # Bump repo-wide to next minor dev version
         ret = version_utils_main(
             argv=["bump", "--dev"], repo_root=self.repo_root
         )
         self.assertEqual(ret, 0)
 
-        # eachdist.ini should be updated to next dev version
-        self.assertEqual(get_repo_version(self.ini_path), "1.2b0.dev")
+        self.assertEqual(get_repo_version(self.repo_root), "1.2b0.dev")
 
         # pkg-a & pkg-b should be updated to 1.2b0.dev
         pkg_a_content = self.get_version_file_content(
@@ -243,10 +376,9 @@ version={version}
         self.assertIn('__version__ = "1.2b0.dev"', pkg_b_content)
 
     def test_bump_missing_version_file(self):
-        self.write_eachdist_ini("1.1b0.dev")
+        self.write_root_pyproject(release_packages=[UTIL_GENAI, "pkg-a"])
+        self.create_util_package("1.1b0.dev")
         self.create_mock_package("pkg-a", "src/pkg_a/version.py", None)
-
-        from version_utils import main as version_utils_main
 
         ret = version_utils_main(
             argv=["bump", "--package", "pkg-a", "--patch"],
@@ -255,56 +387,28 @@ version={version}
         self.assertEqual(ret, 1)
 
 
-class TestBumpPinsUtilGenai(unittest.TestCase):
-    UTIL = "opentelemetry-util-genai"
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.temp_dir.name)
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
-
-    def write_package(
-        self, parent: str, name: str, version: str, deps: list[str]
-    ) -> Path:
-        pkg_dir = self.repo_root / parent / name
-        version_rel = "src/version.py"
-        deps_toml = ", ".join(f'"{d}"' for d in deps)
-        (pkg_dir / "src").mkdir(parents=True, exist_ok=True)
-        (pkg_dir / "pyproject.toml").write_text(
-            f'[project]\nname = "{name}"\ndependencies = [{deps_toml}]\n'
-            f'[tool.hatch.version]\npath = "{version_rel}"\n',
-            encoding="utf-8",
-        )
-        (pkg_dir / version_rel).write_text(
-            f'__version__ = "{version}"\n', encoding="utf-8"
-        )
-        return pkg_dir / "pyproject.toml"
+class TestBumpPinsUtilGenai(_WorkspaceTestCase):
+    UTIL = UTIL_GENAI
 
     def setup_repo(self, version: str, deps: list[str]) -> Path:
-        (self.repo_root / "eachdist.ini").write_text(
-            f"[prerelease]\nversion={version}\n", encoding="utf-8"
+        self.write_root_pyproject(
+            release_packages=[self.UTIL, "opentelemetry-instrumentation-test"]
         )
-        self.write_package("util", self.UTIL, version, [])
-        return self.write_package(
-            "instrumentation",
+        self.create_util_package(version)
+        return self.create_mock_package(
             "opentelemetry-instrumentation-test",
-            version,
-            deps,
+            "src/version.py",
+            f'__version__ = "{version}"\n',
+            deps=deps,
         )
 
     def bump(self, flag: str) -> None:
-        from version_utils import main as version_utils_main
-
         self.assertEqual(
             version_utils_main(argv=["bump", flag], repo_root=self.repo_root),
             0,
         )
 
     def bump_package(self, package: str, flag: str) -> None:
-        from version_utils import main as version_utils_main
-
         self.assertEqual(
             version_utils_main(
                 argv=["bump", "--package", package, flag],

@@ -2,7 +2,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Version utility tool for checking and bumping package versions."""
+"""Version and release utility for workspace packages."""
 
 from __future__ import annotations
 
@@ -13,16 +13,56 @@ import sys
 import tomllib
 from pathlib import Path
 
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+UTIL_GENAI = "opentelemetry-util-genai"
+PRIVATE_CLASSIFIER = "Private :: Do Not Upload"
+
+
+def workspace_package_dirs(repo_root: Path) -> list[Path]:
+    root_pyproject = tomllib.loads(
+        (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    members = (
+        root_pyproject.get("tool", {})
+        .get("uv", {})
+        .get("workspace", {})
+        .get("members", [])
+    )
+    return sorted(
+        {
+            pyproject_path.parent
+            for pattern in members
+            for pyproject_path in repo_root.glob(f"{pattern}/pyproject.toml")
+        }
+    )
+
+
+def list_release_packages(repo_root: Path) -> list[str]:
+    root_pyproject = tomllib.loads(
+        (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    packages = (
+        root_pyproject.get("tool", {})
+        .get("opentelemetry", {})
+        .get("release", {})
+        .get("packages")
+    )
+    if not isinstance(packages, list) or not all(
+        isinstance(name, str) and name for name in packages
+    ):
+        raise ValueError(
+            "Missing or invalid [tool.opentelemetry.release].packages "
+            f"in {repo_root / 'pyproject.toml'}"
+        )
+    return packages
 
 
 def find_package_dir(repo_root: Path, package_name: str) -> Path | None:
-    for path in sorted(repo_root.glob("instrumentation/*")) + sorted(
-        repo_root.glob("util/*")
-    ):
-        if path.is_dir() and path.name == package_name:
-            return path
+    for pkg_dir in workspace_package_dirs(repo_root):
+        pyproject = tomllib.loads(
+            (pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        if pyproject.get("project", {}).get("name") == package_name:
+            return pkg_dir
     return None
 
 
@@ -58,29 +98,28 @@ def set_version_in_file(file_path: Path, new_version: str) -> None:
     file_path.write_text(new_content, encoding="utf-8")
 
 
-def get_repo_version(ini_path: Path) -> str:
-    content = ini_path.read_text(encoding="utf-8")
-    match = re.search(r"\[prerelease\]\s*\n\s*version\s*=\s*(\S+)", content)
-    if not match:
-        raise ValueError(f"version under [prerelease] not found in {ini_path}")
-    return match.group(1)
+def _resolve_package_version_file(repo_root: Path, package_name: str) -> Path:
+    pkg_dir = find_package_dir(repo_root, package_name)
+    if pkg_dir is None:
+        raise ValueError(f"package '{package_name}' not found.")
+    version_file = get_version_file_path(pkg_dir)
+    if version_file is None:
+        raise ValueError(
+            f"package '{package_name}' does not use dynamic versioning."
+        )
+    if not version_file.exists():
+        raise ValueError(f"version file '{version_file}' does not exist.")
+    return version_file
 
 
-def set_repo_version(ini_path: Path, new_version: str) -> None:
-    content = ini_path.read_text(encoding="utf-8")
-    prerelease_pos = content.find("[prerelease]")
-    if prerelease_pos == -1:
-        raise ValueError("Could not find [prerelease] section in eachdist.ini")
+def get_package_version(repo_root: Path, package_name: str) -> str:
+    return get_version_from_file(
+        _resolve_package_version_file(repo_root, package_name)
+    )
 
-    version_match = re.search(r"version\s*=\s*(\S+)", content[prerelease_pos:])
-    if not version_match:
-        raise ValueError("Could not find version entry under [prerelease]")
 
-    old_line = version_match.group(0)
-    new_line = f"version={new_version}"
-    updated_section = content[prerelease_pos:].replace(old_line, new_line, 1)
-    new_content = content[:prerelease_pos] + updated_section
-    ini_path.write_text(new_content, encoding="utf-8")
+def get_repo_version(repo_root: Path) -> str:
+    return get_package_version(repo_root, UTIL_GENAI)
 
 
 def parse_major_minor(version: str) -> tuple[int, int]:
@@ -90,9 +129,6 @@ def parse_major_minor(version: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-UTIL_GENAI = "opentelemetry-util-genai"
-
-
 def util_genai_specifier(util_version: str) -> str:
     """Specifier that pins instrumentations to the util-genai minor they're developed against."""
     major, minor = parse_major_minor(util_version)
@@ -100,6 +136,10 @@ def util_genai_specifier(util_version: str) -> str:
 
 
 def _util_genai_deps(pyproject: dict) -> list[str]:
+    # Deferred so non-bump commands run on stdlib Python without uv.
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
     project = pyproject.get("project", {})
     deps = list(project.get("dependencies", []))
     for extra_deps in project.get("optional-dependencies", {}).values():
@@ -112,6 +152,8 @@ def _util_genai_deps(pyproject: dict) -> list[str]:
 
 
 def _pin_requirement(dep: str, spec: str) -> str:
+    from packaging.requirements import Requirement
+
     extras = sorted(Requirement(dep).extras)
     extras_str = f"[{','.join(extras)}]" if extras else ""
     # Keep the marker text as written: packaging re-renders it with double quotes.
@@ -127,9 +169,10 @@ def pin_util_genai(repo_root: Path, util_version: str) -> list[Path]:
     """
     spec = util_genai_specifier(util_version)
     modified: list[Path] = []
-    for pyproject_path in sorted(
-        repo_root.glob("instrumentation/*/pyproject.toml")
-    ):
+    for pkg_dir in workspace_package_dirs(repo_root):
+        if pkg_dir.parent.name != "instrumentation":
+            continue
+        pyproject_path = pkg_dir / "pyproject.toml"
         content = pyproject_path.read_text(encoding="utf-8")
         new_content = content
         for dep in dict.fromkeys(_util_genai_deps(tomllib.loads(content))):
@@ -193,31 +236,46 @@ def bump_patch(version: str) -> str:
     raise ValueError(f"Unexpected version format for patch bump: {version}")
 
 
-def run_check(repo_root: Path, ini_path: Path) -> int:
+def run_check(repo_root: Path) -> int:
     try:
-        target_version = get_repo_version(ini_path)
+        target_version = get_repo_version(repo_root)
         target_major, target_minor = parse_major_minor(target_version)
     except Exception as err:
         print(
-            f"Error reading/parsing target version from eachdist.ini: {err}",
+            f"Error reading/parsing target version from {UTIL_GENAI}: {err}",
             file=sys.stderr,
         )
         return 1
 
-    pyprojects = sorted(
-        repo_root.glob("instrumentation/*/pyproject.toml"),
-    ) + sorted(repo_root.glob("util/*/pyproject.toml"))
-
-    if not pyprojects:
-        print("No packages with pyproject.toml found.", file=sys.stderr)
+    pkg_dirs = workspace_package_dirs(repo_root)
+    if not pkg_dirs:
+        print("No workspace packages found.", file=sys.stderr)
         return 1
 
     errors: list[str] = []
+    workspace_by_name: dict[str, tuple[Path | None, dict]] = {}
 
-    for pyproject_path in pyprojects:
-        pkg_dir = pyproject_path.parent
+    for pkg_dir in pkg_dirs:
+        pyproject_path = pkg_dir / "pyproject.toml"
         try:
-            version_file_path = get_version_file_path(pkg_dir)
+            pyproject = tomllib.loads(
+                pyproject_path.read_text(encoding="utf-8")
+            )
+            version_rel_path = (
+                pyproject.get("tool", {})
+                .get("hatch", {})
+                .get("version", {})
+                .get("path")
+            )
+            version_file_path = (
+                pkg_dir / version_rel_path if version_rel_path else None
+            )
+            name = pyproject.get("project", {}).get("name")
+            if isinstance(name, str) and name:
+                if name in workspace_by_name:
+                    errors.append(f"Duplicate workspace package '{name}'.")
+                else:
+                    workspace_by_name[name] = (version_file_path, pyproject)
             if version_file_path is None:
                 continue
         except Exception as err:
@@ -236,39 +294,100 @@ def run_check(repo_root: Path, ini_path: Path) -> int:
             if (major, minor) != (target_major, target_minor):
                 errors.append(
                     f"{version_file_path.relative_to(repo_root)} version is {version}. "
-                    f"Expected major.minor to be {target_major}.{target_minor} (defined in eachdist.ini)."
+                    f"Expected major.minor to be {target_major}.{target_minor} "
+                    f"(matching {UTIL_GENAI})."
                 )
         except Exception as err:
             errors.append(
                 f"Error checking {version_file_path.relative_to(repo_root)}: {err}"
             )
 
+    try:
+        release_packages = list_release_packages(repo_root)
+    except Exception as err:
+        errors.append(str(err))
+        release_packages = []
+
+    seen: set[str] = set()
+    for pkg_name in release_packages:
+        if pkg_name in seen:
+            errors.append(
+                f"Duplicate package '{pkg_name}' in "
+                "[tool.opentelemetry.release].packages."
+            )
+            continue
+        seen.add(pkg_name)
+
+        entry = workspace_by_name.get(pkg_name)
+        if entry is None:
+            errors.append(
+                f"Release package '{pkg_name}' in "
+                "[tool.opentelemetry.release].packages not found in workspace."
+            )
+            continue
+
+        version_file_path, pyproject = entry
+        classifiers = pyproject.get("project", {}).get("classifiers", [])
+        if PRIVATE_CLASSIFIER in classifiers:
+            errors.append(
+                f"Release package '{pkg_name}' is marked "
+                f"'{PRIVATE_CLASSIFIER}'."
+            )
+        if version_file_path is None:
+            errors.append(
+                f"Release package '{pkg_name}' does not define "
+                "[tool.hatch.version].path."
+            )
+
     if errors:
-        print("Version major/minor alignment check failed:", file=sys.stderr)
+        print("Version and release check failed:", file=sys.stderr)
         for err in errors:
             print(f"  [ERROR] {err}", file=sys.stderr)
         return 1
 
     print(
-        f"All version.py files are aligned with target major.minor ({target_major}.{target_minor})."
+        f"All version.py files are aligned with {UTIL_GENAI} "
+        f"({target_major}.{target_minor}) and release packages are valid."
     )
     return 0
 
 
 def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Version utility tool for checking and bumping package versions."
+        description="Version and release utility for workspace packages."
     )
     subparsers = parser.add_subparsers(
         dest="command", required=True, help="Command to run"
     )
 
-    # 'check' subcommand
     subparsers.add_parser(
-        "check", help="Check major/minor version alignment against config."
+        "check",
+        help="Check major/minor version alignment and release configuration.",
     )
 
-    # 'bump' subcommand
+    version_parser = subparsers.add_parser(
+        "version", help="Print the version of a package or the repository."
+    )
+    version_parser.add_argument(
+        "--package",
+        help="Package name. If omitted, prints the repository version.",
+    )
+
+    find_parser = subparsers.add_parser(
+        "find-package",
+        help="Print the repo-relative directory path for a package.",
+    )
+    find_parser.add_argument(
+        "--package",
+        required=True,
+        help="Package name.",
+    )
+
+    subparsers.add_parser(
+        "list-release-packages",
+        help="List publishable package names from pyproject.toml.",
+    )
+
     bump_parser = subparsers.add_parser(
         "bump", help="Bump package or repository versions."
     )
@@ -302,35 +421,56 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
 
     if repo_root is None:
         repo_root = Path(__file__).resolve().parent.parent
-    ini_path = repo_root / "eachdist.ini"
 
     if args.command == "check":
-        return run_check(repo_root, ini_path)
+        return run_check(repo_root)
 
-    # Bump logic
-    if args.package:
+    if args.command == "version":
+        try:
+            version = (
+                get_package_version(repo_root, args.package)
+                if args.package
+                else get_repo_version(repo_root)
+            )
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+        print(version)
+        return 0
+
+    if args.command == "find-package":
         pkg_dir = find_package_dir(repo_root, args.package)
-        if not pkg_dir:
+        if pkg_dir is None:
             print(
                 f"Error: package '{args.package}' not found.", file=sys.stderr
             )
             return 1
-        version_file = get_version_file_path(pkg_dir)
-        if not version_file:
-            print(
-                f"Error: package '{args.package}' does not use dynamic versioning.",
-                file=sys.stderr,
-            )
+        print(pkg_dir.relative_to(repo_root).as_posix())
+        return 0
+
+    if args.command == "list-release-packages":
+        try:
+            packages = list_release_packages(repo_root)
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
             return 1
-        if not version_file.exists():
-            print(
-                f"Error: version file '{version_file}' does not exist.",
-                file=sys.stderr,
+        for package in packages:
+            print(package)
+        return 0
+
+    # Bump logic
+    version_file: Path | None = None
+    try:
+        if args.package:
+            version_file = _resolve_package_version_file(
+                repo_root, args.package
             )
-            return 1
-        current_version = get_version_from_file(version_file)
-    else:
-        current_version = get_repo_version(ini_path)
+            current_version = get_version_from_file(version_file)
+        else:
+            current_version = get_repo_version(repo_root)
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
 
     if args.release:
         if not current_version.endswith(".dev"):
@@ -347,7 +487,7 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
     else:  # --major
         next_version = bump_major(current_version)
 
-    if args.package:
+    if version_file is not None:
         print(
             f"Updating package '{args.package}' version from {current_version} to {next_version}"
         )
@@ -356,15 +496,9 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
         print(
             f"Updating repository-wide version from {current_version} to {next_version}"
         )
-        set_repo_version(ini_path, next_version)
-
-        pyprojects = sorted(
-            repo_root.glob("instrumentation/*/pyproject.toml"),
-        ) + sorted(repo_root.glob("util/*/pyproject.toml"))
-
-        for pyproject_path in pyprojects:
+        for pkg_dir in workspace_package_dirs(repo_root):
             try:
-                pkg_version_file = get_version_file_path(pyproject_path.parent)
+                pkg_version_file = get_version_file_path(pkg_dir)
                 if pkg_version_file is None:
                     continue
                 print(
@@ -373,7 +507,7 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
                 set_version_in_file(pkg_version_file, next_version)
             except Exception as err:
                 print(
-                    f"Warning: failed to update {pyproject_path}: {err}",
+                    f"Warning: failed to update {pkg_dir / 'pyproject.toml'}: {err}",
                     file=sys.stderr,
                 )
 
