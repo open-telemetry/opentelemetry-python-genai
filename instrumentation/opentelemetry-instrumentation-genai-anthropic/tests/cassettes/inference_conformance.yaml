@@ -9,7 +9,8 @@ interactions:
             "content": "Say hello in one word."
           }
         ],
-        "model": "claude-sonnet-5-5"
+        "model": "claude-sonnet-5-5",
+        "service_tier": "auto"
       }
     headers:
       accept:
@@ -21,7 +22,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '110'
+      - '132'
       content-type:
       - application/json
       host:

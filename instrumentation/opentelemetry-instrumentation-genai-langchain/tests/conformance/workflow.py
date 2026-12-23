@@ -33,9 +33,12 @@ class GraphState(TypedDict):
 class WorkflowScenario(Scenario):
     expected_spans = {"invoke_workflow": 1, "chat": 2}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
-        "gen_ai.invoke_workflow.duration",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.invoke_agent.duration",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (

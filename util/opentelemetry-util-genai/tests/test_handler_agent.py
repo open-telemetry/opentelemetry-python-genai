@@ -591,6 +591,7 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         assert invocation.agent_id is None
         assert invocation.agent_version is None
         assert invocation.previous_response_id is None
+        assert invocation.request_stream is None
         assert invocation.cache_write_input_tokens is None
         assert invocation.cache_creation_input_tokens is None
         assert invocation.cache_read_input_tokens is None
@@ -608,6 +609,51 @@ class TestRemoteAgentInvocation(unittest.TestCase):
         attrs = self.span_exporter.get_finished_spans()[0].attributes
         assert attrs[GenAI.GEN_AI_AGENT_ID] == "agent-999"
         assert attrs[GenAI.GEN_AI_AGENT_VERSION] == "2.0.0"
+
+    def test_request_stream_set_at_creation(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant", request_stream=True
+        )
+        assert invocation.request_stream is True
+        # gen_ai.request.stream is not sampling-relevant on invoke_agent.
+        assert GenAI.GEN_AI_REQUEST_STREAM not in invocation.span.attributes
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+        assert isinstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_request_stream_set_after_creation(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant"
+        )
+        invocation.request_stream = True
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+        assert isinstance(attrs[GenAI.GEN_AI_REQUEST_STREAM], bool)
+
+    def test_request_stream_omitted_when_unset(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant"
+        )
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert GenAI.GEN_AI_REQUEST_STREAM not in attrs
+
+    def test_request_stream_false_omits_attribute(self):
+        invocation = self.handler.invoke_remote_agent(
+            "openai", agent_name="assistant", request_stream=False
+        )
+        assert GenAI.GEN_AI_REQUEST_STREAM not in invocation.span.attributes
+        invocation.request_stream = False
+        invocation.stop()
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        assert GenAI.GEN_AI_REQUEST_STREAM not in attrs
+
+    def test_local_agent_does_not_expose_request_stream(self):
+        invocation = self.handler.invoke_local_agent(agent_name="local")
+        invocation.stop()
+        assert not hasattr(invocation, "request_stream")
 
     def test_cache_token_attributes(self):
         invocation = self.handler.invoke_remote_agent("openai")
@@ -705,6 +751,10 @@ class TestRemoteAgentInvocation(unittest.TestCase):
 
         inv.previous_response_id = "prev-resp-1"
         self.assertEqual(inv._data.request_previous_response_id, "prev-resp-1")
+
+        inv.request_stream = True
+        self.assertIs(inv._data.request_stream, True)
+        self.assertIs(inv.request_stream, True)
 
         inv.cache_write_input_tokens = 10
         inv.cache_read_input_tokens = 20
@@ -992,8 +1042,9 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        self.assertNotIn("gen_ai.client.operation.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
@@ -1001,7 +1052,9 @@ class TestAgentInvocationMetrics(TestBase):
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_PROVIDER_NAME], "prov"
         )
-        self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, duration_point.attributes)
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "RemoteAgent"
+        )
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "model"
         )
@@ -1011,6 +1064,29 @@ class TestAgentInvocationMetrics(TestBase):
         )
         self.assertEqual(
             duration_point.attributes[server_attributes.SERVER_PORT], 443
+        )
+        self.assertEqual(
+            tuple(duration_point.explicit_bounds),
+            (
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+                30,
+                60,
+                120,
+                300,
+                600,
+                1800,
+                3600,
+                7200,
+                21600,
+                43200,
+                86400,
+            ),
         )
 
     def test_fail_agent_records_error_metric(self) -> None:
@@ -1048,10 +1124,10 @@ class TestAgentInvocationMetrics(TestBase):
             inv.record_stream_chunk()
         metrics = self._harvest_metrics()
         self.assertNotIn(
-            "gen_ai.client.operation.time_to_first_chunk", metrics
+            "gen_ai.client.inference.time_to_first_chunk", metrics
         )
         self.assertNotIn(
-            "gen_ai.client.operation.time_per_output_chunk", metrics
+            "gen_ai.client.inference.time_per_output_chunk", metrics
         )
 
     def test_agent_records_inference_and_tool_calls(self) -> None:
@@ -1079,7 +1155,10 @@ class TestAgentInvocationMetrics(TestBase):
         )
         self.assertEqual(
             dict(inf_points[0].attributes),
-            {GenAI.GEN_AI_AGENT_NAME: "SearchAgent"},
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
+                GenAI.GEN_AI_AGENT_NAME: "SearchAgent",
+            },
         )
 
         self.assertIn("gen_ai.invoke_agent.tool_calls", metrics)
@@ -1092,7 +1171,10 @@ class TestAgentInvocationMetrics(TestBase):
         )
         self.assertEqual(
             dict(tool_points[0].attributes),
-            {GenAI.GEN_AI_AGENT_NAME: "SearchAgent"},
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
+                GenAI.GEN_AI_AGENT_NAME: "SearchAgent",
+            },
         )
 
     def test_agent_without_calls_does_not_record_call_metrics(self) -> None:
@@ -1143,11 +1225,16 @@ class TestAgentInvocationMetrics(TestBase):
             server_address="api.openai.com",
             server_port=443,
             agent_name="RemoteAgent",
+            request_stream=True,
         )
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        self.assertNotIn(
+            GenAI.GEN_AI_REQUEST_STREAM,
+            metrics["gen_ai.client.invoke_agent.duration"][0].attributes,
+        )
         self.assertNotIn("gen_ai.invoke_agent.inference_calls", metrics)
         self.assertNotIn("gen_ai.invoke_agent.tool_calls", metrics)
 
@@ -1197,7 +1284,10 @@ class TestAgentInvocationMetrics(TestBase):
         inf_point = metrics["gen_ai.invoke_agent.inference_calls"][0]
         self.assertEqual(
             dict(inf_point.attributes),
-            {GenAI.GEN_AI_AGENT_NAME: "FailingAgent"},
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
+                GenAI.GEN_AI_AGENT_NAME: "FailingAgent",
+            },
         )
         self.assertAlmostEqual(inf_point.sum, 2.0, places=3)
         duration_point = metrics["gen_ai.invoke_agent.duration"][0]
@@ -1216,7 +1306,10 @@ class TestAgentInvocationMetrics(TestBase):
 
         metrics = self._harvest_metrics()
         inf_point = metrics["gen_ai.invoke_agent.inference_calls"][0]
-        self.assertEqual(dict(inf_point.attributes), {})
+        self.assertEqual(
+            dict(inf_point.attributes),
+            {GenAI.GEN_AI_OPERATION_NAME: "invoke_agent"},
+        )
 
     def test_remote_agent_omits_provider_from_metrics_when_none(self) -> None:
         handler = TelemetryHandler(
@@ -1234,13 +1327,17 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.stop()
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
         )
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME],
+            "calendar-agent",
+        )
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_REQUEST_MODEL], "model"
         )
@@ -1274,8 +1371,8 @@ class TestAgentInvocationMetrics(TestBase):
         invocation.fail(Error(message="boom", type="RuntimeError"))
 
         metrics = self._harvest_metrics()
-        self.assertIn("gen_ai.client.operation.duration", metrics)
-        duration_point = metrics["gen_ai.client.operation.duration"][0]
+        self.assertIn("gen_ai.client.invoke_agent.duration", metrics)
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
         self.assertEqual(
             duration_point.attributes[GenAI.GEN_AI_OPERATION_NAME],
             "invoke_agent",
@@ -1285,6 +1382,30 @@ class TestAgentInvocationMetrics(TestBase):
             "RuntimeError",
         )
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, duration_point.attributes)
+        self.assertNotIn(GenAI.GEN_AI_AGENT_NAME, duration_point.attributes)
+
+    def test_remote_agent_records_duration_only_without_token_usage(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.invoke_remote_agent(
+            "openai",
+            agent_name="remote-agent",
+            request_model="gpt-4o",
+        )
+        invocation.input_tokens = 12
+        invocation.output_tokens = 8
+        invocation.stop()
+
+        metrics = self._harvest_metrics()
+        duration_point = metrics["gen_ai.client.invoke_agent.duration"][0]
+        self.assertEqual(
+            duration_point.attributes[GenAI.GEN_AI_AGENT_NAME], "remote-agent"
+        )
+        self.assertNotIn("gen_ai.client.token.usage", metrics)
 
     def _harvest_metrics(self):
         metrics = self.get_sorted_metrics()
