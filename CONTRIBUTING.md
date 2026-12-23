@@ -51,10 +51,16 @@ suffix during development (`1.0b0.dev`); the release workflow drops it.
 
 ### 1. Set up the environment
 
-Install all packages and dev tools into a single workspace virtual environment:
+Install all workspace packages, dev tools, and non-conflicting target libraries into a single workspace virtual environment:
 
 ```sh
 uv sync --frozen --all-packages
+```
+
+The `crewai`, `openai-agents`, and `qwenpaw` `instruments` extras conflict and are omitted above. To sync the workspace environment to a single instrumentation package and its target library instead (outside `tox`), pass `--package` and `--extra instruments`:
+
+```sh
+uv sync --frozen --package opentelemetry-instrumentation-genai-openai-agents --extra instruments
 ```
 
 ### 2. Lint
@@ -263,9 +269,15 @@ For more information about the maintainer role, see the [community repository](h
 
 - [Dylan Russell](https://github.com/DylanRussell), Google
 - [Mike Goldsmith](https://github.com/MikeGoldsmith), Honeycomb
-- [Keith Decker](https://github.com/keith-decker), Cisco
 - [Leighton Chen](https://github.com/lzchen), Microsoft
 - [Radhika Gupta](https://github.com/rads-1996), Microsoft
 
 For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
+
+### Emeritus
+
+- [Keith Decker](https://github.com/keith-decker), Approver
+
+For more information about the emeritus role, see the
+[community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#emeritus-maintainerapprovertriager).

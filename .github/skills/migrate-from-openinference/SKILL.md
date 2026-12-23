@@ -301,7 +301,7 @@ Update every import. Verify zero `openinference` references remain in
   `using_attributes(...)` examples, `OpenInferenceTracer` / `TraceConfig`
   configuration, and any "OpenInference semconv" links. Include a usage snippet
   importing from `opentelemetry.instrumentation.genai.<lib>`, a pointer to
-  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`, and a pointer to
+  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`, and a pointer to
   `tests/conformance/` and the package's minimal usage examples.
 
 ### 4. Drop OpenInference plumbing
@@ -525,7 +525,7 @@ is ERROR.
 **`tests/requirements.{latest,oldest}.txt`** — OpenInference typically has its own
 pin file; keep only the third-party version pins (`openai==`,
 `anthropic==`, …). 
-Add current `util/opentelemetry-util-genai` and `instrumentation/opentelemetry-instrumentation-genai-<lib>` to the latest; for the oldest, use the oldest version of `opentelemetry-util-genai` that works (there is none released yet, but check).
+Add current `util/opentelemetry-util-genai` and `instrumentation/opentelemetry-instrumentation-genai-<lib>` to the latest; for the oldest, install `-e util/opentelemetry-util-genai` (required by `deps-check`).
 
 ### 8. Conformance scenarios
 

@@ -37,7 +37,7 @@ Many LLM platforms support the OpenAI SDK. This means systems such as the follow
    * - `Groq <https://console.groq.com/docs/openai>`_
      - ``groq``
    * - `MistralAI <https://docs.mistral.ai/api/>`_
-     - ``mistral_ai``
+     - ``mistral``
 
 Installation
 ------------
@@ -62,7 +62,7 @@ Check out the `manual example <examples/manual>`_ for more details.
 Instrumenting all clients
 *************************
 
-When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, the Responses API, and embeddings.
+When using the instrumentor, all clients will automatically trace OpenAI operations including chat completions, legacy completions (``client.completions.create(...)``, reported as ``text_completion``), the Responses API, and embeddings.
 You can also optionally capture prompts and completions as log events.
 
 Fetching a stored response with ``client.responses.retrieve(...)`` performs no
@@ -107,7 +107,7 @@ Enabling message content
 
 Message content such as the contents of the prompt, completion, function arguments and return values
 are not captured by default. To capture message content, set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of the following values:
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of the following values:
 
 - ``span_only`` - capture content on *span* attributes.
 - ``event_only`` - capture content on *event* attributes.
@@ -132,7 +132,7 @@ Uploading prompts and completions
 
 To enable the built-in upload hook, set:
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to an ``fsspec``-compatible URI/path
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``).
 

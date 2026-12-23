@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import io
 import json
 import os
 from typing import Any
@@ -13,6 +16,7 @@ import aiobotocore.session
 import pytest
 import pytest_asyncio
 from aiobotocore.response import StreamingBody as AioStreamingBody
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from opentelemetry import trace
@@ -31,7 +35,17 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from .bedrock_bodies import (
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_REQUEST,
+    LLAMA_MODEL_ID,
+    LLAMA_REQUEST,
+    TITAN_MODEL_ID,
+    TITAN_REQUEST,
+)
 
 MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
 NOVA_MODEL_ID = "amazon.nova-micro-v1:0"
@@ -478,7 +492,6 @@ async def test_async_converse_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "converse_stream",
@@ -491,17 +504,59 @@ async def test_async_converse_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["stream"] as stream:
+            with contextlib.closing(response["stream"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert spans[0].status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_converse_stream_async_with_success(
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_converse_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": _MockAsyncEventStream(CONVERSE_STREAM_EVENTS)},
+        modelId=NOVA_MODEL_ID,
+        messages=[],
+    ):
+        stream = (
+            await async_bedrock_client.converse_stream(
+                modelId=NOVA_MODEL_ID, messages=[]
+            )
+        )["stream"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+
+
+@pytest.mark.asyncio
+async def test_async_converse_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -518,7 +573,7 @@ async def test_async_converse_stream_async_with_success(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
-        async with response["stream"] as stream:
+        with contextlib.closing(response["stream"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
 
@@ -1237,7 +1292,6 @@ async def test_async_invoke_model_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1252,17 +1306,59 @@ async def test_async_invoke_model_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["body"] as stream:
+            with contextlib.closing(response["body"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert spans[0].status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_invoke_model_stream_async_with_success(
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_invoke_model_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)},
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        stream = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                modelId=MODEL_ID, body="{}"
+            )
+        )["body"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -1281,7 +1377,7 @@ async def test_async_invoke_model_stream_async_with_success(
             )
         )
 
-        async with response["body"] as stream:
+        with contextlib.closing(response["body"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(INVOKE_MODEL_STREAM_EVENTS)
 
@@ -1640,3 +1736,94 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
     assert seen == [span.context.span_id]
     assert content.seen
     assert set(content.seen) == {span.context.span_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
+async def test_async_invoke_model_records_the_file_like_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Request attributes come from the body the async client's SDK read."""
+    response = await async_bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+async def test_async_invoke_model_stream_records_the_file_like_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The async streaming API records the request attributes too."""
+    response = await async_bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID,
+        body=io.BytesIO(LLAMA_REQUEST),
+    )
+    async for _ in response["body"]:
+        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_embedding_request_body_is_recorded")
+async def test_async_embedding_request_body_is_recorded(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The async client reads the embedding body the same way."""
+    response = await async_bedrock_client.invoke_model(
+        modelId=TITAN_MODEL_ID,
+        body=io.BytesIO(TITAN_REQUEST),
+    )
+    await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 512
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_a_failed_call_keeps_the_provider_error_and_the_body"
+)
+async def test_async_invoke_model_keeps_the_provider_error_and_the_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A failed call keeps the provider's error and still extracts."""
+    with pytest.raises(ClientError) as raised:
+        await async_bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is trace.StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3

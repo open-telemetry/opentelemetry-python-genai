@@ -3,6 +3,7 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import json
 import logging
 import os
 
@@ -24,6 +25,7 @@ except ImportError:
     not_given = NOT_GIVEN
 
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.openai import patch
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -31,12 +33,8 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
-from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -45,6 +43,8 @@ from .test_utils import (
     CACHEABLE_MESSAGES,
     DEFAULT_MODEL,
     EXPECTED_TOOL_DEFINITIONS,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     MULTIMODAL_EXPECTED_INPUT_MESSAGES,
     MULTIMODAL_PROMPT,
     REASONING_MODEL,
@@ -407,7 +407,7 @@ def test_chat_completion_bad_endpoint(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -452,7 +452,7 @@ def test_chat_completion_404(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.inference.duration"
         ),
         None,
     )
@@ -514,12 +514,7 @@ def test_chat_completion_extra_params(
     )
     assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
 
-    request_service_tier_attr_key = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
-    )
-    assert spans[0].attributes[request_service_tier_attr_key] == "default"
+    assert spans[0].attributes[GEN_AI_REQUEST_SERVICE_TIER] == "default"
 
     output_type_attr_key = (
         GenAIAttributes.GEN_AI_OUTPUT_TYPE
@@ -533,6 +528,22 @@ def test_chat_completion_extra_params(
     assert (
         spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_CHOICE_COUNT] == 2
     )
+
+
+def test_chat_completion_records_auto_service_tier(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_chat_completion_auto_service_tier.yaml"):
+        openai_client.chat.completions.create(
+            messages=USER_ONLY_PROMPT,
+            model=DEFAULT_MODEL,
+            stream=False,
+            extra_body={"service_tier": "auto"},
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 def test_chat_completion_n_1_is_not_reported(
@@ -1348,6 +1359,7 @@ def test_chat_completion_streaming(
         response_stream_usage.prompt_tokens,
         response_stream_usage.completion_tokens,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert_cache_attributes(spans[0], response_stream_usage)
     assert_reasoning_attributes(spans[0], response_stream_usage)
 
@@ -2159,6 +2171,222 @@ def assert_no_invalid_type_warning(caplog):
     assert "Invalid type" not in caplog.text
 
 
+_REQUEST_TEST_COMPLETION = {
+    "id": "chatcmpl-generator-test",
+    "object": "chat.completion",
+    "created": 1234567890,
+    "model": "gpt-4o-mini",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "Hi!"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    },
+}
+
+
+def test_chat_completion_messages_generator_reaches_sdk(
+    span_exporter, instrument_with_content
+):
+    """A one-shot ``messages`` iterator must still reach the SDK.
+
+    Served by a mock transport rather than a cassette, because the assertion is
+    about the request body the SDK sends.
+    """
+    seen = {}
+    test_messages = [
+        {"role": "user", "content": "Hello from generator"},
+    ]
+
+    def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=(msg for msg in test_messages),
+    )
+
+    assert seen["body"]["messages"] == test_messages
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert "gen_ai.input.messages" in spans[0].attributes
+    assert_messages_attribute(
+        spans[0].attributes["gen_ai.input.messages"],
+        [
+            {
+                "role": "user",
+                "parts": [{"type": "text", "content": "Hello from generator"}],
+            }
+        ],
+    )
+
+
+def test_chat_completion_streaming_messages_generator(
+    span_exporter, instrument_with_content
+):
+    """A ``messages`` generator with ``stream=True`` reaches the SDK and is recorded."""
+    seen = {}
+
+    def respond(request):
+        seen["body"] = json.loads(request.content)
+        body = (
+            'data: {"id":"chatcmpl-1","object":"chat.completion.chunk",'
+            '"created":1,"model":"gpt-4o-mini","choices":[{"index":0,'
+            '"delta":{"role":"assistant","content":"Hi!"},'
+            '"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    test_messages = [{"role": "user", "content": "hello"}]
+    stream = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=(msg for msg in test_messages),
+        stream=True,
+    )
+    for _ in stream:
+        pass
+
+    assert seen["body"]["messages"] == test_messages
+    (span,) = span_exporter.get_finished_spans()
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [{"role": "user", "parts": [{"type": "text", "content": "hello"}]}],
+    )
+
+
+def test_chat_completion_tools_generator_reaches_sdk(
+    span_exporter, instrument_with_content
+):
+    """A one-shot ``tools`` iterator must still reach the SDK.
+
+    Served by a mock transport rather than a cassette, because the assertion is
+    about the request body the SDK sends.
+    """
+    seen = {}
+    test_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Weather?"}],
+        tools=(tool for tool in [test_tool]),
+    )
+
+    assert seen["body"]["tools"] == [test_tool]
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_messages_attribute(
+        spans[0].attributes["gen_ai.tool.definitions"],
+        [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Get the weather",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+
+
+def test_chat_completion_generator_no_content_transparency(
+    span_exporter, instrument_no_content, monkeypatch
+):
+    """When content capture is disabled, generator inputs must reach the SDK
+    unmaterialized by instrumentation and recorded spans must not contain content attributes."""
+    extracted = []
+    monkeypatch.setattr(
+        patch, "_prepare_input_messages", lambda m: extracted.append(m) or []
+    )
+    monkeypatch.setattr(
+        patch, "_prepare_tool_definitions", lambda t: extracted.append(t)
+    )
+    seen = {}
+    test_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    def messages():
+        message = {"role": "user", "content": ""}
+        for text in ("first", "second"):
+            message["content"] = text
+            yield message
+
+    def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=messages(),
+        tools=(tool for tool in [test_tool]),
+    )
+
+    assert seen["body"]["messages"] == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
+    assert seen["body"]["tools"] == [test_tool]
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert "gen_ai.input.messages" not in spans[0].attributes
+    assert "gen_ai.tool.definitions" not in spans[0].attributes
+    assert extracted == []
+
+
 def test_chat_completion_malformed_messages_reach_the_client(
     span_exporter, instrument_with_content
 ):
@@ -2175,4 +2403,191 @@ def test_chat_completion_malformed_messages_reach_the_client(
         span.attributes[ErrorAttributes.ERROR_TYPE]
         == "openai.APIConnectionError"
     )
+    assert not trace.get_current_span().get_span_context().is_valid
+
+
+def test_chat_completion_messages_generator_reusing_mutable_dict(
+    span_exporter, instrument_with_content
+):
+    """A generator that yields the same mutated dict must record each yielded value.
+
+    Capturing as the SDK consumes preserves what was actually sent; eager
+    list() materialization would record only the last mutation for every
+    message.
+    """
+
+    seen = {}
+
+    def respond(request):
+        seen["messages"] = json.loads(request.content)["messages"]
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    def messages():
+        message = {"role": "user", "content": ""}
+        for text in ("first", "second"):
+            message["content"] = text
+            yield message
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(model="gpt-4o-mini", messages=messages())
+
+    assert seen["messages"] == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {"role": "user", "parts": [{"type": "text", "content": text}]}
+            for text in ("first", "second")
+        ],
+    )
+
+
+def test_chat_completion_nested_content_iterator_captured(
+    span_exporter, instrument_with_content
+):
+    """An iterator nested inside a message dict is captured per yielded value."""
+    seen = {}
+
+    def respond(request):
+        seen.setdefault("bodies", []).append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {
+                "role": "user",
+                "content": ({"type": "text", "text": t} for t in ("a", "b")),
+            },
+        ],
+    )
+
+    (body,) = seen["bodies"]
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "b"},
+    ]
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": text} for text in ("a", "b")
+                ],
+            }
+        ],
+    )
+
+
+def test_chat_completion_empty_messages_generator(
+    span_exporter, instrument_with_content
+):
+    def respond(request):
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=iter([]),
+    )
+
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert "gen_ai.input.messages" not in span.attributes
+
+
+def test_chat_completion_generator_sdk_error_records_captured_values(
+    span_exporter, instrument_with_content
+):
+    """Values the SDK consumed before failing are still recorded."""
+
+    def respond(request):
+        return httpx.Response(
+            200,
+            json=_REQUEST_TEST_COMPLETION,
+        )
+
+    def messages():
+        yield {"role": "user", "content": "before the failure"}
+        raise RuntimeError("generator exploded")
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(RuntimeError, match="generator exploded"):
+        client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages(),
+        )
+
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {
+                "role": "user",
+                "parts": [{"type": "text", "content": "before the failure"}],
+            }
+        ],
+    )
+
+
+def test_chat_completion_response_processing_error_ends_span(
+    span_exporter, instrument_with_content, monkeypatch
+):
+    def respond(request):
+        return httpx.Response(200, json=_REQUEST_TEST_COMPLETION)
+
+    def raise_on_response(*args, **kwargs):
+        raise RuntimeError("response processing failed")
+
+    monkeypatch.setattr(
+        "opentelemetry.instrumentation.genai.openai.patch._set_response_properties",
+        raise_on_response,
+    )
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(RuntimeError, match="response processing failed"):
+        client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
     assert not trace.get_current_span().get_span_context().is_valid

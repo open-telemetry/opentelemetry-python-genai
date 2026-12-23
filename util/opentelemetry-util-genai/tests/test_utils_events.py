@@ -104,6 +104,8 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         invocation.max_tokens = 100
         invocation.response_model_name = "response-model"
         invocation.response_id = "event-response-id"
+        invocation.request_service_tier = "flex"
+        invocation.response_service_tier = "flex"
         invocation.input_tokens = 10
         invocation.output_tokens = 20
         invocation.output_messages = [_create_output_message("test response")]
@@ -131,6 +133,8 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         self.assertEqual(attrs[GenAI.GEN_AI_REQUEST_MAX_TOKENS], 100)
         self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_MODEL], "response-model")
         self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_ID], "event-response-id")
+        self.assertEqual(attrs["gen_ai.request.service_tier"], "flex")
+        self.assertEqual(attrs["gen_ai.response.service_tier"], "flex")
         self.assertEqual(attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 10)
         self.assertEqual(attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 20)
 
@@ -770,6 +774,10 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
                 lambda: handler.invoke_local_agent(),
                 "gen_ai.invoke_agent.exception",
             ),
+            "workflow": (
+                lambda: handler.workflow("workflow"),
+                "gen_ai.invoke_agent.exception",
+            ),
         }
         for name, (start, event_name) in operations.items():
             with self.subTest(operation=name):
@@ -800,13 +808,6 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
                 self.assertTrue(
                     stacktrace.endswith("RateLimitError: rate limit reached\n")
                 )
-
-    def test_failed_workflow_emits_no_exception_event(self):
-        with self.assertRaises(RateLimitError):
-            with self.telemetry_handler.workflow("workflow"):
-                _raise_rate_limit()
-
-        self.assertEqual(self._any_exception_events(), [])
 
     def test_no_exception_event_without_a_raised_exception(self):
         failures = {

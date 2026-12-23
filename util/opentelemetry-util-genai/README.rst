@@ -12,9 +12,19 @@ Key Components
 - ``TelemetryHandler`` -- manages LLM invocation lifecycles (spans, metrics, events)
 - ``InferenceInvocation`` and message types (``TextPart``, ``ReasoningPart``, ``BlobPart``, etc.) -- structured data model for GenAI interactions
 - ``CompletionHook`` -- protocol for uploading content to external storage (built-in ``fsspec`` support)
-- Metrics -- ``gen_ai.client.operation.duration`` and ``gen_ai.client.token.usage`` histograms, plus
-  the streaming timing histograms ``gen_ai.client.operation.time_to_first_chunk`` and
-  ``gen_ai.client.operation.time_per_output_chunk``, recorded for streamed inference calls
+- Metrics -- ``gen_ai.client.inference.duration``, ``gen_ai.client.embeddings.duration``,
+  ``gen_ai.client.invoke_agent.duration``, ``gen_ai.retrieval.duration``,
+  and ``gen_ai.client.operation.duration`` histograms.
+  ``gen_ai.client.token.usage`` and its ``gen_ai.token.type`` dimension are replaced
+  by ``gen_ai.client.inference.usage.*`` counters for aggregate inference usage,
+  ``gen_ai.client.inference.operation.input_tokens`` and
+  ``gen_ai.client.inference.operation.output_tokens`` histograms for per-operation
+  distributions, and the ``gen_ai.client.embeddings.operation.input_tokens``
+  histogram for embeddings. Update token queries to these instruments.
+  Streamed inference also records
+  ``gen_ai.client.inference.time_to_first_chunk`` and
+  ``gen_ai.client.inference.time_per_output_chunk``. Update queries for those
+  two histograms from the old ``gen_ai.client.operation.*`` names.
 
 
 Usage
@@ -187,12 +197,17 @@ Environment Variables
 
 Message content capture can be configured through the environment or programmatically.
 By default, message content will not be captured.
-Set the environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of:
+Set the environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of:
 
 - ``NO_CONTENT``: Do not capture message content (default).
 - ``SPAN_ONLY``: Capture message content in spans only.
 - ``EVENT_ONLY``: Capture message content in events only.
 - ``SPAN_AND_EVENT``: Capture message content in both spans and events.
+
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` is deprecated and remains
+supported as a fallback when ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` is
+unset or empty (when both are set, ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``
+takes precedence).
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``TelemetryHandler``.
@@ -219,9 +234,10 @@ To suppress these events while keeping a ``LoggerProvider`` active, configure yo
 <https://github.com/open-telemetry/opentelemetry-python-genai/tree/main/examples/suppress-inference-event>`_).
 
 When content capture is enabled, ``BlobPart.content`` carries raw ``bytes`` inside structured
-``AnyValue`` message dictionaries on both spans and log events. To truncate large ``bytes`` (and
-``str``) values without corrupting the surrounding message structure, set
-``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
+``AnyValue`` message dictionaries on both spans and log events, or may be ``None`` (omitted when
+serialized) if an instrumentation observes an inline blob without capturing its payload bytes. To
+truncate large ``bytes`` (and ``str``) values without corrupting the surrounding message structure,
+set ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT``, ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``SpanLimits(max_span_attribute_length=...)``, or
 ``OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`` /
 ``LogRecordLimits(max_log_record_attribute_length=...)``. Truncating ``bytes`` /
@@ -243,7 +259,9 @@ information. The event is not emitted for failures reported without an exception
 Completion Hook / Upload
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK``: Name of the completion hook entry point to load (e.g. ``upload``).
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK``: Name of the completion hook entry point to load (e.g. ``upload``).
+  ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` is deprecated and remains supported as a fallback when
+  ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` is unset or empty.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH``: An ``fsspec``-compatible URI/path for uploading prompts and completions
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``). Required when using the ``upload`` hook.
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT``: Format for uploaded data -- ``json`` (default) or ``jsonl``.
@@ -389,7 +407,7 @@ Additional capabilities are provided via optional extras:
       pip install opentelemetry-util-genai[wrapt]
 
 - ``upload`` -- Installs ``fsspec`` for the built-in ``upload`` completion hook
-  (``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``) to upload captured prompts and
+  (``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``) to upload captured prompts and
   completions to local or cloud object storage::
 
       pip install opentelemetry-util-genai[upload]

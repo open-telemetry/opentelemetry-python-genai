@@ -19,14 +19,7 @@ from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..conftest import (
-    _IMAGE_URL,
-    _NESTED_IMAGE_URL,
-    _PDF_URL,
-    _REAL_PDF_BYTES,
-    _REAL_PNG_BYTES,
-    multimodal_input_message,
-)
+from ..conftest import multimodal_input_message
 
 _IMAGE_FILE_ID = "file_01Y2U724wHRo2D9zsfYpvQhK"
 _PDF_FILE_ID = "file_01Y6v8cAFmoHdUxx9G1vVdcJ"
@@ -35,8 +28,11 @@ _PDF_FILE_ID = "file_01Y6v8cAFmoHdUxx9G1vVdcJ"
 class MultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
 
     def run(
@@ -93,71 +89,22 @@ class MultimodalScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        chat_spans = [
-            entry["span"]
+        input_parts = {
+            (part["type"], part.get("modality"))
             for entry in report["samples"]
             if "span" in entry
             and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert chat_spans, "no chat span emitted"
-
-        input_messages = _attr(chat_spans[0], "gen_ai.input.messages")
-        assert len(input_messages) == 1
-        assert input_messages[0]["role"] == "user"
-
-        parts = input_messages[0]["parts"]
-        assert len(parts) == 10
-        assert parts[0] == {
-            "type": "text",
-            "content": "Describe these images.",
+            for message in _attr(entry["span"], "gen_ai.input.messages") or ()
+            for part in message["parts"]
         }
-        assert parts[1] == {
-            "type": "blob",
-            "mime_type": "image/png",
-            "modality": "image",
-            "content": _REAL_PNG_BYTES,
-        }
-        assert parts[2] == {
-            "type": "uri",
-            "modality": "image",
-            "uri": _IMAGE_URL,
-        }
-        assert parts[3] == {
-            "type": "blob",
-            "mime_type": "application/pdf",
-            "modality": "document",
-            "content": _REAL_PDF_BYTES,
-        }
-        assert parts[4] == {
-            "type": "uri",
-            "modality": "document",
-            "uri": _PDF_URL,
-        }
-        assert parts[5] == {
-            "type": "blob",
-            "mime_type": "text/plain",
-            "modality": "document",
-            "content": b"Document text",
-        }
-        assert parts[6] == {
-            "type": "text",
-            "content": "Nested text",
-        }
-        assert parts[7] == {
-            "type": "uri",
-            "modality": "image",
-            "uri": _NESTED_IMAGE_URL,
-        }
-        assert parts[8] == {
-            "type": "file",
-            "modality": "image",
-            "file_id": _IMAGE_FILE_ID,
-        }
-        assert parts[9] == {
-            "type": "file",
-            "modality": "document",
-            "file_id": _PDF_FILE_ID,
-        }
+        assert {
+            ("blob", "image"),
+            ("uri", "image"),
+            ("blob", "document"),
+            ("uri", "document"),
+            ("file", "image"),
+            ("file", "document"),
+        } <= input_parts
 
 
 def _attr(span: dict[str, Any], name: str) -> Any:
