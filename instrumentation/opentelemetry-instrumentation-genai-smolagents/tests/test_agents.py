@@ -86,6 +86,8 @@ def test_tool_calling_agent_with_image(
     assert sorted(filter(None, _operations(spans))) == ["invoke_agent"]
     assert agent_span.name == "invoke_agent ToolCallingAgent"
     assert agent_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "ToolCallingAgent"
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 1102
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 34
 
     agent_inputs = parse_messages(agent_span, GenAI.GEN_AI_INPUT_MESSAGES)
     assert agent_inputs[0]["role"] == "user"
