@@ -64,6 +64,7 @@ from opentelemetry.util.genai.types import (
 from opentelemetry.util.genai.utils import (
     bind_arguments,
     get_argument,
+    get_signature,
     object_to_any_value,
 )
 
@@ -135,6 +136,12 @@ class _ForwardCallable(Protocol):
     """Typed view of forward() (DSPy leaves **kwargs untyped)."""
 
     def forward(self, *args: Any, **kwargs: Any) -> object: ...
+
+
+class _ReActCallable(_ForwardCallable, Protocol):
+    """Typed view of ReAct forward()/aforward() (DSPy leaves **input_args untyped)."""
+
+    def aforward(self, *args: Any, **kwargs: Any) -> object: ...
 
 
 class _SettingsWithRM(Protocol):
@@ -303,26 +310,11 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
             self, call_id: str, instance: Any, inputs: dict[str, Any]
         ) -> None:
             if isinstance(instance, ReAct):
-                raw_args: tuple[Any, ...] = inputs["args"]
-                raw_kwargs: dict[str, Any] = inputs["kwargs"]
-                if raw_args:
-                    # Read forward on the class; Module.__getattribute__ warns
-                    # when accessing instance.forward outside __call__.
-                    bound_inputs = bind_arguments(
-                        cast(_ForwardCallable, type(instance)).forward,
-                        (instance, *raw_args),
-                        raw_kwargs,
-                    )
-                    if bound_inputs.get("self") is instance:
-                        del bound_inputs["self"]
-                    if "input_args" not in raw_kwargs and is_mapping(
-                        extra := bound_inputs.get("input_args")
-                    ):
-                        del bound_inputs["input_args"]
-                        bound_inputs.update(extra)
-                    agent_inputs: Mapping[str, object] = bound_inputs
-                else:
-                    agent_inputs = raw_kwargs
+                raw_args: tuple[object, ...] = inputs["args"]
+                raw_kwargs: dict[str, object] = inputs["kwargs"]
+                agent_inputs = _bind_react_inputs(
+                    instance, raw_args, raw_kwargs
+                )
                 agent_invocation = _start_agent_invocation(
                     handler, instance, agent_inputs
                 )
@@ -702,6 +694,38 @@ def _start_tool_invocation(
             _extract_tool_arguments(instance, kwargs)
         )
     return invocation
+
+
+def _bind_react_inputs(
+    instance: ReAct,
+    raw_args: tuple[object, ...],
+    raw_kwargs: Mapping[str, object],
+) -> Mapping[str, object]:
+    if not raw_args:
+        return raw_kwargs
+    # Read forward/aforward on the class; Module.__getattribute__ warns
+    # when accessing instance.forward outside __call__.
+    cls = cast(_ReActCallable, type(instance))
+    for method in (cls.forward, cls.aforward):
+        try:
+            sig = get_signature(method)
+            bound = sig.bind(instance, *raw_args, **raw_kwargs)
+        except (TypeError, ValueError):
+            continue
+        bound_inputs: dict[str, object] = dict(bound.arguments)
+        first_param = next(iter(sig.parameters), None)
+        if (
+            first_param is not None
+            and bound_inputs.get(first_param) is instance
+        ):
+            del bound_inputs[first_param]
+        for param in sig.parameters.values():
+            if param.kind is inspect.Parameter.VAR_KEYWORD and is_mapping(
+                extra := bound_inputs.pop(param.name, None)
+            ):
+                bound_inputs.update(extra)
+        return bound_inputs
+    return raw_kwargs
 
 
 def _start_agent_invocation(

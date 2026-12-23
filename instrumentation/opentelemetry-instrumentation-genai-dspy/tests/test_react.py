@@ -843,16 +843,23 @@ async def test_react_parse_error_and_context_window_exceeded(
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
 
 
-def test_react_subclass_positional_forward_args(
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_react_subclass_positional_forward_args(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
     caplog: pytest.LogCaptureFixture,
+    use_async: bool,
 ) -> None:
-    class PositionalReAct(dspy.ReAct):
+    class PositionalSyncReAct(dspy.ReAct):
         def forward(self, question: str) -> dspy.Prediction:
             return super().forward(question=question)
+
+    class PositionalAsyncReAct(dspy.ReAct):
+        async def aforward(self, question: str) -> dspy.Prediction:
+            return await super().aforward(question=question)
 
     with (
         caplog.at_level("WARNING"),
@@ -864,11 +871,25 @@ def test_react_subclass_positional_forward_args(
             content_capture="SPAN_ONLY",
         ),
     ):
-        tool = dspy.Tool(add, name="add", desc="Add two numbers.")
-        react = PositionalReAct("question -> answer", tools=[tool])
-        react.react = MockSyncPredict()
-        res = react("What is 2 + 2?")
-        assert res.answer == "4"
+        if use_async:
+            tool = dspy.Tool(
+                async_multiply, name="multiply", desc="Multiply numbers."
+            )
+            react: dspy.ReAct = PositionalAsyncReAct(
+                "question -> answer", tools=[tool]
+            )
+            react.react = MockAsyncPredict()
+            res = await react.acall("What is 3 * 5?")
+            expected_input = "What is 3 * 5?"
+            expected_answer = "15"
+        else:
+            tool = dspy.Tool(add, name="add", desc="Add two numbers.")
+            react = PositionalSyncReAct("question -> answer", tools=[tool])
+            react.react = MockSyncPredict()
+            res = react("What is 2 + 2?")
+            expected_input = "What is 2 + 2?"
+            expected_answer = "4"
+        assert res.answer == expected_answer
 
     assert not any("module.forward" in rec.message for rec in caplog.records)
     agent_spans = [
@@ -881,4 +902,4 @@ def test_react_subclass_positional_forward_args(
         GenAI.GEN_AI_INPUT_MESSAGES
     )
     assert input_msgs is not None
-    assert input_msgs[0]["parts"][0]["content"] == "What is 2 + 2?"
+    assert input_msgs[0]["parts"][0]["content"] == expected_input
