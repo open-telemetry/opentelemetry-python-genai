@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     )
     from anthropic.resources.messages import AsyncMessages, Messages
     from anthropic.types import (
+        JSONOutputFormatParam,
         Message,
         MessageParam,
         MetadataParam,
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
         Usage,
     )
     from anthropic.types.beta import (
+        BetaJSONOutputFormatParam,
         BetaMessage,
         BetaMessageParam,
         BetaMetadataParam,
@@ -278,20 +280,29 @@ def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
 
 
-def _output_type_from_format_mapping(format_spec: object) -> str | None:
-    format_spec = _none_if_unset(format_spec)
-    if isinstance(format_spec, Mapping):
-        format_type = cast("Mapping[object, object]", format_spec).get("type")
-        if format_type == "json_schema":
-            return GenAIAttributes.GenAiOutputTypeValues.JSON.value
+def _output_type_from_format_mapping(
+    format_spec: JSONOutputFormatParam
+    | BetaJSONOutputFormatParam
+    | Mapping[str, object]
+    | None,
+) -> str | None:
+    if format_spec is not None and format_spec.get("type") == "json_schema":
+        return GenAIAttributes.GenAiOutputTypeValues.JSON.value
     return None
 
 
-def _extract_output_type_from_config(output_config: object) -> str | None:
-    config = _none_if_unset(output_config)
-    if isinstance(config, Mapping):
+def _extract_output_type_from_config(
+    output_config: OutputConfigParam
+    | BetaOutputConfigParam
+    | Mapping[str, object]
+    | None,
+) -> str | None:
+    if output_config is None:
+        return None
+    format_spec = _none_if_unset(output_config.get("format"))
+    if isinstance(format_spec, Mapping):
         return _output_type_from_format_mapping(
-            cast("Mapping[object, object]", config).get("format")
+            cast("Mapping[str, object]", format_spec)
         )
     return None
 
@@ -327,8 +338,10 @@ def extract_params(  # pylint: disable=too-many-locals
     top_k = _none_if_unset(top_k)
     top_p = _none_if_unset(top_p)
     service_tier = _none_if_unset(service_tier)
-    effective_output_config: object = output_config
-    effective_extra_output_format: object = None
+    effective_output_config: (
+        OutputConfigParam | BetaOutputConfigParam | Mapping[str, object] | None
+    ) = _none_if_unset(output_config)
+    effective_extra_output_format: Mapping[str, object] | None = None
     output_config_overridden = False
 
     if isinstance(extra_body, Mapping):
@@ -366,10 +379,20 @@ def extract_params(  # pylint: disable=too-many-locals
         # output_config key in extra_body replaces any named output_config or
         # parsed output_format completely.
         if "output_config" in body:
-            effective_output_config = body["output_config"]
+            body_output_config = _none_if_unset(body["output_config"])
+            effective_output_config = (
+                cast("Mapping[str, object]", body_output_config)
+                if isinstance(body_output_config, Mapping)
+                else None
+            )
             output_config_overridden = True
         if "output_format" in body:
-            effective_extra_output_format = body["output_format"]
+            body_output_format = _none_if_unset(body["output_format"])
+            effective_extra_output_format = (
+                cast("Mapping[str, object]", body_output_format)
+                if isinstance(body_output_format, Mapping)
+                else None
+            )
 
     output_type = _extract_output_type_from_config(effective_output_config)
     if output_type is None and not output_config_overridden:
