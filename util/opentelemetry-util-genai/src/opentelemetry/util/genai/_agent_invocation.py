@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 
 from opentelemetry.context import Context
 from opentelemetry.logs import Logger
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._agent_context import with_agent_name
 from opentelemetry.util.genai._agent_invocation_context import (
@@ -24,7 +23,10 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
     get_content_attributes,
 )
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     InputMessage,

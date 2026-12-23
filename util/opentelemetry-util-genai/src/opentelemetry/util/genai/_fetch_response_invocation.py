@@ -9,7 +9,6 @@ from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._inference_invocation import (
     _GEN_AI_RESPONSE_SERVICE_TIER,
@@ -22,7 +21,10 @@ from opentelemetry.util.genai._invocation import (
     _resolve_suppressed_content_and_hook,
     get_content_attributes,
 )
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     ErrorTypeResolver,

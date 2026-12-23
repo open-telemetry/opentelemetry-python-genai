@@ -21,7 +21,6 @@ from opentelemetry.context import (
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.metrics import Histogram
-from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import (
     Span,
     SpanKind,
@@ -35,7 +34,10 @@ from opentelemetry.util.genai._conversation_context import (
     with_conversation_id,
 )
 from opentelemetry.util.genai._instruments import _Instruments
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.error import (
+    attributes as error_attributes,
+)
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,

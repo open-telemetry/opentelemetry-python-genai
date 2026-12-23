@@ -3,3 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Code generated from OpenTelemetry GenAI semantic conventions. DO NOT EDIT.
 {%- endmacro %}
+
+{% macro docstring(text) -%}
+"""{{ text | trim | replace("\\", "\\\\") | replace('"""', '\\"\\"\\"') }}"""
+{%- endmacro %}

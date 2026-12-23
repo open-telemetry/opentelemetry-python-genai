@@ -7,33 +7,6 @@ from __future__ import annotations
 from enum import Enum
 from typing import Final
 
-A2A_MESSAGE_ID: Final[str] = "a2a.message.id"
-"""The unique identifier of the A2A message."""
-
-A2A_MESSAGE_REFERENCE_TASK_IDS: Final[str] = "a2a.message.reference_task_ids"
-"""Task IDs referenced by the A2A request message."""
-
-A2A_METHOD_NAME: Final[str] = "a2a.method.name"
-"""The name of the A2A request method."""
-
-A2A_PROTOCOL_VERSION: Final[str] = "a2a.protocol.version"
-"""The version of the A2A protocol used."""
-
-A2A_TASK_ID: Final[str] = "a2a.task.id"
-"""The unique identifier of an A2A task."""
-
-A2A_TASK_STATE: Final[str] = "a2a.task.state"
-"""The state of an A2A task."""
-
-A2A_TENANT: Final[str] = "a2a.tenant"
-"""The opaque routing identifier of the target [A2A tenant](https://github.com/a2aproject/A2A/blob/main/docs/topics/multi-tenancy.md)."""
-
-AWS_BEDROCK_GUARDRAIL_ID: Final[str] = "aws.bedrock.guardrail.id"
-"""The unique identifier of the AWS Bedrock Guardrail. A [guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html) helps safeguard and prevent unwanted behavior from model responses or user messages."""
-
-AWS_BEDROCK_KNOWLEDGE_BASE_ID: Final[str] = "aws.bedrock.knowledge_base.id"
-"""The unique identifier of the AWS Bedrock Knowledge base. A [knowledge base](https://docs.aws.amazon.com/bedrock/latest/userguide/knowledge-base.html) is a bank of information that can be queried by models to generate more relevant responses and augment prompts."""
-
 GEN_AI_AGENT_DESCRIPTION: Final[str] = "gen_ai.agent.description"
 """Free-form description of the GenAI agent provided by the application."""
 
@@ -313,82 +286,6 @@ GEN_AI_USAGE_TEXT_INPUT_TOKENS: Final[str] = "gen_ai.usage.text.input_tokens"
 GEN_AI_USAGE_TEXT_OUTPUT_TOKENS: Final[str] = "gen_ai.usage.text.output_tokens"
 """The number of text output tokens."""
 
-MCP_METHOD_NAME: Final[str] = "mcp.method.name"
-"""The name of the request or notification method."""
-
-MCP_PROTOCOL_VERSION: Final[str] = "mcp.protocol.version"
-"""The [version](https://modelcontextprotocol.io/specification/versioning) of the Model Context Protocol used."""
-
-MCP_RESOURCE_URI: Final[str] = "mcp.resource.uri"
-"""The value of the resource uri."""
-
-MCP_SESSION_ID: Final[str] = "mcp.session.id"
-"""Identifies [MCP session](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management)."""
-
-OPENAI_API_TYPE: Final[str] = "openai.api.type"
-"""The type of OpenAI API being used."""
-
-OPENAI_REQUEST_SERVICE_TIER: Final[str] = "openai.request.service_tier"
-"""The service tier requested. May be a specific tier, default, or auto."""
-
-OPENAI_RESPONSE_SERVICE_TIER: Final[str] = "openai.response.service_tier"
-"""The service tier used for the response."""
-
-OPENAI_RESPONSE_SYSTEM_FINGERPRINT: Final[str] = (
-    "openai.response.system_fingerprint"
-)
-"""A fingerprint to track any eventual change in the Generative AI environment."""
-
-
-class A2aMethodNameValues(str, Enum):
-    """Known values for `a2a.method.name`."""
-
-    SEND_MESSAGE = "SendMessage"
-    """Request to send a message to an agent and receive a non-streaming response."""
-    SEND_STREAMING_MESSAGE = "SendStreamingMessage"
-    """Request to send a message to an agent and receive a streaming response."""
-    GET_TASK = "GetTask"
-    """Request to get the current state of a task."""
-    CANCEL_TASK = "CancelTask"
-    """Request to cancel a task."""
-    SUBSCRIBE_TO_TASK = "SubscribeToTask"
-    """Request to subscribe to task updates."""
-    LIST_TASKS = "ListTasks"
-    """Request to list tasks."""
-    CREATE_TASK_PUSH_NOTIFICATION_CONFIG = "CreateTaskPushNotificationConfig"
-    """Request to create or update a task push notification configuration."""
-    GET_TASK_PUSH_NOTIFICATION_CONFIG = "GetTaskPushNotificationConfig"
-    """Request to get a task push notification configuration."""
-    LIST_TASK_PUSH_NOTIFICATION_CONFIGS = "ListTaskPushNotificationConfigs"
-    """Request to list task push notification configurations."""
-    DELETE_TASK_PUSH_NOTIFICATION_CONFIG = "DeleteTaskPushNotificationConfig"
-    """Request to delete a task push notification configuration."""
-    GET_EXTENDED_AGENT_CARD = "GetExtendedAgentCard"
-    """Request to get the extended agent card."""
-
-
-class A2aTaskStateValues(str, Enum):
-    """Known values for `a2a.task.state`."""
-
-    TASK_STATE_SUBMITTED = "TASK_STATE_SUBMITTED"
-    """The task has been submitted."""
-    TASK_STATE_WORKING = "TASK_STATE_WORKING"
-    """The task is being processed."""
-    TASK_STATE_INPUT_REQUIRED = "TASK_STATE_INPUT_REQUIRED"
-    """The task requires additional input."""
-    TASK_STATE_COMPLETED = "TASK_STATE_COMPLETED"
-    """The task completed successfully."""
-    TASK_STATE_CANCELED = "TASK_STATE_CANCELED"
-    """The task was canceled."""
-    TASK_STATE_FAILED = "TASK_STATE_FAILED"
-    """The task failed."""
-    TASK_STATE_REJECTED = "TASK_STATE_REJECTED"
-    """The task was rejected."""
-    TASK_STATE_AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"
-    """The task requires authentication."""
-    TASK_STATE_UNSPECIFIED = "TASK_STATE_UNSPECIFIED"
-    """The task state is unspecified."""
-
 
 class GenAiOperationNameValues(str, Enum):
     """Known values for `gen_ai.operation.name`."""
@@ -528,91 +425,7 @@ class GenAiTransferModeValues(str, Enum):
     """The initiator does not wait for the target to finish. The target takes control of the remaining work."""
 
 
-class McpMethodNameValues(str, Enum):
-    """Known values for `mcp.method.name`."""
-
-    NOTIFICATIONS_CANCELLED = "notifications/cancelled"
-    """Notification cancelling a previously-issued request."""
-    INITIALIZE = "initialize"
-    """Request to initialize the MCP client."""
-    NOTIFICATIONS_INITIALIZED = "notifications/initialized"
-    """Notification indicating that the MCP client has been initialized."""
-    NOTIFICATIONS_PROGRESS = "notifications/progress"
-    """Notification indicating the progress for a long-running operation."""
-    PING = "ping"
-    """Request to check that the other party is still alive."""
-    RESOURCES_LIST = "resources/list"
-    """Request to list resources available on server."""
-    RESOURCES_TEMPLATES_LIST = "resources/templates/list"
-    """Request to list resource templates available on server."""
-    RESOURCES_READ = "resources/read"
-    """Request to read a resource."""
-    NOTIFICATIONS_RESOURCES_LIST_CHANGED = (
-        "notifications/resources/list_changed"
-    )
-    """Notification indicating that the list of resources has changed."""
-    RESOURCES_SUBSCRIBE = "resources/subscribe"
-    """Request to subscribe to a resource."""
-    RESOURCES_UNSUBSCRIBE = "resources/unsubscribe"
-    """Request to unsubscribe from resource updates."""
-    NOTIFICATIONS_RESOURCES_UPDATED = "notifications/resources/updated"
-    """Notification indicating that a resource has been updated."""
-    PROMPTS_LIST = "prompts/list"
-    """Request to list prompts available on server."""
-    PROMPTS_GET = "prompts/get"
-    """Request to get a prompt."""
-    NOTIFICATIONS_PROMPTS_LIST_CHANGED = "notifications/prompts/list_changed"
-    """Notification indicating that the list of prompts has changed."""
-    TOOLS_LIST = "tools/list"
-    """Request to list tools available on server."""
-    TOOLS_CALL = "tools/call"
-    """Request to call a tool."""
-    NOTIFICATIONS_TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
-    """Notification indicating that the list of tools has changed."""
-    LOGGING_SET_LEVEL = "logging/setLevel"
-    """Request to set the logging level."""
-    NOTIFICATIONS_MESSAGE = "notifications/message"
-    """Notification indicating that a message has been received."""
-    SAMPLING_CREATE_MESSAGE = "sampling/createMessage"
-    """Request to create a sampling message."""
-    COMPLETION_COMPLETE = "completion/complete"
-    """Request to complete a prompt."""
-    ROOTS_LIST = "roots/list"
-    """Request to list roots available on server."""
-    NOTIFICATIONS_ROOTS_LIST_CHANGED = "notifications/roots/list_changed"
-    """Notification indicating that the list of roots has changed."""
-    ELICITATION_CREATE = "elicitation/create"
-    """Request from the server to elicit additional information from the user via the client"""
-
-
-class OpenaiApiTypeValues(str, Enum):
-    """Known values for `openai.api.type`."""
-
-    CHAT_COMPLETIONS = "chat_completions"
-    """The OpenAI [Chat Completions API](https://developers.openai.com/api/reference/chat-completions/overview)."""
-    RESPONSES = "responses"
-    """The OpenAI [Responses API](https://developers.openai.com/api/reference/responses/overview)."""
-
-
-class OpenaiRequestServiceTierValues(str, Enum):
-    """Known values for `openai.request.service_tier`."""
-
-    AUTO = "auto"
-    """The system will utilize scale tier credits until they are exhausted."""
-    DEFAULT = "default"
-    """The system will utilize the default scale tier."""
-
-
 __all__ = [
-    "A2A_MESSAGE_ID",
-    "A2A_MESSAGE_REFERENCE_TASK_IDS",
-    "A2A_METHOD_NAME",
-    "A2A_PROTOCOL_VERSION",
-    "A2A_TASK_ID",
-    "A2A_TASK_STATE",
-    "A2A_TENANT",
-    "AWS_BEDROCK_GUARDRAIL_ID",
-    "AWS_BEDROCK_KNOWLEDGE_BASE_ID",
     "GEN_AI_AGENT_DESCRIPTION",
     "GEN_AI_AGENT_ID",
     "GEN_AI_AGENT_NAME",
@@ -698,23 +511,10 @@ __all__ = [
     "GEN_AI_USAGE_TEXT_CACHE_READ_INPUT_TOKENS",
     "GEN_AI_USAGE_TEXT_INPUT_TOKENS",
     "GEN_AI_USAGE_TEXT_OUTPUT_TOKENS",
-    "MCP_METHOD_NAME",
-    "MCP_PROTOCOL_VERSION",
-    "MCP_RESOURCE_URI",
-    "MCP_SESSION_ID",
-    "OPENAI_API_TYPE",
-    "OPENAI_REQUEST_SERVICE_TIER",
-    "OPENAI_RESPONSE_SERVICE_TIER",
-    "OPENAI_RESPONSE_SYSTEM_FINGERPRINT",
-    "A2aMethodNameValues",
-    "A2aTaskStateValues",
     "GenAiOperationNameValues",
     "GenAiOutputTypeValues",
     "GenAiProviderNameValues",
     "GenAiResponseStatusValues",
     "GenAiTokenModalityValues",
     "GenAiTransferModeValues",
-    "McpMethodNameValues",
-    "OpenaiApiTypeValues",
-    "OpenaiRequestServiceTierValues",
 ]

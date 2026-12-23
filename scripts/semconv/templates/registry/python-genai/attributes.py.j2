@@ -3,13 +3,21 @@
 
 from __future__ import annotations
 
+{% set ns = namespace(has_enums=false) %}
+{% for attribute in ctx.attributes %}
+{% if attribute.type is mapping and attribute.type.members %}
+{% set ns.has_enums = true %}
+{% endif %}
+{% endfor %}
+{% if ns.has_enums %}
 from enum import Enum
+{% endif %}
 from typing import Final
 
 {% for attribute in ctx.attributes %}
 {{ attribute.key | screaming_snake_case }}: Final[str] = "{{ attribute.key }}"
 {% if attribute.brief %}
-"""{{ attribute.brief | trim | replace("\\", "\\\\") | replace('"""', '\\"\\"\\"') }}"""
+{{ common.docstring(attribute.brief) }}
 {% endif %}
 
 {% endfor %}
@@ -21,7 +29,7 @@ class {{ attribute.key | pascal_case }}Values(str, Enum):
 {% for member in attribute.type.members %}
     {{ member.id | screaming_snake_case }} = "{{ member.value }}"
 {% if member.brief %}
-    """{{ member.brief | trim | replace("\\", "\\\\") | replace('"""', '\\"\\"\\"') }}"""
+    {{ common.docstring(member.brief) }}
 {% endif %}
 {% endfor %}
 

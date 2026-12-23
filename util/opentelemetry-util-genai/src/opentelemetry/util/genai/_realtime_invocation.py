@@ -10,10 +10,6 @@ from typing import Final
 
 from opentelemetry.context import Context, get_current
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
-from opentelemetry.semconv.attributes import (
-    error_attributes,
-    server_attributes,
-)
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._inference_base import (
     _BaseInferenceInvocation,
@@ -25,7 +21,13 @@ from opentelemetry.util.genai._invocation import (
     _is_active_completion_hook,
     get_content_attributes,
 )
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.error import (
+    attributes as error_attributes,
+)
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,

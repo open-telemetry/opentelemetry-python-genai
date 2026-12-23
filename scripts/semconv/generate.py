@@ -33,8 +33,7 @@ def _versions() -> dict[str, str]:
     return versions
 
 
-def _default_registry() -> str:
-    versions = _versions()
+def _default_registry(versions: dict[str, str]) -> str:
     ref = versions["SEMCONV_GENAI_REF"]
     return (
         "https://github.com/open-telemetry/semantic-conventions-genai.git@"
@@ -53,14 +52,23 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    versions = _versions()
     weaver = shutil.which("weaver")
     if weaver is None:
         raise RuntimeError(
             "weaver binary not found on PATH. Install it from "
             "https://github.com/open-telemetry/weaver/releases"
         )
+    expected = versions["WEAVER_VERSION"].lstrip("v")
+    actual = subprocess.run(
+        [weaver, "--version"], capture_output=True, text=True, check=True
+    ).stdout
+    if expected not in actual:
+        raise RuntimeError(
+            f"weaver {expected} is required, found: {actual.strip()}"
+        )
 
-    registry = args.registry or _default_registry()
+    registry = args.registry or _default_registry(versions)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [

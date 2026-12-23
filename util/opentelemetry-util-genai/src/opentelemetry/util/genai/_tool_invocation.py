@@ -15,7 +15,7 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
 )
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import _NoOpCompletionHook
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,

@@ -26,7 +26,9 @@ import fsspec
 
 from opentelemetry.logs import LogRecord
 from opentelemetry.trace import Span
-from opentelemetry.util.genai._semconv import attributes as gen_ai_attributes
+from opentelemetry.util.genai._semconv.gen_ai import (
+    attributes as gen_ai_attributes,
+)
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     InputMessage,

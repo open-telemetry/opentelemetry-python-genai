@@ -28,13 +28,15 @@ from typing import (
     cast,
 )
 
-from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai._agent_invocation import RemoteAgentInvocation
 from opentelemetry.util.genai._fetch_response_invocation import (
     FetchResponseInvocation,
 )
 from opentelemetry.util.genai._inference_invocation import InferenceInvocation
 from opentelemetry.util.genai._invocation import GenAIInvocation
+from opentelemetry.util.genai._semconv.error.attributes import (
+    ErrorTypeValues,
+)
 from opentelemetry.util.genai._tool_invocation import ToolInvocation
 from opentelemetry.util.genai.utils import object_to_any_value
 

@@ -10,7 +10,6 @@ from typing import Final
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
 from opentelemetry.metrics import Histogram
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
@@ -19,7 +18,10 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
 )
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import (
     _NoOpCompletionHook,
 )

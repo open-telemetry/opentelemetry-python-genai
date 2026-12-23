@@ -7,9 +7,11 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Protocol
 
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.util.genai._invocation import GenAIInvocation
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.types import (
     InputMessage,
     MessagePart,

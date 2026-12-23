@@ -76,7 +76,7 @@ from opentelemetry.util.genai._retrieval_invocation import (
     SuppressedRetrievalInvocation,
 )
 from opentelemetry.util.genai._semconv import SCHEMA_URL as _SCHEMA_URL
-from opentelemetry.util.genai._semconv import attributes as GenAI
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
