@@ -1,0 +1,1 @@
+Record Nova `cacheReadInputTokenCount` and `cacheWriteInputTokenCount` cache token counts on `invoke_model` responses and include them in `gen_ai.usage.input_tokens`.

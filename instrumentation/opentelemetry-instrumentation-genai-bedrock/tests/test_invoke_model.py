@@ -348,6 +348,63 @@ def test_invoke_model_nova_request_settings(
     assert all(isinstance(sequence, str) for sequence in stop_sequences)
 
 
+def test_invoke_model_nova_cache_tokens(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    request_body = {
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+    }
+    response_body = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"text": "Hello!"}],
+            }
+        },
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 30,
+            "outputTokens": 12,
+            "totalTokens": 54,
+            "cacheReadInputTokenCount": 5,
+            "cacheWriteInputTokenCount": 7,
+        },
+    }
+    raw_response_bytes = json.dumps(response_body).encode("utf-8")
+    stubber = Stubber(bedrock_client)
+    stubber.add_response(
+        "invoke_model",
+        service_response={
+            "contentType": "application/json",
+            "body": StreamingBody(
+                io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+            ),
+        },
+        expected_params={
+            "modelId": "amazon.nova-micro-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model(
+            modelId="amazon.nova-micro-v1:0",
+            body=json.dumps(request_body),
+        )
+        assert response["body"].read() == raw_response_bytes
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 42
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 5
+    )
+    assert span.attributes["gen_ai.usage.cache_write.input_tokens"] == 7
+
+
 def test_invoke_model_llama(
     bedrock_client,
     instrument_with_content,
