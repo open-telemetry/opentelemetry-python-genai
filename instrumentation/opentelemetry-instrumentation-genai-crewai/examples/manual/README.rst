@@ -10,8 +10,8 @@ instrumentation for the agent's model calls.
 
 Note: `.env <.env>`_ file configures additional environment variables:
 
-- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=span_only`` configures the instrumentations to capture agent, tool and model contents on *span* attributes.
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` (commented out) - uncomment along with ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to upload prompts and completions to an ``fsspec``-compatible destination instead of recording them inline. Also uncomment the ``opentelemetry-util-genai[upload]`` line in `requirements.txt <requirements.txt>`_ and reinstall.
+- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=span_only`` configures the instrumentations to capture agent, tool and model contents on *span* attributes.
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` (commented out) - uncomment along with ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to upload prompts and completions to an ``fsspec``-compatible destination instead of recording them inline. Also uncomment the ``opentelemetry-util-genai[upload]`` line in `requirements.txt <requirements.txt>`_ and reinstall.
 
 Setup
 -----

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from collections.abc import (
@@ -67,7 +68,9 @@ class _RunScope:
     @contextmanager
     def activate(self) -> Iterator[None]:
         with ExitStack() as stack:
-            token = _active_run.set(_RunActivation(self, stack))
+            token = _active_run.set(
+                _RunActivation(self, stack, _current_task())
+            )
             stack.callback(_active_run.reset, token)
             # A stream read inside an enclosing read of the same run tree
             # already has this context current.
@@ -102,10 +105,18 @@ class _RunScope:
             self.invocations.delete_invocation_state(self.run_id)
 
 
+def _current_task() -> asyncio.Task[Any] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:  # no running event loop
+        return None
+
+
 @dataclass
 class _RunActivation:
     scope: _RunScope
     stack: ExitStack
+    task: asyncio.Task[Any] | None
 
 
 _active_run: ContextVar[_RunActivation | None] = ContextVar(
@@ -126,7 +137,9 @@ def _started(result: BaseRunManager | list[BaseRunManager]) -> None:
         # Its token belongs to this activation, never to a callback handler.
         # An enclosing composite may have attached the same context already.
         read.scope.context = context
-        if get_current() is not context:
+        # BaseLLM.agenerate starts runs in gather tasks, whose copied context
+        # can't hold a token that this activation detaches.
+        if get_current() is not context and _current_task() is read.task:
             read.stack.callback(detach, attach(context))
 
 

@@ -30,6 +30,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -364,6 +365,7 @@ def test_function_span_creates_tool_invocation() -> None:
     handler.tool.assert_called_once_with(
         name="get_weather",
         tool_type="function",
+        agent_name=None,
     )
     tool_invocation = handler.tool.return_value
     assert "gen_ai.provider.name" not in tool_invocation.metric_attributes
@@ -477,6 +479,11 @@ def test_shutdown_stops_open_invocations() -> None:
     assert len(processor._invocations) == 0
     assert not processor._agent_spans
 
+    processor.on_trace_start(_Trace("t2", "wf2"))
+    processor.on_span_start(_Span(AgentSpanData(name="agent2")))
+    assert handler.workflow.call_count == 1
+    assert handler.invoke_local_agent.call_count == 1
+
 
 def test_tool_content_captured_from_span_end(
     tracer_provider: TracerProvider,
@@ -554,6 +561,9 @@ def test_no_content_captured_when_capture_env_unset(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, raising=False
+    )
     monkeypatch.delenv(
         OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, raising=False
     )

@@ -94,8 +94,11 @@ class GenAITracingProcessor(TracingProcessor):
         self._turn_results: weakref.WeakKeyDictionary[
             Span[Any], TurnTools | None
         ] = weakref.WeakKeyDictionary()
+        self._shutdown = False
 
     def on_trace_start(self, trace: Trace) -> None:
+        if self._shutdown:
+            return
         # ``trace.name`` comes from ``RunConfig.workflow_name`` (default
         # "Agent workflow"). Callers customize it via the agents library's
         # own ``Runner.run(..., run_config=RunConfig(workflow_name=...))``;
@@ -116,6 +119,8 @@ class GenAITracingProcessor(TracingProcessor):
             invocation.stop()
 
     def on_span_start(self, span: Span[Any]) -> None:
+        if self._shutdown:
+            return
         span_data = span.span_data
         if isinstance(span_data, AgentSpanData):
             invocation = self._handler.invoke_local_agent(
@@ -124,6 +129,7 @@ class GenAITracingProcessor(TracingProcessor):
             self._invocations[span] = invocation
             self._agent_spans[span.span_id] = span
             return
+        agent_span: Span[Any] | None = None
         if span.parent_id is not None:
             agent_span = self._agent_spans.get(span.parent_id)
             if agent_span is not None:
@@ -134,9 +140,16 @@ class GenAITracingProcessor(TracingProcessor):
                 ):
                     self._turn_spans[span.span_id] = span
         if isinstance(span_data, FunctionSpanData):
+            agent_name = (
+                agent_span.span_data.name
+                if agent_span is not None
+                and isinstance(agent_span.span_data, AgentSpanData)
+                else None
+            )
             invocation = self._handler.tool(
                 name=span_data.name,
                 tool_type="function",
+                agent_name=agent_name,
             )
             self._invocations[span] = invocation
             return
@@ -144,6 +157,13 @@ class GenAITracingProcessor(TracingProcessor):
         # GuardrailSpanData, Speech/TranscriptionSpanData) create no
         # invocation. LLM-level spans come from the openai instrumentation;
         # the rest have no semconv yet.
+
+    def on_function_tool_call_id(
+        self, span: Span[FunctionSpanData], call_id: str
+    ) -> None:
+        invocation = self._invocations.get(span)
+        if isinstance(invocation, ToolInvocation):
+            invocation.tool_call_id = call_id
 
     def on_span_end(self, span: Span[Any]) -> None:
         if isinstance(
@@ -247,6 +267,7 @@ class GenAITracingProcessor(TracingProcessor):
         return self._get_agent(span.span_id) if span is not None else None
 
     def shutdown(self) -> None:
+        self._shutdown = True
         for invocation in list(self._invocations.values()):
             try:
                 invocation.stop()
