@@ -1256,3 +1256,71 @@ class TelemetryHandlerRetrievalMetricsTest(TestBase):
                 f"gen_ai.client.inference.usage.{direction}_tokens"
             ]
             self.assertEqual(usage.value, expected)
+
+    def test_inference_cache_hit_marks_span_drops_tokens_and_suppresses_metrics(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.response_model_name = "model-v1"
+        invocation.response_id = "resp-123"
+        invocation.input_tokens = 15
+        invocation.text_input_tokens = 10
+        invocation.output_tokens = 9
+        invocation.cache_read_input_tokens = 4
+        invocation.cache_write_input_tokens = 2
+        invocation.thinking_tokens = 3
+        invocation.response_cached = True
+        invocation.stop()
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0].attributes
+        self.assertIsNotNone(attrs)
+        assert attrs is not None
+        self.assertIs(attrs.get("gen_ai.response.cached"), True)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_MODEL), "model-v1")
+        self.assertEqual(attrs.get(GenAI.GEN_AI_RESPONSE_ID), "resp-123")
+        self.assertEqual(
+            [key for key in attrs if key.startswith("gen_ai.usage.")], []
+        )
+
+        self.assertEqual(self._harvest_metrics(), {})
+
+    def test_inference_response_cached_false_records_normal_telemetry(
+        self,
+    ) -> None:
+        handler = TelemetryHandler(
+            tracer_provider=self.tracer_provider,
+            meter_provider=self.meter_provider,
+        )
+        invocation = handler.inference("prov", request_model="model")
+        invocation.input_tokens = 5
+        invocation.output_tokens = 7
+        invocation.response_cached = False
+        invocation.stop()
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0].attributes
+        self.assertIsNotNone(attrs)
+        assert attrs is not None
+        self.assertNotIn("gen_ai.response.cached", attrs)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_INPUT_TOKENS), 5)
+        self.assertEqual(attrs.get(GenAI.GEN_AI_USAGE_OUTPUT_TOKENS), 7)
+
+        metrics = self._harvest_metrics()
+        self.assertIn("gen_ai.client.inference.duration", metrics)
+        for direction, expected in (("input", 5), ("output", 7)):
+            (point,) = metrics[
+                f"gen_ai.client.inference.operation.{direction}_tokens"
+            ]
+            self.assertEqual(point.count, 1)
+            self.assertEqual(point.sum, expected)
+            (usage,) = metrics[
+                f"gen_ai.client.inference.usage.{direction}_tokens"
+            ]
+            self.assertEqual(usage.value, expected)

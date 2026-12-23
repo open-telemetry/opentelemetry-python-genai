@@ -1,0 +1,1 @@
+Mark cached `dspy.LM` inference spans with `gen_ai.response.cached=True` and suppress token usage and `gen_ai.client.*` metrics on cache hits.
