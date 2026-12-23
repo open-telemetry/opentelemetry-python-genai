@@ -15,10 +15,12 @@ from opentelemetry.instrumentation.google_genai import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 from ..interactions.util import create_request_parameters
+from .service_tier import assert_service_tier_recorded
 
 
 class InferenceScenario(Scenario):
@@ -31,6 +33,10 @@ class InferenceScenario(Scenario):
         "gen_ai.client.inference.usage.output_tokens",
         "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier_recorded(report)
 
     def run(
         self,
@@ -55,5 +61,6 @@ class InferenceScenario(Scenario):
                 client.interactions.create(
                     model="gemini-2.5-flash",
                     input="Hello, how can you help me today?",
+                    service_tier="flex",
                     **parameters,
                 )

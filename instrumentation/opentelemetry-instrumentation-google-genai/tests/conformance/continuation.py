@@ -19,8 +19,11 @@ from opentelemetry.instrumentation.google_genai import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
+
+from .service_tier import assert_service_tier_recorded
 
 
 class _ContinuationScenario(Scenario):
@@ -35,6 +38,10 @@ class _ContinuationScenario(Scenario):
     )
     cassette: str
     stream: bool
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier_recorded(report)
 
     def run(
         self,
@@ -58,6 +65,7 @@ class _ContinuationScenario(Scenario):
                 result = client.interactions.create(
                     model="gemini-2.5-flash",
                     input="What is OpenTelemetry?",
+                    service_tier="flex",
                     stream=self.stream,
                 )
                 if self.stream:

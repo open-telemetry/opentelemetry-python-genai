@@ -199,6 +199,12 @@ class FakeStream:
         if self._close_error is not None:
             raise self._close_error
 
+    def __enter__(self) -> FakeStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
 
 class FakeAsyncStream:
     """Minimal stand-in for the SDK's ``AsyncStream``."""
@@ -224,6 +230,12 @@ class FakeAsyncStream:
         self.closed = True
         if self._close_error is not None:
             raise self._close_error
+
+    async def __aenter__(self) -> FakeAsyncStream:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
 
 def create_mock_sse_completed_event(interaction: Any) -> Any:

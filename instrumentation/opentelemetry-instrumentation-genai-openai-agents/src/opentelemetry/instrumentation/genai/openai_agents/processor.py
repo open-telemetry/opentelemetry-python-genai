@@ -81,8 +81,11 @@ class GenAITracingProcessor(TracingProcessor):
         self._agent_spans: weakref.WeakValueDictionary[str, Span[Any]] = (
             weakref.WeakValueDictionary()
         )
+        self._shutdown = False
 
     def on_trace_start(self, trace: Trace) -> None:
+        if self._shutdown:
+            return
         # ``trace.name`` comes from ``RunConfig.workflow_name`` (default
         # "Agent workflow"). Callers customize it via the agents library's
         # own ``Runner.run(..., run_config=RunConfig(workflow_name=...))``;
@@ -103,6 +106,8 @@ class GenAITracingProcessor(TracingProcessor):
             invocation.stop()
 
     def on_span_start(self, span: Span[Any]) -> None:
+        if self._shutdown:
+            return
         span_data = span.span_data
         if isinstance(span_data, AgentSpanData):
             invocation = self._handler.invoke_local_agent(
@@ -134,6 +139,13 @@ class GenAITracingProcessor(TracingProcessor):
         # HandoffSpanData, GuardrailSpanData, Speech/TranscriptionSpanData)
         # are intentionally ignored. LLM-level spans come from the openai
         # instrumentation; the rest have no semconv yet.
+
+    def on_function_tool_call_id(
+        self, span: Span[FunctionSpanData], call_id: str
+    ) -> None:
+        invocation = self._invocations.get(span)
+        if isinstance(invocation, ToolInvocation):
+            invocation.tool_call_id = call_id
 
     def on_span_end(self, span: Span[Any]) -> None:
         self._agent_spans.pop(span.span_id, None)
@@ -179,6 +191,7 @@ class GenAITracingProcessor(TracingProcessor):
         )
 
     def shutdown(self) -> None:
+        self._shutdown = True
         for invocation in list(self._invocations.values()):
             try:
                 invocation.stop()

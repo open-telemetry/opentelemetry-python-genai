@@ -89,8 +89,16 @@ underlying SDK stream, drives iteration, and finalizes telemetry exactly once on
 or `close()`. Subclasses pass the SDK stream and the invocation to
 `super().__init__(stream, invocation)`, which also marks the invocation as a streamed request
 (`gen_ai.request.stream`), and implement three hooks. The base `_execution_context()` makes an
-unattached invocation current for each read and cleanup operation and restores the context before the chunk is returned, so
-invocation-backed wrappers don't override it.
+unattached invocation current for each read and cleanup operation and restores the context before
+the chunk is returned. Override it only to add scope the stream's own code needs while it runs
+(e.g. a `ContextVar` it reads), and enter `super()._execution_context()` if it has an invocation.
+
+A wrapped stream must behave like the unwrapped one. The wrapper offers `with` / `async with`
+only when the SDK stream does, and never closes a stream the application didn't close. It sees
+the end of a stream only through what the application does anyway: draining it, the stream
+raising, exiting `with`, `close()` / `aclose()`, `throw()` / `athrow()`, or the stream being
+garbage collected.
+Don't add protocols, methods, or side effects in subclasses either.
 
 - `_process_chunk(chunk)` — accumulate per-chunk state (e.g. response model, finish reasons,
   token usage, streamed content) onto the invocation.

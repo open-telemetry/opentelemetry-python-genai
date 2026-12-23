@@ -10,7 +10,6 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from types import TracebackType
 from typing import TYPE_CHECKING, Generic, TypeGuard, TypeVar, cast
 
 from opentelemetry.util.genai.stream import (
@@ -712,19 +711,6 @@ class AsyncResponseStreamWrapper(
         # so AsyncResponses.stream manager entry avoids wrapping twice.
         self._self_is_response_stream_wrapper = True
         _ResponseStreamMixin.__init__(self, invocation, capture_content)
-
-    async def __aenter__(self) -> AsyncResponseStreamWrapper[TextFormatT]:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> bool:
-        return await AsyncStreamWrapper.__aexit__(
-            self, exc_type, exc_val, exc_tb
-        )
 
     async def get_final_response(self) -> ParsedResponse[TextFormatT]:
         await self.until_done()

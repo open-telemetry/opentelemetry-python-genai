@@ -83,6 +83,7 @@ class InferenceStreamingScenario(Scenario):
                     presence_penalty=0.5,
                     stop_sequences=["\n", "Human:", "AI:"],
                     seed=100,
+                    service_tier="auto",
                     stream_usage=True,
                 )
                 with vcr.use_cassette("inference_streaming_conformance.yaml"):
