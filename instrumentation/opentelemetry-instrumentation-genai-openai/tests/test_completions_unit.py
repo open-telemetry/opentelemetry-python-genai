@@ -831,6 +831,74 @@ _CHAT_ANSWER = {
 }
 
 
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "content_mode",
+    [(True, "no_content"), (True, "span_only")],
+    indirect=True,
+    ids=["without-content", "with-content"],
+)
+async def test_chat_custom_tool_calls(
+    span_exporter: InMemorySpanExporter,
+    instrument_with_content: OpenAIInstrumentor,
+    content_mode: tuple[bool, str],
+    asynchronous: bool,
+) -> None:
+    def assistant_message(call_id: str, text: str) -> dict:
+        return {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "type": "custom",
+                    "id": call_id,
+                    "custom": {"name": "code_exec", "input": text},
+                }
+            ],
+        }
+
+    choice = {
+        "index": 0,
+        "finish_reason": "tool_calls",
+        "message": assistant_message("call_2", "print(42)"),
+    }
+    handler = _json_handler({**_CHAT_ANSWER, "choices": [choice]})
+    messages = [
+        assistant_message("call_1", '{"value": 42}'),
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+    if asynchronous:
+        async with _async_client(handler) as client:
+            await client.chat.completions.create(
+                model=DEFAULT_MODEL, messages=messages
+            )
+    else:
+        with _client(handler) as client:
+            client.chat.completions.create(
+                model=DEFAULT_MODEL, messages=messages
+            )
+
+    (span,) = span_exporter.get_finished_spans()
+    inputs = GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    outputs = GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    if content_mode[1] == "no_content":
+        assert inputs not in span.attributes
+        assert outputs not in span.attributes
+        return
+
+    for attribute, call_id, text in (
+        (inputs, "call_1", '{"value": 42}'),
+        (outputs, "call_2", "print(42)"),
+    ):
+        (part,) = span.attributes[attribute][0]["parts"]
+        assert part == {
+            "type": "tool_call",
+            "id": call_id,
+            "name": "code_exec",
+            "arguments": text,
+        }
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("api", ["chat", "completions"])
 def test_whole_number_sampling_params_are_recorded_as_doubles(
