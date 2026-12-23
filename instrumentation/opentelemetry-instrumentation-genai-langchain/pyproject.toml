@@ -48,6 +48,7 @@ path = "src/opentelemetry/instrumentation/genai/langchain/version.py"
 include = [
   "/src",
   "/tests",
+  "/examples/rag",
 ]
 
 [tool.hatch.build.targets.wheel]

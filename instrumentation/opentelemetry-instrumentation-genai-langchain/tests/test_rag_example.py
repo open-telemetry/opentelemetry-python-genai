@@ -110,6 +110,22 @@ def test_rag_chain_emits_retrieval_and_chat_spans(
     if capturing:
         assert gen_ai_attributes.GEN_AI_INPUT_MESSAGES in chat_attrs
         assert gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES in chat_attrs
+        inputs = chat_attrs[gen_ai_attributes.GEN_AI_INPUT_MESSAGES]
+        assert [message["role"] for message in inputs] == [
+            "system",
+            "user",
+        ]
+        prompt_text = inputs[1]["parts"][0]["content"]
+        documents_by_id = {
+            document.id: document for document in EXAMPLE.CORPUS
+        }
+        expected_context = EXAMPLE.format_context(
+            [documents_by_id["D1"], documents_by_id["D4"]]
+        )
+        assert expected_context in prompt_text
+        assert EXAMPLE.QUESTION in prompt_text
+        assert "[D2]" not in prompt_text
+        assert "[D3]" not in prompt_text
     else:
         assert gen_ai_attributes.GEN_AI_INPUT_MESSAGES not in chat_attrs
         assert gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES not in chat_attrs
