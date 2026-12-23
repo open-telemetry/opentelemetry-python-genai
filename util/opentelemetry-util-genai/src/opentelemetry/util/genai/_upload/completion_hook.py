@@ -22,19 +22,20 @@ import fsspec
 
 from opentelemetry.logs import LogRecord
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.trace import Span
+from opentelemetry.trace import INVALID_SPAN, Span
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     InputMessage,
     MessagePart,
     OutputMessage,
     ToolDefinition,
+    _convert_generic_parts,
 )
 from opentelemetry.util.genai.utils import (
     gen_ai_json_dumps,
     object_to_any_value,
 )
-from opentelemetry.util.types import AnyValue
+from opentelemetry.util.types import AnyValue, AttributeValue
 
 _MESSAGE_INDEX_KEY = "index"
 _DEFAULT_MAX_QUEUE_SIZE = 20
@@ -272,6 +273,24 @@ class UploadCompletionHook(CompletionHook):
                 references[f"{attr_key}_ref"] = path
         return references
 
+    def on_content(
+        self,
+        *,
+        attributes: dict[str, AttributeValue],
+        span: Span,
+        event_attributes: dict[str, AttributeValue] | None = None,
+        operation_name: str | None = None,
+    ) -> None:
+        if not attributes:
+            return
+        references = self._upload_attributes(attributes)
+        if not references:
+            return
+        if span.is_recording():
+            span.set_attributes(references)
+        if event_attributes is not None:
+            event_attributes.update(references)
+
     def on_completion(
         self,
         *,
@@ -283,14 +302,14 @@ class UploadCompletionHook(CompletionHook):
         log_record: LogRecord | None = None,
         **kwargs: Any,
     ) -> None:
-        attributes: dict[str, object] = {}
+        attributes: dict[str, AttributeValue] = {}
         if inputs:
             attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES] = inputs
         if outputs:
             attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES] = outputs
         if system_instruction:
             attributes[gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS] = (
-                system_instruction
+                _convert_generic_parts(system_instruction)
             )
         if tool_definitions:
             attributes[gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS] = (
@@ -299,15 +318,18 @@ class UploadCompletionHook(CompletionHook):
         if not attributes:
             return
 
-        references = self._upload_attributes(attributes)
-        if not references:
-            return
-        if span:
-            span.set_attributes(references)
-        if log_record:
+        added_event_attributes: dict[str, AttributeValue] | None = (
+            {} if log_record is not None else None
+        )
+        self.on_content(
+            attributes=attributes,
+            span=span if span is not None else INVALID_SPAN,
+            event_attributes=added_event_attributes,
+        )
+        if log_record is not None and added_event_attributes:
             log_record.attributes = {
                 **(log_record.attributes or {}),
-                **references,
+                **added_event_attributes,
             }
 
     def shutdown(self, *, timeout_sec: float = 10.0) -> None:

@@ -1,0 +1,1 @@
+Avoid enabling content capture when a loaded completion hook falls back to a no-op.
