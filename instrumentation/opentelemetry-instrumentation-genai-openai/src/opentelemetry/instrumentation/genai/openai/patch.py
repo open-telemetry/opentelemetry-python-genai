@@ -384,7 +384,7 @@ def _set_embeddings_response_properties(
     parsed = _parse_raw_response(
         result, request_kwargs, CreateEmbeddingResponse
     )
-    if not isinstance(parsed, CreateEmbeddingResponse):
+    if parsed is None or isinstance(parsed, ParsableResponse):
         return
 
     if getattr(parsed, "model", None):

@@ -311,3 +311,24 @@ async def test_async_embeddings_with_encoding_format(
         in spans[0].attributes
     )
     assert isinstance(response.data[0].embedding, str)
+
+
+@pytest.mark.asyncio
+async def test_async_embeddings_with_streaming_response_does_not_buffer_stream(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """Async with_streaming_response must not eagerly call parse() or buffer the stream."""
+    input_text = "This is a test for async embeddings token metrics"
+
+    with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
+        async with async_openai_client.embeddings.with_streaming_response.create(
+            model=DEFAULT_EMBEDDING_MODEL,
+            input=input_text,
+        ) as stream_response:
+            assert stream_response.http_response.is_stream_consumed is False
+            response = await stream_response.parse()
+            assert stream_response.http_response.is_stream_consumed is True
+            assert len(response.data[0].embedding) > 0
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
