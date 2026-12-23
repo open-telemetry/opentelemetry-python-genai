@@ -5,17 +5,20 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from wrapt import wrap_function_wrapper
 
 from opentelemetry.instrumentation.genai.portkey.utils import (
+    create_embedding_invocation,
     create_inference_invocation,
     is_streaming,
     prepare_input_messages,
     prepare_tool_definitions,
+    set_embedding_response_properties,
     set_response_properties,
 )
 from opentelemetry.instrumentation.genai.portkey.wrappers import (
@@ -26,16 +29,40 @@ from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
+if TYPE_CHECKING:
+    from portkey_ai.api_resources.apis.embeddings import (
+        AsyncEmbeddings,
+        Embeddings,
+    )
+    from portkey_ai.api_resources.types.embeddings_type import (
+        CreateEmbeddingResponse,
+    )
+
 logger = logging.getLogger(__name__)
 
 _CHAT_COMPLETE_MODULE = "portkey_ai.api_resources.apis.chat_complete"
 _GENERATION_MODULE = "portkey_ai.api_resources.apis.generation"
+_EMBEDDINGS_MODULE = "portkey_ai.api_resources.apis.embeddings"
 _COMPLETIONS_CLASS = "Completions"
 _ASYNC_COMPLETIONS_CLASS = "AsyncCompletions"
+_EMBEDDINGS_CLASS = "Embeddings"
+_ASYNC_EMBEDDINGS_CLASS = "AsyncEmbeddings"
+
+
+def _default_embedding_model(
+    cls: type[Embeddings | AsyncEmbeddings],
+) -> str | None:
+    create = cast("Callable[..., object]", vars(cls)["create"])
+    param = inspect.signature(create).parameters.get("model")
+    return (
+        param.default
+        if param is not None and isinstance(param.default, str)
+        else None
+    )
 
 
 def patch_portkey(handler: TelemetryHandler) -> None:
-    """Apply patches to Portkey AI completion methods."""
+    """Apply patches to Portkey AI completion and embedding methods."""
     try:
         wrap_function_wrapper(
             _CHAT_COMPLETE_MODULE,
@@ -64,9 +91,43 @@ def patch_portkey(handler: TelemetryHandler) -> None:
     except (ImportError, AttributeError) as exc:
         logger.debug("Failed to patch Portkey prompt completions: %s", exc)
 
+    try:
+        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
+            embeddings,
+        )
+
+        wrap_function_wrapper(
+            _EMBEDDINGS_MODULE,
+            f"{_EMBEDDINGS_CLASS}.create",
+            _sync_embeddings_create(
+                handler,
+                default_model=_default_embedding_model(embeddings.Embeddings),
+            ),
+        )
+    except (ImportError, AttributeError) as exc:
+        logger.debug("Failed to patch Portkey embeddings: %s", exc)
+
+    try:
+        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
+            embeddings,
+        )
+
+        wrap_function_wrapper(
+            _EMBEDDINGS_MODULE,
+            f"{_ASYNC_EMBEDDINGS_CLASS}.create",
+            _async_embeddings_create(
+                handler,
+                default_model=_default_embedding_model(
+                    embeddings.AsyncEmbeddings
+                ),
+            ),
+        )
+    except (ImportError, AttributeError) as exc:
+        logger.debug("Failed to patch Portkey async embeddings: %s", exc)
+
 
 def unpatch_portkey() -> None:
-    """Remove patches from Portkey AI completion methods."""
+    """Remove patches from Portkey AI completion and embedding methods."""
     try:
         from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
             chat_complete,
@@ -84,6 +145,17 @@ def unpatch_portkey() -> None:
 
         unwrap(generation.Completions, "create")
         unwrap(generation.AsyncCompletions, "create")
+    except (ImportError, AttributeError):
+        pass
+
+    try:
+        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
+            embeddings,
+        )
+
+        unwrap(embeddings.Embeddings, "create")
+        if hasattr(embeddings, _ASYNC_EMBEDDINGS_CLASS):
+            unwrap(embeddings.AsyncEmbeddings, "create")
     except (ImportError, AttributeError):
         pass
 
@@ -174,3 +246,45 @@ def _async_completions_create(
             return result
 
     return cast(Callable[..., Any], traced_method)
+
+
+def _sync_embeddings_create(
+    handler: TelemetryHandler,
+    *,
+    default_model: str | None = None,
+) -> Callable[..., CreateEmbeddingResponse]:
+    def traced_method(
+        wrapped: Callable[..., CreateEmbeddingResponse],
+        instance: Embeddings,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> CreateEmbeddingResponse:
+        with create_embedding_invocation(
+            handler, instance, kwargs, default_model=default_model
+        ) as invocation:
+            result = wrapped(*args, **kwargs)
+            set_embedding_response_properties(invocation, result)
+            return result
+
+    return traced_method
+
+
+def _async_embeddings_create(
+    handler: TelemetryHandler,
+    *,
+    default_model: str | None = None,
+) -> Callable[..., Awaitable[CreateEmbeddingResponse]]:
+    async def traced_method(
+        wrapped: Callable[..., Awaitable[CreateEmbeddingResponse]],
+        instance: AsyncEmbeddings,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> CreateEmbeddingResponse:
+        with create_embedding_invocation(
+            handler, instance, kwargs, default_model=default_model
+        ) as invocation:
+            result = await wrapped(*args, **kwargs)
+            set_embedding_response_properties(invocation, result)
+            return result
+
+    return traced_method

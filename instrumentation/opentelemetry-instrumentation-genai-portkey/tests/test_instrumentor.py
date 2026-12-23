@@ -60,6 +60,7 @@ def test_instrument_wraps_and_unwraps_methods(
     """Test that instrument() installs wrappers on Portkey methods and uninstrument() restores them."""
     from portkey_ai.api_resources.apis import (
         chat_complete,
+        embeddings,
         generation,
     )
 
@@ -69,12 +70,14 @@ def test_instrument_wraps_and_unwraps_methods(
         (chat_complete, "AsyncCompletions"),
         (generation, "Completions"),
         (generation, "AsyncCompletions"),
+        (embeddings, "Embeddings"),
+        (embeddings, "AsyncEmbeddings"),
     ]:
         cls = getattr(mod, cls_name, None)
         if cls is not None and hasattr(cls, "create"):
             targets.append((cls, cls.create))
 
-    assert len(targets) >= 2
+    assert len(targets) >= 3
 
     instrumentor = PortkeyInstrumentor()
     instrumentor.instrument(
