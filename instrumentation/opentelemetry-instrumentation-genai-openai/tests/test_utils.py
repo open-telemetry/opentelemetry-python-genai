@@ -471,17 +471,6 @@ def assert_all_attributes(
     )
 
 
-def with_fetch_usage_details(response: dict[str, Any]) -> dict[str, Any]:
-    """Vary the recorded zero counts on replay, keeping the original totals."""
-    body = response["body"]
-    payload = json.loads(body["string"])
-    usage = payload["usage"]
-    usage["input_tokens_details"].update(cached_tokens=8, cache_write_tokens=2)
-    usage["output_tokens_details"]["reasoning_tokens"] = 3
-    body["string"] = json.dumps(payload).encode()
-    return response
-
-
 def with_pending_fetch(response: dict[str, Any]) -> dict[str, Any]:
     """Replay the retrieval before generation has finished."""
     body = response["body"]

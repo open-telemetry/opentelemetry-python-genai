@@ -80,7 +80,6 @@ from .test_utils import (
     get_responses_custom_tool_loop_input,
     get_responses_tool_loop_input,
     get_responses_weather_tool_definition,
-    with_fetch_usage_details,
     with_pending_fetch,
 )
 
@@ -661,15 +660,23 @@ def test_responses_retrieve_usage_details(
 ):
     _skip_if_not_latest()
     with vcr.use_cassette(
-        "test_responses_retrieve_basic[content_mode0].yaml",
-        record_mode="none",
-        before_record_response=with_fetch_usage_details,
+        "responses_fetch_conformance.yaml", record_mode="none"
     ):
-        openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
     (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=response.id,
+        response_model=response.model,
+        input_tokens=13_793,
+        output_tokens=139,
+        response_status="completed",
+        finish_reasons=("stop",),
+        response_service_tier=response.service_tier,
+    )
     assert_fetch_usage_details(
-        span.attributes, cache_read=8, cache_write=2, reasoning=3
+        span.attributes, cache_read=5_568, cache_write=39, reasoning=130
     )
 
 
