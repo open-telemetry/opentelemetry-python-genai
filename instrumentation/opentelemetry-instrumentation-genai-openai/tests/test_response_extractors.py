@@ -15,9 +15,6 @@ from pydantic import BaseModel
 
 from opentelemetry.instrumentation.genai.openai import response_extractors
 from opentelemetry.instrumentation.genai.openai.utils import get_served_model
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -905,6 +902,56 @@ def test_extract_input_messages_reasoning_before_parallel_tool_calls(
     assert [p.id for p in messages[1].parts] == ["call_1", "call_2"]
 
 
+@pytest.mark.parametrize(
+    ("item_status", "response_status", "incomplete_details", "expected"),
+    [
+        (None, "completed", None, "stop"),
+        (None, "incomplete", None, "incomplete"),
+        (None, "incomplete", {"reason": "max_output_tokens"}, "length"),
+        (None, "incomplete", {"reason": "content_filter"}, "content_filter"),
+        (None, "failed", None, "error"),
+        (None, "cancelled", None, "error"),
+        (None, "in_progress", None, None),
+        (None, "queued", None, None),
+        ("in_progress", "completed", None, None),
+        ("completed", "incomplete", {"reason": "max_output_tokens"}, "stop"),
+        (
+            "incomplete",
+            "incomplete",
+            {"reason": "max_output_tokens"},
+            "incomplete",
+        ),
+    ],
+)
+def test_extract_output_messages_uses_reasoning_status(
+    loaded_module, item_status, response_status, incomplete_details, expected
+):
+    item = {
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Thought step"}],
+    }
+    if item_status is not None:
+        item["status"] = item_status
+    response = _make_response(
+        output=[item],
+        status=response_status,
+        incomplete_details=incomplete_details,
+    )
+
+    messages = loaded_module.get_output_messages_from_response(response)
+
+    if expected is None:
+        assert messages == []
+    else:
+        (message,) = messages
+        assert message.role == "assistant"
+        assert [(part.type, part.content) for part in message.parts] == [
+            ("reasoning", "Thought step"),
+        ]
+        assert message.finish_reason == expected
+
+
 def test_extract_output_messages_maps_parts_and_finish_reasons(loaded_module):
     response = _make_response(
         output=[
@@ -1709,9 +1756,8 @@ def test_set_invocation_response_attributes_populates_usage_and_metadata(
     assert invocation.cache_read_input_tokens == 3
     assert invocation.cache_write_input_tokens == 0
     assert invocation.thinking_tokens == 4
-    assert invocation.attributes == {
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: "scale",
-    }
+    assert invocation.response_service_tier == "scale"
+    assert invocation.attributes == {}
 
 
 def test_set_invocation_response_attributes_falls_back_to_cache_creation(
@@ -1919,10 +1965,7 @@ def test_set_fetch_response_attributes_tolerates_missing_service_tier():
 
     assert invocation.response_status == "completed"
     assert invocation.finish_reasons == ["stop"]
-    assert (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        not in invocation.attributes
-    )
+    assert invocation.response_service_tier is None
 
 
 def test_get_tool_definitions_from_response_maps_flat_responses_tools(

@@ -27,14 +27,21 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
+
+from .bedrock_bodies import (
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_REQUEST,
+    LLAMA_MODEL_ID,
+    LLAMA_REQUEST,
+    TITAN_MODEL_ID,
+    TITAN_REQUEST,
+)
 
 
 def test_invoke_model_anthropic_messages(
@@ -554,6 +561,211 @@ def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
         assert invocation.seed == 0
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
+def test_file_like_body_attributes_are_recorded(
+    content_capture,
+    bedrock_client,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    """Request attributes come from the file-like body the SDK read."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    if content_capture is ContentCapturingMode.NO_CONTENT:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert (
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        )
+    else:
+        input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert input_messages[0]["parts"][0]["content"] == "hello"
+        assert span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"content": "You are a helpful assistant.", "type": "text"},
+        )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+def test_file_like_body_attributes_are_recorded_stream(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The streaming API records the request attributes the body held."""
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID,
+        body=io.BytesIO(LLAMA_REQUEST),
+    )
+    # The recorded response is an event stream; draining it ends the span the
+    # way a caller's loop would.
+    for _ in response["body"]:
+        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
+
+
+@pytest.mark.vcr
+def test_embedding_request_body_is_recorded(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Embeddings read their request body the same way, and record it.
+
+    An embeddings span carries no content-bearing attribute, so there is no
+    second content-capture mode to assert here.
+    """
+    response = bedrock_client.invoke_model(
+        modelId=TITAN_MODEL_ID,
+        body=io.BytesIO(TITAN_REQUEST),
+    )
+    response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 512
+    )
+
+
+@pytest.mark.vcr
+def test_a_failed_call_keeps_the_provider_error_and_the_body(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A failed call keeps the provider's error and still extracts.
+
+    Extraction runs after the SDK call, while the provider's exception is in
+    flight, so the body the SDK read has to cost the attributes nothing.
+    """
+    with pytest.raises(ClientError) as raised:
+        bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+
+
+@pytest.mark.vcr
+def test_a_retry_rereads_the_body_and_keeps_what_was_captured(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A 500 the SDK retries rereads the body; the capture survives it."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    # Two recorded interactions, so the SDK really did make a second call.
+    assert response["ResponseMetadata"]["RetryAttempts"] == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+#: A JSON number too large for a float parses to ``inf``, and ``int(inf)``
+#: raises ``OverflowError``.
+TOO_LARGE_FOR_INT = float("inf")
+
+#: A JSON integer this long is too large for a float; ``float()`` raises
+#: ``OverflowError``.
+TOO_LARGE_FOR_FLOAT = int("1" * 401)
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_int(
+    tracer_provider,
+) -> None:
+    """A max_tokens the extractor cannot convert is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": TOO_LARGE_FOR_INT,
+                        "temperature": 0.3,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.max_tokens is None
+        assert invocation.temperature == 0.3
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_float(
+    tracer_provider,
+) -> None:
+    """A temperature too large for a float is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "temperature": TOO_LARGE_FOR_FLOAT,
+                        "top_p": 0.9,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.temperature is None
+        assert invocation.top_p == 0.9
+
+
+def test_extract_invoke_model_request_ignores_an_unsupported_system(
+    tracer_provider,
+) -> None:
+    """A ``system`` that is not a sequence records nothing instead of raising."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "system": 1,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }
+                )
+            },
+            invocation,
+            capture_content=True,
+        )
+        assert not invocation.system_instruction
+        assert invocation.input_messages
+
+
 def test_invoke_model_anthropic_tool_call_and_result(
     bedrock_client,
     instrument_with_content,
@@ -1056,17 +1268,14 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_TOKEN_USAGE
+            if m.name == "gen_ai.client.embeddings.operation.input_tokens"
         ),
         None,
     )
     assert token_metric is not None
-    assert any(
-        p.attributes.get(GenAIAttributes.GEN_AI_TOKEN_TYPE)
-        == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        and p.sum == 7
-        for p in token_metric.data.data_points
-    )
+    (token_point,) = token_metric.data.data_points
+    assert token_point.count == 1
+    assert token_point.sum == 7
 
 
 def test_invoke_model_titan_v2_embeddings_with_dimensions(

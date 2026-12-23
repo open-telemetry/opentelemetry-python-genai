@@ -26,7 +26,10 @@ def _dummy_embedder(texts: list[str], **kwargs: Any) -> list[list[float]]:
 
 class EmbedderScenario(Scenario):
     expected_spans = {"embeddings": 1}
-    expected_metrics = ("gen_ai.client.embeddings.duration",)
+    expected_metrics = (
+        "gen_ai.client.embeddings.duration",
+        "gen_ai.client.embeddings.operation.input_tokens",
+    )
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
@@ -66,7 +69,7 @@ class HostedEmbedderScenario(Scenario):
     expected_spans = {"embeddings": 1}
     expected_metrics = (
         "gen_ai.client.embeddings.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.embeddings.operation.input_tokens",
     )
 
     def run(

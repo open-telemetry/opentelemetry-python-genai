@@ -261,7 +261,7 @@ def test_sync_embedder_hosted_model(
         for m in sm.metrics
     ]
     assert "gen_ai.client.embeddings.duration" in metric_names
-    assert "gen_ai.client.token.usage" in metric_names
+    assert "gen_ai.client.embeddings.operation.input_tokens" in metric_names
 
 
 @pytest.mark.anyio

@@ -1124,10 +1124,10 @@ class TestAgentInvocationMetrics(TestBase):
             inv.record_stream_chunk()
         metrics = self._harvest_metrics()
         self.assertNotIn(
-            "gen_ai.client.operation.time_to_first_chunk", metrics
+            "gen_ai.client.inference.time_to_first_chunk", metrics
         )
         self.assertNotIn(
-            "gen_ai.client.operation.time_per_output_chunk", metrics
+            "gen_ai.client.inference.time_per_output_chunk", metrics
         )
 
     def test_agent_records_inference_and_tool_calls(self) -> None:

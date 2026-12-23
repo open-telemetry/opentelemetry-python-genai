@@ -27,7 +27,10 @@ class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -67,6 +70,7 @@ class InferenceScenario(Scenario):
                     presence_penalty=0.5,
                     stop_sequences=["\n", "Human:", "AI:"],
                     seed=100,
+                    service_tier="auto",
                 )
                 with vcr.use_cassette("inference_conformance.yaml"):
                     llm.invoke(

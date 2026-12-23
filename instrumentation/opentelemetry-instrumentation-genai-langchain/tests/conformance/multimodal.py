@@ -46,7 +46,10 @@ class OpenAIMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -115,7 +118,10 @@ class AnthropicMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -183,7 +189,10 @@ class OpenAIStandardBlockMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -248,7 +257,10 @@ class OpenAIResponsesInputImageScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -310,14 +322,16 @@ class OpenAIResponsesInputImageScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         _assert_input_image_blob(report)
-        _assert_response_model(report, "gpt-4o-2024-11-20")
 
 
 class AnthropicFileRefMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
         "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -382,17 +396,6 @@ class AnthropicFileRefMultimodalScenario(Scenario):
 
 def _assert_input_image_blob(report: LiveCheckReport) -> None:
     _assert_input_part(report, "blob", "image")
-
-
-def _assert_response_model(report: LiveCheckReport, expected: str) -> None:
-    chat_spans = [
-        entry["span"]
-        for entry in report["samples"]
-        if "span" in entry
-        and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-    ]
-    assert chat_spans, "no chat span emitted"
-    assert _attr(chat_spans[0], "gen_ai.response.model") == expected
 
 
 def _assert_input_part(

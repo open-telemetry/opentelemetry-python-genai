@@ -104,6 +104,8 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         invocation.max_tokens = 100
         invocation.response_model_name = "response-model"
         invocation.response_id = "event-response-id"
+        invocation.request_service_tier = "flex"
+        invocation.response_service_tier = "flex"
         invocation.input_tokens = 10
         invocation.output_tokens = 20
         invocation.output_messages = [_create_output_message("test response")]
@@ -131,6 +133,8 @@ class TestTelemetryHandlerEvents(unittest.TestCase):
         self.assertEqual(attrs[GenAI.GEN_AI_REQUEST_MAX_TOKENS], 100)
         self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_MODEL], "response-model")
         self.assertEqual(attrs[GenAI.GEN_AI_RESPONSE_ID], "event-response-id")
+        self.assertEqual(attrs["gen_ai.request.service_tier"], "flex")
+        self.assertEqual(attrs["gen_ai.response.service_tier"], "flex")
         self.assertEqual(attrs[GenAI.GEN_AI_USAGE_INPUT_TOKENS], 10)
         self.assertEqual(attrs[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS], 20)
 

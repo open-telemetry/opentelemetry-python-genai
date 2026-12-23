@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import inspect
 import pathlib
@@ -34,7 +35,6 @@ from opentelemetry.instrumentation.genai.smolagents import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
 
@@ -84,6 +84,7 @@ def test_tool_calling_agent_with_image(
     # OpenAI SDK instrumentation is disabled, so only the agent emits a span.
     assert sorted(filter(None, _operations(spans))) == ["invoke_agent"]
     assert agent_span.name == "invoke_agent ToolCallingAgent"
+    assert agent_span.attributes[GenAI.GEN_AI_AGENT_NAME] == "ToolCallingAgent"
 
     agent_inputs = parse_messages(agent_span, GenAI.GEN_AI_INPUT_MESSAGES)
     assert agent_inputs[0]["role"] == "user"
@@ -419,14 +420,8 @@ def test_streaming_run_records_no_chunk_metrics(
 
     metrics = metrics_by_name(metric_reader)
     assert "gen_ai.invoke_agent.duration" in metrics
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
-        not in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
-        not in metrics
-    )
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metrics
 
 
 def test_streaming_run_with_stream_outputs(
@@ -454,6 +449,7 @@ def test_agent_run_metrics(
     agent.run("Test question")
 
     metrics = metrics_by_name(metric_reader)
+    assert set(metrics) == {"gen_ai.invoke_agent.duration"}
     duration = metrics["gen_ai.invoke_agent.duration"]
     assert {
         GenAI.GEN_AI_OPERATION_NAME: "invoke_agent",
@@ -461,9 +457,6 @@ def test_agent_run_metrics(
         GenAI.GEN_AI_REQUEST_MODEL: "fake-model",
         "gen_ai.agent.invocation.root": True,
     } in data_point_attributes(duration)
-    # A run reports no token counts of its own: each model call records its
-    # own, and totalling the steps here would count them a second time.
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE not in metrics
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )
@@ -546,17 +539,17 @@ def test_streaming_run_close_finalizes_once(
     assert attr(agent_spans[0], GenAI.GEN_AI_OUTPUT_MESSAGES) is None
 
 
-@pytest.mark.parametrize("use_context_manager", [True, False])
+@pytest.mark.parametrize("use_closing", [True, False])
 def test_streaming_run_stopped_midway_preserves_close_error(
-    instrument_with_content, span_exporter, use_context_manager: bool
+    instrument_with_content, span_exporter, use_closing: bool
 ) -> None:
     # smolagents yields from a finally block, so its generator rejects an early
     # close. Instrumentation must preserve that exception.
     agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
     stream = agent.run("Test question", stream=True)
     with pytest.raises(RuntimeError, match="generator ignored GeneratorExit"):
-        if use_context_manager:
-            with stream:
+        if use_closing:
+            with contextlib.closing(stream):
                 for _ in stream:
                     break
         else:
@@ -598,15 +591,22 @@ def test_streaming_run_close_reraises_a_real_cleanup_error(
     assert lifecycle.leaked == []
 
 
-def test_caller_error_inside_stream_context(
+def test_caller_error_inside_closing(
     instrument_with_content, span_exporter, lifecycle
 ) -> None:
     agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+    caller_error = ValueError("caller exploded")
 
-    with pytest.raises(RuntimeError, match="caller exploded"):
-        with agent.run("Test question", stream=True) as stream:
+    # smolagents rejects the early close, which replaces the caller's error.
+    with pytest.raises(
+        RuntimeError, match="generator ignored GeneratorExit"
+    ) as raised:
+        with contextlib.closing(
+            agent.run("Test question", stream=True)
+        ) as stream:
             next(stream)
-            raise RuntimeError("caller exploded")
+            raise caller_error
+    assert raised.value.__context__ is caller_error
 
     agent_spans = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
