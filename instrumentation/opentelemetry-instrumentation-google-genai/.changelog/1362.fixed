@@ -1,0 +1,1 @@
+Recursively normalize nested tuple contents during content capture instead of raising `ValueError`.

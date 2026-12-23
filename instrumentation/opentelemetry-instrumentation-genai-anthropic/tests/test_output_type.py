@@ -32,18 +32,18 @@ JSON_SCHEMA_FORMAT = {
 }
 JSON_OUTPUT_CONFIG = {"format": JSON_SCHEMA_FORMAT}
 
-_HAS_OUTPUT_CONFIG = "output_config" in inspect.signature(
-    Messages.create
-).parameters
-_HAS_BETA_OUTPUT_CONFIG = "output_config" in inspect.signature(
-    BetaMessages.create
-).parameters
-_HAS_STREAM_OUTPUT_CONFIG = "output_config" in inspect.signature(
-    Messages.stream
-).parameters
-_HAS_STREAM_OUTPUT_FORMAT = "output_format" in inspect.signature(
-    Messages.stream
-).parameters
+_HAS_OUTPUT_CONFIG = (
+    "output_config" in inspect.signature(Messages.create).parameters
+)
+_HAS_BETA_OUTPUT_CONFIG = (
+    "output_config" in inspect.signature(BetaMessages.create).parameters
+)
+_HAS_STREAM_OUTPUT_CONFIG = (
+    "output_config" in inspect.signature(Messages.stream).parameters
+)
+_HAS_STREAM_OUTPUT_FORMAT = (
+    "output_format" in inspect.signature(Messages.stream).parameters
+)
 
 
 class Greeting(BaseModel):
@@ -166,8 +166,12 @@ def test_unset_output_config_omits_output_type(
 @pytest.mark.parametrize(
     "extra_body",
     [
-        pytest.param({"output_config": JSON_OUTPUT_CONFIG}, id="output_config"),
-        pytest.param({"output_format": JSON_SCHEMA_FORMAT}, id="output_format"),
+        pytest.param(
+            {"output_config": JSON_OUTPUT_CONFIG}, id="output_config"
+        ),
+        pytest.param(
+            {"output_format": JSON_SCHEMA_FORMAT}, id="output_format"
+        ),
     ],
 )
 def test_sync_messages_create_records_output_type_from_extra_body(

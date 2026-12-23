@@ -1,0 +1,1 @@
+Mark the root `invoke_workflow` span as failed with `error.type` when an unhandled exception terminates a run.

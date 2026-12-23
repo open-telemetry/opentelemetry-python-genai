@@ -1,0 +1,1 @@
+Skip callable tool factories when extracting agent tool definitions instead of raising `TypeError`.
