@@ -66,9 +66,12 @@ def find_package_dir(repo_root: Path, package_name: str) -> Path | None:
     return None
 
 
-def get_version_file_path(package_dir: Path) -> Path | None:
-    pyproject_path = package_dir / "pyproject.toml"
-    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+def get_version_file_path(
+    package_dir: Path, pyproject: dict | None = None
+) -> Path | None:
+    if pyproject is None:
+        pyproject_path = package_dir / "pyproject.toml"
+        pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     version_rel_path = (
         pyproject.get("tool", {})
         .get("hatch", {})
@@ -261,15 +264,7 @@ def run_check(repo_root: Path) -> int:
             pyproject = tomllib.loads(
                 pyproject_path.read_text(encoding="utf-8")
             )
-            version_rel_path = (
-                pyproject.get("tool", {})
-                .get("hatch", {})
-                .get("version", {})
-                .get("path")
-            )
-            version_file_path = (
-                pkg_dir / version_rel_path if version_rel_path else None
-            )
+            version_file_path = get_version_file_path(pkg_dir, pyproject)
             name = pyproject.get("project", {}).get("name")
             if isinstance(name, str) and name:
                 if name in workspace_by_name:
