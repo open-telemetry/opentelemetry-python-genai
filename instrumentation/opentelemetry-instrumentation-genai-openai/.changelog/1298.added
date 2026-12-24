@@ -1,1 +1,1 @@
-Record the original token counts on spans for ``responses.retrieve()`` without counting the tokens again in metrics.
+Record token usage on ``responses.retrieve()`` spans.
