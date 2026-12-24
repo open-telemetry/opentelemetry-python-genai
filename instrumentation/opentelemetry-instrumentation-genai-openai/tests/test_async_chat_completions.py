@@ -1800,6 +1800,13 @@ async def async_chat_completion_multiple_tools_streaming(
     # sanity check
     assert "tool_calls" == finish_reason
 
+    if not expect_content:
+        # #1236: no content capture means no content in memory.
+        (choice,) = response._self_choice_buffers
+        assert choice.text_content == []
+        assert choice.refusal == []
+        assert choice.tool_calls_buffers == []
+
     spans = span_exporter.get_finished_spans()
     assert_all_attributes(
         spans[0],
