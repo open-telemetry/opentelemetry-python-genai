@@ -1,0 +1,1 @@
+Record input and output token totals from consumed Bedrock agent trace events on invoke_agent spans.
