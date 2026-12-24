@@ -43,8 +43,11 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     make_input_message,
     make_last_output_message,
     modality_tokens,
+    normalize_output_tokens,
     normalize_provider,
     prepare_tool_definitions,
+    raw_usage_matches_message_usage,
+    raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
     response_fields_from_generation,
     to_input_messages,
@@ -314,12 +317,15 @@ def _record_reported_token_usage(
     ):
         if not isinstance(usage, Mapping):
             continue
+        usage_map = cast(Mapping[str, AnyValue], usage)
         input_tokens, output_tokens = extract_token_usage(
-            cast(Mapping[str, AnyValue], usage)
+            usage_map,
+            provider=invocation.provider,
         )
         if input_tokens is not None or output_tokens is not None:
             invocation.input_tokens = input_tokens
             invocation.output_tokens = output_tokens
+            _apply_token_details(invocation, usage_map)
             return
 
 
@@ -387,6 +393,28 @@ def _document_to_retrieval_document(doc: object) -> RetrievalDocument:
         id=doc_id if isinstance(doc_id, str) else None,
         score=_extract_document_score(doc),
     )
+
+
+def _apply_token_details(
+    llm_invocation: InferenceInvocation,
+    usage_metadata: Mapping[str, AnyValue],
+) -> dict[str, int]:
+    """Apply cache, reasoning, and modality token breakdowns to an invocation."""
+    token_details = extract_token_details(usage_metadata)
+    llm_invocation.cache_write_input_tokens = token_details.get(
+        "cache_write_input_tokens"
+    )
+    llm_invocation.cache_read_input_tokens = token_details.get(
+        "cache_read_input_tokens"
+    )
+    llm_invocation.thinking_tokens = token_details.get("reasoning_tokens")
+    llm_invocation.set_input_tokens(
+        modality_tokens(usage_metadata, "input_token_details") or ()
+    )
+    llm_invocation.set_output_tokens(
+        modality_tokens(usage_metadata, "output_token_details") or ()
+    )
+    return token_details
 
 
 class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
@@ -956,42 +984,47 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             output_tokens = 0
 
                         # Cache, reasoning, and modality token break-downs
-                        token_details = extract_token_details(
-                            cast(dict[str, Any], usage_metadata)
-                        )
-                        if (
-                            cache_write := token_details.get(
-                                "cache_write_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_write_input_tokens = (
-                                cache_write
-                            )
-                        if (
-                            cache_read := token_details.get(
-                                "cache_read_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_read_input_tokens = cache_read
-                        if (
-                            reasoning_tokens := token_details.get(
-                                "reasoning_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.thinking_tokens = reasoning_tokens
-
-                        llm_invocation.set_input_tokens(
-                            modality_tokens(
-                                usage_metadata, "input_token_details"
-                            )
-                        )
-                        llm_invocation.set_output_tokens(
-                            modality_tokens(
-                                usage_metadata, "output_token_details"
-                            )
+                        token_details = _apply_token_details(
+                            llm_invocation,
+                            cast(Mapping[str, Any], usage_metadata),
                         )
 
-                        llm_invocation.output_tokens = output_tokens
+                        raw_usage = (
+                            generation_info.get("usage_metadata")
+                            if generation_info is not None
+                            else None
+                        )
+                        raw_usage_map = (
+                            cast(Mapping[str, AnyValue], raw_usage)
+                            if isinstance(raw_usage, Mapping)
+                            else None
+                        )
+                        if (
+                            raw_usage_map is not None
+                            and not raw_usage_matches_message_usage(
+                                usage_metadata,
+                                raw_usage_map,
+                                input_tokens,
+                                output_tokens,
+                            )
+                        ):
+                            raw_usage_map = None
+                        llm_invocation.output_tokens = normalize_output_tokens(
+                            output_tokens,
+                            token_details.get("reasoning_tokens"),
+                            raw_usage_map,
+                            provider=llm_invocation.provider,
+                        )
+                        if (
+                            llm_invocation.thinking_tokens is None
+                            and raw_usage_map is not None
+                        ):
+                            llm_invocation.thinking_tokens = (
+                                raw_vertex_thoughts_tokens(
+                                    raw_usage_map,
+                                    provider=llm_invocation.provider,
+                                )
+                            )
                     else:
                         _record_reported_token_usage(
                             llm_invocation, response, generation_info
