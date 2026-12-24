@@ -114,15 +114,19 @@ Copy the shape from an existing package — paths in `tox.ini` are repo-root-rel
   untyped; `src/**` is never excluded.
 - **Version**: start at the repo's current version series - copy `version.py` from an existing
   package.
-- **Release wiring**: add the package to `eachdist.ini` and to the package lists in
+- **Release wiring**: add the package to `[tool.opentelemetry.release]` in the
+  root `pyproject.toml` and to the package lists in
   `.github/workflows/release-package.yml` and
   `prepare-backport-patch.yml`.
 
 ## Commands
 
 ```sh
-# Install all packages and dev tools
+# Install all workspace packages, dev tools, and non-conflicting target libraries
 uv sync --frozen --all-packages
+# Or sync the workspace venv to a single package whose instruments extra conflicts
+# (crewai, openai-agents, or qwenpaw)
+uv sync --frozen --package opentelemetry-instrumentation-genai-openai-agents --extra instruments
 
 # All pre-commit hooks (ruff, ruff-format, uv-lock, rstcheck) — the CI lint gate
 uv run tox -e precommit

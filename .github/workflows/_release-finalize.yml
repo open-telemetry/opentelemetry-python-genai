@@ -54,7 +54,7 @@ jobs:
 
       - name: Set environment variables
         run: |
-          version=$(./scripts/eachdist.py version --package "${INPUTS_PACKAGE}")
+          version=$(./scripts/version_utils.py version --package "${INPUTS_PACKAGE}")
           if [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
@@ -74,7 +74,7 @@ jobs:
             exit 1
           fi
 
-          path=$(./scripts/eachdist.py find-package --package "${INPUTS_PACKAGE}")
+          path=$(./scripts/version_utils.py find-package --package "${INPUTS_PACKAGE}")
           echo "CHANGELOG=./$path/CHANGELOG.md" >> $GITHUB_ENV
           echo "PACKAGE_NAME=${INPUTS_PACKAGE}" >> $GITHUB_ENV
           echo "VERSION=$version" >> $GITHUB_ENV
@@ -112,10 +112,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/merge_changelog_to_main.sh
 
-      - name: Regenerate instrumentations README
-        if: inputs.sync_main
-        run: python ./scripts/generate_instrumentation_readme.py
-
       - name: Use CLA approved github bot
         if: inputs.sync_main
         run: .github/scripts/use-cla-approved-github-bot.sh
@@ -140,7 +136,7 @@ jobs:
           fi
 
           message="Finalize patch release for ${PACKAGE_NAME} v${VERSION}"
-          body="Copy patch changelog updates to main and regenerate instrumentation README for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
+          body="Copy patch changelog updates to main for \`${PACKAGE_NAME}\` v\`${VERSION}\`."
           branch="otelbot/finalize-${PACKAGE_NAME}-${VERSION}"
 
           git commit -a -m "$message"

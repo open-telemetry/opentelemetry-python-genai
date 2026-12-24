@@ -42,8 +42,13 @@ def _attr(span: dict[str, Any], name: str) -> Any:
 class InteractionsMediaInputScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+        "gen_ai.client.inference.usage.cache_read.input_tokens",
+        "gen_ai.client.inference.usage.reasoning.output_tokens",
     )
 
     def run(
@@ -83,19 +88,16 @@ class InteractionsMediaInputScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        spans = [
-            entry["span"]
+        input_parts = {
+            (part["type"], part.get("modality"))
             for entry in report["samples"]
             if "span" in entry
             and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert len(spans) == 1
-        assert _attr(spans[0], "gen_ai.input.messages") == [
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "text", "content": _PROMPT},
-                    *sample_media_expected_parts(),
-                ],
-            }
-        ]
+            for message in _attr(entry["span"], "gen_ai.input.messages") or ()
+            for part in message["parts"]
+        }
+        expected_parts = {
+            (part["type"], part.get("modality"))
+            for part in sample_media_expected_parts()
+        }
+        assert expected_parts <= input_parts

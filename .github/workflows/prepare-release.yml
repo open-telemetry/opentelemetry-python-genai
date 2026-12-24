@@ -34,7 +34,7 @@ jobs:
           # published package ships on every release, with or without changes.
           {
             echo "packages<<EOF"
-            ./scripts/eachdist.py list-release-packages
+            ./scripts/version_utils.py list-release-packages
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -51,9 +51,6 @@ jobs:
         env:
           STEPS_PACKAGES_OUTPUTS_PACKAGES: ${{ steps.packages.outputs.packages }}
 
-      - name: Regenerate instrumentations README
-        run: python3 ./scripts/generate_instrumentation_readme.py
-
       - name: Configure CLA-approved git bot
         run: .github/scripts/use-cla-approved-github-bot.sh
 
@@ -69,7 +66,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_TOKEN: ${{ steps.otelbot-token.outputs.token }}
         run: |
-          version=$(./scripts/eachdist.py version --package opentelemetry-util-genai)
+          version=$(./scripts/version_utils.py version --package opentelemetry-util-genai)
           title="Prepare release v${version}"
           body="Prepare all published packages for release v\`${version}\`."
           branch="otelbot/prepare-release-v${version}"

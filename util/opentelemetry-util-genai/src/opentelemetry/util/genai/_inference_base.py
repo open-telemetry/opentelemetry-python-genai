@@ -26,6 +26,7 @@ from opentelemetry.util.types import AttributeValue
 __all__ = [
     "_BaseInferenceInvocation",
     "_InferenceData",
+    "_TokenUsageInvocation",
 ]
 
 _GEN_AI_REQUEST_REASONING_LEVEL: Final = "gen_ai.request.reasoning.level"
@@ -49,7 +50,15 @@ _GEN_AI_USAGE_AUDIO_CACHE_READ_INPUT_TOKENS: Final = (
 )
 
 
-class _InferenceData(Protocol):
+class _TokenUsageData(Protocol):
+    usage_cache_read_input_tokens: int | None
+    usage_cache_write_input_tokens: int | None
+    usage_input_tokens: int | None
+    usage_output_tokens: int | None
+    usage_reasoning_output_tokens: int | None
+
+
+class _InferenceData(_TokenUsageData, Protocol):
     """Typed structural contract shared by inference and realtime data containers."""
 
     input_messages: Sequence[InputMessage] | None
@@ -71,14 +80,9 @@ class _InferenceData(Protocol):
     usage_audio_cache_read_input_tokens: int | None
     usage_audio_input_tokens: int | None
     usage_audio_output_tokens: int | None
-    usage_cache_read_input_tokens: int | None
-    usage_cache_write_input_tokens: int | None
     usage_image_cache_read_input_tokens: int | None
     usage_image_input_tokens: int | None
     usage_image_output_tokens: int | None
-    usage_input_tokens: int | None
-    usage_output_tokens: int | None
-    usage_reasoning_output_tokens: int | None
     usage_text_cache_read_input_tokens: int | None
     usage_text_input_tokens: int | None
     usage_text_output_tokens: int | None
@@ -110,13 +114,93 @@ def _parse_modality_tokens(
     return text_tokens, image_tokens, audio_tokens
 
 
-class _BaseInferenceInvocation(GenAIInvocation):
+class _TokenUsageInvocation(GenAIInvocation):
+    """Usage reported on a response, independent of who records the metrics."""
+
+    @property
+    @abstractmethod
+    def _token_usage_data(self) -> _TokenUsageData:
+        """Return the data backing the response token counts."""
+
+    @property
+    def input_tokens(self) -> int | None:
+        return self._token_usage_data.usage_input_tokens
+
+    @input_tokens.setter
+    def input_tokens(self, value: int | None) -> None:
+        self._token_usage_data.usage_input_tokens = value
+
+    @property
+    def output_tokens(self) -> int | None:
+        return self._token_usage_data.usage_output_tokens
+
+    @output_tokens.setter
+    def output_tokens(self, value: int | None) -> None:
+        self._token_usage_data.usage_output_tokens = value
+
+    @property
+    def thinking_tokens(self) -> int | None:
+        return self._token_usage_data.usage_reasoning_output_tokens
+
+    @thinking_tokens.setter
+    def thinking_tokens(self, value: int | None) -> None:
+        self._token_usage_data.usage_reasoning_output_tokens = value
+
+    @property
+    def cache_write_input_tokens(self) -> int | None:
+        return self._token_usage_data.usage_cache_write_input_tokens
+
+    @cache_write_input_tokens.setter
+    def cache_write_input_tokens(self, value: int | None) -> None:
+        self._token_usage_data.usage_cache_write_input_tokens = value
+
+    @property
+    def cache_read_input_tokens(self) -> int | None:
+        return self._token_usage_data.usage_cache_read_input_tokens
+
+    @cache_read_input_tokens.setter
+    def cache_read_input_tokens(self, value: int | None) -> None:
+        self._token_usage_data.usage_cache_read_input_tokens = value
+
+    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
+        # Keep reported zero totals. Semconv recommends breakdowns only when non-zero.
+        data = self._token_usage_data
+        totals = (
+            (GenAI.GEN_AI_USAGE_INPUT_TOKENS, data.usage_input_tokens),
+            (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, data.usage_output_tokens),
+        )
+        details = (
+            (
+                _GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
+                data.usage_cache_write_input_tokens,
+            ),
+            (
+                GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                data.usage_cache_read_input_tokens,
+            ),
+            (
+                GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+                data.usage_reasoning_output_tokens,
+            ),
+        )
+        attrs: dict[str, AttributeValue] = {
+            k: v for k, v in totals if v is not None
+        }
+        attrs.update((k, v) for k, v in details if v is not None and v != 0)
+        return attrs
+
+
+class _BaseInferenceInvocation(_TokenUsageInvocation):
     """Shared typed accessors and token helpers for inference invocation types."""
 
     @property
     @abstractmethod
     def _inference_data(self) -> _InferenceData:
         """Return the typed data container backing shared inference accessors."""
+
+    @property
+    def _token_usage_data(self) -> _InferenceData:
+        return self._inference_data
 
     @property
     def provider(self) -> str | None:
@@ -183,46 +267,6 @@ class _BaseInferenceInvocation(GenAIInvocation):
     @reasoning_level.setter
     def reasoning_level(self, value: str | None) -> None:
         self._inference_data.request_reasoning_level = value
-
-    @property
-    def input_tokens(self) -> int | None:
-        return self._inference_data.usage_input_tokens
-
-    @input_tokens.setter
-    def input_tokens(self, value: int | None) -> None:
-        self._inference_data.usage_input_tokens = value
-
-    @property
-    def output_tokens(self) -> int | None:
-        return self._inference_data.usage_output_tokens
-
-    @output_tokens.setter
-    def output_tokens(self, value: int | None) -> None:
-        self._inference_data.usage_output_tokens = value
-
-    @property
-    def thinking_tokens(self) -> int | None:
-        return self._inference_data.usage_reasoning_output_tokens
-
-    @thinking_tokens.setter
-    def thinking_tokens(self, value: int | None) -> None:
-        self._inference_data.usage_reasoning_output_tokens = value
-
-    @property
-    def cache_write_input_tokens(self) -> int | None:
-        return self._inference_data.usage_cache_write_input_tokens
-
-    @cache_write_input_tokens.setter
-    def cache_write_input_tokens(self, value: int | None) -> None:
-        self._inference_data.usage_cache_write_input_tokens = value
-
-    @property
-    def cache_read_input_tokens(self) -> int | None:
-        return self._inference_data.usage_cache_read_input_tokens
-
-    @cache_read_input_tokens.setter
-    def cache_read_input_tokens(self, value: int | None) -> None:
-        self._inference_data.usage_cache_read_input_tokens = value
 
     @property
     def text_input_tokens(self) -> int | None:
@@ -448,23 +492,9 @@ class _BaseInferenceInvocation(GenAIInvocation):
         return attrs
 
     def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
-        """Return non-empty GenAI token usage attributes for span/event recording."""
+        attrs = super()._get_token_usage_attributes()
         data = self._inference_data
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
-            (GenAI.GEN_AI_USAGE_INPUT_TOKENS, data.usage_input_tokens),
-            (GenAI.GEN_AI_USAGE_OUTPUT_TOKENS, data.usage_output_tokens),
-            (
-                _GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
-                data.usage_cache_write_input_tokens or None,
-            ),
-            (
-                GenAI.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
-                data.usage_cache_read_input_tokens or None,
-            ),
-            (
-                GenAI.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
-                data.usage_reasoning_output_tokens or None,
-            ),
             (
                 _GEN_AI_USAGE_TEXT_INPUT_TOKENS,
                 data.usage_text_input_tokens or None,
@@ -502,4 +532,5 @@ class _BaseInferenceInvocation(GenAIInvocation):
                 data.usage_audio_cache_read_input_tokens or None,
             ),
         )
-        return {k: v for k, v in optional_attrs if v is not None}
+        attrs.update((k, v) for k, v in optional_attrs if v is not None)
+        return attrs

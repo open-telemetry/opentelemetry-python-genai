@@ -7,6 +7,7 @@ import os
 from importlib.metadata import version as _pkg_version
 from typing import Optional
 
+import botocore.session
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -37,7 +38,6 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -73,6 +73,14 @@ def _langchain_openai_version() -> tuple:
 # cannot hold on those versions.
 _supports_reasoning_token_details = _langchain_openai_version() >= (0, 2, 1)
 _supports_responses_api = _langchain_openai_version() >= (1, 3, 0)
+# Older botocore drops serviceTier from the parsed Converse response.
+_botocore_parses_service_tier = (
+    "serviceTier"
+    in botocore.session.get_session()
+    .get_service_model("bedrock-runtime")
+    .operation_model("Converse")
+    .output_shape.members
+)
 # langchain-openai prefixes token detail keys with the service tier (e.g.
 # ``flex_reasoning``) from 1.0.0 onward.
 _supports_service_tier_token_details = _langchain_openai_version() >= (1, 0, 0)
@@ -318,7 +326,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metric_names
+    assert "gen_ai.client.inference.duration" in metric_names
 
 
 @pytest.mark.skipif(
@@ -459,27 +467,22 @@ async def test_chat_openai_token_usage_fallback(
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
+    expected_metrics = {
+        f"gen_ai.client.inference.operation.{direction}_tokens": (
+            1,
+            0 if count is None else count,
+        )
+        for direction, count in expected.items()
+    }
     points = [
-        point
+        (metric.name, (point.count, point.sum))
         for resource in metrics_data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name in expected_metrics
         for point in metric.data.data_points
     ]
-    expected_metrics = {
-        token_type: (1, count)
-        for token_type, count in expected.items()
-        if count is not None
-    }
-    assert len(points) == len(expected_metrics)
-    assert {
-        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
-            point.count,
-            point.sum,
-        )
-        for point in points
-    } == expected_metrics
+    assert sorted(points) == sorted(expected_metrics.items())
 
 
 # span_exporter, metric_reader, log_exporter, start_instrumentation, chat_openai_gpt_3_5_turbo_model are coming from fixtures defined in conftest.py
@@ -539,11 +542,20 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     assert len(resource_metrics) == 1
 
     metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 2
+    assert {metric.name for metric in metrics} == {
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+    }
     for metric in metrics:
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION:
+        if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
+        if metric.name in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        ):
             assert_token_usage_metric(metric, spans[0])
 
     # verify logs
@@ -625,10 +637,26 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert metrics_data is not None
     resource_metrics = metrics_data.resource_metrics
     assert len(resource_metrics) == 1
-    metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 1
-    assert metrics[0].name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
-    assert_duration_metric_when_error(metrics[0], spans[0])
+    metrics = {
+        metric.name: metric
+        for metric in resource_metrics[0].scope_metrics[0].metrics
+    }
+    token_histograms = (
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    )
+    assert set(metrics) == {
+        "gen_ai.client.inference.duration",
+        *token_histograms,
+    }
+    assert_duration_metric_when_error(
+        metrics["gen_ai.client.inference.duration"], spans[0]
+    )
+    for name in token_histograms:
+        (point,) = metrics[name].data.data_points
+        assert point.count == 1
+        assert point.sum == 0
+        assert point.attributes[error_attributes.ERROR_TYPE] == error_type
 
     # verify logs: the operation details event and the exception event
     logs = log_exporter.get_finished_logs()
@@ -811,6 +839,9 @@ def test_us_amazon_nova_lite_v1_0_bedrock_llm_call(
         print(f"span: {span}")
         print(f"span attributes: {span.attributes}")
     assert_bedrock_completion_attributes(spans[0], result)
+    assert spans[0].attributes.get("gen_ai.response.service_tier") == (
+        "default" if _botocore_parses_service_tier else None
+    )
 
 
 @pytest.mark.vcr()
@@ -859,6 +890,26 @@ def test_chat_anthropic_claude_sonnet_llm_call(
         span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS)
         == 1024
     )
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
+
+
+@pytest.mark.vcr()
+def test_chat_anthropic_model_kwargs_service_tier(
+    span_exporter, start_instrumentation, chat_anthropic_claude_sonnet
+):
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model_kwargs": {"service_tier": "standard_only"}}
+    )
+    llm.invoke(
+        [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "standard_only"
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
 
 
 @pytest.mark.vcr()
@@ -1133,6 +1184,10 @@ def test_chat_openai_responses_api_input_image_llm_call(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert (
+        spans[0].attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
+        == "gpt-4o-2024-11-20"
+    )
 
     input_message = spans[0].attributes.get(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
@@ -1633,7 +1688,10 @@ def assert_duration_metric(metric, parent_span):
 
 
 def assert_duration_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    # Older langchain-openai doesn't surface the response service tier.
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1683,11 +1741,11 @@ def assert_duration_metric_attributes_when_error(attributes, parent_span):
 
 def assert_token_usage_metric(metric, parent_span):
     assert metric is not None
-    assert len(metric.data.data_points) == 2
+    assert len(metric.data.data_points) == 1
 
     assert metric.data.data_points[0].sum > 0
     assert_token_usage_metric_attributes(
-        metric.data.data_points[0].attributes, parent_span, "input"
+        metric.data.data_points[0].attributes, parent_span
     )
     assert_exemplars(
         metric.data.data_points[0].exemplars,
@@ -1695,19 +1753,11 @@ def assert_token_usage_metric(metric, parent_span):
         parent_span,
     )
 
-    assert metric.data.data_points[1].sum > 0
-    assert_token_usage_metric_attributes(
-        metric.data.data_points[1].attributes, parent_span, "output"
-    )
-    assert_exemplars(
-        metric.data.data_points[1].exemplars,
-        metric.data.data_points[1].sum,
-        parent_span,
-    )
 
-
-def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
-    assert len(attributes) == 5
+def assert_token_usage_metric_attributes(attributes, parent_span):
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1721,7 +1771,8 @@ def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
         attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == parent_span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
     )
-    assert attributes.get(gen_ai_attributes.GEN_AI_TOKEN_TYPE) == token_type
+    assert "gen_ai.token.type" not in attributes
+    assert "gen_ai.token.modality" not in attributes
 
 
 def assert_exemplars(exemplars, datapoint_sum, parent_span):
@@ -1976,17 +2027,9 @@ def test_chat_openai_reasoning_token_details(
     )
 
 
-@pytest.mark.skipif(
-    not _supports_service_tier_token_details,
-    reason="langchain-openai does not prefix token details with the service tier",
-)
-@pytest.mark.vcr()
-def test_chat_openai_flex_tier_token_details(
-    span_exporter, start_instrumentation, chat_openai_reasoning
-):
+def _flex_tier_messages():
     # OpenAI only caches prompts of at least 1024 tokens.
-    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
-    messages = [
+    return [
         SystemMessage(
             content="You are a careful mathematical reasoner. " * 200
         ),
@@ -1999,7 +2042,18 @@ def test_chat_openai_flex_tier_token_details(
         ),
     ]
 
-    llm.invoke(messages)
+
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="langchain-openai does not prefix token details with the service tier",
+)
+@pytest.mark.vcr()
+def test_chat_openai_flex_tier_token_details(
+    span_exporter, metric_reader, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
+
+    llm.invoke(_flex_tier_messages())
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2017,6 +2071,48 @@ def test_chat_openai_flex_tier_token_details(
         )
         == 512
     )
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
+
+    metrics = {
+        metric.name: metric
+        for metric in metric_reader.get_metrics_data()
+        .resource_metrics[0]
+        .scope_metrics[0]
+        .metrics
+    }
+    assert "gen_ai.client.inference.duration" in metrics
+    assert "gen_ai.client.inference.operation.input_tokens" in metrics
+    for name, metric in metrics.items():
+        for point in metric.data.data_points:
+            assert (
+                point.attributes["gen_ai.response.service_tier"] == "flex"
+            ), name
+            assert "gen_ai.request.service_tier" not in point.attributes
+
+
+# The OpenAI SDK merges extra_body over the body, so the request sends "flex".
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="older langchain-openai sends a different request body",
+)
+@pytest.mark.cassette("test_chat_openai_flex_tier_token_details")
+@pytest.mark.vcr()
+def test_chat_openai_extra_body_service_tier_wins(
+    span_exporter, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(
+        update={
+            "service_tier": "default",
+            "extra_body": {"service_tier": "flex"},
+        }
+    )
+
+    llm.invoke(_flex_tier_messages())
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
 
 
 @pytest.mark.vcr()
@@ -2140,19 +2236,17 @@ async def test_chat_anthropic_token_usage_fallback(
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
     metrics = metrics_data.resource_metrics[0].scope_metrics[0].metrics
-    (token_usage,) = [
-        metric
+    expected_metrics = {
+        "gen_ai.client.inference.operation.input_tokens": (2, 10034),
+        "gen_ai.client.inference.operation.output_tokens": (2, 28),
+    }
+    token_points = [
+        (metric.name, (point.count, point.sum))
         for metric in metrics
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
     ]
-    assert len(token_usage.data.data_points) == 2
-    assert {
-        point.attributes[gen_ai_attributes.GEN_AI_TOKEN_TYPE]: (
-            point.count,
-            point.sum,
-        )
-        for point in token_usage.data.data_points
-    } == {"input": (2, 10034), "output": (2, 28)}
+    assert sorted(token_points) == sorted(expected_metrics.items())
 
 
 def test_chat_openai_streamed_response_model(
@@ -2239,4 +2333,30 @@ def test_chat_openai_astreamed_response_model(
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == "gpt-3.5-turbo-0125"
+    )
+
+
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
+def test_mistral_provider_name(
+    span_exporter,
+    start_instrumentation,
+    ls_provider,
+):
+    class _FakeMistralChatModel(FakeMessagesListChatModel):
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {
+                "ls_provider": ls_provider,
+                "ls_model_name": "mistral-large-latest",
+                "ls_model_type": "chat",
+            }
+
+    model = _FakeMistralChatModel(responses=[AIMessage(content="Paris")])
+    response = model.invoke([HumanMessage(content="Capital of France?")])
+    assert response.content == "Paris"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert (
+        span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
+        == "mistral"
     )

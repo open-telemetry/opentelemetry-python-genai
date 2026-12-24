@@ -22,6 +22,7 @@ from .utils import (
     _openai_response_format_to_output_type,
     _tool_response_to_data,
     get_property_value,
+    get_request_service_tier,
     get_served_model,
     get_server_address_and_port,
 )
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
     )
     from openai.types.responses.response_usage import ResponseUsage
     from openai.types.responses.tool_param import ToolParam
+
+    from opentelemetry.util.genai.invocation import (
+        FetchResponseInvocation,
+        InferenceInvocation,
+    )
 
 try:
     from openai.types.responses.response import Response
@@ -237,10 +243,8 @@ def extract_params(
         ),
         conversation_id=_extract_conversation_id(conversation),
         max_output_tokens=_get_int(max_output_tokens),
-        service_tier=(
-            service_tier
-            if isinstance(service_tier, str) and service_tier != "auto"
-            else None
+        service_tier=get_request_service_tier(
+            service_tier, _kwargs.get("extra_body")
         ),
         temperature=_get_float(temperature),
         output_type=(
@@ -745,7 +749,13 @@ def get_output_messages_from_response(
             continue
 
         if isinstance(item, ResponseReasoningItem):
-            finish_reason = _finish_reason_from_status(item.status)
+            incomplete_details = response.incomplete_details
+            finish_reason = _finish_reason_from_status(
+                item.status or response.status,
+                incomplete_details.reason
+                if item.status is None and incomplete_details is not None
+                else None,
+            )
             if finish_reason is None:
                 continue
 
@@ -879,10 +889,7 @@ def apply_request_attributes(
     invocation.top_p = params.top_p
     invocation.max_tokens = params.max_output_tokens
 
-    if params.service_tier is not None:
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            params.service_tier
-        )
+    invocation.request_service_tier = params.service_tier
 
     if params.output_type is not None:
         invocation.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] = (
@@ -976,6 +983,18 @@ def _parse_raw_response(
         return None
 
 
+def _set_response_usage(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    response: Response,
+) -> None:
+    tokens = extract_usage_tokens(response.usage)
+    invocation.input_tokens = tokens.input_tokens
+    invocation.output_tokens = tokens.output_tokens
+    invocation.cache_write_input_tokens = tokens.cache_write_input_tokens
+    invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
+    invocation.thinking_tokens = tokens.thinking_tokens
+
+
 def set_invocation_response_attributes(
     invocation,
     response: object,
@@ -993,17 +1012,9 @@ def set_invocation_response_attributes(
         invocation.response_model_name = response.model
     invocation.response_id = response.id
 
-    if response.service_tier is not None:
-        invocation.attributes[
-            OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        ] = response.service_tier
+    invocation.response_service_tier = response.service_tier
 
-    tokens = extract_usage_tokens(response.usage)
-    invocation.input_tokens = tokens.input_tokens
-    invocation.output_tokens = tokens.output_tokens
-    invocation.cache_write_input_tokens = tokens.cache_write_input_tokens
-    invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
-    invocation.thinking_tokens = tokens.thinking_tokens
+    _set_response_usage(invocation, response)
 
     finish_reasons = extract_finish_reasons(response)
     if finish_reasons:
@@ -1026,8 +1037,7 @@ def set_fetch_response_attributes(
 ) -> None:
     """Record a fetched response on a ``fetch_response`` invocation.
 
-    Token usage is deliberately not recorded: the fetch performs no inference
-    and the counts on the fetched response belong to the original generation.
+    The span describes the original usage without emitting usage metrics.
     The original input messages are not part of the fetched response either, so
     only the system instructions and output messages it carries are captured.
     """
@@ -1039,15 +1049,12 @@ def set_fetch_response_attributes(
 
     invocation.response_model_name = served_model or response.model
     invocation.response_status = response.status
+    _set_response_usage(invocation, response)
     invocation.finish_reasons = extract_finish_reasons(response) or None
 
     # `service_tier` is absent from the Response model on some supported SDK
     # versions, so keep this attribute access guarded.
-    service_tier = getattr(response, "service_tier", None)
-    if service_tier is not None:
-        invocation.attributes[
-            OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        ] = service_tier
+    invocation.response_service_tier = getattr(response, "service_tier", None)
 
     if capture_content:
         invocation.system_instruction = get_system_instruction(

@@ -16,7 +16,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 
 from .test_utils import (
     COMPLETION_MODEL,
@@ -51,7 +50,7 @@ def _duration_point(metric_reader):
     duration_metric = next(
         m
         for m in metrics[0].scope_metrics[0].metrics
-        if m.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        if m.name == "gen_ai.client.inference.duration"
     )
     (point,) = duration_metric.data.data_points
     return point
@@ -79,6 +78,7 @@ def test_completion_with_content(
         operation_name=TEXT_COMPLETION_OPERATION_NAME,
     )
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 16
+    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         response.choices[0].finish_reason,
     )
@@ -215,6 +215,7 @@ def test_completion_streaming(
         last_chunk.usage.completion_tokens,
         operation_name=TEXT_COMPLETION_OPERATION_NAME,
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         finish_reason,
     )

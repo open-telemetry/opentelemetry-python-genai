@@ -10,9 +10,11 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.outputs import (
+    ChatGeneration,
     ChatGenerationChunk,
+    Generation,
     GenerationChunk,
     LLMResult,
 )
@@ -25,12 +27,14 @@ from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _PromptContext,
 )
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
+    LANGGRAPH_IDENTIFIER,
     OperationName,
     classify_chain_run,
     resolve_agent_name,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
     _ai_message_parts,
+    _first_string,
     _message_name,
     _normalize_role,
     extract_token_details,
@@ -39,12 +43,17 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     make_input_message,
     make_last_output_message,
     modality_tokens,
+    normalize_output_tokens,
     normalize_provider,
     prepare_tool_definitions,
+    raw_usage_matches_message_usage,
+    raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
     response_fields_from_generation,
+    response_id_fallback_from_generation,
     to_input_messages,
 )
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     InferenceInvocation,
@@ -54,10 +63,12 @@ from opentelemetry.util.genai.invocation import (
     WorkflowInvocation,
 )
 from opentelemetry.util.genai.types import (
+    Error,
     InputMessage,
     OutputMessage,
     RetrievalDocument,
     Role,
+    TextPart,
 )
 from opentelemetry.util.genai.utils import (
     object_to_any_value,
@@ -177,6 +188,45 @@ def _extract_prompt_context(
     return _PromptContext(name=name, variables=effective_variables)
 
 
+def _service_tier(source: Mapping[str, Any] | None) -> str | None:
+    tier = source.get("service_tier") if source else None
+    return tier if isinstance(tier, str) and tier else None
+
+
+def _request_service_tier(params: Mapping[str, Any]) -> str | None:
+    # The OpenAI SDK merges extra_body over the request body, so it wins.
+    extra_body = params.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return _service_tier(cast(Mapping[str, Any], extra_body))
+    if "service_tier" in params:
+        return _service_tier(params)
+    # langchain-anthropic keeps constructor model_kwargs nested, under
+    # per-call parameters.
+    model_kwargs = params.get("model_kwargs")
+    if isinstance(model_kwargs, Mapping):
+        return _service_tier(cast(Mapping[str, Any], model_kwargs))
+    return None
+
+
+def _response_service_tier(source: Mapping[str, Any] | None) -> str | None:
+    if not source:
+        return None
+    if tier := _service_tier(source):
+        return tier
+    # Anthropic reports the tier inside usage.
+    usage = source.get("usage")
+    if isinstance(usage, Mapping):
+        if tier := _service_tier(cast(Mapping[str, Any], usage)):
+            return tier
+    # Bedrock Converse keeps the raw response: {"serviceTier": {"type": ...}}.
+    bedrock_tier = source.get("serviceTier")
+    if isinstance(bedrock_tier, Mapping):
+        tier = cast(Mapping[str, Any], bedrock_tier).get("type")
+        if isinstance(tier, str) and tier:
+            return tier
+    return None
+
+
 def _conversation_id(metadata: dict[str, Any] | None) -> str | None:
     """Return the conversation id from a run's own metadata."""
     if not metadata:
@@ -248,6 +298,103 @@ def _extract_document_score(doc: Any) -> float | int | None:
     return None
 
 
+def _record_reported_token_usage(
+    invocation: InferenceInvocation,
+    response: LLMResult,
+    generation_info: dict[str, Any] | None,
+) -> None:
+    if (
+        invocation.input_tokens is not None
+        or invocation.output_tokens is not None
+    ):
+        return
+    llm_output = response.llm_output or {}
+    for usage in (
+        llm_output.get("token_usage"),
+        llm_output.get("usage"),
+        generation_info.get("usage_metadata")
+        if generation_info is not None
+        else None,
+    ):
+        if not isinstance(usage, Mapping):
+            continue
+        usage_map = cast(Mapping[str, AnyValue], usage)
+        input_tokens, output_tokens = extract_token_usage(
+            usage_map,
+            provider=invocation.provider,
+        )
+        if input_tokens is not None or output_tokens is not None:
+            invocation.input_tokens = input_tokens
+            invocation.output_tokens = output_tokens
+            _apply_token_details(invocation, usage_map)
+            return
+
+
+def _generation_response_fields(
+    response: LLMResult,
+) -> tuple[str | None, str | None]:
+    generation_model: str | None = None
+    generation_response_id: str | None = None
+    generation_response_id_fallback: str | None = None
+    for generations in response.generations:
+        for generation in generations:
+            gen_model, gen_response_id = response_fields_from_generation(
+                generation
+            )
+            generation_model = generation_model or gen_model
+            generation_response_id = generation_response_id or gen_response_id
+            if (
+                generation_response_id is None
+                and generation_response_id_fallback is None
+            ):
+                generation_response_id_fallback = (
+                    response_id_fallback_from_generation(generation)
+                )
+            if (
+                generation_model is not None
+                and generation_response_id is not None
+            ):
+                return generation_model, generation_response_id
+    return (
+        generation_model,
+        generation_response_id
+        if generation_response_id is not None
+        else generation_response_id_fallback,
+    )
+
+
+def _record_inference_result(
+    invocation: InferenceInvocation,
+    response: LLMResult,
+    output_messages: list[OutputMessage],
+    finish_reasons: list[str],
+    *,
+    served_model: str | None,
+    service_tier: str | None,
+) -> None:
+    invocation.output_messages = output_messages
+    if finish_reasons:
+        invocation.finish_reasons = finish_reasons
+
+    generation_model, generation_response_id = _generation_response_fields(
+        response
+    )
+    response_model, response_id = resolve_response_model_and_id(
+        llm_output=response.llm_output,
+        served_model=served_model,
+        generation_model=generation_model,
+        generation_response_id=generation_response_id,
+    )
+    if response_model is not None:
+        invocation.response_model_name = response_model
+    if response_id is not None:
+        invocation.response_id = response_id
+    if service_tier is not None:
+        invocation.response_service_tier = service_tier
+
+    _record_reported_token_usage(invocation, response, None)
+
+
 def _document_to_retrieval_document(doc: object) -> RetrievalDocument:
     """Extract only the standard document ID and relevance score."""
     if isinstance(doc, Mapping):
@@ -260,6 +407,28 @@ def _document_to_retrieval_document(doc: object) -> RetrievalDocument:
         id=doc_id if isinstance(doc_id, str) else None,
         score=_extract_document_score(doc),
     )
+
+
+def _apply_token_details(
+    llm_invocation: InferenceInvocation,
+    usage_metadata: Mapping[str, AnyValue],
+) -> dict[str, int]:
+    """Apply cache, reasoning, and modality token breakdowns to an invocation."""
+    token_details = extract_token_details(usage_metadata)
+    llm_invocation.cache_write_input_tokens = token_details.get(
+        "cache_write_input_tokens"
+    )
+    llm_invocation.cache_read_input_tokens = token_details.get(
+        "cache_read_input_tokens"
+    )
+    llm_invocation.thinking_tokens = token_details.get("reasoning_tokens")
+    llm_invocation.set_input_tokens(
+        modality_tokens(usage_metadata, "input_token_details") or ()
+    )
+    llm_invocation.set_output_tokens(
+        modality_tokens(usage_metadata, "output_token_details") or ()
+    )
+    return token_details
 
 
 class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
@@ -321,6 +490,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         if operation == OperationName.INVOKE_WORKFLOW:
             workflow_name = kwargs.get("name") or serialized.get("name")
+            # LangGraph names graphs compiled without a `name` "LangGraph".
+            if workflow_name == LANGGRAPH_IDENTIFIER:
+                workflow_name = None
             workflow_name_override = (
                 metadata.get("workflow_name") if metadata else None
             )
@@ -486,6 +658,66 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> None:
         if not self._enabled:
             return
+        llm_invocation = self._start_inference(
+            serialized,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=metadata,
+            kwargs=kwargs,
+        )
+
+        # ``messages`` from on_chat_model_start is ``list[list[BaseMessage]]``
+        # (one inner list per generation request). Flatten and let
+        # :func:`to_input_messages` produce spec-conformant ``InputMessage`` s
+        # with proper roles, tool-call requests, tool results, and reasoning.
+        flattened: list[BaseMessage] = [msg for sub in messages for msg in sub]
+        input_messages: list[InputMessage] = []
+        if self._telemetry_handler.should_capture_content():
+            input_messages = to_input_messages(flattened)
+        llm_invocation.input_messages = input_messages
+
+    def on_llm_start(
+        self,
+        serialized: dict[str, Any],
+        prompts: list[str],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not self._enabled:
+            return
+        llm_invocation = self._start_inference(
+            serialized,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=metadata,
+            kwargs=kwargs,
+            operation_name=OperationName.TEXT_COMPLETION,
+        )
+
+        input_messages: list[InputMessage] = []
+        if self._telemetry_handler.should_capture_content():
+            input_messages = [
+                InputMessage(
+                    role=Role.USER.value, parts=[TextPart(content=prompt)]
+                )
+                for prompt in prompts
+            ]
+        llm_invocation.input_messages = input_messages
+
+    def _start_inference(
+        self,
+        serialized: dict[str, Any],
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None,
+        metadata: dict[str, Any] | None,
+        kwargs: dict[str, Any],
+        operation_name: str | None = None,
+    ) -> InferenceInvocation:
         if "invocation_params" in kwargs:
             params = (
                 kwargs["invocation_params"].get("params")
@@ -512,11 +744,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if model := metadata.get("ls_model_name"):
                 request_model = str(model)
 
-        # Skip telemetry for unsupported request models
-        if request_model is None:
-            return
-
-        request_model = request_model.removeprefix("models/")
+        if request_model is not None:
+            request_model = request_model.removeprefix("models/")
 
         # Initialize variables with default values to avoid "possibly unbound" errors
         request_choice_count = None
@@ -528,6 +757,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         seed = None
         temperature = None
         max_tokens = None
+        request_service_tier = None
 
         if params is not None:
             request_choice_count = params.get("n")
@@ -544,6 +774,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                 )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
             seed = params.get("seed")
+            request_service_tier = _request_service_tier(params)
             temperature = params.get("temperature")
             max_tokens = (
                 params.get("max_completion_tokens")
@@ -559,15 +790,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if "ls_max_tokens" in metadata:
                 max_tokens = metadata.get("ls_max_tokens")
 
-        # ``messages`` from on_chat_model_start is ``list[list[BaseMessage]]``
-        # (one inner list per generation request). Flatten and let
-        # :func:`to_input_messages` produce spec-conformant ``InputMessage`` s
-        # with proper roles, tool-call requests, tool results, and reasoning.
-        flattened: list[BaseMessage] = [msg for sub in messages for msg in sub]
-        input_messages: list[InputMessage] = []
-        if self._telemetry_handler.should_capture_content():
-            input_messages = to_input_messages(flattened)
-
         parent_context = self._invocation_manager.get_parent_context(
             parent_run_id
         )
@@ -577,6 +799,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation = self._telemetry_handler.inference(
             provider,
             request_model=request_model,
+            operation_name=operation_name,
             context=parent_context,
             conversation_id=_conversation_id(metadata),
             _attach_to_context=False,
@@ -584,7 +807,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if prompt_context is not None:
             llm_invocation.prompt_name = prompt_context.name
             llm_invocation.prompt_variables = prompt_context.variables
-        llm_invocation.input_messages = input_messages
         llm_invocation.top_p = top_p
         llm_invocation.top_k = top_k
         llm_invocation.request_choice_count = request_choice_count
@@ -592,6 +814,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation.presence_penalty = presence_penalty
         llm_invocation.stop_sequences = stop_sequences
         llm_invocation.seed = seed
+        llm_invocation.request_service_tier = request_service_tier
         llm_invocation.temperature = temperature
         llm_invocation.max_tokens = max_tokens
         if params is not None:
@@ -605,6 +828,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             invocation=llm_invocation,
         )
         self._invocation_manager.record_agent_call(parent_run_id)
+        return llm_invocation
 
     def on_llm_new_token(
         self,
@@ -641,25 +865,32 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             # If the invocation does not exist, we cannot set attributes or end it
             return
 
+        if any(
+            not isinstance(generation, ChatGeneration)
+            for generations in response.generations
+            for generation in generations
+        ):
+            self._record_text_completion(llm_invocation, response)
+        else:
+            self._record_response(llm_invocation, response)
+        llm_invocation.stop()
+        self._invocation_manager.delete_invocation_state(run_id=run_id)
+
+    def _record_response(
+        self,
+        llm_invocation: InferenceInvocation,
+        response: LLMResult,
+        missing_finish_reason: str = "error",
+    ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
         served_model: str | None = None
-        generation_model: str | None = None
-        generation_response_id: str | None = None
+        response_service_tier = _response_service_tier(response.llm_output)
         for generation in getattr(response, "generations", []):
             for chat_generation in generation:
                 message = chat_generation.message
                 if message is None:
                     continue
-
-                if generation_model is None or generation_response_id is None:
-                    gen_model, gen_response_id = (
-                        response_fields_from_generation(chat_generation)
-                    )
-                    generation_model = generation_model or gen_model
-                    generation_response_id = (
-                        generation_response_id or gen_response_id
-                    )
 
                 # Resolve finish_reason from generation_info or response
                 # metadata. Modern langchain-aws (>= 0.2) emits ``stop_reason``
@@ -675,6 +906,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     finish_reason = generation_info.get(
                         "finish_reason"
                     ) or generation_info.get("done_reason")
+                if response_service_tier is None:
+                    response_service_tier = _response_service_tier(
+                        generation_info
+                    ) or _response_service_tier(message.response_metadata)
 
                 if chat_generation.message:
                     # Responses API (RAPI) may include the served model in the
@@ -721,7 +956,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 "done_reason"
                             )
                         )
-                    finish_reason = finish_reason or "error"
+                    finish_reason = finish_reason or missing_finish_reason
 
                     name_str = _message_name(chat_generation.message)
 
@@ -763,84 +998,106 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             output_tokens = 0
 
                         # Cache, reasoning, and modality token break-downs
-                        token_details = extract_token_details(
-                            cast(dict[str, Any], usage_metadata)
-                        )
-                        if (
-                            cache_write := token_details.get(
-                                "cache_write_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_write_input_tokens = (
-                                cache_write
-                            )
-                        if (
-                            cache_read := token_details.get(
-                                "cache_read_input_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.cache_read_input_tokens = cache_read
-                        if (
-                            reasoning_tokens := token_details.get(
-                                "reasoning_tokens"
-                            )
-                        ) is not None:
-                            llm_invocation.thinking_tokens = reasoning_tokens
-
-                        llm_invocation.set_input_tokens(
-                            modality_tokens(
-                                usage_metadata, "input_token_details"
-                            )
-                        )
-                        llm_invocation.set_output_tokens(
-                            modality_tokens(
-                                usage_metadata, "output_token_details"
-                            )
+                        token_details = _apply_token_details(
+                            llm_invocation,
+                            cast(Mapping[str, Any], usage_metadata),
                         )
 
-                        llm_invocation.output_tokens = output_tokens
-                    elif (
-                        llm_invocation.input_tokens is None
-                        and llm_invocation.output_tokens is None
-                    ):
-                        llm_output = response.llm_output or {}
-                        for usage in (
-                            llm_output.get("token_usage"),
-                            llm_output.get("usage"),
+                        raw_usage = (
                             generation_info.get("usage_metadata")
                             if generation_info is not None
-                            else None,
-                        ):
-                            if not isinstance(usage, Mapping):
-                                continue
-                            input_tokens, output_tokens = extract_token_usage(
-                                cast(Mapping[str, AnyValue], usage)
+                            else None
+                        )
+                        raw_usage_map = (
+                            cast(Mapping[str, AnyValue], raw_usage)
+                            if isinstance(raw_usage, Mapping)
+                            else None
+                        )
+                        if (
+                            raw_usage_map is not None
+                            and not raw_usage_matches_message_usage(
+                                usage_metadata,
+                                raw_usage_map,
+                                input_tokens,
+                                output_tokens,
                             )
-                            if (
-                                input_tokens is not None
-                                or output_tokens is not None
-                            ):
-                                llm_invocation.input_tokens = input_tokens
-                                llm_invocation.output_tokens = output_tokens
-                                break
+                        ):
+                            raw_usage_map = None
+                        llm_invocation.output_tokens = normalize_output_tokens(
+                            output_tokens,
+                            token_details.get("reasoning_tokens"),
+                            raw_usage_map,
+                            provider=llm_invocation.provider,
+                        )
+                        if (
+                            llm_invocation.thinking_tokens is None
+                            and raw_usage_map is not None
+                        ):
+                            llm_invocation.thinking_tokens = (
+                                raw_vertex_thoughts_tokens(
+                                    raw_usage_map,
+                                    provider=llm_invocation.provider,
+                                )
+                            )
+                    else:
+                        _record_reported_token_usage(
+                            llm_invocation, response, generation_info
+                        )
 
-        llm_invocation.output_messages = output_messages
-        if finish_reasons:
-            llm_invocation.finish_reasons = finish_reasons
-
-        response_model, response_id = resolve_response_model_and_id(
-            llm_output=getattr(response, "llm_output", None),
+        _record_inference_result(
+            llm_invocation,
+            response,
+            output_messages,
+            finish_reasons,
             served_model=served_model,
-            generation_model=generation_model,
-            generation_response_id=generation_response_id,
+            service_tier=response_service_tier,
         )
-        if response_model is not None:
-            llm_invocation.response_model_name = response_model
-        if response_id is not None:
-            llm_invocation.response_id = response_id
 
-        llm_invocation.stop()
-        self._invocation_manager.delete_invocation_state(run_id=run_id)
+    def _record_text_completion(
+        self, invocation: InferenceInvocation, response: LLMResult
+    ) -> None:
+        capture_content = self._telemetry_handler.should_capture_content()
+        output_messages: list[OutputMessage] = []
+        finish_reasons: list[str] = []
+        generation_count = 0
+        for generations in response.generations:
+            for generation in generations:
+                generation_count += 1
+                generation_info = generation.generation_info
+                if generation_info is not None:
+                    # Some LLMs (e.g. OllamaLLM) put the configured stop list
+                    # in ``finish_reason`` and the actual reason in
+                    # ``done_reason``.
+                    finish_reason = _first_string(
+                        generation_info.get("finish_reason"),
+                        generation_info.get("done_reason"),
+                    )
+                    if finish_reason is not None:
+                        finish_reasons.append(finish_reason)
+
+                if capture_content and generation.text:
+                    output_messages.append(
+                        OutputMessage(
+                            role=Role.ASSISTANT.value,
+                            parts=[TextPart(content=generation.text)],
+                        )
+                    )
+
+                _record_reported_token_usage(
+                    invocation, response, generation_info
+                )
+
+        # A partial list would misalign reasons with their generations.
+        if len(finish_reasons) != generation_count:
+            finish_reasons = []
+        _record_inference_result(
+            invocation,
+            response,
+            output_messages,
+            finish_reasons,
+            served_model=None,
+            service_tier=None,
+        )
 
     def on_llm_error(
         self,
@@ -858,7 +1115,28 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             # If the invocation does not exist, we cannot set attributes or end it
             return
 
-        llm_invocation.fail(error)
+        # langchain-core passes the partial result of a failed or closed stream
+        # as chunks. Plain generations only carry the error's HTTP metadata.
+        response = kwargs.get("response")
+        if isinstance(response, LLMResult):
+            streamed: list[list[Generation]] = [
+                [g for g in gens if isinstance(g, ChatGenerationChunk)]
+                for gens in response.generations
+            ]
+            if streamed := [gens for gens in streamed if gens]:
+                self._record_response(
+                    llm_invocation,
+                    LLMResult(generations=streamed),
+                    # The caller closed the stream before it finished.
+                    missing_finish_reason="interrupted"
+                    if isinstance(error, GeneratorExit)
+                    else "error",
+                )
+        # LangChain reports a stream closed by the caller as an error.
+        if isinstance(error, GeneratorExit):
+            llm_invocation.stop()
+        else:
+            llm_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_start(
@@ -927,7 +1205,14 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             tool_invocation.tool_result = object_to_any_value(
                 getattr(output, "content", output)
             )
-        tool_invocation.stop()
+        if isinstance(output, ToolMessage) and output.status == "error":
+            # ToolMessage carries no structured error code; keep message=None
+            # so tool result content is not leaked when content capture is off.
+            tool_invocation.fail(
+                Error(type=ErrorTypeValues.OTHER.value, message=None)
+            )
+        else:
+            tool_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_error(

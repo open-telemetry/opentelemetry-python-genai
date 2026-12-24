@@ -14,11 +14,14 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._inference_base import _TokenUsageInvocation
+from opentelemetry.util.genai._inference_invocation import (
+    _GEN_AI_RESPONSE_SERVICE_TIER,
+)
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     ContextData,
     Error,
-    GenAIInvocation,
     _resolve_suppressed_content_and_hook,
     get_content_attributes,
 )
@@ -63,19 +66,23 @@ class FetchResponseData(ContextData):
         Sequence[SystemInstructionPart] | Sequence[MessagePart] | None
     ) = None
     tool_definitions: list[ToolDefinition] | None = None
+    response_service_tier: str | None = None
+    usage_cache_read_input_tokens: int | None = None
+    usage_cache_write_input_tokens: int | None = None
+    usage_input_tokens: int | None = None
+    usage_output_tokens: int | None = None
+    usage_reasoning_output_tokens: int | None = None
 
 
-class FetchResponseInvocation(GenAIInvocation):
+class FetchResponseInvocation(_TokenUsageInvocation):
     """Represents a single fetch of a previously generated model response.
 
     Use handler.fetch_response() rather than constructing this directly.
 
     Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-spans.md#fetch-response
 
-    The operation performs no inference and consumes no tokens: it returns a
-    response produced by an earlier operation. Any token counts carried on the
-    fetched response describe that original generation and MUST NOT be reported
-    here, so this invocation deliberately exposes no token usage fields.
+    Usage on the fetched response describes the original generation. Record it
+    on the span without emitting token usage metrics for the fetch.
 
     Semantic convention attributes for fetch response spans:
     - gen_ai.operation.name: "fetch_response" (Required)
@@ -90,8 +97,11 @@ class FetchResponseInvocation(GenAIInvocation):
     - gen_ai.response.finish_reasons: Outcome of the original generation
       (Recommended)
     - gen_ai.response.model: Set from ``response_model_name`` (Recommended)
+    - gen_ai.response.service_tier: Set from ``response_service_tier`` when
+      the provider returns it (Conditionally Required)
     - gen_ai.response.status: Lifecycle status of the fetched response
       (Recommended)
+    - gen_ai.usage.*: Token counts reported on the fetched response (Recommended)
     - server.address: Set only when ``server_address`` is provided (Recommended)
     - gen_ai.output.messages, gen_ai.system_instructions,
       gen_ai.tool.definitions: content carried on the fetched response,
@@ -131,7 +141,6 @@ class FetchResponseInvocation(GenAIInvocation):
             for k, v in (
                 (GenAI.GEN_AI_PROVIDER_NAME, provider),
                 (GenAI.GEN_AI_RESPONSE_ID, response_id),
-                (GenAI.GEN_AI_REQUEST_STREAM, request_stream),
                 (server_attributes.SERVER_ADDRESS, server_address),
                 (server_attributes.SERVER_PORT, server_port),
             )
@@ -181,6 +190,10 @@ class FetchResponseInvocation(GenAIInvocation):
         return self._data.response_id or self._response_id
 
     @property
+    def _token_usage_data(self) -> FetchResponseData:
+        return self._data
+
+    @property
     def provider(self) -> str | None:
         return self._data.provider_name
 
@@ -220,6 +233,14 @@ class FetchResponseInvocation(GenAIInvocation):
     @response_status.setter
     def response_status(self, value: str | None) -> None:
         self._data.response_status = value
+
+    @property
+    def response_service_tier(self) -> str | None:
+        return self._data.response_service_tier
+
+    @response_service_tier.setter
+    def response_service_tier(self, value: str | None) -> None:
+        self._data.response_service_tier = value
 
     @property
     def finish_reasons(self) -> list[str] | None:
@@ -342,6 +363,10 @@ class FetchResponseInvocation(GenAIInvocation):
             ),
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
+            (
+                GenAI.GEN_AI_REQUEST_STREAM,
+                True if self.request_stream else None,
+            ),
             (_GEN_AI_REQUEST_STREAM_CURSOR, self._data.request_stream_cursor),
             (
                 GenAI.GEN_AI_RESPONSE_FINISH_REASONS,
@@ -349,8 +374,14 @@ class FetchResponseInvocation(GenAIInvocation):
             ),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
             (_GEN_AI_RESPONSE_STATUS, self._data.response_status),
+            (
+                _GEN_AI_RESPONSE_SERVICE_TIER,
+                self._data.response_service_tier,
+            ),
         )
-        return {k: v for k, v in optional_attrs if v is not None}
+        attrs = self._get_token_usage_attributes()
+        attrs.update((k, v) for k, v in optional_attrs if v is not None)
+        return attrs
 
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:

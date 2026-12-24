@@ -63,6 +63,8 @@ GEN_AI_CONVERSATION_COMPACTED = "gen_ai.conversation.compacted"
 # in https://github.com/open-telemetry/semantic-conventions-genai/pull/353.
 GEN_AI_REQUEST_STREAM_CURSOR = "gen_ai.request.stream_cursor"
 GEN_AI_RESPONSE_STATUS = "gen_ai.response.status"
+GEN_AI_REQUEST_SERVICE_TIER = "gen_ai.request.service_tier"
+GEN_AI_RESPONSE_SERVICE_TIER = "gen_ai.response.service_tier"
 GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = (
     "gen_ai.usage.cache_creation.input_tokens"
 )
@@ -461,27 +463,53 @@ def assert_all_attributes(
     if server_port != 443 and server_port > 0:
         assert server_port == span.attributes[ServerAttributes.SERVER_PORT]
 
-    request_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
+    _assert_optional_attribute(
+        span, GEN_AI_REQUEST_SERVICE_TIER, request_service_tier
     )
     _assert_optional_attribute(
-        span,
-        request_service_tier_attr_name,
-        request_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
-    response_service_tier_attr_name = (
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_RESPONSE_SERVICE_TIER
+
+def assert_pending_fetch(span_exporter, metric_reader) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+        == FETCH_RESPONSE_OPERATION_NAME
     )
-    _assert_optional_attribute(
-        span,
-        response_service_tier_attr_name,
-        response_service_tier,
+    assert not any(key.startswith("gen_ai.usage.") for key in span.attributes)
+    (duration,) = (
+        metric
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
     )
+    assert duration.name == "gen_ai.client.operation.duration"
+    (point,) = duration.data.data_points
+    assert (
+        point.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+        == FETCH_RESPONSE_OPERATION_NAME
+    )
+    assert point.count == 1
+
+
+def assert_fetch_usage_details(
+    attributes,
+    *,
+    cache_read: int | None = None,
+    cache_write: int | None = None,
+    reasoning: int | None = None,
+) -> None:
+    for key, expected in (
+        (GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read),
+        ("gen_ai.usage.cache_write.input_tokens", cache_write),
+        (GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, reasoning),
+    ):
+        if expected is None:
+            assert key not in attributes
+        else:
+            assert type(attributes[key]) is int
+            assert attributes[key] == expected
 
 
 def assert_fetch_response_attributes(
@@ -490,16 +518,18 @@ def assert_fetch_response_attributes(
     response_id: str,
     response_model: str | None = None,
     response_status: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
     finish_reasons: tuple | None = None,
+    request_stream: bool | None = None,
     stream_cursor: str | None = None,
     response_service_tier: str | None = None,
     server_address: str = "api.openai.com",
 ):
     """Assert a ``gen_ai.fetch_response.client`` span matches the semconv.
 
-    Fetching a stored response performs no inference, so the span must carry
-    neither request-side attributes nor any token usage from the fetched
-    response — those counts belong to the original generation.
+    Usage describes the original generation. Inference request attributes
+    do not apply to a fetch.
     """
     # The response id is high cardinality, so it stays out of the span name.
     assert span.name == FETCH_RESPONSE_OPERATION_NAME
@@ -519,11 +549,25 @@ def assert_fetch_response_attributes(
     )
     assert span.attributes[ServerAttributes.SERVER_ADDRESS] == server_address
 
-    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
-    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+    _assert_optional_attribute(
+        span, GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, input_tokens
+    )
+    _assert_optional_attribute(
+        span, GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens
+    )
     assert GenAIAttributes.GEN_AI_REQUEST_MODEL not in span.attributes
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
-    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+
+    if request_stream is None:
+        assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in span.attributes
+    else:
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM]
+            is request_stream
+        )
+        assert isinstance(
+            span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+        )
 
     _assert_optional_attribute(
         span, GenAIAttributes.GEN_AI_RESPONSE_MODEL, response_model
@@ -536,9 +580,7 @@ def assert_fetch_response_attributes(
         span, GEN_AI_REQUEST_STREAM_CURSOR, stream_cursor
     )
     _assert_optional_attribute(
-        span,
-        OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER,
-        response_service_tier,
+        span, GEN_AI_RESPONSE_SERVICE_TIER, response_service_tier
     )
 
 
@@ -931,6 +973,52 @@ def assert_embedding_attributes(
         )
 
 
+class ErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return next(self._inner)
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class AsyncErrorInjectingStreamDelegate:
+    def __init__(self, inner, error, *, fail_after=1):
+        self._inner = inner
+        self._error = error
+        self._fail_after = fail_after
+        self._count = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._count == self._fail_after:
+            raise self._error
+        self._count += 1
+        return await self._inner.__anext__()
+
+    async def close(self):
+        return await self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def test_prepare_input_messages_reduces_tool_content_to_data():
     """A tool result may hold SDK models, which the span serializer rejects."""
     from pydantic import BaseModel
@@ -988,7 +1076,6 @@ def test_chat_invocation_records_max_tokens(
         handler,
         {"model": DEFAULT_MODEL, **request_kwargs},
         SimpleNamespace(),
-        capture_content=False,
     )
     invocation.stop()
 

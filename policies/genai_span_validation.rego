@@ -68,7 +68,7 @@ _span_name_keyed_attr["embeddings"]        := "gen_ai.request.model"
 _span_name_keyed_attr["execute_tool"]      := "gen_ai.tool.name"
 _span_name_keyed_attr["invoke_agent"]      := "gen_ai.agent.name"
 _span_name_keyed_attr["create_agent"]      := "gen_ai.agent.name"
-_span_name_keyed_attr["invoke_workflow"]   := "gen_ai.workflow.name"
+_span_name_keyed_attr["invoke_workflow"]   := "gen_ai.agent.name"
 _span_name_keyed_attr["retrieval"]         := "gen_ai.data_source.id"
 
 # Span name SHOULD be `{op}` (when the keyed attribute is absent) or
@@ -125,14 +125,15 @@ _expected_for_op("create_agent", _) := _create_agent_expected
 
 _expected_for_op("retrieval", _) := _retrieval_expected
 
-_expected_for_op("invoke_workflow", _) := _invoke_workflow_expected
+_expected_for_op("invoke_workflow", _) := _invoke_agent_expected["internal"]
 
 # Inference (chat / generate_content / text_completion).
 # Required: gen_ai.operation.name, gen_ai.provider.name.
-# Always-emit Recommended: response model/id, finish reasons, token usage,
-# server.address. Sampling parameters (frequency_penalty, max_tokens, …),
-# cache counters, and `gen_ai.response.time_to_first_chunk` (streaming-only)
-# are conditional and not flagged here.
+# Always-emit Recommended: response model/id, finish reasons, token usage
+# (omitted on full-response cache hits), server.address. Sampling parameters
+# (frequency_penalty, max_tokens, …), cache counters, and
+# `gen_ai.response.time_to_first_chunk` (streaming-only) are conditional and
+# not flagged here.
 _inference_expected := {
 	"gen_ai.operation.name",
 	"gen_ai.provider.name",
@@ -146,8 +147,9 @@ _inference_expected := {
 
 # Embeddings.
 # Required: gen_ai.operation.name, gen_ai.provider.name.
-# Always-emit Recommended: dimension.count, response.model, input tokens,
-# server.address. (`gen_ai.request.encoding_formats` is conditional.)
+# Always-emit Recommended: dimension.count, response.model, input tokens
+# (omitted on full-response cache hits), server.address.
+# (`gen_ai.request.encoding_formats` is conditional.)
 _embeddings_expected := {
 	"gen_ai.operation.name",
 	"gen_ai.provider.name",
@@ -168,7 +170,7 @@ _execute_tool_expected := {
 	"gen_ai.tool.type",
 }
 
-# Invoke agent (internal)
+# Invoke agent (internal), also used for invoke_workflow spans.
 # Required: gen_ai.operation.name
 _invoke_agent_expected["internal"] := {
 	"gen_ai.operation.name",
@@ -198,12 +200,15 @@ _retrieval_expected := {
 	"server.address",
 }
 
-# Invoke workflow. Only gen_ai.operation.name is unconditionally required;
-# gen_ai.workflow.name is conditionally required "when available" but is
-# effectively always known where a workflow is instrumented, so flag it.
-_invoke_workflow_expected := {
-	"gen_ai.operation.name",
-	"gen_ai.workflow.name",
+# Full-response cache hits omit token usage attributes (semconv-genai#789).
+_cached_omitted_usage_attrs := {
+	"gen_ai.usage.input_tokens",
+	"gen_ai.usage.output_tokens",
+}
+
+_omitted_on_cached_response(span, attr_name) if {
+	_attr_value(span, "gen_ai.response.cached") == true
+	_cached_omitted_usage_attrs[attr_name]
 }
 
 # Per expected attribute, one violation if missing.
@@ -225,6 +230,7 @@ deny contains _span_finding(
 	expected := _expected_for_op(op, input.sample.span.kind)
 	some attr_name in expected
 	not _has_attr(input.sample.span, attr_name)
+	not _omitted_on_cached_response(input.sample.span, attr_name)
 }
 
 # ─── Per-operation span kind (violation) ────────────────────────────────────

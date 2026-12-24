@@ -57,7 +57,7 @@ jobs:
 
       - name: Set environment variables
         run: |
-          version=$(./scripts/eachdist.py version --package "${INPUTS_PACKAGE}")
+          version=$(./scripts/version_utils.py version --package "${INPUTS_PACKAGE}")
           if [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
@@ -82,7 +82,7 @@ jobs:
             exit 1
           fi
 
-          path=$(./scripts/eachdist.py find-package --package "${INPUTS_PACKAGE}")
+          path=$(./scripts/version_utils.py find-package --package "${INPUTS_PACKAGE}")
           echo "CHANGELOG=./$path/CHANGELOG.md" >> $GITHUB_ENV
           echo "PACKAGE_NAME=${INPUTS_PACKAGE}" >> $GITHUB_ENV
           echo "VERSION=$version" >> $GITHUB_ENV
