@@ -11,9 +11,11 @@ import inspect
 import json
 from collections import UserList
 from contextlib import nullcontext
+from enum import Enum
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from qwen_agent.agent import Agent
 from qwen_agent.agents import Assistant
 from qwen_agent.agents.dialogue_simulator import DialogueSimulator
@@ -96,7 +98,12 @@ class _ToolOnlyAgent(Agent):
 
     def _run(self, messages, **kwargs):
         del messages, kwargs
-        self._call_tool("echo_text_test", '{"text": "hello"}')
+
+        class ToolName(str, Enum):
+            ECHO = "echo_text_test"
+
+        self._call_tool("missing_tool", "{}")
+        self._call_tool(ToolName.ECHO, '{"text": "hello"}')
         yield [Message(role="assistant", content="done")]
 
 
@@ -1038,7 +1045,14 @@ def test_assistant_file_run_excludes_memory_from_call_counts(
     instrument_no_content,
 ):
     """Memory runs do not emit inference_calls or tool_calls observations."""
-    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", _StubRetrievalTool)
+    calls = []
+
+    class RecordingRetrieval(_StubRetrievalTool):
+        def call(self, params, **kwargs):
+            calls.append(params)
+            return super().call(params, **kwargs)
+
+    monkeypatch.setitem(TOOL_REGISTRY, "retrieval", RecordingRetrieval)
     doc_path = tmp_path / "guide.txt"
     doc_path.write_text("Telemetry counts matter.", encoding="utf-8")
 
@@ -1051,6 +1065,7 @@ def test_assistant_file_run_excludes_memory_from_call_counts(
     responses = list(
         bot.run([{"role": "user", "content": "Summarize the guide."}])
     )
+    assert calls
     assert "telemetry counts matter" in responses[-1][-1]["content"].lower()
 
     observations = _call_observations(metric_reader)
@@ -1192,10 +1207,28 @@ def test_assistant_run_counts_on_provider_error(
 
 
 @pytest.mark.vcr()
+@pytest.mark.cassette("test_assistant_run_counts_on_interrupted_stream")
+@pytest.mark.parametrize("disconnect", [False, True])
 def test_assistant_run_counts_on_interrupted_stream(
-    span_exporter, metric_reader, instrument_no_content
+    disconnect,
+    monkeypatch,
+    span_exporter,
+    metric_reader,
+    instrument_no_content,
 ):
     """Mid-stream failure re-raises unchanged after yielding and records counts."""
+    error = requests.ConnectionError("transport disconnected")
+    if disconnect:
+        original = requests.Response.iter_lines
+
+        def interrupted(response, *args, **kwargs):
+            for line in original(response, *args, **kwargs):
+                if line.startswith(b"event:error"):
+                    raise error
+                yield line
+
+        monkeypatch.setattr(requests.Response, "iter_lines", interrupted)
+
     bot = Assistant(
         llm=_prompt_llm_cfg(),
         name="InterruptedStreamBot",
@@ -1204,9 +1237,16 @@ def test_assistant_run_counts_on_interrupted_stream(
     first_chunk = next(run_iter)
     assert first_chunk[-1]["content"] == "Partial stream "
 
-    with pytest.raises(ModelServiceError) as exc_info:
-        list(run_iter)
-    assert exc_info.value.message == "Stream connection reset"
+    if disconnect:
+        with pytest.raises(requests.ConnectionError) as caught:
+            list(run_iter)
+        assert caught.value is error
+        error_type = "requests.exceptions.ConnectionError"
+    else:
+        with pytest.raises(ModelServiceError) as exc_info:
+            list(run_iter)
+        assert exc_info.value.message == "Stream connection reset"
+        error_type = "qwen_agent.llm.base.ModelServiceError"
 
     (agent_span,) = _spans_named(
         span_exporter, "invoke_agent InterruptedStreamBot"
@@ -1214,7 +1254,7 @@ def test_assistant_run_counts_on_interrupted_stream(
     assert agent_span.status.status_code == StatusCode.ERROR
     assert (
         dict(agent_span.attributes or {})[ErrorAttributes.ERROR_TYPE]
-        == "qwen_agent.llm.base.ModelServiceError"
+        == error_type
     )
 
     observations = _call_observations(metric_reader)
@@ -1351,6 +1391,7 @@ def test_call_tool_outside_run_is_not_counted(
 
 
 @pytest.mark.vcr()
+@pytest.mark.cassette("test_assistant_unknown_and_known_tool_calls")
 def test_assistant_run_nonstream_counts_tools_once(
     span_exporter, metric_reader, instrument_no_content
 ):

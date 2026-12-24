@@ -166,10 +166,9 @@ def wrap_agent_call_tool(
 ) -> Any:
     """Wrapper for ``Agent._call_tool()`` producing an ``execute_tool`` span."""
     bound = bind_arguments(wrapped, args, kwargs)
-    tool_name = str(bound.get("tool_name") or "")
+    tool_name = bound.get("tool_name") or ""
     tool_args: Any = bound.get("tool_args")
-    function_map = instance.function_map
-    tool = function_map.get(tool_name)
+    tool = instance.function_map.get(tool_name)
 
     invocation = _active_invocation(instance)
     if tool is not None and invocation is not None:
