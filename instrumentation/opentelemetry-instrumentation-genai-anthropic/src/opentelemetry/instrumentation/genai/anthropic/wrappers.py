@@ -253,11 +253,6 @@ def _has_anthropic_chunk_output(
         | ParsedBetaMessageStreamEvent[ResponseFormatT]
     ),
 ) -> bool:
-    if getattr(chunk, "type", None) not in (
-        "content_block_delta",
-        "content_block_start",
-    ):
-        return False
     if chunk.type == "content_block_delta":
         delta = chunk.delta
         if delta.type == "text_delta":
