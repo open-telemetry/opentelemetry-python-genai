@@ -309,33 +309,51 @@ async def test_async_invoke_inline_agent_trace_usage(
     assert messages[0]["parts"][0]["content"] == "answer"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream_error", [False, True])
-def test_invoke_inline_agent_partial_trace_usage(
-    agent_client, instrument_no_content, span_exporter, stream_error: bool
+async def test_invoke_inline_agent_partial_trace_usage(
+    agent_client,
+    async_agent_client,
+    instrument_no_content,
+    span_exporter,
+    stream_error: bool,
+    asynchronous: bool,
 ) -> None:
+    client = async_agent_client if asynchronous else agent_client
     events = [_agent_trace("orchestrationTrace", inputTokens=7)]
     if not stream_error:
         events.append(_agent_trace("orchestrationTrace", outputTokens=11))
     with _stub_agent_eventstream(
-        agent_client,
+        client,
         "InvokeInlineAgent",
         "session-inline",
         events=events,
+        asynchronous=asynchronous,
         error=ConnectionError("stream lost") if stream_error else None,
     ) as raw_body:
-        response = agent_client.invoke_inline_agent(
+        response = client.invoke_inline_agent(
             foundationModel="amazon.nova-micro-v1:0",
             instruction="You are a helpful assistant for testing OpenTelemetry.",
             sessionId="session-inline",
             inputText="Hi",
             enableTrace=True,
         )
+        if asynchronous:
+            response = await response
         stream = response["completion"]
         if stream_error:
             with pytest.raises(ConnectionError, match="stream lost"):
-                list(stream)
+                if asynchronous:
+                    async for _ in stream:
+                        pass
+                else:
+                    list(stream)
         else:
-            next(iter(stream))
+            if asynchronous:
+                await anext(aiter(stream))
+            else:
+                next(iter(stream))
             stream.close()
         assert raw_body.frames_yielded == 1
 
