@@ -1,0 +1,1 @@
+Emit `text_completion` spans for LangChain text-completion LLMs (`BaseLLM` subclasses such as `langchain_openai.OpenAI`).

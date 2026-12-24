@@ -1,0 +1,1 @@
+Record response attributes such as model, finish reasons and token usage from the partial result of a failed stream.

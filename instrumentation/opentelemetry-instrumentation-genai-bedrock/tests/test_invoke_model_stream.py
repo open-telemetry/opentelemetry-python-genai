@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
 from unittest.mock import MagicMock
 
@@ -294,20 +296,64 @@ def test_stream_wrapper_caller_side_error(
     ]
 
     wrapper = BedrockInvokeModelStreamWrapper(
-        stream=events,  # type: ignore[arg-type]
+        stream=(event for event in events),  # type: ignore[arg-type]
         invocation=invocation,
     )
 
     with pytest.raises(RuntimeError, match="caller exploded"):
-        with wrapper as stream:
+        with contextlib.closing(wrapper) as stream:
             for _ in stream:
                 raise RuntimeError("caller exploded")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+def test_invoke_model_with_response_stream_dropped_without_close(
+    caller_raises: bool,
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+    chunks = [
+        {"chunk": {"bytes": json.dumps({"outputText": text}).encode()}}
+        for text in ("chunk 1", "chunk 2")
+    ]
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={"contentType": "application/json", "body": chunks},
+        expected_params={"modelId": "amazon.titan-text-lite-v1", "body": "{}"},
+    )
+
+    with stubber:
+        stream = bedrock_client.invoke_model_with_response_stream(
+            modelId="amazon.titan-text-lite-v1", body="{}"
+        )["body"]
+        with (
+            pytest.raises(RuntimeError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            for _ in stream:
+                if caller_raises:
+                    raise RuntimeError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 def test_stream_wrapper_stream_side_error(
@@ -784,6 +830,23 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
 
 
+class _ClosableEventStream:
+    def __init__(self, events):
+        self._events = events
+
+    def __iter__(self):
+        return iter(self._events)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        pass
+
+
 def test_invoke_model_with_response_stream_errors_restore_caller_context(
     bedrock_client,
     instrument_with_content,
@@ -797,7 +860,9 @@ def test_invoke_model_with_response_stream_errors_restore_caller_context(
     stubber._validate_response = lambda *a, **kw: None
     for body in (
         failing_events(),
-        [{"chunk": {"bytes": b'{"outputText": "chunk"}'}}],
+        _ClosableEventStream(
+            [{"chunk": {"bytes": b'{"outputText": "chunk"}'}}]
+        ),
     ):
         stubber.add_response(
             "invoke_model_with_response_stream",
