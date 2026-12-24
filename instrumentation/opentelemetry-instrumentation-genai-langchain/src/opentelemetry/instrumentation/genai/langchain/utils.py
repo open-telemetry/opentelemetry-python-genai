@@ -527,6 +527,26 @@ def make_input_message(data: Any) -> list[InputMessage]:
     return []
 
 
+def _is_non_assistant_message(message: MessageLikeRepresentation) -> bool:
+    """Recognize non-output turns without converting their contents."""
+    if isinstance(message, BaseMessage):
+        return not isinstance(message, AIMessage)
+    if isinstance(message, dict):
+        role = message.get("role", message.get("type"))
+    elif isinstance(message, (tuple, list)) and len(message) == 2:
+        role = message[0]
+    else:
+        return False
+    return isinstance(role, str) and role in (
+        "user",
+        "human",
+        "system",
+        "developer",
+        "tool",
+        "function",
+    )
+
+
 def make_last_output_message(data: Any) -> list[OutputMessage]:
     """Extract only the last AI message as the output.
 
@@ -546,8 +566,9 @@ def make_last_output_message(data: Any) -> list[OutputMessage]:
     if not isinstance(messages, Sequence):
         messages = list(messages)
     for message in reversed(messages):
-        # Stop at a lazy candidate rather than consuming it or reporting an
-        # earlier reply. Older history need not be inspected once we find one.
+        if _is_non_assistant_message(message):
+            continue
+        # Do not consume a lazy answer or report a stale one in its place.
         if not IteratorCapture(message).complete:
             return []
         output = to_output_messages([message])

@@ -2795,6 +2795,37 @@ class TestMakeLastOutputMessage:
         assert len(result) == 1
         assert result[0].parts[0].content == "final answer"
 
+    @pytest.mark.parametrize(
+        "role, expected",
+        [
+            ("user", "done"),
+            ("human", "done"),
+            ("tool", "done"),
+            ("system", "done"),
+            ("developer", "done"),
+            ("function", "done"),
+            ("assistant", None),
+            ("ai", None),
+        ],
+    )
+    @pytest.mark.parametrize("shape", ["pair", "role", "type"])
+    def test_trailing_lazy_content(self, role, expected, shape):
+        unread = (text for text in ["unread"])
+        trailing = (
+            (role, unread)
+            if shape == "pair"
+            else {shape: role, "content": unread}
+        )
+        result = make_last_output_message(
+            {"messages": [("assistant", "done"), trailing]}
+        )
+        assert list(unread) == ["unread"]
+        if expected is None:
+            assert result == []
+        else:
+            (answer,) = result
+            assert answer.parts[0].content == expected
+
     def test_accepts_generator_messages(self):
         msgs = (AIMessage(content=text) for text in ("intermediate", "final"))
         result = make_last_output_message({"messages": msgs})
