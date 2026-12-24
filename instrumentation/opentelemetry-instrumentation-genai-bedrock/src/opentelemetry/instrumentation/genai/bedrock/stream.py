@@ -762,7 +762,18 @@ class _BedrockAgentEventStreamMixin:
         self._self_accumulated_text = []
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
-        if not self._self_capture_content or not _is_dict(chunk):
+        if not _is_dict(chunk):
+            return
+        part = chunk.get("trace")
+        if _is_dict(part):
+            trace = part.get("trace")
+            if _is_dict(trace):
+                # A trace is a union. Only count usage on model outputs.
+                for step in trace.values():
+                    if _is_dict(step):
+                        self._record_model_usage(step)
+            return
+        if not self._self_capture_content:
             return
         chunk_obj = chunk.get("chunk")
         if _is_dict(chunk_obj):
@@ -773,6 +784,27 @@ class _BedrockAgentEventStreamMixin:
                 )
             elif isinstance(raw_bytes, str):
                 self._self_accumulated_text.append(raw_bytes)
+
+    def _record_model_usage(self, step: dict[str, Any]) -> None:
+        output = step.get("modelInvocationOutput")
+        if not _is_dict(output):
+            return
+        metadata = output.get("metadata")
+        if not _is_dict(metadata):
+            return
+        usage = metadata.get("usage")
+        if not _is_dict(usage):
+            return
+
+        invocation = self._self_invocation
+        inputs = usage.get("inputTokens")
+        if type(inputs) is int and inputs >= 0:
+            invocation.input_tokens = (invocation.input_tokens or 0) + inputs
+        outputs = usage.get("outputTokens")
+        if type(outputs) is int and outputs >= 0:
+            invocation.output_tokens = (
+                invocation.output_tokens or 0
+            ) + outputs
 
     def _on_stream_end(self) -> None:
         if self._self_capture_content and self._self_accumulated_text:

@@ -94,10 +94,8 @@ def _encode_eventstream_event(
     return body + message_crc
 
 
-def _encode_eventstream_chunk(data: bytes) -> bytes:
-    return _encode_eventstream_event(
-        "chunk", {"bytes": base64.b64encode(data).decode("ascii")}
-    )
+def _agent_chunk(data: bytes) -> tuple[str, dict[str, str]]:
+    return "chunk", {"bytes": base64.b64encode(data).decode("ascii")}
 
 
 class _RawEventStreamBody:
@@ -182,7 +180,10 @@ def _stub_agent_eventstream(
             for event_type, payload in events
         ]
     else:
-        frames = [_encode_eventstream_chunk(chunk) for chunk in (chunks or [])]
+        frames = [
+            _encode_eventstream_event(*_agent_chunk(chunk))
+            for chunk in (chunks or [])
+        ]
     if operation == "RetrieveAndGenerateStream":
         headers = {
             "Content-Type": "application/vnd.amazon.eventstream",
@@ -224,6 +225,123 @@ def _assert_abandoned(span_exporter: Any) -> None:
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "_OTHER"
+
+
+def _agent_trace(stage: str, **usage: int) -> tuple[str, dict[str, Any]]:
+    return "trace", {
+        "trace": {
+            stage: {"modelInvocationOutput": {"metadata": {"usage": usage}}}
+        }
+    }
+
+
+def test_invoke_agent_trace_usage_without_content(
+    agent_client, instrument_no_content, span_exporter
+) -> None:
+    events = [
+        (
+            "trace",
+            {
+                "trace": {
+                    "guardrailTrace": {
+                        "metadata": {"usage": {"inputTokens": 99}}
+                    }
+                }
+            },
+        ),
+        _agent_trace("preProcessingTrace", inputTokens=2, outputTokens=1),
+        _agent_trace("routingClassifierTrace", inputTokens=3, outputTokens=2),
+        _agent_trace("orchestrationTrace", inputTokens=5, outputTokens=3),
+        _agent_trace("orchestrationTrace", inputTokens=7, outputTokens=4),
+        _agent_chunk(b"answer"),
+        _agent_trace("postProcessingTrace", inputTokens=11, outputTokens=5),
+    ]
+    with _stub_agent_eventstream(
+        agent_client, "InvokeAgent", "session-123", events=events
+    ):
+        response = agent_client.invoke_agent(
+            agentId="agent-12345",
+            agentAliasId="alias-12345",
+            sessionId="session-123",
+            inputText="Hi",
+            enableTrace=True,
+        )
+        chunks = list(response["completion"])
+
+    assert chunks == [
+        {name: payload} if name == "trace" else {"chunk": {"bytes": b"answer"}}
+        for name, payload in events
+    ]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 28
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 15
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_inline_agent_trace_usage(
+    async_agent_client, instrument_with_content, span_exporter
+) -> None:
+    with _stub_agent_eventstream(
+        async_agent_client,
+        "InvokeInlineAgent",
+        "session-inline",
+        events=[
+            _agent_trace("orchestrationTrace", outputTokens=0),
+            _agent_chunk(b"answer"),
+        ],
+        asynchronous=True,
+    ):
+        response = await async_agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction="You are a helpful assistant for testing OpenTelemetry.",
+            sessionId="session-inline",
+            inputText="Hi",
+            enableTrace=True,
+        )
+        chunks = [chunk async for chunk in response["completion"]]
+
+    assert chunks[-1] == {"chunk": {"bytes": b"answer"}}
+    (span,) = span_exporter.get_finished_spans()
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+    messages = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert messages[0]["parts"][0]["content"] == "answer"
+
+
+@pytest.mark.parametrize("stream_error", [False, True])
+def test_invoke_inline_agent_partial_trace_usage(
+    agent_client, instrument_no_content, span_exporter, stream_error: bool
+) -> None:
+    events = [_agent_trace("orchestrationTrace", inputTokens=7)]
+    if not stream_error:
+        events.append(_agent_trace("orchestrationTrace", outputTokens=11))
+    with _stub_agent_eventstream(
+        agent_client,
+        "InvokeInlineAgent",
+        "session-inline",
+        events=events,
+        error=ConnectionError("stream lost") if stream_error else None,
+    ) as raw_body:
+        response = agent_client.invoke_inline_agent(
+            foundationModel="amazon.nova-micro-v1:0",
+            instruction="You are a helpful assistant for testing OpenTelemetry.",
+            sessionId="session-inline",
+            inputText="Hi",
+            enableTrace=True,
+        )
+        stream = response["completion"]
+        if stream_error:
+            with pytest.raises(ConnectionError, match="stream lost"):
+                list(stream)
+        else:
+            next(iter(stream))
+            stream.close()
+        assert raw_body.frames_yielded == 1
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
 
 
 # --- Sync invoke_agent tests ---
@@ -278,6 +396,9 @@ def test_invoke_agent_sync_with_content(
         span.attributes.get(ServerAttributes.SERVER_ADDRESS)
         == "bedrock-agent-runtime.us-east-1.amazonaws.com"
     )
+
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
 
     # Content capture enabled
     input_msgs = span.attributes.get(GenAIAttributes.GEN_AI_INPUT_MESSAGES)
@@ -1242,7 +1363,10 @@ async def test_async_invoke_agent_no_content(
         async_agent_client,
         "InvokeAgent",
         "async-session-123",
-        [b"Async agent response"],
+        events=[
+            _agent_trace("orchestrationTrace", inputTokens=9, outputTokens=2),
+            _agent_chunk(b"Async agent response"),
+        ],
         asynchronous=True,
     ):
         response = await async_agent_client.invoke_agent(
@@ -1250,6 +1374,7 @@ async def test_async_invoke_agent_no_content(
             agentAliasId="async-alias-1",
             sessionId="async-session-123",
             inputText="Hello async agent",
+            enableTrace=True,
         )
         stream = response["completion"]
         assert isinstance(stream, AioEventStream)
@@ -1266,6 +1391,8 @@ async def test_async_invoke_agent_no_content(
         span.attributes.get(GenAIAttributes.GEN_AI_AGENT_ID) == "async-agent-1"
     )
     assert span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 9
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 

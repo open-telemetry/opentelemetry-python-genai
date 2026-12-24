@@ -18,6 +18,9 @@ Supported Operations
 * Synchronous and asynchronous Knowledge Base RetrieveAndGenerate via the Bedrock Agent Runtime API (``client.retrieve_and_generate``)
 * Synchronous and asynchronous streaming Knowledge Base RetrieveAndGenerateStream via the Bedrock Agent Runtime API (``client.retrieve_and_generate_stream``)
 
+When you enable tracing with ``enableTrace=True`` on ``invoke_agent`` or ``invoke_inline_agent``,
+the span sums input and output tokens from model calls in the trace events you consume.
+Token counts are independent of message content capture.
 
 Installation
 ------------
