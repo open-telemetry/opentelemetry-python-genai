@@ -26,6 +26,7 @@ from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -545,6 +546,10 @@ def make_last_output_message(data: Any) -> list[OutputMessage]:
     if not isinstance(messages, Sequence):
         messages = list(messages)
     for message in reversed(messages):
+        # Stop at a lazy candidate rather than consuming it or reporting an
+        # earlier reply. Older history need not be inspected once we find one.
+        if not IteratorCapture(message).complete:
+            return []
         output = to_output_messages([message])
         if output:
             return output

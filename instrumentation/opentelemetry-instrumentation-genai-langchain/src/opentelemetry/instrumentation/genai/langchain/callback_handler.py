@@ -648,10 +648,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if self._telemetry_handler.should_capture_content():
             # Only the caller can consume a lazy output after the span ends.
             messages = _messages_field(outputs)
-            if (
-                not isinstance(messages, Iterator)
-                and IteratorCapture(messages).complete
-            ):
+            if not isinstance(messages, Iterator):
                 invocation.output_messages = make_last_output_message(outputs)
 
         invocation.stop()
