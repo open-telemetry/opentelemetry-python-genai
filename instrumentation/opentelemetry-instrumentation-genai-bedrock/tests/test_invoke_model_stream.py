@@ -379,6 +379,7 @@ def test_stream_wrapper_nova_cache_token_counts(
         == 5
     )
     assert span.attributes["gen_ai.usage.cache_write.input_tokens"] == 3
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 15
 
 
 def _run_nova_invoke_stream(
