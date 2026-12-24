@@ -8,12 +8,17 @@
   open until the caller drains the generator. ``Agent.run_nonstream()`` is
   not wrapped separately — it calls ``run()`` internally, so a single
   ``invoke_agent`` span is produced by this wrapper.
-- ``Agent._call_tool()`` -> ``execute_tool`` spans.
+- ``BaseChatModel._chat()`` (including ``qwen-agent`` retries) and
+  ``BaseChatModel.raw_chat()`` (when available, for ``use_raw_api=True``) ->
+  counts inference calls on the active ``invoke_agent`` invocation without
+  creating LLM spans.
+- ``Agent._call_tool()`` -> ``execute_tool`` spans and tool call counts on the
+  active ``invoke_agent`` invocation.
 
-LLM calls made by the agent are intentionally not instrumented here: the
-underlying model client library (e.g. the OpenAI SDK) has its own
-instrumentation, and wrapping ``BaseChatModel.chat()`` as well would emit
-duplicate LLM spans when both are enabled.
+LLM call spans (``chat``) are intentionally not emitted here: the underlying
+model client library (e.g. the OpenAI SDK) has its own instrumentation, and
+emitting spans from ``BaseChatModel`` as well would produce duplicate LLM spans
+when both are enabled.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry.context import create_key, get_value, set_value
 from opentelemetry.instrumentation.genai.qwen_agent.utils import (
@@ -39,38 +44,20 @@ from opentelemetry.util.genai.utils import (
     tool_arguments_to_any_value,
 )
 
+if TYPE_CHECKING:
+    from qwen_agent.agent import Agent
+
 _ACTIVE_AGENT_KEY = create_key("opentelemetry.genai.qwen_agent.active_agent")
 
 
 @dataclass
 class _ActiveAgentRef:
-    """Mutable holder bound into an agent span's context before creation."""
+    """Mutable holder bound into an agent span's context."""
 
-    agent: object
-    invocation: LocalAgentInvocation | None = None
+    agent: Agent
+    inference_calls: int = 0
+    tool_calls: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
-
-
-def _record_agent_call(instance: object, *, is_tool: bool) -> None:
-    ref = get_value(_ACTIVE_AGENT_KEY)
-    if not (isinstance(ref, _ActiveAgentRef) and ref.agent is instance):
-        return
-    with ref.lock:
-        agent_invocation = ref.invocation
-        if agent_invocation is None:
-            return
-        if is_tool:
-            agent_invocation.tool_calls = (
-                agent_invocation.tool_calls or 0
-            ) + 1
-            if agent_invocation.inference_calls is None:
-                agent_invocation.inference_calls = 0
-        else:
-            agent_invocation.inference_calls = (
-                agent_invocation.inference_calls or 0
-            ) + 1
-            if agent_invocation.tool_calls is None:
-                agent_invocation.tool_calls = 0
 
 
 class _AgentRunStreamWrapper(SyncStreamWrapper[Any]):
@@ -84,12 +71,22 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[Any]):
         self,
         stream: Any,
         invocation: LocalAgentInvocation,
+        agent_ref: _ActiveAgentRef,
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation)
         self._self_agent_invocation = invocation
+        self._self_agent_ref = agent_ref
         self._self_capture_content = capture_content
         self._self_last_response: Any = None
+
+    def _apply_call_counts(self) -> None:
+        with self._self_agent_ref.lock:
+            inference_calls = self._self_agent_ref.inference_calls
+            tool_calls = self._self_agent_ref.tool_calls
+        if inference_calls or tool_calls:
+            self._self_agent_invocation.inference_calls = inference_calls
+            self._self_agent_invocation.tool_calls = tool_calls
 
     def _process_chunk(self, chunk: Any) -> None:
         self._self_last_response = chunk
@@ -99,9 +96,11 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[Any]):
             self._self_agent_invocation.output_messages = (
                 convert_to_final_output_messages(self._self_last_response)
             )
+        self._apply_call_counts()
         self._self_agent_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._apply_call_counts()
         self._self_agent_invocation.fail(error)
 
 
@@ -123,24 +122,25 @@ def wrap_agent_run(
         messages,
         context=set_value(_ACTIVE_AGENT_KEY, ref),
     )
-    # Leave inference_calls and tool_calls unset until this agent invokes
-    # _call_llm() or _call_tool() so delegation-only agents (e.g. ArticleAgent)
-    # and agents that invoke tools directly bypassing _call_tool() (e.g. Memory)
-    # omit the metrics instead of reporting misleading zeros.
-    ref.invocation = invocation
+    # Both counts stay unset when neither a model call nor a _call_tool() call
+    # is observed (e.g. delegation-only agents such as ArticleAgent), so those
+    # agents do not report misleading zeros. Otherwise both are recorded.
     return _AgentRunStreamWrapper(
-        result, invocation, handler.should_capture_content()
+        result, invocation, ref, handler.should_capture_content()
     )
 
 
-def wrap_agent_call_llm(
+def wrap_llm_chat(
     wrapped: Callable[..., Any],
     instance: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
-    """Wrapper for ``Agent._call_llm()`` counting inference calls on the active agent."""
-    _record_agent_call(instance, is_tool=False)
+    """Wrapper for ``BaseChatModel._chat()`` / ``raw_chat()`` counting inference calls."""
+    ref = get_value(_ACTIVE_AGENT_KEY)
+    if isinstance(ref, _ActiveAgentRef):
+        with ref.lock:
+            ref.inference_calls += 1
     return wrapped(*args, **kwargs)
 
 
@@ -152,7 +152,10 @@ def wrap_agent_call_tool(
     handler: TelemetryHandler,
 ) -> Any:
     """Wrapper for ``Agent._call_tool()`` producing an ``execute_tool`` span."""
-    _record_agent_call(instance, is_tool=True)
+    ref = get_value(_ACTIVE_AGENT_KEY)
+    if isinstance(ref, _ActiveAgentRef) and ref.agent is instance:
+        with ref.lock:
+            ref.tool_calls += 1
     bound = bind_arguments(wrapped, args, kwargs)
     tool_name = str(bound.get("tool_name") or "")
     tool_args: Any = bound.get("tool_args")

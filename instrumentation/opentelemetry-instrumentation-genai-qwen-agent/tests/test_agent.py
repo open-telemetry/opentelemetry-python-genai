@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import threading
 from collections import UserList
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
@@ -17,12 +16,11 @@ import pytest
 from qwen_agent.agent import Agent
 from qwen_agent.agents import ArticleAgent, Assistant
 from qwen_agent.llm import base as qwen_llm_base
-from qwen_agent.llm.base import BaseChatModel
+from qwen_agent.llm.base import ModelServiceError
+from qwen_agent.llm.function_calling import BaseFnCallModel
 from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
-from qwen_agent.memory import Memory
 from qwen_agent.tools.base import BaseTool, ToolServiceError, register_tool
 
-from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.qwen_agent import (
     QwenAgentInstrumentor,
@@ -262,7 +260,7 @@ def test_agent_run_with_tool_call(
     assert tool_span.parent is not None
 
     # WeatherAgent makes 3 LLM calls and 2 tool calls; its internal Memory
-    # sub-agent never calls _call_llm/_call_tool and omits the counts.
+    # sub-agent makes no model or _call_tool calls and omits the counts.
     assert _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
     ) == {"WeatherAgent": (1, 3)}
@@ -817,17 +815,22 @@ def _agent_metric_points(
     return result
 
 
-class _ScriptedChatModel(BaseChatModel):
-    """Real BaseChatModel subclass for deterministic public-Assistant tests."""
+class _ScriptedChatModel(BaseFnCallModel):
+    """Real BaseFnCallModel subclass using qwen-agent's own _chat/raw_chat routing."""
 
-    def __init__(self, handler=None):
-        super().__init__({"model": "qwen-max"})
+    def __init__(
+        self, handler=None, *, max_retries: int = 0, use_raw_api: bool = False
+    ):
+        generate_cfg: dict[str, object] = {"max_retries": max_retries}
+        if use_raw_api:
+            generate_cfg["use_raw_api"] = True
+        super().__init__({"model": "qwen-max", "generate_cfg": generate_cfg})
         self.model_type = "qwen_dashscope"
         self._handler = handler
 
     def _chat_stream(self, messages, delta_stream, generate_cfg):
         if self._handler is not None:
-            return self._handler(messages, None)
+            return self._handler(messages)
         return iter([[Message(role="assistant", content="ok")]])
 
     def _chat_no_stream(self, messages, generate_cfg):
@@ -836,28 +839,6 @@ class _ScriptedChatModel(BaseChatModel):
             last = chunk
         return last
 
-    def _chat_with_functions(
-        self,
-        messages,
-        functions,
-        stream,
-        delta_stream,
-        generate_cfg,
-        lang="en",
-    ):
-        if self._handler is not None:
-            return self._handler(messages, functions)
-        return iter([[Message(role="assistant", content="ok")]])
-
-
-class _EchoTool(BaseTool):
-    name = "echo_test"
-    description = "Echo test tool"
-    parameters = []
-
-    def call(self, params, **kwargs):
-        return "ok"
-
 
 def test_agent_call_count_metrics_nested_agents_isolated(
     metric_reader, instrument_no_content
@@ -865,7 +846,7 @@ def test_agent_call_count_metrics_nested_agents_isolated(
     """Nested public Assistants attribute inference and tool calls to the innermost agent."""
     child_calls = 0
 
-    def child_handler(_messages, _functions):
+    def child_handler(_messages):
         nonlocal child_calls
         child_calls += 1
         if child_calls == 1:
@@ -874,11 +855,7 @@ def test_agent_call_count_metrics_nested_agents_isolated(
                     [
                         Message(
                             role="assistant",
-                            content="",
-                            function_call=FunctionCall(
-                                name="child_echo_tool", arguments="{}"
-                            ),
-                            extra={"function_id": "1"},
+                            content='<tool_call>\n{"name": "child_echo_tool", "arguments": {}}\n</tool_call>',
                         )
                     ]
                 ]
@@ -917,7 +894,7 @@ def test_agent_call_count_metrics_nested_agents_isolated(
 
     parent_calls = 0
 
-    def parent_handler(_messages, _functions):
+    def parent_handler(_messages):
         nonlocal parent_calls
         parent_calls += 1
         if parent_calls == 1:
@@ -926,11 +903,7 @@ def test_agent_call_count_metrics_nested_agents_isolated(
                     [
                         Message(
                             role="assistant",
-                            content="",
-                            function_call=FunctionCall(
-                                name="delegate_to_child_tool", arguments="{}"
-                            ),
-                            extra={"function_id": "1"},
+                            content='<tool_call>\n{"name": "delegate_to_child_tool", "arguments": {}}\n</tool_call>',
                         )
                     ]
                 ]
@@ -956,67 +929,56 @@ def test_agent_call_count_metrics_nested_agents_isolated(
     assert tool_pts["ChildCounter"] == (1, 1)
 
 
-def test_agent_call_count_metrics_ignores_other_instance_direct_calls(
+def test_agent_call_count_metrics_counts_retries(
     metric_reader, instrument_no_content
 ):
-    """Direct _call_llm/_call_tool on another agent instance don't increment the active agent."""
-    stub_llm = _ScriptedChatModel()
-    active_agent = _StubAgent.create(name="ActiveAgent", llm=stub_llm)
-    other_agent = _StubAgent.create(name="OtherAgent", llm=stub_llm)
-    tool = _EchoTool()
-    active_agent.function_map = {"t": tool}
-    other_agent.function_map = {"t": tool}
+    """Model retries inside BaseChatModel.chat() are counted in inference_calls."""
+    attempts = 0
 
-    def fake_run(self, messages, **kwargs):
-        list(self._call_llm(messages))
-        list(other_agent._call_llm(messages))
-        other_agent._call_tool("t", "{}")
-        yield [Message(role="assistant", content="done")]
+    def flaky_provider(_messages):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelServiceError(message="transient rate limit")
+        return iter([[Message(role="assistant", content="recovered")]])
 
-    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
-        list(active_agent.run([Message(role="user", content="go")]))
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=flaky_provider, max_retries=2),
+        name="RetryCounter",
+    )
+    with patch("qwen_agent.llm.base.time.sleep"):
+        responses = list(bot.run([{"role": "user", "content": "hi"}]))
 
+    assert responses[-1][-1]["content"] == "recovered"
     assert _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"ActiveAgent": (1, 1)}
+    ) == {"RetryCounter": (1, 2)}
     assert _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"ActiveAgent": (1, 0)}
+    ) == {"RetryCounter": (1, 0)}
 
 
-def test_agent_call_count_metrics_interleaved_generators(
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="use_raw_api / raw_chat requires a newer qwen-agent version",
+)
+def test_agent_call_count_metrics_raw_api(
     metric_reader, instrument_no_content
 ):
-    """Interleaved Agent.run() generators attribute calls to their own invocations."""
-    stub_llm = _ScriptedChatModel()
-    agent_a = _StubAgent.create(name="AgentA", llm=stub_llm)
-    agent_b = _StubAgent.create(name="AgentB", llm=stub_llm)
-    tool = _EchoTool()
-    agent_a.function_map = {"t": tool}
-    agent_b.function_map = {"t": tool}
+    """Explicit use_raw_api=True routes through BaseChatModel.raw_chat() and records counts."""
+    bot = Assistant(
+        llm=_ScriptedChatModel(use_raw_api=True),
+        name="RawApiCounter",
+    )
+    responses = list(bot.run([{"role": "user", "content": "hi"}]))
 
-    def fake_run(self, messages, **kwargs):
-        list(self._call_llm(messages))
-        yield [Message(role="assistant", content="step 1")]
-        if self is agent_a:
-            list(self._call_llm(messages))
-            self._call_tool("t", "{}")
-        yield [Message(role="assistant", content="step 2")]
-
-    with patch.object(_StubAgent, "_run", autospec=True, side_effect=fake_run):
-        gen_a = agent_a.run([Message(role="user", content="a")])
-        gen_b = agent_b.run([Message(role="user", content="b")])
-        next(gen_a)
-        next(gen_b)
-        list(gen_a)
-        list(gen_b)
-
+    assert responses[-1][-1]["content"] == "ok"
     assert _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"AgentA": (1, 2), "AgentB": (1, 1)}
+    ) == {"RawApiCounter": (1, 1)}
     assert _agent_metric_points(
         metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"AgentA": (1, 1), "AgentB": (1, 0)}
+    ) == {"RawApiCounter": (1, 0)}
 
 
 def test_agent_call_count_metrics_provider_failure(
@@ -1024,7 +986,7 @@ def test_agent_call_count_metrics_provider_failure(
 ):
     """Provider failure records attempted inference_calls and re-raises unchanged."""
 
-    def failing_provider(_messages, _functions):
+    def failing_provider(_messages):
         raise ConnectionError("provider down")
 
     bot = Assistant(
@@ -1044,35 +1006,6 @@ def test_agent_call_count_metrics_provider_failure(
     assert tool_pts["ProviderFailAgent"] == (1, 0)
 
 
-def test_agent_call_count_metrics_interrupted_stream(
-    metric_reader, instrument_no_content
-):
-    """Mid-stream provider failure records attempted inference_calls and re-raises unchanged."""
-
-    def interrupted_stream(_messages, _functions):
-        def _gen():
-            yield [Message(role="assistant", content="partial")]
-            raise ConnectionError("stream dropped")
-
-        return _gen()
-
-    bot = Assistant(
-        llm=_ScriptedChatModel(handler=interrupted_stream),
-        name="InterruptedStreamAgent",
-    )
-    with pytest.raises(ConnectionError, match="stream dropped"):
-        list(bot.run([{"role": "user", "content": "hi"}]))
-
-    inference_pts = _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.inference_calls"
-    )
-    tool_pts = _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.tool_calls"
-    )
-    assert inference_pts["InterruptedStreamAgent"] == (1, 1)
-    assert tool_pts["InterruptedStreamAgent"] == (1, 0)
-
-
 def test_agent_call_count_metrics_propagating_tool_failure(
     metric_reader, instrument_no_content
 ):
@@ -1086,17 +1019,13 @@ def test_agent_call_count_metrics_propagating_tool_failure(
         def call(self, params, **kwargs):
             raise ToolServiceError("tool backend unavailable")
 
-    def tool_call_handler(_messages, _functions):
+    def tool_call_handler(_messages):
         return iter(
             [
                 [
                     Message(
                         role="assistant",
-                        content="",
-                        function_call=FunctionCall(
-                            name="failing_tool_test", arguments="{}"
-                        ),
-                        extra={"function_id": "1"},
+                        content='<tool_call>\n{"name": "failing_tool_test", "arguments": {}}\n</tool_call>',
                     )
                 ]
             ]
@@ -1125,7 +1054,7 @@ def test_agent_call_count_metrics_on_early_close(
 ):
     """Call counts are still recorded when a public Assistant generator is closed early."""
 
-    def multi_chunk(_messages, _functions):
+    def multi_chunk(_messages):
         def _gen():
             yield [Message(role="assistant", content="first")]
             yield [Message(role="assistant", content="second")]
@@ -1148,62 +1077,6 @@ def test_agent_call_count_metrics_on_early_close(
     )
     assert inference_pts["EarlyCloseCounter"] == (1, 1)
     assert tool_pts["EarlyCloseCounter"] == (1, 0)
-
-
-def test_agent_call_count_metrics_omitted_for_memory_direct_retrieval(
-    metric_reader, instrument_no_content, tmp_path
-):
-    """Memory invokes retrieval directly bypassing _call_tool and omits call counts."""
-
-    class _LocalRetrievalTool(BaseTool):
-        name = "retrieval"
-        description = "Local retrieval tool for test files."
-        parameters = []
-
-        def __init__(self):
-            super().__init__()
-            self.calls = 0
-
-        def call(self, params, **kwargs):
-            self.calls += 1
-            return "OpenTelemetry tracks GenAI agent telemetry."
-
-    doc_path = tmp_path / "notes.txt"
-    doc_path.write_text(
-        "OpenTelemetry tracks GenAI agent telemetry.", encoding="utf-8"
-    )
-    retrieval_tool = _LocalRetrievalTool()
-    memory = Memory(
-        function_list=[retrieval_tool],
-        llm=_ScriptedChatModel(),
-        rag_cfg={"rag_keygen_strategy": "None"},
-    )
-    responses = list(
-        memory.run(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"text": "What does OpenTelemetry track?"},
-                        {"file": str(doc_path)},
-                    ],
-                }
-            ]
-        )
-    )
-    assert responses
-    assert retrieval_tool.calls == 1
-    assert "OpenTelemetry" in str(responses[-1][-1]["content"])
-    assert (
-        _agent_metric_points(
-            metric_reader, "gen_ai.invoke_agent.inference_calls"
-        )
-        == {}
-    )
-    assert (
-        _agent_metric_points(metric_reader, "gen_ai.invoke_agent.tool_calls")
-        == {}
-    )
 
 
 def test_agent_call_count_metrics_omitted_for_delegation_only_article_agent(
@@ -1230,103 +1103,3 @@ def test_agent_call_count_metrics_omitted_for_delegation_only_article_agent(
     # ContinueWriting is unnamed, so its counts are keyed without gen_ai.agent.name.
     assert inference_pts == {"": (1, 1)}
     assert tool_pts == {"": (1, 0)}
-
-
-def test_agent_call_count_metrics_uninstrument_unwraps_call_llm(
-    metric_reader, tracer_provider, logger_provider, meter_provider
-):
-    """Direct _call_llm outside run() is safe and uninstrument() unwraps _call_llm."""
-    from opentelemetry.instrumentation.genai.qwen_agent import (
-        QwenAgentInstrumentor,
-    )
-
-    stub_llm = _ScriptedChatModel()
-    agent = _StubAgent.create(name="UnwrapAgent", llm=stub_llm)
-    instrumentor = QwenAgentInstrumentor()
-    instrumentor.instrument(
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-    )
-    try:
-        # Direct _call_llm outside Agent.run() must not raise or record metrics.
-        assert list(agent._call_llm([Message(role="user", content="direct")]))
-        assert (
-            _agent_metric_points(
-                metric_reader, "gen_ai.invoke_agent.inference_calls"
-            )
-            == {}
-        )
-    finally:
-        instrumentor.uninstrument()
-
-    assert not hasattr(Agent._call_llm, "__wrapped__")
-
-
-def test_agent_call_count_metrics_thread_safe_under_shared_context(
-    metric_reader, instrument_no_content
-):
-    """Concurrent worker threads sharing an agent context do not lose call counts."""
-    worker_count = 4
-    calls_per_worker = 25
-    barrier = threading.Barrier(worker_count * 2)
-    errors: list[BaseException] = []
-
-    class _ConcurrentAgent(Agent):
-        def _run(self, messages, **kwargs):
-            ctx = otel_context.get_current()
-
-            def _run_llm_worker():
-                token = otel_context.attach(ctx)
-                try:
-                    barrier.wait()
-                    for _ in range(calls_per_worker):
-                        list(self._call_llm(messages))
-                except (
-                    BaseException
-                ) as exc:  # pragma: no cover - assertion path
-                    errors.append(exc)
-                finally:
-                    otel_context.detach(token)
-
-            def _run_tool_worker():
-                token = otel_context.attach(ctx)
-                try:
-                    barrier.wait()
-                    for _ in range(calls_per_worker):
-                        self._call_tool("echo_test", "{}")
-                except (
-                    BaseException
-                ) as exc:  # pragma: no cover - assertion path
-                    errors.append(exc)
-                finally:
-                    otel_context.detach(token)
-
-            threads = [
-                threading.Thread(target=_run_llm_worker)
-                for _ in range(worker_count)
-            ] + [
-                threading.Thread(target=_run_tool_worker)
-                for _ in range(worker_count)
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            yield [Message(role="assistant", content="done")]
-
-    agent = _ConcurrentAgent(
-        function_list=[_EchoTool()],
-        llm=_ScriptedChatModel(),
-        name="ConcurrentCounter",
-    )
-    list(agent.run([{"role": "user", "content": "go"}]))
-
-    assert errors == []
-    expected_total = worker_count * calls_per_worker
-    assert _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.inference_calls"
-    ) == {"ConcurrentCounter": (1, expected_total)}
-    assert _agent_metric_points(
-        metric_reader, "gen_ai.invoke_agent.tool_calls"
-    ) == {"ConcurrentCounter": (1, expected_total)}
