@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, TypeGuard, cast
 
@@ -576,10 +577,16 @@ def _first_string(*values: Any) -> str | None:
     return None
 
 
+_LANGCHAIN_RUN_ID_RE = re.compile(
+    r"^(?:lc_run--|run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$)",
+    re.IGNORECASE,
+)
+
+
 def response_fields_from_generation(
     chat_generation: Any,
 ) -> tuple[str | None, str | None]:
-    """Return the ``(response_model, response_id)`` a generation carries."""
+    """Return the ``(response_model, primary_response_id)`` a generation carries."""
     message = getattr(chat_generation, "message", None)
     response_metadata: Mapping[str, Any] = (
         getattr(message, "response_metadata", None) or {}
@@ -599,6 +606,19 @@ def response_fields_from_generation(
         generation_info.get("id"),
     )
     return response_model, response_id
+
+
+def response_id_fallback_from_generation(
+    chat_generation: Any,
+) -> str | None:
+    """Return a fallback response ID when no choice provides a primary ``id``."""
+    message = getattr(chat_generation, "message", None)
+    raw_message_id = message.id if isinstance(message, BaseMessage) else None
+    if isinstance(raw_message_id, str) and _LANGCHAIN_RUN_ID_RE.match(
+        raw_message_id
+    ):
+        raw_message_id = None
+    return _first_string(raw_message_id)
 
 
 def resolve_response_model_and_id(
