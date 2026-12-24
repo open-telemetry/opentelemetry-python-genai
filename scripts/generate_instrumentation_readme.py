@@ -6,6 +6,14 @@
 import logging
 import os
 import re
+import sys
+from pathlib import Path
+
+scripts_dir = Path(__file__).resolve().parent
+if str(scripts_dir) not in sys.path:
+    sys.path.insert(0, str(scripts_dir))
+
+from version_utils import list_release_packages
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("instrumentation_readme_generator")
@@ -31,18 +39,10 @@ def get_release_workflow_packages(root_path: str) -> set[str]:
                     pkg_name = line.lstrip("- ").strip("'\"")
                     packages.add(pkg_name)
 
-    # 2. Parse eachdist.ini release_packages
-    ini_path = os.path.join(root_path, "eachdist.ini")
-    if os.path.exists(ini_path):
-        with open(ini_path, "r", encoding="utf-8") as f:
-            in_release_packages = False
-            for line in f:
-                line = line.strip()
-                if line.startswith("[") and line.endswith("]"):
-                    in_release_packages = line == "[release_packages]"
-                    continue
-                if in_release_packages and line.startswith("opentelemetry-"):
-                    packages.add(line)
+    # 2. Read [tool.opentelemetry.release].packages from pyproject.toml
+    pyproject_path = Path(root_path) / "pyproject.toml"
+    if pyproject_path.exists():
+        packages.update(list_release_packages(Path(root_path)))
 
     return packages
 
