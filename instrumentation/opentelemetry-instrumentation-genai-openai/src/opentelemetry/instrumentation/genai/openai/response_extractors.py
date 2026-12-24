@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -955,6 +955,8 @@ def _parse_raw_response(
     response: object,
     request_kwargs: dict[str, object] | None,
     model_cls: type[object] | None = None,
+    payload_transform: Callable[[dict[str, object]], dict[str, object]]
+    | None = None,
 ) -> object:
     """Return the payload of a non-streaming ``with_raw_response`` result."""
     if is_streamed_raw_response(request_kwargs) or not isinstance(
@@ -965,6 +967,8 @@ def _parse_raw_response(
         payload = json.loads(response.http_response.content)
     except (TypeError, ValueError, AttributeError):
         return None
+    if payload_transform is not None and isinstance(payload, dict):
+        payload = payload_transform(payload)
     target_cls = Response if model_cls is None else model_cls
     if target_cls is None:
         return None

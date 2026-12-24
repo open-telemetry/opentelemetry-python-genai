@@ -376,13 +376,25 @@ def _stop_completion(
     invocation.stop()
 
 
+def _first_embedding_payload(
+    payload: dict[str, object],
+) -> dict[str, object]:
+    data = payload.get("data")
+    if isinstance(data, list) and len(data) > 1:
+        return {**payload, "data": data[:1]}
+    return payload
+
+
 def _set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
     result: CreateEmbeddingResponse | ParsableResponse,
     request_kwargs: dict[str, object] | None = None,
 ) -> None:
     parsed = _parse_raw_response(
-        result, request_kwargs, CreateEmbeddingResponse
+        result,
+        request_kwargs,
+        CreateEmbeddingResponse,
+        payload_transform=_first_embedding_payload,
     )
     if parsed is None or isinstance(parsed, ParsableResponse):
         return
