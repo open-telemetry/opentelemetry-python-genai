@@ -267,8 +267,17 @@ def test_converse_stream_close_before_consumption(
     bedrock_client,
     instrument_with_content,
     span_exporter,
+    monkeypatch,
 ) -> None:
     messages = [{"role": "user", "content": [{"text": "Say this is a test"}]}]
+    close_seen: list[int] = []
+    original_close = EventStream.close
+
+    def record_close(stream: EventStream) -> None:
+        close_seen.append(trace.get_current_span().get_span_context().span_id)
+        original_close(stream)
+
+    monkeypatch.setattr(EventStream, "close", record_close)
 
     response = bedrock_client.converse_stream(
         messages=messages,
@@ -290,6 +299,7 @@ def test_converse_stream_close_before_consumption(
     span = spans[0]
     assert span.name == "chat amazon.nova-micro-v1:0"
     assert span.status.status_code == StatusCode.UNSET
+    assert close_seen == [span.context.span_id]
 
 
 @pytest.mark.vcr
