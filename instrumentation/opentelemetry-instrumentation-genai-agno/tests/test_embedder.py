@@ -11,6 +11,8 @@ import base64
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import openai
 import pytest
 
 try:
@@ -48,6 +50,10 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_REQUEST_MODEL,
     GEN_AI_RESPONSE_MODEL,
     GEN_AI_USAGE_INPUT_TOKENS,
+)
+from opentelemetry.semconv.attributes.server_attributes import (
+    SERVER_ADDRESS,
+    SERVER_PORT,
 )
 from opentelemetry.trace.status import StatusCode
 
@@ -814,3 +820,143 @@ def test_cached_embedding_preserves_worker_context(
     embedding = next(s for s in spans if s.name.startswith("embeddings "))
     assert embedding.parent is not None
     assert embedding.parent.span_id == parent.context.span_id
+
+
+_EMBEDDINGS_PAYLOAD = {
+    "object": "list",
+    "model": "text-embedding-3-small",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+}
+
+
+def _mock_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _request: httpx.Response(200, json=_EMBEDDINGS_PAYLOAD)
+    )
+
+
+def _openai_client(**kwargs: Any) -> openai.OpenAI:
+    return openai.OpenAI(
+        api_key="fake",
+        http_client=httpx.Client(transport=_mock_transport()),
+        **kwargs,
+    )
+
+
+def _async_openai_client(**kwargs: Any) -> openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        api_key="fake",
+        http_client=httpx.AsyncClient(transport=_mock_transport()),
+        **kwargs,
+    )
+
+
+def test_embedder_server_address_from_client(
+    instrument_agno,
+    span_exporter,
+    metric_reader,
+) -> None:
+    """The endpoint comes from the client that serves the call."""
+    embedder = OpenAIEmbedder(
+        base_url="https://unused.example.com/v1",
+        openai_client=_openai_client(
+            base_url="https://sync.example.com:8443/v1"
+        ),
+        async_client=_async_openai_client(
+            base_url="https://async.example.com:9443/v1"
+        ),
+    )
+
+    async def _async_calls() -> None:
+        await embedder.async_get_embedding("text")
+        await embedder.async_get_embedding_and_usage("text")
+
+    embedder.get_embedding("text")
+    embedder.get_embedding_and_usage("text")
+    asyncio.run(_async_calls())
+
+    expected = [("sync.example.com", 8443)] * 2 + [
+        ("async.example.com", 9443)
+    ] * 2
+    spans = span_exporter.get_finished_spans()
+    assert [
+        (span.attributes[SERVER_ADDRESS], span.attributes[SERVER_PORT])
+        for span in spans
+    ] == expected
+
+    duration_endpoints = {
+        (
+            point.attributes.get(SERVER_ADDRESS),
+            point.attributes.get(SERVER_PORT),
+        )
+        for resource_metric in metric_reader.get_metrics_data().resource_metrics
+        for scope_metric in resource_metric.scope_metrics
+        for metric in scope_metric.metrics
+        if metric.name == "gen_ai.client.embeddings.duration"
+        for point in metric.data.data_points
+    }
+    assert duration_endpoints == set(expected)
+
+
+def test_embedder_server_address_default_openai_endpoint(
+    instrument_agno,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    embedder = OpenAIEmbedder(openai_client=_openai_client())
+
+    embedder.get_embedding("text")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[SERVER_ADDRESS] == "api.openai.com"
+    assert SERVER_PORT not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"base_url": "https://proxy.example.com:8443/v1"},
+        {
+            "base_url": "https://unused.example.com/v1",
+            "client_params": {"base_url": "https://proxy.example.com:8443/v1"},
+        },
+    ],
+    ids=["base_url", "client_params"],
+)
+def test_embedder_server_address_before_client_exists(
+    instrument_agno,
+    span_exporter,
+    options,
+) -> None:
+    """The first call reads the endpoint without building the client early."""
+    clients_at_call: list[object] = []
+
+    class _LazyClientEmbedder(OpenAIEmbedder):
+        def response(self, text: str) -> Any:
+            clients_at_call.append(self.openai_client)
+            self.openai_client = _openai_client()
+            return super().response(text)
+
+    _LazyClientEmbedder(api_key="fake", **options).get_embedding("text")
+
+    assert clients_at_call == [None]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
+    assert span.attributes[SERVER_PORT] == 8443
+
+
+def test_embedder_server_address_omitted_when_unknown(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    class _LocalEmbedder(OpenAIEmbedder):
+        def response(self, text: str) -> Any:
+            return _create_mock_response([0.1, 0.2])
+
+    _LocalEmbedder(api_key="fake").get_embedding("text")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert SERVER_ADDRESS not in span.attributes
+    assert SERVER_PORT not in span.attributes
