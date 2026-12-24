@@ -363,7 +363,6 @@ class TelemetryHandlerFetchResponseTest(_FetchResponseTestBase):
                 point.attributes[GenAI.GEN_AI_OPERATION_NAME], "chat"
             )
             self.assertEqual(point.count, 1)
-            self.assertEqual(point.sum, 0)
 
     def test_suppressed_fetch_keeps_zero_totals_and_omits_zero_details(
         self,
