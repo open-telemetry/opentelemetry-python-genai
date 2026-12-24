@@ -253,7 +253,8 @@ def _has_anthropic_chunk_output(
         | ParsedBetaMessageStreamEvent[ResponseFormatT]
     ),
 ) -> bool:
-    if chunk.type == "content_block_delta":
+    chunk_type = getattr(chunk, "type", None)
+    if chunk_type == "content_block_delta":
         delta = chunk.delta
         if delta.type == "text_delta":
             return bool(delta.text)
@@ -267,7 +268,7 @@ def _has_anthropic_chunk_output(
             content = getattr(delta, "content", None)
             return isinstance(content, str) and bool(content)
         return False
-    if chunk.type == "content_block_start":
+    if chunk_type == "content_block_start":
         block = chunk.content_block
         if block.type == "text":
             return bool(block.text)
