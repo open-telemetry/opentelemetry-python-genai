@@ -27,6 +27,9 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.test_util_genai.instrumentor import instrument
@@ -1589,4 +1592,7 @@ def test_chat_completions_provider_mapping(
         assert (
             span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
             == expected_provider
+        )
+        assert span.attributes.get(OpenAIAttributes.OPENAI_API_TYPE) == (
+            "chat_completions" if expected_provider == "openai" else None
         )

@@ -53,6 +53,13 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     response_id_fallback_from_generation,
     to_input_messages,
 )
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
+    GenAiProviderNameValues,
+)
+from opentelemetry.semconv._incubating.attributes.openai_attributes import (
+    OPENAI_API_TYPE,
+    OpenaiApiTypeValues,
+)
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
@@ -361,6 +368,19 @@ def _generation_response_fields(
         if generation_response_id is not None
         else generation_response_id_fallback,
     )
+
+
+def _openai_api_type(response: LLMResult) -> str:
+    # Only Responses API results keep the API's `object` field in their metadata.
+    for generations in response.generations:
+        for generation in generations:
+            if (
+                isinstance(generation, ChatGeneration)
+                and generation.message.response_metadata.get("object")
+                == "response"
+            ):
+                return OpenaiApiTypeValues.RESPONSES.value
+    return OpenaiApiTypeValues.CHAT_COMPLETIONS.value
 
 
 def _record_inference_result(
@@ -873,6 +893,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._record_text_completion(llm_invocation, response)
         else:
             self._record_response(llm_invocation, response)
+            if llm_invocation.provider == GenAiProviderNameValues.OPENAI.value:
+                llm_invocation.attributes[OPENAI_API_TYPE] = _openai_api_type(
+                    response
+                )
         llm_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 

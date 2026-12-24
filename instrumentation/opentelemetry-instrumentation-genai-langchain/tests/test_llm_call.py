@@ -37,7 +37,10 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
-from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes,
+    openai_attributes,
+)
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -891,6 +894,7 @@ def test_chat_anthropic_claude_sonnet_llm_call(
         == 1024
     )
     assert span.attributes["gen_ai.response.service_tier"] == "standard"
+    assert openai_attributes.OPENAI_API_TYPE not in span.attributes
 
 
 @pytest.mark.vcr()
@@ -1185,6 +1189,9 @@ def test_chat_openai_responses_api_input_image_llm_call(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert (
+        spans[0].attributes[openai_attributes.OPENAI_API_TYPE] == "responses"
+    )
+    assert (
         spans[0].attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
         == "gpt-4o-2024-11-20"
     )
@@ -1476,6 +1483,7 @@ def assert_openai_completion_attributes(
     assert attributes[gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS] == 100
     assert attributes[gen_ai_attributes.GEN_AI_REQUEST_TEMPERATURE] == 0.1
     assert attributes["gen_ai.provider.name"] == "openai"
+    assert attributes[openai_attributes.OPENAI_API_TYPE] == "chat_completions"
     # Response ID may not be present in older langchain integration versions
     has_response_id = False
     if (
