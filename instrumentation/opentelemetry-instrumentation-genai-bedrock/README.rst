@@ -48,12 +48,12 @@ Configuration
 -------------
 
 By default, prompts and completions are not captured. To capture message content, set the
-environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -69,7 +69,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     )
 
 Prompts and completions can also be redirected via a completion hook by
-setting ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` or by passing
+setting ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` or by passing
 ``instrument(completion_hook=...)``.
 
 References

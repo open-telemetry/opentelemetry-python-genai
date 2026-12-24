@@ -7,7 +7,7 @@ import asyncio
 import gc
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import nullcontext
+from contextlib import aclosing, closing, nullcontext
 from pathlib import Path
 from typing import Any, cast
 
@@ -301,7 +301,7 @@ async def test_afc_emits_one_inference_span_per_turn_and_records_nested_inferenc
             async_stream = await client.aio.models.generate_content_stream(
                 model="gemini-2.5-pro", contents=prompt, config=config
             )
-            async with async_stream:
+            async with aclosing(async_stream):
                 chunks = [chunk async for chunk in async_stream]
             assert any(chunk.text == "The expert says 42." for chunk in chunks)
         elif is_async:
@@ -313,7 +313,7 @@ async def test_afc_emits_one_inference_span_per_turn_and_records_nested_inferenc
             sync_stream = client.models.generate_content_stream(
                 model="gemini-2.5-pro", contents=prompt, config=config
             )
-            with sync_stream:
+            with closing(sync_stream):
                 chunks = list(sync_stream)
             assert any(chunk.text == "The expert says 42." for chunk in chunks)
         else:
@@ -481,7 +481,7 @@ async def test_afc_stream_keeps_chunks_after_function_call(
                 contents="What is the meaning of life?",
                 config=config,
             )
-            async with async_stream:
+            async with aclosing(async_stream):
                 chunks = [chunk async for chunk in async_stream]
         else:
             sync_stream = client.models.generate_content_stream(
@@ -489,7 +489,7 @@ async def test_afc_stream_keeps_chunks_after_function_call(
                 contents="What is the meaning of life?",
                 config=config,
             )
-            with sync_stream:
+            with closing(sync_stream):
                 chunks = list(sync_stream)
 
     assert "".join(chunk.text or "" for chunk in chunks) == (
@@ -587,7 +587,7 @@ async def test_afc_stream_failure_after_function_call_frame_fails_turn_span(
                     contents="Meaning of life?",
                     config=config,
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     _ = [chunk async for chunk in async_stream]
             else:
                 sync_stream = client.models.generate_content_stream(
@@ -595,7 +595,7 @@ async def test_afc_stream_failure_after_function_call_frame_fails_turn_span(
                     contents="Meaning of life?",
                     config=config,
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     list(sync_stream)
         assert context.get_current() is before
 
@@ -651,7 +651,7 @@ async def test_non_finite_top_k_extraction_failure_ends_span_with_error(
                     contents="Hello",
                     config=bad_config,
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     _ = [chunk async for chunk in async_stream]
             elif is_async:
                 await client.aio.models.generate_content(
@@ -665,7 +665,7 @@ async def test_non_finite_top_k_extraction_failure_ends_span_with_error(
                     contents="Hello",
                     config=bad_config,
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     list(sync_stream)
             else:
                 client.models.generate_content(
@@ -745,7 +745,7 @@ async def test_afc_tool_exception_and_cancellation_restore_context_and_fail_tool
                             config=config,
                         )
                     )
-                    async with async_stream:
+                    async with aclosing(async_stream):
                         _ = [chunk async for chunk in async_stream]
                 else:
                     await client.aio.models.generate_content(
@@ -759,7 +759,7 @@ async def test_afc_tool_exception_and_cancellation_restore_context_and_fail_tool
                 contents="Meaning of life?",
                 config=config,
             )
-            async with async_stream:
+            async with aclosing(async_stream):
                 text = "".join(
                     [chunk.text or "" async for chunk in async_stream]
                 )
@@ -777,7 +777,7 @@ async def test_afc_tool_exception_and_cancellation_restore_context_and_fail_tool
                 contents="Meaning of life?",
                 config=config,
             )
-            with sync_stream:
+            with closing(sync_stream):
                 text = "".join(chunk.text or "" for chunk in sync_stream)
             assert text == "The expert says 42."
         else:
@@ -972,7 +972,7 @@ async def test_cassette_backed_afc_async_and_streaming(
                     contents="What is the weather in Boston?",
                     config={"tools": [get_weather]},
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     text = "".join(
                         [chunk.text or "" async for chunk in async_stream]
                     )
@@ -989,7 +989,7 @@ async def test_cassette_backed_afc_async_and_streaming(
                     contents="What is the weather in Boston?",
                     config={"tools": [get_weather]},
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     text = "".join(chunk.text or "" for chunk in sync_stream)
 
     assert text == "The weather in Boston is sunny."
@@ -1160,7 +1160,7 @@ async def test_unmocked_stream_error_and_close_paths(
                 async_stream = await client.aio.models.generate_content_stream(
                     model="gemini-2.5-flash", contents="Hello"
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     async for _chunk in async_stream:
                         if ending == "caller_error":
                             raise caller_err
@@ -1170,7 +1170,7 @@ async def test_unmocked_stream_error_and_close_paths(
                 sync_stream = client.models.generate_content_stream(
                     model="gemini-2.5-flash", contents="Hello"
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     for _chunk in sync_stream:
                         if ending == "caller_error":
                             raise caller_err
@@ -1180,9 +1180,10 @@ async def test_unmocked_stream_error_and_close_paths(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
-    if expected_exc is not None:
+    # A caller error reaches a plain generator only as ``close()``.
+    if ending == "stream_error":
         assert span.status.status_code == StatusCode.ERROR
-        assert span.attributes[ERROR_TYPE] == expected_exc.__name__
+        assert span.attributes[ERROR_TYPE] == "ConnectionError"
     else:
         assert span.status.status_code == StatusCode.UNSET
         assert ERROR_TYPE not in span.attributes
@@ -1308,7 +1309,7 @@ async def test_preflight_outer_error_before_model_call_fails_span(
                     contents=unextractable_contents,
                     config=invalid_config,
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     _ = [chunk async for chunk in async_stream]
             elif is_async:
                 await client.aio.models.generate_content(
@@ -1322,7 +1323,7 @@ async def test_preflight_outer_error_before_model_call_fails_span(
                     contents=unextractable_contents,
                     config=invalid_config,
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     list(sync_stream)
             else:
                 client.models.generate_content(
@@ -1430,7 +1431,7 @@ async def test_afc_provider_error_on_second_turn_fails_only_second_turn_span(
                     contents="Meaning of life?",
                     config=config,
                 )
-                async with async_stream:
+                async with aclosing(async_stream):
                     _ = [chunk async for chunk in async_stream]
             elif is_async:
                 await client.aio.models.generate_content(
@@ -1444,7 +1445,7 @@ async def test_afc_provider_error_on_second_turn_fails_only_second_turn_span(
                     contents="Meaning of life?",
                     config=config,
                 )
-                with sync_stream:
+                with closing(sync_stream):
                     list(sync_stream)
             else:
                 client.models.generate_content(

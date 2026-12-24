@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from sys import float_info
 from typing import Any
@@ -35,7 +35,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from .util import create_mock_completed_event, create_mock_interaction
+from .util import (
+    FakeAsyncStream,
+    FakeStream,
+    create_mock_completed_event,
+    create_mock_interaction,
+)
 
 if not _HAS_INTERACTIONS:
     pytest.skip("This SDK has no Interactions API", allow_module_level=True)
@@ -93,20 +98,19 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> _SDK:
             else params.stream
         )
 
-    def events() -> Iterator[Any]:
-        yield create_mock_completed_event(state.response)
-        if state.stream_error is not None:
-            raise state.stream_error
-
     def create(_self: object, **kwargs: Any) -> Any:
-        return events() if record(kwargs) else state.response
+        if not record(kwargs):
+            return state.response
+        return FakeStream(
+            [create_mock_completed_event(state.response)], state.stream_error
+        )
 
     async def acreate(_self: object, **kwargs: Any) -> Any:
-        async def async_events() -> AsyncIterator[Any]:
-            for event in events():
-                yield event
-
-        return async_events() if record(kwargs) else state.response
+        if not record(kwargs):
+            return state.response
+        return FakeAsyncStream(
+            [create_mock_completed_event(state.response)], state.stream_error
+        )
 
     monkeypatch.setattr(InteractionsResource, "create", create)
     monkeypatch.setattr(AsyncInteractionsResource, "create", acreate)

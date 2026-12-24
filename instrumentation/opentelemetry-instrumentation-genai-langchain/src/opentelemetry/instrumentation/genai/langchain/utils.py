@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, cast
+from io import IOBase
+from typing import Any, TypeGuard, cast
 
 from langchain_core.messages import (
     AIMessage,
@@ -341,11 +343,22 @@ def _message_parts(message: BaseMessage) -> list[MessagePart]:
     return _content_to_parts(message.content)
 
 
+def _has_file_content(message: MessageLikeRepresentation) -> bool:
+    # LangChain coerces iterable content to a list, even for open files.
+    if isinstance(message, dict):
+        return isinstance(message.get("content"), IOBase)
+    return (
+        isinstance(message, (tuple, list))
+        and len(message) == 2
+        and isinstance(message[1], IOBase)
+    )
+
+
 def _normalize_messages(
     messages: Iterable[MessageLikeRepresentation],
 ) -> list[BaseMessage]:
     """Convert entries to ``BaseMessage`` s, skipping unconvertible ones."""
-    materialized = list(messages)
+    materialized = [msg for msg in messages if not _has_file_content(msg)]
     try:
         return convert_to_messages(materialized)
     except Exception:  # pylint: disable=broad-except
@@ -576,10 +589,16 @@ def _first_string(*values: Any) -> str | None:
     return None
 
 
+_LANGCHAIN_RUN_ID_RE = re.compile(
+    r"^(?:lc_run--|run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$)",
+    re.IGNORECASE,
+)
+
+
 def response_fields_from_generation(
     chat_generation: Any,
 ) -> tuple[str | None, str | None]:
-    """Return the ``(response_model, response_id)`` a generation carries."""
+    """Return the ``(response_model, primary_response_id)`` a generation carries."""
     message = getattr(chat_generation, "message", None)
     response_metadata: Mapping[str, Any] = (
         getattr(message, "response_metadata", None) or {}
@@ -599,6 +618,19 @@ def response_fields_from_generation(
         generation_info.get("id"),
     )
     return response_model, response_id
+
+
+def response_id_fallback_from_generation(
+    chat_generation: Any,
+) -> str | None:
+    """Return a fallback response ID when no choice provides a primary ``id``."""
+    message = getattr(chat_generation, "message", None)
+    raw_message_id = message.id if isinstance(message, BaseMessage) else None
+    if isinstance(raw_message_id, str) and _LANGCHAIN_RUN_ID_RE.match(
+        raw_message_id
+    ):
+        raw_message_id = None
+    return _first_string(raw_message_id)
 
 
 def resolve_response_model_and_id(
@@ -635,8 +667,85 @@ def resolve_response_model_and_id(
     return response_model, response_id
 
 
+def _is_int(value: AnyValue) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def raw_usage_matches_message_usage(
+    usage_metadata: Mapping[str, Any],
+    raw_usage: Mapping[str, AnyValue],
+    input_tokens: int,
+    output_tokens: int,
+) -> bool:
+    """Return True when raw Vertex usage agrees with selected message usage."""
+    raw_input = raw_usage.get("prompt_token_count")
+    if raw_input is not None and (
+        not _is_int(raw_input) or raw_input != input_tokens
+    ):
+        return False
+    raw_output = raw_usage.get("candidates_token_count")
+    if raw_output is not None and (
+        not _is_int(raw_output) or raw_output != output_tokens
+    ):
+        return False
+    msg_total = usage_metadata.get("total_tokens")
+    raw_total = raw_usage.get("total_token_count")
+    if msg_total is not None and raw_total is not None:
+        if (
+            not _is_int(msg_total)
+            or not _is_int(raw_total)
+            or raw_total != msg_total
+        ):
+            return False
+    thoughts = raw_usage.get("thoughts_token_count")
+    if _is_int(thoughts) and _is_int(msg_total):
+        tool_use_prompt = raw_usage.get("tool_use_prompt_token_count")
+        if tool_use_prompt is not None and not _is_int(tool_use_prompt):
+            return False
+        if (
+            input_tokens + output_tokens + thoughts + (tool_use_prompt or 0)
+            != msg_total
+        ):
+            return False
+    return True
+
+
+def raw_vertex_thoughts_tokens(
+    raw_usage: Mapping[str, AnyValue] | None,
+    *,
+    provider: str | None,
+) -> int | None:
+    """Return raw Vertex ``thoughts_token_count`` when present for Vertex AI."""
+    if (
+        provider != GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value
+        or raw_usage is None
+    ):
+        return None
+    thoughts = raw_usage.get("thoughts_token_count")
+    return thoughts if _is_int(thoughts) else None
+
+
+def normalize_output_tokens(
+    output_tokens: int,
+    reasoning_tokens: int | None,
+    raw_usage: Mapping[str, AnyValue] | None,
+    *,
+    provider: str | None,
+) -> int:
+    """Include excluded Vertex AI thinking tokens in output_tokens."""
+    if provider != GenAIAttributes.GenAiProviderNameValues.GCP_VERTEX_AI.value:
+        return output_tokens
+    if reasoning_tokens is None:
+        reasoning_tokens = raw_vertex_thoughts_tokens(
+            raw_usage, provider=provider
+        )
+    return output_tokens + (reasoning_tokens or 0)
+
+
 def extract_token_usage(
     usage: Mapping[str, AnyValue],
+    *,
+    provider: str | None = None,
 ) -> tuple[int | None, int | None]:
     """Read input and output totals from LangChain provider usage metadata."""
     input_tokens = usage.get(
@@ -647,50 +756,68 @@ def extract_token_usage(
         "output_tokens",
         usage.get("completion_tokens", usage.get("candidates_token_count")),
     )
-    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+    if _is_int(input_tokens):
         # Anthropic reports cached input separately from uncached input.
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             cache_tokens = usage.get(key)
-            if isinstance(cache_tokens, int) and not isinstance(
-                cache_tokens, bool
-            ):
+            if _is_int(cache_tokens):
                 input_tokens += cache_tokens
     else:
         input_tokens = None
 
-    return (
-        input_tokens,
-        output_tokens
-        if isinstance(output_tokens, int)
-        and not isinstance(output_tokens, bool)
-        else None,
-    )
+    if _is_int(output_tokens):
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            # Raw Gemini/Vertex payloads report thoughts_token_count separately from candidates_token_count.
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if _is_int(thoughts_tokens) and thoughts_tokens > 0:
+                output_tokens += thoughts_tokens
+        else:
+            output_details = usage.get("output_token_details")
+            reasoning_tokens = (
+                output_details.get("reasoning")
+                if isinstance(output_details, Mapping)
+                else None
+            )
+            output_tokens = normalize_output_tokens(
+                output_tokens,
+                reasoning_tokens if _is_int(reasoning_tokens) else None,
+                None,
+                provider=provider,
+            )
+    else:
+        output_tokens = None
+        if "output_tokens" not in usage and "completion_tokens" not in usage:
+            thoughts_tokens = usage.get("thoughts_token_count")
+            if _is_int(thoughts_tokens) and thoughts_tokens > 0:
+                output_tokens = thoughts_tokens
+
+    return (input_tokens, output_tokens)
 
 
-def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
+def extract_token_details(usage_metadata: Mapping[str, Any]) -> dict[str, int]:
     """Extract cache and reasoning token break-downs from LangChain usage metadata."""
 
     token_details: dict[str, int] = {}
     raw_input_details = usage_metadata.get("input_token_details")
-    input_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_input_details)
-        if isinstance(raw_input_details, dict)
+    input_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_input_details)
+        if isinstance(raw_input_details, Mapping)
         else {}
     )
     raw_output_details = usage_metadata.get("output_token_details")
-    output_details: dict[str, Any] = (
-        cast(dict[str, Any], raw_output_details)
-        if isinstance(raw_output_details, dict)
+    output_details: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_output_details)
+        if isinstance(raw_output_details, Mapping)
         else {}
     )
 
-    def _get_positive_int(d: dict[str, Any], key: str) -> int | None:
+    def _get_positive_int(d: Mapping[str, Any], key: str) -> int | None:
         val = d.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val > 0:
             return val
         return None
 
-    def _get_detail(d: dict[str, Any], key: str) -> int | None:
+    def _get_detail(d: Mapping[str, Any], key: str) -> int | None:
         # langchain-openai prefixes these keys with the service tier
         # (e.g. ``flex_cache_read``) for flex and priority requests.
         for prefix in ("", "flex_", "priority_"):
@@ -722,6 +849,10 @@ def extract_token_details(usage_metadata: dict[str, Any]) -> dict[str, int]:
 
     if (reasoning := _get_detail(output_details, "reasoning")) is not None:
         token_details["reasoning_tokens"] = reasoning
+    elif (
+        thoughts := _get_positive_int(usage_metadata, "thoughts_token_count")
+    ) is not None:
+        token_details["reasoning_tokens"] = thoughts
 
     return token_details
 
