@@ -28,6 +28,7 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
+    from openai import BaseModel
     from openai.types.responses.response import Response
     from openai.types.responses.response_output_item import ResponseOutputItem
     from openai.types.responses.response_reasoning_item import (
@@ -954,7 +955,7 @@ def is_streamed_raw_response(
 def _parse_raw_response(
     response: object,
     request_kwargs: dict[str, object] | None,
-    model_cls: type[object] | None = None,
+    model_cls: type[BaseModel] | None = None,
     payload_transform: Callable[[dict[str, object]], dict[str, object]]
     | None = None,
 ) -> object:
