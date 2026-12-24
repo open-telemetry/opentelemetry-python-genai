@@ -19,8 +19,8 @@ through ``invocation.stop()`` or ``invocation.fail(exc)``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator, Mapping
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
+from collections.abc import Callable, Generator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast
 
 from smolagents import AgentMaxStepsError
 from smolagents.agents import RunResult
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
         ChatMessageStreamDelta,
         Model,
     )
+    from smolagents.tools import Tool
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +71,16 @@ _Wrapper: TypeAlias = Callable[
 _RunStreamChunk: TypeAlias = (
     "ActionStep | PlanningStep | FinalAnswerStep | ChatMessageStreamDelta"
 )
+
+
+# Typed views of attributes smolagents leaves unparameterized.
+class _ModelKwargs(Protocol):
+    kwargs: dict[str, Any]
+
+
+class _AgentTools(Protocol):
+    tools: dict[str, Tool]
+    managed_agents: dict[str, MultiStepAgent]
 
 
 def _finish(
@@ -120,8 +131,8 @@ def _merged_request_kwargs(
         merged["response_format"] = response_format
     call_kwargs = bound.get("kwargs")
     if isinstance(call_kwargs, dict):
-        merged.update(call_kwargs)
-    for name, value in instance.kwargs.items():
+        merged.update(cast(dict[str, Any], call_kwargs))
+    for name, value in cast(_ModelKwargs, instance).kwargs.items():
         if value is REMOVE_PARAMETER:
             merged.pop(name, None)
         else:
@@ -135,7 +146,7 @@ def _stop_sequences(merged: dict[str, Any]) -> list[str] | None:
     if isinstance(stop, str):
         return [stop]
     if isinstance(stop, (list, tuple)):
-        return [str(item) for item in stop]
+        return [str(item) for item in cast(Sequence[object], stop)]
     return None
 
 
@@ -163,7 +174,7 @@ def _output_type(merged: dict[str, Any]) -> str | None:
     response_format = merged.get("response_format")
     if not isinstance(response_format, Mapping):
         return None
-    format_type = response_format.get("type")
+    format_type = cast(Mapping[str, object], response_format).get("type")
     if not isinstance(format_type, str):
         return None
     output_type = _OUTPUT_TYPE_MAP.get(format_type, format_type)
@@ -221,7 +232,9 @@ def _record_request(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> None:
-    bound = bind_arguments(wrapped, args, kwargs, apply_defaults=True)
+    bound: dict[str, Any] = bind_arguments(
+        wrapped, args, kwargs, apply_defaults=True
+    )
     _apply_request_parameters(invocation, instance, bound)
     invocation.tool_definitions = to_tool_definitions(
         bound.get("tools_to_call_from")
@@ -464,8 +477,9 @@ def _record_agent(
 ) -> None:
     invocation.agent_description = agent.description
     # Managed agents are exposed to the model as tools.
+    agent_tools = cast(_AgentTools, agent)
     invocation.tool_definitions = to_tool_definitions(
-        [*agent.tools.values(), *agent.managed_agents.values()]
+        [*agent_tools.tools.values(), *agent_tools.managed_agents.values()]
     )
     if capture_content:
         invocation.input_messages = task_to_input_messages(
@@ -490,7 +504,7 @@ def _record_agent_run(
 
     if bound.get("stream") and isinstance(result, Generator):
         return _AgentRunStreamWrapper(
-            result,
+            cast("Generator[_RunStreamChunk, None, None]", result),
             invocation,
             agent,
             capture_content=capture_content,
