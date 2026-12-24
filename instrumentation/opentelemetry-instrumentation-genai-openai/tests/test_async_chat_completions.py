@@ -263,50 +263,50 @@ async def test_async_chat_completion_no_content(
 
 
 @pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "cassette, prompt, expected",
+    [
+        ("test_chat_completion_streaming.yaml", USER_ONLY_PROMPT, None),
+        (
+            "test_chat_completion_streaming_refusal.yaml",
+            REFUSAL_PROMPT,
+            REFUSAL_TEXT,
+        ),
+    ],
+)
 async def test_async_chat_completion_streaming_capture_off_drops_text_and_refusal(
-    span_exporter, async_openai_client, instrument_no_content, vcr
+    span_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    prompt,
+    expected,
 ):
-    with vcr.use_cassette("test_chat_completion_streaming.yaml"):
+    with vcr.use_cassette(cassette):
         stream = await async_openai_client.chat.completions.create(
             model=DEFAULT_MODEL,
-            messages=USER_ONLY_PROMPT,
+            messages=prompt,
             stream=True,
             stream_options={"include_usage": True},
         )
-        streamed_text = ""
+        streamed = ""
         async for chunk in stream:
             if chunk.choices:
-                streamed_text += chunk.choices[0].delta.content or ""
+                delta = chunk.choices[0].delta
+                streamed += (delta.content or "") + (
+                    getattr(delta, "refusal", None) or ""
+                )
 
-    assert streamed_text
+    assert streamed
+    if expected is not None:
+        assert streamed == expected
     (choice,) = stream._self_choice_buffers
     assert choice.text_content == []
     assert choice.refusal == []
     assert choice.tool_calls_buffers == []
     (span,) = span_exporter.get_finished_spans()
     assert "gen_ai.output.messages" not in span.attributes
-
-    with vcr.use_cassette("test_chat_completion_streaming_refusal.yaml"):
-        stream = await async_openai_client.chat.completions.create(
-            messages=REFUSAL_PROMPT,
-            model=DEFAULT_MODEL,
-            stream=True,
-            stream_options={"include_usage": True},
-        )
-        streamed_refusal = ""
-        async for chunk in stream:
-            if chunk.choices:
-                streamed_refusal += (
-                    getattr(chunk.choices[0].delta, "refusal", None) or ""
-                )
-
-    assert streamed_refusal == REFUSAL_TEXT
-    (choice,) = stream._self_choice_buffers
-    assert choice.text_content == []
-    assert choice.refusal == []
-    assert choice.tool_calls_buffers == []
-    spans = span_exporter.get_finished_spans()
-    assert "gen_ai.output.messages" not in spans[-1].attributes
 
 
 @pytest.mark.asyncio()
