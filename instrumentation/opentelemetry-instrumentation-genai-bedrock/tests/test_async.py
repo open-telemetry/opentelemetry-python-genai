@@ -24,7 +24,7 @@ from aiobotocore.response import StreamingBody as AioStreamingBody
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.bedrock.patch import (
     patch_bedrock,
     unpatch_bedrock,
@@ -808,12 +808,13 @@ async def test_async_invoke_model_read_in_task_restores_context(
         with tracer.start_as_current_span("caller") as caller_span:
 
             async def consume() -> bytes:
-                assert trace.get_current_span() is caller_span
+                before = context.get_current()
+                assert context.get_current() is before
                 data = await response["body"].read()
                 # asyncio.create_task() copies the context, so an assertion in
                 # the parent cannot observe an invocation left current inside
                 # this task. Check the restoration where the read happened.
-                assert trace.get_current_span() is caller_span
+                assert context.get_current() is before
                 return data
 
             assert await asyncio.create_task(consume()) == body_content
@@ -877,10 +878,16 @@ async def test_async_invoke_model_read_keeps_caller_span_for_suppressed_invocati
 
     assert content.seen
     assert set(content.seen) == {caller_span.get_span_context().span_id}
+    assert sorted(s.name for s in span_exporter.get_finished_spans()) == [
+        "caller",
+        "chat outer-model",
+    ]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_close", [True, False])
 async def test_async_invoke_model_close_activates_invocation_span(
+    async_close: bool,
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -907,7 +914,10 @@ async def test_async_invoke_model_close_activates_invocation_span(
 
         tracer = tracer_provider.get_tracer(__name__)
         with tracer.start_as_current_span("caller") as caller_span:
-            await response["body"].aclose()
+            if async_close:
+                await response["body"].aclose()
+            else:
+                response["body"].close()
             assert trace.get_current_span() is caller_span
 
     assert raw_response.closed
@@ -1592,7 +1602,7 @@ async def test_async_invoke_model_stream_sync_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)
+    mock_stream = _RecordingAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1610,6 +1620,8 @@ async def test_async_invoke_model_stream_sync_close(
         assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert mock_stream.closed
+    (span,) = span_exporter.get_finished_spans()
+    assert mock_stream.close_seen == [span.context.span_id]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
 
@@ -1906,13 +1918,14 @@ async def test_async_converse_stream_in_task_activates_reads_and_close(
         with tracer.start_as_current_span("caller") as caller_span:
 
             async def consume_first_and_close() -> None:
-                assert trace.get_current_span() is caller_span
+                before = context.get_current()
+                assert context.get_current() is before
                 with contextlib.closing(response["stream"]) as event_stream:
-                    assert trace.get_current_span() is caller_span
+                    assert context.get_current() is before
                     async for _ in event_stream:
-                        assert trace.get_current_span() is caller_span
+                        assert context.get_current() is before
                         break
-                assert trace.get_current_span() is caller_span
+                assert context.get_current() is before
 
             await asyncio.create_task(consume_first_and_close())
             assert trace.get_current_span() is caller_span

@@ -359,15 +359,13 @@ def test_converse_stream_handles_event_stream_error(
         assert next(events)
         assert trace.get_current_span() is trace.INVALID_SPAN
 
-    with mock.patch.object(
-        EventStream,
-        "_parse_event",
-        side_effect=EventStreamError(
-            {"modelStreamErrorException": {}}, "ConverseStream"
-        ),
-    ):
-        with pytest.raises(EventStreamError):
+    error = EventStreamError(
+        {"modelStreamErrorException": {}}, "ConverseStream"
+    )
+    with mock.patch.object(EventStream, "_parse_event", side_effect=error):
+        with pytest.raises(EventStreamError) as caught:
             next(events)
+    assert caught.value is error
 
     assert trace.get_current_span() is trace.INVALID_SPAN
     spans = span_exporter.get_finished_spans()

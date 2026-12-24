@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import io
 import json
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.eventstream import EventStream
 from botocore.stub import Stubber
 
 from opentelemetry import trace
@@ -31,6 +33,8 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from .bedrock_bodies import LLAMA_MODEL_ID, LLAMA_REQUEST
 
 
 def test_stream_wrapper_anthropic_messages(
@@ -830,69 +834,68 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
 
 
-class _ClosableEventStream:
-    def __init__(self, events):
-        self._events = events
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+def test_invoke_model_caller_error_closes_transport(
+    bedrock_client, instrument_with_content, span_exporter, monkeypatch
+) -> None:
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID, body=io.BytesIO(LLAMA_REQUEST)
+    )
+    stream = response["body"]
+    assert isinstance(stream, EventStream)
+    raw = stream.__wrapped__._raw_stream
+    close = raw.close
+    closes: list[int] = []
 
-    def __iter__(self):
-        return iter(self._events)
+    def record_close() -> None:
+        closes.append(trace.get_current_span().get_span_context().span_id)
+        close()
 
-    def __enter__(self):
-        return self
+    monkeypatch.setattr(raw, "close", record_close)
+    error = RuntimeError("caller error")
+    with pytest.raises(RuntimeError) as caught:
+        with contextlib.closing(stream):
+            assert next(iter(stream))
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            raise error
+    assert caught.value is error
+    assert trace.get_current_span() is trace.INVALID_SPAN
+    (span,) = span_exporter.get_finished_spans()
+    assert closes == [span.context.span_id]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
 
-    def __exit__(self, *_exc):
-        self.close()
 
-    def close(self):
-        pass
-
-
-def test_invoke_model_with_response_stream_errors_restore_caller_context(
+def test_invoke_model_stream_error_restores_caller_context(
     bedrock_client,
     instrument_with_content,
     span_exporter,
 ) -> None:
+    error = ConnectionError("connection reset")
+
     def failing_events():
         yield {"chunk": {"bytes": b'{"outputText": "chunk"}'}}
-        raise ConnectionError("connection reset")
+        raise error
 
     stubber = Stubber(bedrock_client)
     stubber._validate_response = lambda *a, **kw: None
-    for body in (
-        failing_events(),
-        _ClosableEventStream(
-            [{"chunk": {"bytes": b'{"outputText": "chunk"}'}}]
-        ),
-    ):
-        stubber.add_response(
-            "invoke_model_with_response_stream",
-            {"contentType": "application/json", "body": body},
-        )
-
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        {"contentType": "application/json", "body": failing_events()},
+    )
     with stubber:
         response = bedrock_client.invoke_model_with_response_stream(
             modelId="amazon.titan-text-lite-v1", body="{}"
         )
+        events = iter(response["body"])
+        assert next(events)
         assert trace.get_current_span() is trace.INVALID_SPAN
-        with pytest.raises(ConnectionError, match="connection reset"):
-            for _ in response["body"]:
-                assert trace.get_current_span() is trace.INVALID_SPAN
-        assert trace.get_current_span() is trace.INVALID_SPAN
-
-        response = bedrock_client.invoke_model_with_response_stream(
-            modelId="amazon.titan-text-lite-v1", body="{}"
-        )
-        assert trace.get_current_span() is trace.INVALID_SPAN
-        with pytest.raises(RuntimeError, match="caller error"):
-            with response["body"] as stream:
-                for _ in stream:
-                    assert trace.get_current_span() is trace.INVALID_SPAN
-                    raise RuntimeError("caller error")
+        with pytest.raises(ConnectionError) as caught:
+            next(events)
+        assert caught.value is error
         assert trace.get_current_span() is trace.INVALID_SPAN
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 2
-    assert spans[0].status.status_code == StatusCode.ERROR
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
-    assert spans[1].status.status_code == StatusCode.ERROR
-    assert spans[1].attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
