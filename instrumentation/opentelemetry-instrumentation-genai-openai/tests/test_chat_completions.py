@@ -1415,7 +1415,9 @@ def test_chat_completion_streaming_capture_off_drops_text_and_refusal(
         streamed_refusal = ""
         for chunk in response:
             if chunk.choices:
-                streamed_refusal += chunk.choices[0].delta.refusal or ""
+                streamed_refusal += (
+                    getattr(chunk.choices[0].delta, "refusal", None) or ""
+                )
 
     assert streamed_refusal == REFUSAL_TEXT
     (choice,) = response._self_choice_buffers
@@ -1439,7 +1441,9 @@ def test_chat_completion_streaming_captures_refusal(
         streamed_refusal = ""
         for chunk in response:
             if chunk.choices:
-                streamed_refusal += chunk.choices[0].delta.refusal or ""
+                streamed_refusal += (
+                    getattr(chunk.choices[0].delta, "refusal", None) or ""
+                )
 
     assert streamed_refusal == REFUSAL_TEXT
     (span,) = span_exporter.get_finished_spans()
@@ -2115,7 +2119,6 @@ def chat_completion_multiple_tools_streaming(
     assert "tool_calls" == finish_reason
 
     if not expect_content:
-        # #1236: no content capture means no content in memory.
         (choice,) = response._self_choice_buffers
         assert choice.text_content == []
         assert choice.refusal == []
