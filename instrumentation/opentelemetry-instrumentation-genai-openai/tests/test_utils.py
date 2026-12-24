@@ -471,21 +471,6 @@ def assert_all_attributes(
     )
 
 
-def with_pending_fetch(response: dict[str, Any]) -> dict[str, Any]:
-    """Replay the retrieval before generation has finished."""
-    body = response["body"]
-    payload = json.loads(body["string"])
-    payload.update(
-        status="in_progress",
-        usage=None,
-        output=[],
-        completed_at=None,
-        background=True,
-    )
-    body["string"] = json.dumps(payload).encode()
-    return response
-
-
 def assert_pending_fetch(span_exporter, metric_reader) -> None:
     (span,) = span_exporter.get_finished_spans()
     assert (
