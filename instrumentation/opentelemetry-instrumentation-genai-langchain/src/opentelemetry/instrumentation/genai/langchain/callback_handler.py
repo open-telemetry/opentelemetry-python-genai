@@ -373,8 +373,8 @@ def _record_inference_result(
     service_tier: str | None,
 ) -> None:
     invocation.output_messages = output_messages
-    if finish_reasons:
-        invocation.finish_reasons = finish_reasons
+    # An explicit empty list prevents fallback to partial message-level reasons.
+    invocation.finish_reasons = finish_reasons
 
     generation_model, generation_response_id = _generation_response_fields(
         response
@@ -884,6 +884,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
+        generation_count = 0
         served_model: str | None = None
         response_service_tier = _response_service_tier(response.llm_output)
         for generation in getattr(response, "generations", []):
@@ -957,14 +958,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             )
                         )
                     finish_reason = finish_reason or missing_finish_reason
-                    # Keep the existing AIMessage fallback and the alignment
-                    # of multiple choices. A successful, single custom-role
-                    # response need not report a finish reason.
-                    if not finish_reason and (
-                        isinstance(message, AIMessage)
-                        or len(response.generations) > 1
-                        or len(generation) > 1
-                    ):
+                    generation_count += 1
+                    if not finish_reason and isinstance(message, AIMessage):
                         finish_reason = "error"
 
                     name_str = _message_name(chat_generation.message)
@@ -1054,6 +1049,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             llm_invocation, response, generation_info
                         )
 
+        # A partial list would misalign reasons with their choices.
+        if len(finish_reasons) != generation_count:
+            finish_reasons = []
         _record_inference_result(
             llm_invocation,
             response,

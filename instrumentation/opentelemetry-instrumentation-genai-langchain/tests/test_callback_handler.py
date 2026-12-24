@@ -13,6 +13,7 @@ from typing import Any
 from unittest import mock
 
 import langchain.agents
+import langchain_core
 import pytest
 from langchain_core.documents import Document
 from langchain_core.language_models.fake_chat_models import (
@@ -847,6 +848,39 @@ async def test_chat_finish_reason_metadata_fallback(
     else:
         assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.parametrize("first_reason", [None, "stop"])
+def test_custom_role_choices_omit_incomplete_finish_reasons(
+    first_reason: str | None,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        generations=[
+            ChatGeneration(
+                message=ChatMessage(role="custom", content="First"),
+                generation_info=(
+                    {"finish_reason": first_reason} if first_reason else None
+                ),
+            ),
+            ChatGeneration(
+                message=ChatMessage(role="custom", content="Second")
+            ),
+        ],
+    )
+    result = model.generate([[HumanMessage(content="Give alternatives.")]])
+    assert len(result.generations[0]) == 2
+    span = finished_span(span_exporter, "chat test-model")
+    assert span.status.status_code == StatusCode.UNSET
+    attrs = span.attributes
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        first, second = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert first.get("finish_reason") == first_reason
+        assert "finish_reason" not in second
 
 
 @pytest.mark.asyncio
@@ -1900,6 +1934,62 @@ async def test_stream_error_records_partial_response(
         assert list(output["parts"]) == [
             {"type": "text", "content": "Hi there"}
         ]
+    else:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reason", ["error", "interrupted"])
+async def test_custom_role_stream_finalization(
+    asynchronous: bool,
+    reason: str,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    error = ConnectionError("stream dropped") if reason == "error" else None
+    model = FakeChatModel(
+        responses=[ChatMessage(role="custom", content="unused")],
+        chunks=[
+            ChatGenerationChunk(
+                message=ChatMessageChunk(role="custom", content=text)
+            )
+            for text in (["Hi"] if error else ["Hi", "there"])
+        ],
+        stream_error=error,
+    )
+    # Keep exactly one partial chunk. Older cores record it on the next
+    # request, while 1.x loses the custom role when merging a list of chunks.
+    legacy = langchain_core.__version__.startswith("0.")
+    if error is not None:
+        with pytest.raises(ConnectionError) as raised:
+            if asynchronous:
+                async for _ in model.astream("Hello"):
+                    pass
+            else:
+                list(model.stream("Hello"))
+        assert raised.value is error
+    elif asynchronous:
+        stream = model.astream("Hello")
+        await anext(stream)
+        if legacy:
+            await anext(stream)
+        await stream.aclose()
+    else:
+        stream = model.stream("Hello")
+        next(stream)
+        if legacy:
+            next(stream)
+        stream.close()
+
+    span = finished_span(span_exporter, "chat test-model")
+    attrs = span.attributes
+    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (reason,)
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert output["role"] == "custom"
+        assert output["finish_reason"] == reason
     else:
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
 
