@@ -48,13 +48,8 @@ class TextCompletionScenario(Scenario):
         "gen_ai.client.inference.usage.input_tokens",
         "gen_ai.client.inference.usage.output_tokens",
     )
-    # langchain can't populate server.address on text_completion spans, and
     # langchain-openai's completion LLM doesn't report the response id.
     expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
             message_substring="gen_ai.response.id",

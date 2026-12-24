@@ -24,13 +24,14 @@ from langchain_core.messages import (
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI, OpenAI
 from openai import AuthenticationError
 
 from opentelemetry.instrumentation.genai.langchain import (
     LangChainInstrumentor,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
+    resolve_server_address_and_port,
     to_input_messages,
 )
 from opentelemetry.sdk.trace import ReadableSpan
@@ -38,7 +39,10 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
 
@@ -1691,7 +1695,8 @@ def assert_duration_metric_attributes(attributes, parent_span):
     # Older langchain-openai doesn't surface the response service tier.
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (5 if service_tier is None else 6)
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1723,7 +1728,8 @@ def assert_duration_metric_when_error(metric, parent_span):
 
 
 def assert_duration_metric_attributes_when_error(attributes, parent_span):
-    assert len(attributes) == 4
+    assert len(attributes) == 5
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
     assert (
         attributes[error_attributes.ERROR_TYPE]
         == parent_span.attributes[error_attributes.ERROR_TYPE]
@@ -1757,7 +1763,8 @@ def assert_token_usage_metric(metric, parent_span):
 def assert_token_usage_metric_attributes(attributes, parent_span):
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (5 if service_tier is None else 6)
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -2360,3 +2367,106 @@ def test_mistral_provider_name(
         span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
         == "mistral"
     )
+
+
+def _raise_connection_error(*args, **kwargs):
+    raise ConnectionError("no network in tests")
+
+
+@pytest.mark.parametrize(
+    ("model_class", "options", "env", "address", "port"),
+    [
+        pytest.param(
+            ChatOpenAI,
+            {"base_url": "https://proxy.example.com:8443/v1"},
+            {"OPENAI_BASE_URL": "https://unused.example.com/v1"},
+            "proxy.example.com",
+            8443,
+            id="openai-base_url",
+        ),
+        pytest.param(
+            ChatOpenAI,
+            {},
+            {"OPENAI_API_BASE": "http://api-base.example.com:80/v1"},
+            "api-base.example.com",
+            None,
+            id="openai-OPENAI_API_BASE",
+        ),
+        pytest.param(
+            ChatOpenAI,
+            {},
+            {"OPENAI_BASE_URL": "http://localhost:8000/v1"},
+            "localhost",
+            8000,
+            id="openai-OPENAI_BASE_URL",
+        ),
+        pytest.param(
+            ChatOpenAI, {}, {}, "api.openai.com", None, id="openai-default"
+        ),
+        pytest.param(
+            OpenAI, {}, {}, "api.openai.com", None, id="openai-text-default"
+        ),
+        pytest.param(
+            ChatAnthropic,
+            {"base_url": "https://proxy.example.com:8443"},
+            {},
+            "proxy.example.com",
+            8443,
+            id="anthropic-base_url",
+        ),
+        pytest.param(
+            ChatAnthropic,
+            {},
+            {},
+            "api.anthropic.com",
+            None,
+            id="anthropic-default",
+        ),
+    ],
+)
+def test_server_address(
+    span_exporter,
+    start_instrumentation,
+    monkeypatch,
+    model_class,
+    options,
+    env,
+    address,
+    port,
+):
+    for name in (
+        "OPENAI_API_BASE",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_URL",
+        "ANTHROPIC_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+    model = model_class(model="test-model", api_key="test", **options)
+
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(server_attributes.SERVER_ADDRESS) == address
+    assert span.attributes.get(server_attributes.SERVER_PORT) == port
+
+
+def test_server_address_omitted_for_other_models(
+    span_exporter, start_instrumentation, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unused.example.com/v1")
+
+    FakeMessagesListChatModel(responses=[AIMessage(content="hi")]).invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert server_attributes.SERVER_ADDRESS not in span.attributes
+    assert server_attributes.SERVER_PORT not in span.attributes
+
+
+def test_server_address_omitted_for_invalid_url():
+    serialized = {"kwargs": {"openai_api_base": "http://localhost:not-a-port"}}
+
+    assert resolve_server_address_and_port(serialized) == (None, None)

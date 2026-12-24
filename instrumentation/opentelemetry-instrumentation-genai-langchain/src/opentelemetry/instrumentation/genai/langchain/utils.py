@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, TypeGuard, cast
+from urllib.parse import urlsplit
 
 from langchain_core.messages import (
     AIMessage,
@@ -86,6 +88,41 @@ def normalize_provider(metadata: dict[str, Any] | None) -> str | None:
     if not isinstance(raw, str) or not raw:
         return None
     return _PROVIDER_NAME_OVERRIDES.get(raw, raw)
+
+
+# Constructor arguments that hold the endpoint in a serialized model.
+_ENDPOINT_KWARGS = ("openai_api_base", "anthropic_api_url")
+_OPENAI_MODEL_CLASSES = ("ChatOpenAI", "OpenAI")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def resolve_server_address_and_port(
+    serialized: Mapping[str, Any],
+) -> tuple[str | None, int | None]:
+    """Return the ``server.address`` and ``server.port`` of a serialized model."""
+    kwargs: Mapping[str, Any] = serialized.get("kwargs") or {}
+    for key in _ENDPOINT_KWARGS:
+        if isinstance(url := kwargs.get(key), str) and url:
+            return _parse_server_url(url)
+
+    class_path: Sequence[str] = serialized.get("id") or ()
+    if class_path and class_path[-1] in _OPENAI_MODEL_CLASSES:
+        # LangChain leaves the endpoint unset when the OpenAI SDK resolves it.
+        return _parse_server_url(
+            os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+        )
+    return None, None
+
+
+def _parse_server_url(url: str) -> tuple[str | None, int | None]:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None, None
+    if port == _DEFAULT_PORTS.get(parsed.scheme):
+        port = None
+    return parsed.hostname, port
 
 
 _ROLE_BY_CLASS: tuple[tuple[type[BaseMessage], Role], ...] = (

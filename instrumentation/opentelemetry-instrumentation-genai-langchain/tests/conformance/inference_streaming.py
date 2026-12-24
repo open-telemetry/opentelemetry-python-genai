@@ -39,14 +39,9 @@ class InferenceStreamingScenario(Scenario):
         "gen_ai.client.inference.time_to_first_chunk",
         "gen_ai.client.inference.time_per_output_chunk",
     )
-    # langchain can't populate server.address on chat spans.
     # gen_ai.response.id is absent because the langchain-openai streaming path
     # does not surface the id the provider sends on every chunk.
     expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
             message_substring="gen_ai.response.id",

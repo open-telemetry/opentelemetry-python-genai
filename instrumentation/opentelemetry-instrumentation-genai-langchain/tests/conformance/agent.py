@@ -19,7 +19,6 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
-    ExpectedViolation,
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
@@ -50,15 +49,6 @@ class AgentScenario(Scenario):
         "gen_ai.execute_tool.duration",
         "gen_ai.invoke_agent.inference_calls",
         "gen_ai.invoke_agent.tool_calls",
-    )
-    # langchain can't populate server.address on chat spans.
-    # invoke_agent provider is unknown at span creation; ls_provider is only
-    # available on the chat model callback, not the chain callback.
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
     )
 
     def run(
