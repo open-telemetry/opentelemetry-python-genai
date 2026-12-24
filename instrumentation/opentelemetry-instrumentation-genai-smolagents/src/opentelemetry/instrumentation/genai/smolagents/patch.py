@@ -415,21 +415,17 @@ class _RunUsage:
         self.input_tokens: int = 0
         self.output_tokens: int = 0
         self.counted: bool = False
-        self.missing: bool = False
 
     def add(self, step: ActionStep | PlanningStep) -> None:
         usage = step.token_usage
         if usage is None:
-            self.missing = True
             return
         self.input_tokens += usage.input_tokens
         self.output_tokens += usage.output_tokens
         self.counted = True
 
     def apply(self, invocation: LocalAgentInvocation) -> None:
-        # As in ``RunResult.token_usage``, a step without counts leaves the
-        # total unknown.
-        if self.counted and not self.missing:
+        if self.counted:
             invocation.input_tokens = self.input_tokens
             invocation.output_tokens = self.output_tokens
 

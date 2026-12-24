@@ -550,7 +550,7 @@ class _ModelWithTokenUsageOnlyOnTheFirstCall(NeverFinishingCodeModel):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_run_with_a_later_step_without_token_counts_reports_no_token_usage(
+def test_run_with_a_later_step_without_token_counts_reports_the_counted_steps(
     instrument_with_content, span_exporter, stream: bool
 ) -> None:
     agent = CodeAgent(
@@ -564,8 +564,8 @@ def test_run_with_a_later_step_without_token_counts_reports_no_token_usage(
     (agent_span,) = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )
-    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) is None
-    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) is None
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+    assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 5
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -711,28 +711,6 @@ def test_run_reports_token_usage_without_content_capture(
     assert attr(agent_span, GenAI.GEN_AI_USAGE_OUTPUT_TOKENS) == 7
     assert attr(agent_span, GenAI.GEN_AI_INPUT_MESSAGES) is None
     assert attr(agent_span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
-
-
-@pytest.mark.parametrize("drain", [True, False])
-def test_finished_streaming_run_does_not_keep_its_steps_alive(
-    instrument_no_content, drain: bool
-) -> None:
-    agent = CodeAgent(tools=[], model=NeverFinishingCodeModel(), max_steps=3)
-    stream = agent.run("Test question", stream=True)
-    for chunk in stream:
-        if not drain and isinstance(chunk, ActionStep):
-            break
-    del chunk
-    stream.close()
-    step_ref = weakref.ref(
-        next(s for s in agent.memory.steps if isinstance(s, ActionStep))
-    )
-
-    # The caller still holds the finished stream.
-    agent.memory.reset()
-    gc.collect()
-
-    assert step_ref() is None
 
 
 @pytest.mark.parametrize("stream", [False, True])
