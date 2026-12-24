@@ -319,18 +319,9 @@ class InferenceInvocation(_BaseInferenceInvocation):
         """Whether the entire response was served from a response cache.
 
         Set to ``True`` only for full-response cache hits, not partial hits or
-        prompt/prefix caching. When ``True``, records
-        ``gen_ai.response.cached`` as ``True`` on the span, details event,
-        duration, and per-operation token histograms, records ``0`` on those
-        token histograms, and omits ``gen_ai.usage.*`` attributes and
-        ``gen_ai.client.inference.usage.*`` counters.
-
-        ``False`` and ``None`` are not emitted and do not override a nested
-        invocation's ``True``. Streaming timing metrics are skipped for chunks
-        recorded while this (or the active inference context) is ``True``, so
-        set it by the first chunk to omit them all;
-        ``gen_ai.response.time_to_first_chunk`` is still recorded when a chunk
-        arrives.
+        prompt/prefix caching. Token usage is not reported on cached responses.
+        Set it before the first streamed chunk so streaming timing metrics are
+        skipped.
         """
         return bool(self.data.response_cached)
 
