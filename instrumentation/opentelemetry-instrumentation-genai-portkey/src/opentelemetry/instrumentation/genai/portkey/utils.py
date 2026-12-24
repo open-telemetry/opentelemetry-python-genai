@@ -467,21 +467,16 @@ def create_embedding_invocation(
     handler: TelemetryHandler,
     instance: Embeddings | AsyncEmbeddings,
     kwargs: Mapping[str, object],
-    *,
-    default_model: str | None = None,
 ) -> EmbeddingInvocation:
     """Create an EmbeddingInvocation for an embeddings request."""
     client = instance._client
     provider = get_provider(client, default="unknown")
     address, port = get_server_address_and_port(client)
 
-    if "model" in kwargs:
-        raw_model = get_value(kwargs["model"])
-        request_model = (
-            raw_model if isinstance(raw_model, str) and raw_model else None
-        )
-    else:
-        request_model = default_model
+    model = get_value(kwargs.get("model"))
+    request_model = (
+        model if isinstance(model, str) and model else "portkey-default"
+    )
 
     invocation = handler.embedding(
         provider=provider,

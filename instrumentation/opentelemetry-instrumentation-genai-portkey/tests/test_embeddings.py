@@ -39,9 +39,6 @@ _SUPPORTS_ASYNC = hasattr(portkey_ai, "AsyncPortkey")
 _SUPPORTS_EMBEDDING_PARAMS = (
     "dimensions" in inspect.signature(Embeddings.create).parameters
 )
-_DEFAULT_MODEL = (
-    inspect.signature(Embeddings.create).parameters["model"].default
-)
 
 
 def _embedding_body(
@@ -259,17 +256,11 @@ def test_embeddings_default_model_and_provider_mapping(
         == "api.portkey.ai"
     )
     assert server_attributes.SERVER_PORT not in span_google.attributes
-    if isinstance(_DEFAULT_MODEL, str):
-        assert span_google.name == f"embeddings {_DEFAULT_MODEL}"
-        assert (
-            span_google.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL]
-            == _DEFAULT_MODEL
-        )
-    else:
-        assert span_google.name == "embeddings"
-        assert (
-            GenAIAttributes.GEN_AI_REQUEST_MODEL not in span_google.attributes
-        )
+    assert span_google.name == "embeddings portkey-default"
+    assert (
+        span_google.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL]
+        == "portkey-default"
+    )
 
     assert span_default.attributes is not None
     assert (

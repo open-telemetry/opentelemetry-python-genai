@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
@@ -49,18 +48,6 @@ _EMBEDDINGS_CLASS = "Embeddings"
 _ASYNC_EMBEDDINGS_CLASS = "AsyncEmbeddings"
 
 
-def _default_embedding_model(
-    cls: type[Embeddings | AsyncEmbeddings],
-) -> str | None:
-    create = cast("Callable[..., object]", vars(cls)["create"])
-    param = inspect.signature(create).parameters.get("model")
-    return (
-        param.default
-        if param is not None and isinstance(param.default, str)
-        else None
-    )
-
-
 def patch_portkey(handler: TelemetryHandler) -> None:
     """Apply patches to Portkey AI completion and embedding methods."""
     try:
@@ -92,35 +79,19 @@ def patch_portkey(handler: TelemetryHandler) -> None:
         logger.debug("Failed to patch Portkey prompt completions: %s", exc)
 
     try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            embeddings,
-        )
-
         wrap_function_wrapper(
             _EMBEDDINGS_MODULE,
             f"{_EMBEDDINGS_CLASS}.create",
-            _sync_embeddings_create(
-                handler,
-                default_model=_default_embedding_model(embeddings.Embeddings),
-            ),
+            _sync_embeddings_create(handler),
         )
     except (ImportError, AttributeError) as exc:
         logger.debug("Failed to patch Portkey embeddings: %s", exc)
 
     try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            embeddings,
-        )
-
         wrap_function_wrapper(
             _EMBEDDINGS_MODULE,
             f"{_ASYNC_EMBEDDINGS_CLASS}.create",
-            _async_embeddings_create(
-                handler,
-                default_model=_default_embedding_model(
-                    embeddings.AsyncEmbeddings
-                ),
-            ),
+            _async_embeddings_create(handler),
         )
     except (ImportError, AttributeError) as exc:
         logger.debug("Failed to patch Portkey async embeddings: %s", exc)
@@ -250,8 +221,6 @@ def _async_completions_create(
 
 def _sync_embeddings_create(
     handler: TelemetryHandler,
-    *,
-    default_model: str | None = None,
 ) -> Callable[..., CreateEmbeddingResponse]:
     def traced_method(
         wrapped: Callable[..., CreateEmbeddingResponse],
@@ -260,7 +229,7 @@ def _sync_embeddings_create(
         kwargs: dict[str, object],
     ) -> CreateEmbeddingResponse:
         with create_embedding_invocation(
-            handler, instance, kwargs, default_model=default_model
+            handler, instance, kwargs
         ) as invocation:
             result = wrapped(*args, **kwargs)
             set_embedding_response_properties(invocation, result)
@@ -271,8 +240,6 @@ def _sync_embeddings_create(
 
 def _async_embeddings_create(
     handler: TelemetryHandler,
-    *,
-    default_model: str | None = None,
 ) -> Callable[..., Awaitable[CreateEmbeddingResponse]]:
     async def traced_method(
         wrapped: Callable[..., Awaitable[CreateEmbeddingResponse]],
@@ -281,7 +248,7 @@ def _async_embeddings_create(
         kwargs: dict[str, object],
     ) -> CreateEmbeddingResponse:
         with create_embedding_invocation(
-            handler, instance, kwargs, default_model=default_model
+            handler, instance, kwargs
         ) as invocation:
             result = await wrapped(*args, **kwargs)
             set_embedding_response_properties(invocation, result)
