@@ -129,10 +129,11 @@ _expected_for_op("invoke_workflow", _) := _invoke_agent_expected["internal"]
 
 # Inference (chat / generate_content / text_completion).
 # Required: gen_ai.operation.name, gen_ai.provider.name.
-# Always-emit Recommended: response model/id, finish reasons, token usage,
-# server.address. Sampling parameters (frequency_penalty, max_tokens, …),
-# cache counters, and `gen_ai.response.time_to_first_chunk` (streaming-only)
-# are conditional and not flagged here.
+# Always-emit Recommended: response model/id, finish reasons, token usage
+# (omitted on full-response cache hits), server.address. Sampling parameters
+# (frequency_penalty, max_tokens, …), cache counters, and
+# `gen_ai.response.time_to_first_chunk` (streaming-only) are conditional and
+# not flagged here.
 _inference_expected := {
 	"gen_ai.operation.name",
 	"gen_ai.provider.name",
@@ -146,8 +147,9 @@ _inference_expected := {
 
 # Embeddings.
 # Required: gen_ai.operation.name, gen_ai.provider.name.
-# Always-emit Recommended: dimension.count, response.model, input tokens,
-# server.address. (`gen_ai.request.encoding_formats` is conditional.)
+# Always-emit Recommended: dimension.count, response.model, input tokens
+# (omitted on full-response cache hits), server.address.
+# (`gen_ai.request.encoding_formats` is conditional.)
 _embeddings_expected := {
 	"gen_ai.operation.name",
 	"gen_ai.provider.name",
@@ -198,6 +200,17 @@ _retrieval_expected := {
 	"server.address",
 }
 
+# Full-response cache hits omit token usage attributes (semconv-genai#789).
+_cached_omitted_usage_attrs := {
+	"gen_ai.usage.input_tokens",
+	"gen_ai.usage.output_tokens",
+}
+
+_omitted_on_cached_response(span, attr_name) if {
+	_attr_value(span, "gen_ai.response.cached") == true
+	_cached_omitted_usage_attrs[attr_name]
+}
+
 # Per expected attribute, one violation if missing.
 deny contains _span_finding(
 	"genai_expected_attribute_missing",
@@ -217,6 +230,7 @@ deny contains _span_finding(
 	expected := _expected_for_op(op, input.sample.span.kind)
 	some attr_name in expected
 	not _has_attr(input.sample.span, attr_name)
+	not _omitted_on_cached_response(input.sample.span, attr_name)
 }
 
 # ─── Per-operation span kind (violation) ────────────────────────────────────
