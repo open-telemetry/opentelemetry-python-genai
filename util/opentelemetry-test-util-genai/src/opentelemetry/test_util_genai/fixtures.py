@@ -42,6 +42,7 @@ local runs typically skip; CI installs ``weaver`` ahead of the
 from __future__ import annotations
 
 import functools
+import importlib
 import os
 import shutil
 import sys
@@ -323,7 +324,9 @@ def weaver_live_check() -> Iterator[Any]:
     semantic-conventions registry can't be resolved.
     """
     try:
-        import opentelemetry.exporter.otlp.proto.grpc.trace_exporter  # noqa: F401
+        importlib.import_module(
+            "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+        )
     except ImportError:
         pytest.skip("opentelemetry-exporter-otlp-proto-grpc not installed")
 

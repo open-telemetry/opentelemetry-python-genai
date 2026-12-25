@@ -62,13 +62,16 @@ class TelemetryHandlerScopeTest:
         schema_url = _SCHEMA_URL
 
         (span,) = span_exporter.get_finished_spans()
+        assert span.instrumentation_scope is not None
         assert span.instrumentation_scope.name == scope_name
         assert span.instrumentation_scope.version == scope_version
         assert span.instrumentation_scope.schema_url == schema_url
 
+        metrics = metric_reader.get_metrics_data()
+        assert metrics is not None
         scope_metrics = [
             scope_metric
-            for resource_metric in metric_reader.get_metrics_data().resource_metrics
+            for resource_metric in metrics.resource_metrics
             for scope_metric in resource_metric.scope_metrics
         ]
         assert len(scope_metrics) == 1
@@ -77,6 +80,7 @@ class TelemetryHandlerScopeTest:
         assert scope_metrics[0].scope.schema_url == schema_url
 
         (log,) = log_exporter.get_finished_logs()
+        assert log.instrumentation_scope is not None
         assert log.instrumentation_scope.name == scope_name
         assert log.instrumentation_scope.version == scope_version
         assert log.instrumentation_scope.schema_url == schema_url
