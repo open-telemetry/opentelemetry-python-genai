@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from types import CodeType
 from typing import Any, Protocol, cast
@@ -47,16 +47,21 @@ class _WrappedWithCode(Protocol):
     __wrapped__: _HasCode
 
 
+class _HttpResponse(Protocol):
+    @property
+    def body(self) -> str | None: ...
+
+
 class _EmbeddingMethodsSnapshot:
     def __init__(self) -> None:
         self._original_embed_content: _HasCode = cast(
-            _HasCode, getattr(Models, "embed_content")
+            _HasCode, Models.embed_content
         )
         self._original_embed_content_code: CodeType = (
             self._original_embed_content.__code__
         )
         self._original_async_embed_content: _HasCode = cast(
-            _HasCode, getattr(AsyncModels, "embed_content")
+            _HasCode, AsyncModels.embed_content
         )
         self._original_async_embed_content_code: CodeType = (
             self._original_async_embed_content.__code__
@@ -174,15 +179,15 @@ def _create_instrumented_async_embed_content(
     telemetry_handler: TelemetryHandler,
 ) -> Callable[
     [
-        Callable[..., Any],
+        Callable[..., Awaitable[EmbedContentResponse]],
         AsyncModels,
         tuple[Any, ...],
         dict[str, Any],
     ],
-    Any,
+    Awaitable[EmbedContentResponse],
 ]:
     async def instrumented_embed_content(
-        wrapped: Callable[..., Any],
+        wrapped: Callable[..., Awaitable[EmbedContentResponse]],
         instance: AsyncModels,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
@@ -233,24 +238,24 @@ def instrument_embeddings(
     if not _HAS_EMBED_USAGE_METADATA:
 
         def instrumented_request(
-            wrapped: Callable[..., Any],
+            wrapped: Callable[..., _HttpResponse],
             instance: object,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
-        ) -> Any:
+        ) -> _HttpResponse:
             response = wrapped(*args, **kwargs)
-            if response and getattr(response, "body", None):
+            if response and response.body:
                 _RAW_RESPONSE_BODY.set(response.body)
             return response
 
         async def instrumented_async_request(
-            wrapped: Callable[..., Any],
+            wrapped: Callable[..., Awaitable[_HttpResponse]],
             instance: object,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
-        ) -> Any:
+        ) -> _HttpResponse:
             response = await wrapped(*args, **kwargs)
-            if response and getattr(response, "body", None):
+            if response and response.body:
                 _RAW_RESPONSE_BODY.set(response.body)
             return response
 
