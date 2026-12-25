@@ -33,9 +33,13 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
-from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.trace import StatusCode
 
+from ._api import invoke
 from .test_execution_context import (
     _HTTP_SCOPE,
     _LC_SCOPE,
@@ -63,12 +67,13 @@ def _model(clients: Any, **kwargs: Any) -> ChatOpenAI:
     )
 
 
-def _llm(clients: Any) -> OpenAI:
+def _llm(clients: Any, **kwargs: Any) -> OpenAI:
     return OpenAI(
         model="test-model",
         api_key="test",
         http_client=clients.http,
         http_async_client=clients.ahttp,
+        **kwargs,
     )
 
 
@@ -825,3 +830,33 @@ async def test_composite_stream_attaches_each_context_once(
     assert attached
     assert not any(attached)
     _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_model", [_model, _llm], ids=["chat", "text"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_server_address_recorded_on_every_call_path(
+    clients,
+    span_exporter,
+    make_model: Any,
+    asynchronous: bool,
+    streaming: bool,
+) -> None:
+    model = make_model(clients, base_url="https://proxy.example.com:8443/v1")
+    if streaming:
+        if asynchronous:
+            assert [chunk async for chunk in model.astream("hello")]
+        else:
+            assert list(model.stream("hello"))
+    else:
+        await invoke(model, "hello", asynchronous)
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.status.status_code == StatusCode.UNSET
+    assert (
+        model_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "proxy.example.com"
+    )
+    assert model_span.attributes[server_attributes.SERVER_PORT] == 8443
+    assert clients.requests
