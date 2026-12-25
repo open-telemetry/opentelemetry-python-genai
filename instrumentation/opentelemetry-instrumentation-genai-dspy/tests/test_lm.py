@@ -44,6 +44,9 @@ from opentelemetry.instrumentation.genai.dspy.utils import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -1784,55 +1787,6 @@ async def test_lm_concurrent_history_isolation(
     assert out2[0]["parts"][0]["content"] == "Result for call-2"
 
 
-def test_lm_signature_binding_and_keyword_history(
-    tracer_provider: TracerProvider,
-    logger_provider: LoggerProvider,
-    meter_provider: MeterProvider,
-    span_exporter,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def legacy_call(
-        self: Any,
-        prompt: str | None = None,
-        messages: list[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ) -> list[str]:
-        self.update_history(
-            entry={
-                "response_model": "gpt-4o-positional",
-                "usage": {"prompt_tokens": 7, "completion_tokens": 3},
-            }
-        )
-        return ["Positional answer"]
-
-    monkeypatch.setattr(dspy.LM, "__call__", legacy_call)
-
-    with instrument(
-        DSPyInstrumentor(),
-        tracer_provider=tracer_provider,
-        logger_provider=logger_provider,
-        meter_provider=meter_provider,
-        content_capture="SPAN_ONLY",
-    ):
-        lm = FakeLM()
-        res = lm(
-            None,
-            [{"role": "user", "content": "Positional message"}],
-            temperature=0.3,
-        )
-
-    assert res == ["Positional answer"]
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    span = spans[0]
-    assert span.attributes[GenAI.GEN_AI_REQUEST_TEMPERATURE] == 0.3
-    assert span.attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-positional"
-    assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 7
-    assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 3
-    input_msgs = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
-    assert input_msgs[0]["parts"][0]["content"] == "Positional message"
-
-
 def test_lm_call_does_not_inherit_earlier_instance_history(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
@@ -1840,7 +1794,17 @@ def test_lm_call_does_not_inherit_earlier_instance_history(
     span_exporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def no_history_call(self: Any, *args: Any, **kwargs: Any) -> list[str]:
+    from dspy.utils.callback import with_callbacks
+
+    @with_callbacks
+    def no_history_call(
+        self: Any,
+        prompt: Any = None,
+        *,
+        cache: bool | None = None,
+        rollout_id: Any = None,
+        **options: Any,
+    ) -> list[str]:
         return ["Answer without history"]
 
     monkeypatch.setattr(dspy.LM, "__call__", no_history_call)
@@ -2876,4 +2840,38 @@ async def test_lm_response_id_falls_back_to_provider_data(
     assert (
         span.attributes[GenAI.GEN_AI_RESPONSE_ID]
         == "chatcmpl-from-provider-data"
+    )
+
+
+def test_lm_rejected_options_do_not_override_prompt_or_request_config(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        lm = FakeLM()
+        other_req = dspy.lm15.Request(
+            model=lm.model,
+            messages=[dspy.lm15.Message.user("other prompt")],
+        )
+        with pytest.raises(TypeError):
+            lm("real prompt", items=[other_req])
+
+        with pytest.raises(TypeError):
+            lm(other_req, temperature=0.1)
+
+    prompt_span, request_span = span_exporter.get_finished_spans()
+    prompt_msgs = (prompt_span.attributes or {})[GenAI.GEN_AI_INPUT_MESSAGES]
+    assert prompt_msgs[0]["parts"] == (
+        {"type": "text", "content": "real prompt"},
+    )
+    assert GenAI.GEN_AI_REQUEST_TEMPERATURE not in (
+        request_span.attributes or {}
     )
