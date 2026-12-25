@@ -10,26 +10,58 @@ import mimetypes
 import os
 import sys
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from agno.agent import RunOutput
     from agno.knowledge.document.base import Document
     from agno.knowledge.embedder.base import Embedder
     from agno.media import Audio, File, Image, Video
 
     # Renamed from agno.models.metrics.Metrics in Agno 3; TYPE_CHECKING keeps 2.x runtime-safe.
-    from agno.metrics import MessageMetrics
+    from agno.metrics import MessageMetrics, ModelMetrics, RunMetrics
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse
+    from agno.team import TeamRunOutput
+    from agno.workflow.types import WorkflowMetrics
 
     MediaItem = Image | Audio | Video | File
+
+    def _run_metrics_cls() -> type[RunMetrics]:
+        """Return the agno class that carries token usage for a run."""
+        ...
+
+else:
+
+    @cache
+    def _run_metrics_cls() -> Any:
+        """Return the agno class that carries token usage for a run.
+
+        agno 3.0 moved ``agno.models.metrics.Metrics`` to
+        ``agno.metrics.RunMetrics``, so read the class from the module the
+        installed release ships. Deferred rather than imported at module scope
+        so this module stays importable before agno is installed.
+        """
+        try:
+            from agno.metrics import RunMetrics
+        except ImportError:  # agno < 3.0
+            from agno.models.metrics import Metrics as RunMetrics
+
+        return RunMetrics
+
 
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GenAiProviderNameValues,
 )
-from opentelemetry.util.genai.invocation import InferenceInvocation
+from opentelemetry.util.genai.invocation import (
+    InferenceInvocation,
+    LocalAgentInvocation,
+    WorkflowInvocation,
+)
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -65,6 +97,559 @@ def safe_int(val: Any) -> int | None:
         return int(val)
     except (ValueError, TypeError):
         return None
+
+
+# agno reports cache reads and writes outside ``input_tokens`` for the
+# Anthropic-shaped model classes: Anthropic itself, Bedrock, and the Vertex AI
+# and Azure AI Foundry classes, which inherit the Anthropic ``_get_metrics``
+# while carrying their own provider string. OpenAI, Azure and Gemini fold the
+# cached part into ``input_tokens``, so adding it there would count the same
+# tokens twice. A new provider that inherits the Anthropic accounting belongs
+# in this set.
+_CACHE_TOKENS_OUTSIDE_INPUT = frozenset(
+    {"anthropic", "awsbedrock", "vertexai", "azurefoundry"}
+)
+
+
+def _normalize_provider(provider: str | None) -> str | None:
+    """Reduce agno's provider string to the shape the lookup uses.
+
+    agno sets ``provider`` on each model class ("Anthropic", "AwsBedrock"), and
+    falls back to ``"{name} ({id})"`` when a model leaves it unset.
+    """
+    if not provider:
+        return None
+    name = provider.split(" (")[0]
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def total_input_tokens(
+    input_tokens: int | None,
+    cache_read_input_tokens: int | None,
+    cache_write_input_tokens: int | None,
+    provider: str | None = None,
+    model: Model | None = None,
+) -> int | None:
+    """Fold agno's cached prompt tokens into ``gen_ai.usage.input_tokens``.
+
+    Whether the cached tokens belong in the sum depends on the provider: agno
+    keeps them outside ``input_tokens`` for Anthropic, Bedrock, Vertex AI and
+    Azure AI Foundry, and inside it for OpenAI, Azure and Gemini. An
+    unrecognized or missing provider is left unsummed rather than guessed at.
+
+    Returns ``None`` only when agno reported no counts at all. An explicit
+    zero is a count: a fully cached prompt can arrive as 0 input alongside a
+    non-zero output, and dropping the attribute there would hide it.
+    ``record_token_usage`` is what suppresses a wholly empty metric set.
+    """
+    if (
+        input_tokens is None
+        and cache_read_input_tokens is None
+        and cache_write_input_tokens is None
+    ):
+        return None
+    total = input_tokens or 0
+    if _cache_tokens_outside_input(provider, model):
+        total += (cache_read_input_tokens or 0) + (
+            cache_write_input_tokens or 0
+        )
+    return total
+
+
+@dataclass(frozen=True)
+class UnobservableUsage:
+    """A continuation whose earlier usage the instrumentation cannot see.
+
+    ``continue_run(run_id=...)`` makes agno reload the paused run, including its
+    cumulative metrics, from agno's own storage. This instrumentation does not
+    read that store, so there is no baseline to subtract; recording the result
+    would attribute the paused run's tokens to the continuation's span. The
+    requested run id is retained so a result or stream event that shows a new
+    run id can clear this sentinel: agno auto-forks a completed run into a new
+    run with fresh metrics.
+    """
+
+    requested_run_id: str | None = None
+
+
+UNOBSERVABLE_USAGE = UnobservableUsage()
+
+
+def record_token_usage(
+    invocation: LocalAgentInvocation | WorkflowInvocation,
+    metrics: RunMetrics | WorkflowMetrics | None,
+    provider: str | None = None,
+    *,
+    baseline: UsageBaseline | UnobservableUsage | None = None,
+    messages: Sequence[Message] | None = None,
+    model: Model | None = None,
+    models: Mapping[str, Sequence[Model]] | None = None,
+) -> None:
+    """Record agno run metrics as ``gen_ai.usage.*`` on an invocation.
+
+    ``provider`` is agno's ``RunOutput.model_provider``; it decides whether the
+    cached prompt tokens sit outside ``input_tokens`` and whether reasoning
+    tokens sit outside ``output_tokens``. Each candidate model supplies its
+    accounting policy for the per-model ``details`` entry matching its provider
+    and id, which matters for OpenAI-compatible adapters configured with another
+    provider label, fallback models sharing the ``model`` role, and parser or
+    output models. Workflow results carry a ``WorkflowMetrics`` with no token
+    fields, and workflow invocations carry no ``input_tokens``, so both are left
+    alone.
+
+    ``baseline`` is the counters the run already reported when this span
+    started. A continuation's result is cumulative for the whole run on every
+    supported agno version: 3.x accumulates into the paused metrics object,
+    while 2.x builds a new ``Metrics`` with ``__add__`` and re-sums the paused
+    messages. Agno 2.x therefore counts the paused messages once more, so when
+    the result has no per-model ``details`` and the continued run's messages
+    are available, only the assistant messages added since the baseline are
+    summed. Otherwise the cumulative counters are normalized and the baseline
+    is subtracted. A continuation whose earlier usage cannot be observed
+    passes ``UNOBSERVABLE_USAGE`` instead: reporting the cumulative total would
+    bill the paused run's prompt twice.
+    """
+    if isinstance(baseline, UnobservableUsage):
+        return
+    if not isinstance(invocation, LocalAgentInvocation) or not isinstance(
+        metrics, _run_metrics_cls()
+    ):
+        return
+    candidate_models = _model_candidates(model, models)
+    primary_models = candidate_models.get("model", ())
+    primary_model = primary_models[0] if primary_models else None
+    if (
+        isinstance(baseline, UsageBaseline)
+        and _run_metrics_details(metrics) is None
+    ):
+        if messages is None:
+            messages = (
+                baseline.response.messages
+                if baseline.response is not None
+                else None
+            )
+        added = _added_message_usage(
+            messages, baseline, provider, primary_model
+        )
+        if added is not None:
+            input_tokens, output_tokens = added
+            if not any((input_tokens, output_tokens)):
+                return
+            if input_tokens is not None:
+                invocation.input_tokens = input_tokens
+            if output_tokens is not None:
+                invocation.output_tokens = output_tokens
+            return
+    input_tokens, output_tokens = _run_usage(
+        metrics, provider, baseline, primary_model, candidate_models
+    )
+    if (input_tokens, output_tokens) == (0, 0):
+        # All-zero metrics mean agno reported nothing, not that the run used
+        # no tokens.
+        return
+    if input_tokens is not None:
+        invocation.input_tokens = input_tokens
+    if output_tokens is not None:
+        invocation.output_tokens = output_tokens
+
+
+def _added_message_usage(
+    messages: Sequence[Message] | None,
+    baseline: UsageBaseline,
+    provider: str | None,
+    model: Model | None = None,
+) -> tuple[int | None, int | None] | None:
+    """Usage on the assistant messages added since the baseline snapshot."""
+    if not messages:
+        return None
+    previous = set(baseline.message_ids)
+    input_total: int | None = None
+    output_total: int | None = None
+    excludes_reasoning = _provider_excludes_reasoning(provider, model)
+    for message in messages:
+        if id(message) in previous or message.role != "assistant":
+            continue
+        message_metrics = message.metrics
+        input_tokens = safe_int(message_metrics.input_tokens)
+        cache_read = safe_int(message_metrics.cache_read_tokens)
+        cache_write = safe_int(message_metrics.cache_write_tokens)
+        output_tokens = safe_int(message_metrics.output_tokens)
+        reasoning_tokens = safe_int(message_metrics.reasoning_tokens)
+        if (
+            input_tokens is None
+            and cache_read is None
+            and cache_write is None
+            and output_tokens is None
+        ):
+            continue
+        input_total = (input_total or 0) + (
+            total_input_tokens(
+                input_tokens, cache_read, cache_write, provider, model
+            )
+            or 0
+        )
+        added_output = output_tokens or 0
+        if (
+            excludes_reasoning
+            and reasoning_tokens is not None
+            and reasoning_tokens > 0
+        ):
+            added_output += reasoning_tokens
+        output_total = (output_total or 0) + added_output
+    if input_total is None and output_total is None:
+        return None
+    return input_total, output_total
+
+
+def _run_usage(
+    metrics: RunMetrics,
+    provider: str | None,
+    baseline: UsageBaseline | None = None,
+    model: Model | None = None,
+    models: Mapping[str, Sequence[Model]] | None = None,
+) -> tuple[int | None, int | None]:
+    """The run's input and output tokens, normalized per model when possible."""
+    per_model_usage = _per_model_totals(
+        _run_metrics_details(metrics), baseline, models
+    )
+    if per_model_usage is not None:
+        return per_model_usage
+    input_tokens = safe_int(metrics.input_tokens)
+    cache_read = safe_int(metrics.cache_read_tokens)
+    cache_write = safe_int(metrics.cache_write_tokens)
+    output_tokens = safe_int(metrics.output_tokens)
+    reasoning_tokens = safe_int(metrics.reasoning_tokens)
+    if baseline is not None:
+        input_tokens = _counted_since(input_tokens, baseline.input_tokens)
+        cache_read = _counted_since(cache_read, baseline.cache_read_tokens)
+        cache_write = _counted_since(cache_write, baseline.cache_write_tokens)
+        output_tokens = _counted_since(output_tokens, baseline.output_tokens)
+        reasoning_tokens = _counted_since(
+            reasoning_tokens, baseline.reasoning_tokens
+        )
+    if (
+        reasoning_tokens is not None
+        and reasoning_tokens > 0
+        and _provider_excludes_reasoning(provider, model)
+    ):
+        output_tokens = (output_tokens or 0) + reasoning_tokens
+    return (
+        total_input_tokens(
+            input_tokens, cache_read, cache_write, provider, model
+        ),
+        output_tokens,
+    )
+
+
+def _counted_since(now: int | None, was: int) -> int | None:
+    """A counter's value now less what it held at the baseline."""
+    if now is None:
+        return None
+    return max(now - was, 0)
+
+
+_ModelKey = tuple[str, str, str]
+_ModelCounters = tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class UsageBaseline:
+    """The token counters a run had reported when a span started.
+
+    A resumed run keeps accumulating into the paused run's metrics, so a
+    continuation's result repeats the paused run's counts; subtracting this
+    baseline is what keeps the second span from billing the same prompt twice.
+    The message ids snapshot lets agno 2.x, whose recalculation re-adds the
+    paused messages to a new ``Metrics`` object, sum only the messages the
+    continuation added.
+    """
+
+    input_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    output_tokens: int
+    reasoning_tokens: int = 0
+    models: tuple[tuple[str, str, str, int, int, int, int, int], ...] = ()
+    message_ids: tuple[int, ...] = ()
+    response: RunOutput | TeamRunOutput | None = field(
+        default=None, compare=False
+    )
+
+    def model_counters(self) -> dict[_ModelKey, _ModelCounters]:
+        """Per-model counters, keyed the way ``details`` entries identify one.
+
+        agno keys ``details`` by the model's role in the run (``model``,
+        ``output_model``, ``parser_model``) and a run can use the same provider
+        and model id in more than one role, so the role is part of the key.
+        """
+        return {
+            (role, provider, model_id): (
+                input_tokens,
+                cache_read,
+                cache_write,
+                output_tokens,
+                reasoning_tokens,
+            )
+            for (
+                role,
+                provider,
+                model_id,
+                input_tokens,
+                cache_read,
+                cache_write,
+                output_tokens,
+                reasoning_tokens,
+            ) in (self.models)
+        }
+
+
+def _run_metrics_details(
+    metrics: RunMetrics,
+) -> dict[str, list[ModelMetrics]] | None:
+    """Per-model metrics when this agno version tracks them (3.x only)."""
+    details = getattr(metrics, "details", None)
+    if isinstance(details, dict):
+        return cast("dict[str, list[ModelMetrics]]", details)
+    return None
+
+
+def _iter_model_counters(
+    details: dict[str, list[ModelMetrics]] | None,
+) -> Iterator[tuple[_ModelKey, str, _ModelCounters]]:
+    """Yield each model's key, provider and token counters in one traversal."""
+    if not details:
+        return
+    for role, entries in details.items():
+        for entry in entries:
+            yield (
+                (str(role), str(entry.provider), str(entry.id)),
+                str(entry.provider),
+                (
+                    safe_int(entry.input_tokens) or 0,
+                    safe_int(entry.cache_read_tokens) or 0,
+                    safe_int(entry.cache_write_tokens) or 0,
+                    safe_int(entry.output_tokens) or 0,
+                    safe_int(entry.reasoning_tokens) or 0,
+                ),
+            )
+
+
+def usage_baseline(
+    metrics: RunMetrics | None,
+    response: RunOutput | TeamRunOutput | None = None,
+) -> UsageBaseline | None:
+    """Snapshot a run's counters, or ``None`` when there is nothing to offset."""
+    if not isinstance(metrics, _run_metrics_cls()):
+        return None
+    models: list[tuple[str, str, str, int, int, int, int, int]] = []
+    for (role, provider, model_id), _, counters in _iter_model_counters(
+        _run_metrics_details(metrics)
+    ):
+        models.append(
+            (
+                role,
+                provider,
+                model_id,
+                counters[0],
+                counters[1],
+                counters[2],
+                counters[3],
+                counters[4],
+            )
+        )
+    message_ids: tuple[int, ...] = ()
+    if response is not None and response.messages is not None:
+        message_ids = tuple(id(message) for message in response.messages)
+    return UsageBaseline(
+        response=response,
+        input_tokens=safe_int(metrics.input_tokens) or 0,
+        cache_read_tokens=safe_int(metrics.cache_read_tokens) or 0,
+        cache_write_tokens=safe_int(metrics.cache_write_tokens) or 0,
+        output_tokens=safe_int(metrics.output_tokens) or 0,
+        reasoning_tokens=safe_int(metrics.reasoning_tokens) or 0,
+        models=tuple(models),
+        message_ids=message_ids,
+    )
+
+
+def _model_candidates(
+    model: Model | None,
+    models: Mapping[str, Sequence[Model]] | None,
+) -> dict[str, tuple[Model, ...]]:
+    """Preserve adapters by the role Agno uses in RunMetrics.details."""
+    result = {
+        role: tuple(candidates) for role, candidates in (models or {}).items()
+    }
+    primary = result.get("model", ())
+    if model is not None and not any(
+        model is existing for existing in primary
+    ):
+        result["model"] = (model, *primary)
+    return result
+
+
+def models_for_agent(instance: Any) -> dict[str, tuple[Model, ...]]:
+    """Adapters by run role; fallback adapters share the primary role."""
+    candidates: dict[str, list[Model]] = {}
+
+    def add(role: str, value: Any) -> None:
+        if value is None or isinstance(value, str):
+            return
+        if not callable(getattr(value, "get_provider", None)):
+            return
+        adapters = candidates.setdefault(role, [])
+        if not any(value is existing for existing in adapters):
+            adapters.append(cast("Model", value))
+
+    for attribute in (
+        "model",
+        "output_model",
+        "parser_model",
+        "reasoning_model",
+        "followup_model",
+        "memory_model",
+    ):
+        add(attribute, getattr(instance, attribute, None))
+
+    for role, manager_name in (
+        ("memory_model", "memory_manager"),
+        ("session_summary_model", "session_summary_manager"),
+        ("compression_model", "compression_manager"),
+        ("compaction_model", "compaction"),
+        ("learning_model", "learning"),
+    ):
+        manager = getattr(instance, manager_name, None)
+        add(role, getattr(manager, "model", None))
+
+    # LearningMachine keeps explicit per-store configuration separate from
+    # its default adapter. Inspect only configured stores (not the lazy
+    # ``stores`` property, which can initialize dependencies).
+    learning = getattr(instance, "learning", None)
+    for store_name in (
+        "user_profile",
+        "user_memory",
+        "session_context",
+        "entity_memory",
+        "learned_knowledge",
+        "decision_log",
+    ):
+        store = getattr(learning, store_name, None)
+        add("learning_model", getattr(store, "model", None))
+        add(
+            "learning_model",
+            getattr(getattr(store, "config", None), "model", None),
+        )
+    custom_stores = getattr(learning, "custom_stores", None)
+    if isinstance(custom_stores, Mapping):
+        for store in cast("Mapping[str, Any]", custom_stores).values():
+            add("learning_model", getattr(store, "model", None))
+            add(
+                "learning_model",
+                getattr(getattr(store, "config", None), "model", None),
+            )
+
+    fallback_config = getattr(instance, "fallback_config", None)
+    for attribute in ("on_error", "on_rate_limit", "on_context_overflow"):
+        fallbacks = getattr(fallback_config, attribute, None)
+        if isinstance(fallbacks, (list, tuple)):
+            for fallback in cast("Sequence[Any]", fallbacks):
+                add("model", fallback)
+    fallback_models = getattr(instance, "fallback_models", None)
+    if isinstance(fallback_models, (list, tuple)):
+        for fallback in cast("Sequence[Any]", fallback_models):
+            add("model", fallback)
+    return {role: tuple(adapters) for role, adapters in candidates.items()}
+
+
+def _models_for_usage_entry(
+    models: Mapping[str, Sequence[Model]],
+    role: str,
+    provider: str,
+    model_id: str,
+) -> tuple[Model, ...]:
+    """Resolve the Agno role before matching provider and model ID."""
+    entry_provider = _normalize_provider(provider)
+    matches: list[Model] = []
+    for candidate in models.get(role, ()):
+        get_provider = getattr(candidate, "get_provider", None)
+        candidate_provider = (
+            str(get_provider())
+            if callable(get_provider)
+            else str(getattr(candidate, "provider", "") or "")
+        )
+        candidate_id = getattr(candidate, "id", None)
+        if candidate_id is None or str(candidate_id) != str(model_id):
+            continue
+        if _normalize_provider(candidate_provider) == entry_provider:
+            matches.append(candidate)
+    return tuple(matches)
+
+
+def _per_model_totals(
+    details: dict[str, list[ModelMetrics]] | None,
+    baseline: UsageBaseline | None = None,
+    models: Mapping[str, Sequence[Model]] | None = None,
+) -> tuple[int | None, int | None] | None:
+    """Sum input and output tokens per model, normalizing with each adapter.
+
+    With ``baseline``, only the tokens a model added since the baseline run are
+    counted: a continuation reports the paused run's counts plus its own, and
+    the paused part was already recorded on the first span.
+    """
+    if not details:
+        return None
+    known = baseline.model_counters() if baseline is not None else {}
+    candidates = models or {}
+    input_total: int | None = 0
+    output_total: int | None = 0
+    counted = False
+    for key, provider, counters in _iter_model_counters(details):
+        previous = known.get(key, (0, 0, 0, 0, 0))
+        input_tokens = max(counters[0] - previous[0], 0)
+        cache_read = max(counters[1] - previous[1], 0)
+        cache_write = max(counters[2] - previous[2], 0)
+        output_tokens = max(counters[3] - previous[3], 0)
+        reasoning_tokens = max(counters[4] - previous[4], 0)
+        counted = True
+        entry_models = _models_for_usage_entry(
+            candidates, key[0], provider, key[2]
+        )
+        # Agno identifies fallback and primary entries alike by role, provider
+        # and model ID. If candidates with identical metadata disagree about
+        # token accounting, the affected dimension is unobservable. Do not
+        # guess and do not fall back to a potentially misleading aggregate.
+        options: Sequence[Model | None] = entry_models or (None,)
+        normalized_inputs = {
+            total_input_tokens(
+                input_tokens, cache_read, cache_write, provider, entry_model
+            )
+            or 0
+            for entry_model in options
+        }
+        normalized_outputs = {
+            output_tokens
+            + (
+                reasoning_tokens
+                if _provider_excludes_reasoning(provider, entry_model)
+                else 0
+            )
+            for entry_model in options
+        }
+        if input_total is not None:
+            input_total = (
+                input_total + next(iter(normalized_inputs))
+                if len(normalized_inputs) == 1
+                else None
+            )
+        if output_total is not None:
+            output_total = (
+                output_total + next(iter(normalized_outputs))
+                if len(normalized_outputs) == 1
+                else None
+            )
+    if not counted:
+        return None
+    return input_total, output_total
 
 
 def safe_float(val: Any) -> float | None:
@@ -121,6 +706,10 @@ _UNCACHED_INPUT_CLASSES = frozenset(
 
 _CUMULATIVE_STREAM_USAGE_CLASSES = frozenset({"Gemini", "Google"})
 
+_CACHE_INCLUSIVE_GOOGLE_CLASSES = frozenset(
+    {"Gemini", "Google", "GeminiInteractions"}
+)
+
 _EXCLUDED_REASONING_OUTPUT_CLASSES = frozenset(
     {"Gemini", "Google", "GeminiInteractions"}
 )
@@ -150,6 +739,64 @@ def _has_mro_class(model: Model | None, class_names: frozenset[str]) -> bool:
     if model is None:
         return False
     return any(cls.__name__ in class_names for cls in type(model).__mro__)
+
+
+# Normalized provider strings whose output_tokens already include or exclude
+# reasoning tokens, matching the class lists above for runs that only carry
+# the provider name.
+_OPENAI_SCHEMA_USAGE_PROVIDERS = frozenset(
+    name
+    for cls in _OPENAI_SCHEMA_USAGE_CLASSES
+    if (name := _normalize_provider(cls)) is not None
+)
+_GOOGLE_USAGE_PROVIDERS = frozenset(
+    {
+        "google",
+        "googlegenai",
+        "gemini",
+        "geminiinteractions",
+        "vertexai",
+        "gcpgemini",
+        "gcpvertexai",
+    }
+)
+
+
+def _cache_tokens_outside_input(
+    provider: str | None, model: Model | None = None
+) -> bool:
+    """Whether cached prompt tokens sit outside Agno's ``input_tokens``.
+
+    An adapter's class decides its usage schema when it is known: an
+    OpenAI-compatible class keeps cached tokens inside ``input_tokens`` even
+    when it is configured with an Anthropic/Google provider label.
+    """
+    if model is not None:
+        if _has_mro_class(
+            model,
+            _OPENAI_SCHEMA_USAGE_CLASSES | _CACHE_INCLUSIVE_GOOGLE_CLASSES,
+        ):
+            return False
+        if _has_mro_class(model, _UNCACHED_INPUT_CLASSES):
+            return True
+    return _normalize_provider(provider) in _CACHE_TOKENS_OUTSIDE_INPUT
+
+
+def _provider_excludes_reasoning(
+    provider: str | None, model: Model | None = None
+) -> bool:
+    """Whether an Agno provider reports reasoning tokens outside output_tokens."""
+    if model is not None:
+        if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
+            return False
+        if _has_mro_class(model, _EXCLUDED_REASONING_OUTPUT_CLASSES):
+            return True
+    normalized = _normalize_provider(provider)
+    if normalized is None:
+        return False
+    if normalized in _OPENAI_SCHEMA_USAGE_PROVIDERS:
+        return False
+    return normalized in _GOOGLE_USAGE_PROVIDERS
 
 
 def has_model_token_usage(metrics: MessageMetrics | None) -> bool:
@@ -202,7 +849,7 @@ def _excludes_reasoning_from_output_tokens(
         return True
     if _has_mro_class(model, _OPENAI_SCHEMA_USAGE_CLASSES):
         return False
-    return invocation.provider in _GOOGLE_PROVIDERS
+    return _provider_excludes_reasoning(invocation.provider)
 
 
 def record_model_token_usage(

@@ -172,3 +172,279 @@ class AgentStreamingToolScenario(Scenario):
             "test-conformance-async-stream-agent",
             "test-conformance-stream-agent",
         ]
+
+
+class AgentTokenUsageScenario(Scenario):
+    """Require optional usage attributes that Weaver alone cannot require."""
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        for entry in report["samples"]:
+            if "span" not in entry:
+                continue
+            attrs = {
+                attr["name"]: attr["value"]
+                for attr in entry["span"]["attributes"]
+            }
+            if attrs.get("gen_ai.operation.name") == "invoke_agent":
+                assert "gen_ai.usage.input_tokens" in attrs
+                assert "gen_ai.usage.output_tokens" in attrs
+
+
+class AgentUsageScenario(AgentTokenUsageScenario):
+    """A real agent run with usage-bearing provider responses."""
+
+    expected_spans = {"invoke_agent": 1, "chat": 1}
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from tests.mock_model import ScriptedModel
+
+        with instrument(
+            AgnoInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            agent = Agent(
+                name="test-conformance-usage-agent",
+                model=ScriptedModel(
+                    [_usage_response()], base_url="https://api.anthropic.com"
+                ),
+                session_id="session-conformance-usage",
+            )
+            agent.run("hello conformance usage")
+
+
+class AgentEventStreamScenario(AgentTokenUsageScenario):
+    """Conformance scenario: an agent event stream that reports token usage."""
+
+    expected_spans = {"invoke_agent": 1, "chat": 1}
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from tests.mock_model import ScriptedModel, message_metrics_cls
+
+        metrics_cls = message_metrics_cls()
+        response = ModelResponse(
+            content="Conformance stream usage back!",
+            provider_data={
+                "id": "msg-conformance",
+                "model": "claude-sonnet",
+                "finish_reason": "end_turn",
+            },
+            response_usage=metrics_cls(
+                input_tokens=12,
+                output_tokens=8,
+                total_tokens=1020,
+                cache_read_tokens=1000,
+            ),
+        )
+        with instrument(
+            AgnoInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            agent = Agent(
+                name="test-conformance-event-stream-agent",
+                model=ScriptedModel(
+                    [response],
+                    provider="Anthropic",
+                    base_url="https://api.anthropic.com",
+                ),
+                session_id="session-conformance-stream",
+            )
+            list(
+                agent.run(
+                    "hello conformance stream",
+                    stream=True,
+                    stream_events=True,
+                )
+            )
+
+
+def _usage_response(response_id: str = "msg-usage") -> ModelResponse:
+    from tests.mock_model import message_metrics_cls
+
+    return ModelResponse(
+        content="Conformance usage back!",
+        provider_data={
+            "id": response_id,
+            "model": "claude-sonnet",
+            "finish_reason": "end_turn",
+        },
+        response_usage=message_metrics_cls()(
+            input_tokens=12,
+            output_tokens=8,
+            total_tokens=1020,
+            cache_read_tokens=1000,
+        ),
+    )
+
+
+class AgentAsyncUsageScenario(AgentTokenUsageScenario):
+    """Usage-bearing async agent direct and event-stream responses."""
+
+    expected_spans = {"invoke_agent": 2, "chat": 2}
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from tests.mock_model import ScriptedModel
+
+        async def run() -> None:
+            agent = Agent(
+                name="usage-async-direct",
+                model=ScriptedModel(
+                    [_usage_response("msg-direct")],
+                    base_url="https://api.anthropic.com",
+                ),
+            )
+            await agent.arun("Async direct usage")
+            stream_agent = Agent(
+                name="usage-async-stream",
+                model=ScriptedModel(
+                    [_usage_response("msg-stream")],
+                    base_url="https://api.anthropic.com",
+                ),
+            )
+            async for _ in stream_agent.arun(
+                "Async stream usage", stream=True, stream_events=True
+            ):
+                pass
+
+        with instrument(
+            AgnoInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="NO_CONTENT",
+        ):
+            asyncio.run(run())
+
+
+class TeamUsageScenario(AgentTokenUsageScenario):
+    """A team result reports its leader's usage on the team invocation."""
+
+    expected_spans = {"invoke_agent": 1, "chat": 1}
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from agno.team import Team
+        from tests.mock_model import ScriptedModel
+
+        with instrument(
+            AgnoInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            team = Team(
+                name="usage-team",
+                members=[
+                    Agent(
+                        name="unused-member", model=MockModel(id="mock-member")
+                    )
+                ],
+                model=ScriptedModel(
+                    [_usage_response()], base_url="https://api.anthropic.com"
+                ),
+            )
+            list(team.run("Team usage", stream=True, stream_events=True))
+
+
+class AgentContinuationUsageScenario(AgentTokenUsageScenario):
+    """A real external-tool pause and resumed stream both report usage."""
+
+    expected_spans = {"invoke_agent": 2, "chat": 2}
+    expected_metrics = ("gen_ai.invoke_agent.duration",)
+
+    def run(
+        self,
+        *,
+        tracer_provider: TracerProvider,
+        meter_provider: MeterProvider,
+        logger_provider: LoggerProvider,
+        vcr: Any,
+    ) -> None:
+        from agno.tools import tool
+        from tests.mock_model import ScriptedModel, message_metrics_cls
+
+        @tool(external_execution=True)
+        def lookup_order(order_id: str) -> str:
+            """Look up an order."""
+            raise AssertionError("external tool must run outside Agno")
+
+        paused = ModelResponse(
+            provider_data={
+                "id": "msg-paused",
+                "model": "claude-sonnet",
+                "finish_reason": "tool_use",
+            },
+            tool_calls=[
+                {
+                    "id": "call-usage",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup_order",
+                        "arguments": '{"order_id":"1"}',
+                    },
+                }
+            ],
+            response_usage=message_metrics_cls()(
+                input_tokens=6, output_tokens=2, total_tokens=8
+            ),
+        )
+        with instrument(
+            AgnoInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture="SPAN_ONLY",
+        ):
+            agent = Agent(
+                name="usage-continued",
+                model=ScriptedModel(
+                    [paused, _usage_response()],
+                    base_url="https://api.anthropic.com",
+                ),
+                tools=[lookup_order],
+            )
+            first = agent.run("Lookup order 1")
+            first.tools_awaiting_external_execution[0].result = "delivered"
+            list(
+                agent.continue_run(
+                    run_response=first, stream=True, stream_events=True
+                )
+            )

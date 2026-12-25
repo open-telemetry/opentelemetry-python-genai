@@ -10,7 +10,7 @@ import inspect
 import json
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from agno.agent import Agent
@@ -23,6 +23,7 @@ from opentelemetry.instrumentation.genai.agno.patch import (
     _fail_tool_invocation,
     _set_tool_invocation_output,
 )
+from opentelemetry.instrumentation.genai.agno.utils import _run_metrics_cls
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
@@ -36,6 +37,15 @@ from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai._conversation_context import (
     get_ambient_conversation_id,
 )
+
+
+def _patch_agent_run(return_value):
+    try:
+        import agno.agent._run  # noqa: F401
+
+        return patch("agno.agent._run.run_dispatch", return_value=return_value)
+    except (ImportError, AttributeError):
+        return patch.object(Agent, "_run", return_value=return_value)
 
 
 def test_agent_run_spans(
@@ -2483,6 +2493,871 @@ def test_agent_continue_run_unresolved_tool_has_none_response(
     messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(messages) == 1
     assert messages[0]["parts"][0]["response"] is None
+
+
+def test_agent_run_records_token_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that Agent.run records usage from RunOutput.metrics."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        metrics=RunMetrics(input_tokens=12, output_tokens=3),
+    )
+
+    with _patch_agent_run(run_output):
+        res = agent.run("hello world")
+    assert res is run_output
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 12
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 3
+
+
+def test_agent_run_keeps_an_explicit_zero_input_count(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A reported input count of 0 is a value, not a missing attribute.
+
+    agno reports cache reads outside ``input_tokens``, so a fully cached prompt
+    can legitimately arrive as 0 input plus a non-zero output.
+    """
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        metrics=RunMetrics(input_tokens=0, output_tokens=3),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 0
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 3
+
+
+def test_agent_run_all_zero_usage_records_no_token_attributes(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """All-zero metrics mean agno reported nothing, so neither attribute is set."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        metrics=RunMetrics(input_tokens=0, output_tokens=0),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+
+
+def test_agent_run_per_model_details_keep_an_explicit_zero_input_count(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The per-model layout already kept the zero; the aggregate layout must too."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.metrics import ModelMetrics
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        model_provider="OpenAI",
+        metrics=RunMetrics(
+            input_tokens=0,
+            output_tokens=3,
+            details={
+                "model": [
+                    ModelMetrics(
+                        provider="OpenAI", input_tokens=0, output_tokens=3
+                    )
+                ]
+            },
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 0
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 3
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["Anthropic", "AwsBedrock", "VertexAI", "AzureFoundry"],
+)
+def test_agent_run_input_tokens_include_cached_tokens(
+    instrument_agno,
+    span_exporter,
+    provider: str,
+) -> None:
+    """Anthropic-shaped providers report cached tokens outside input_tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        model_provider=provider,
+        # agno reports the cache reads and writes outside input_tokens here
+        metrics=RunMetrics(
+            input_tokens=12,
+            output_tokens=3,
+            cache_read_tokens=1000,
+            cache_write_tokens=40,
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 1052
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 3
+
+
+@pytest.mark.parametrize("provider", ["OpenAI", "Azure", "Google"])
+def test_agent_run_cached_tokens_are_not_double_counted(
+    instrument_agno,
+    span_exporter,
+    provider: str,
+) -> None:
+    """OpenAI-shaped providers already count the cached part in input_tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        model_provider=provider,
+        # prompt_tokens (1000) already contains the 800 cached tokens
+        metrics=RunMetrics(
+            input_tokens=1000,
+            output_tokens=3,
+            cache_read_tokens=800,
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 1000
+    )
+
+
+def test_agent_run_unknown_provider_does_not_sum_cached_tokens(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Without a provider to decide on, the raw input_tokens are reported."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+    run_output = RunOutput(
+        content="hello back",
+        metrics=RunMetrics(
+            input_tokens=1000,
+            output_tokens=3,
+            cache_read_tokens=800,
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 1000
+    )
+
+
+def test_agent_run_without_metrics_records_no_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that a RunOutput without metrics leaves usage unset."""
+    from agno.agent import RunOutput
+
+    agent = Agent(name="test-usage-agent", model=MockModel(id="mock-model"))
+
+    with _patch_agent_run(RunOutput(content="hi")):
+        agent.run("hello world")
+
+    span = span_exporter.get_finished_spans()[0]
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+
+
+def test_agent_arun_usage_keeps_cache_tokens_and_int_types(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async run path records the same normalized usage as the sync one."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-async-usage-agent", model=MockModel(id="mock-model")
+    )
+    run_output = RunOutput(
+        content="hello back",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=12, output_tokens=0, cache_read_tokens=1000
+        ),
+    )
+
+    dispatch_target = (
+        "agno.agent._run.arun_dispatch"
+        if hasattr(agno.agent, "_run")
+        and hasattr(agno.agent._run, "arun_dispatch")
+        else "agno.agent.agent.Agent._arun"
+    )
+    with patch(dispatch_target, new=AsyncMock(return_value=run_output)):
+        asyncio.run(agent.arun("hello world"))
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    input_tokens = spans[0].attributes.get(
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    )
+    output_tokens = spans[0].attributes.get(
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    )
+    assert (input_tokens, output_tokens) == (1012, 0)
+    assert isinstance(input_tokens, int)
+    assert isinstance(output_tokens, int)
+
+
+def test_agent_continue_run_by_run_id_records_no_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A run resumed by id records no usage rather than the running total.
+
+    agno reloads the paused run, cumulative metrics included, from its own
+    storage, which this instrumentation does not read, so there is no baseline
+    to subtract; recording the result would bill the paused prompt twice.
+    """
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "agno 2.x continue_run needs a stored run and a requirements "
+            "argument; the dispatch seam this test drives is 3.x-only"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-continue-usage-agent", model=MockModel(id="mock-model")
+    )
+    run_output = RunOutput(
+        content="continued",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=12, output_tokens=3, cache_read_tokens=1000
+        ),
+    )
+
+    dispatch_target = (
+        "agno.agent._run.continue_run_dispatch"
+        if hasattr(agno.agent, "_run")
+        else "agno.agent.agent.Agent._continue_run"
+    )
+    with patch(dispatch_target, return_value=run_output):
+        agent.continue_run(run_id="run-1", session_id="sess-1")
+
+    finished = span_exporter.get_finished_spans()
+    span = _agent_spans(finished)[0]
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+
+
+def test_agent_acontinue_run_by_run_id_records_no_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async continuation resumed by id records no usage either."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "agno 2.x continue_run needs a stored run and a requirements "
+            "argument; the dispatch seam this test drives is 3.x-only"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-acontinue-usage-agent", model=MockModel(id="mock-model")
+    )
+    run_output = RunOutput(
+        content="continued",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=12, output_tokens=3, cache_read_tokens=1000
+        ),
+    )
+
+    dispatch_target = (
+        "agno.agent._run.acontinue_run_dispatch"
+        if hasattr(agno.agent, "_run")
+        else "agno.agent.agent.Agent._acontinue_run"
+    )
+    with patch(dispatch_target, new=AsyncMock(return_value=run_output)):
+        asyncio.run(agent.acontinue_run(run_id="run-1", session_id="sess-1"))
+
+    finished = span_exporter.get_finished_spans()
+    span = _agent_spans(finished)[0]
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in span.attributes
+
+
+def _agent_spans(spans: Any) -> list[Any]:
+    """The ``invoke_agent`` spans, in order.
+
+    agno's own model instrumentation emits a ``chat`` span per model call, so a
+    run's finished spans include those as well; the usage this package records
+    lives on the agent span.
+    """
+    return [span for span in spans if span.name.startswith("invoke_agent ")]
+
+
+def _paused_order_agent(responses: list[Any]) -> tuple[Any, Any]:
+    """An agent whose first answer pauses on an external tool, plus that tool.
+
+    The test drives a real pause and resume, so the usage assertions see the
+    metrics object agno actually carries into ``continue_run``.
+    """
+    from agno.models.response import ToolExecution
+    from agno.tools import tool
+    from tests.mock_model import ScriptedModel
+
+    if not hasattr(ToolExecution, "external_execution_required"):
+        pytest.skip("agno without external tool execution cannot pause a run")
+
+    @tool(external_execution=True)
+    def lookup_order(order_id: str) -> str:
+        """Look up the delivery status of an order."""
+        raise AssertionError("the caller runs this tool outside agno")
+
+    agent = Agent(
+        name="order-support",
+        model=ScriptedModel(responses),
+        tools=[lookup_order],
+        session_id="order-session",
+    )
+    return agent, lookup_order
+
+
+def _paused_run_responses() -> list[Any]:
+    from agno.models.response import ModelResponse
+    from tests.mock_model import message_metrics_cls
+
+    metrics_cls = message_metrics_cls()
+    paused = ModelResponse(
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "lookup_order",
+                    "arguments": json.dumps({"order_id": "1"}),
+                },
+            }
+        ],
+        response_usage=metrics_cls(
+            input_tokens=6,
+            output_tokens=2,
+            total_tokens=8,
+            cache_read_tokens=1000,
+        ),
+    )
+    resumed = ModelResponse(
+        content="delivered yesterday",
+        response_usage=metrics_cls(
+            input_tokens=9, output_tokens=1, total_tokens=10
+        ),
+    )
+    return [paused, resumed]
+
+
+def test_continue_run_records_only_the_usage_it_added(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A resumed run reports the tokens it added, not the running total.
+
+    agno keeps accumulating into the paused run's metrics, so the
+    continuation's result carries the first run's counts as well; recording the
+    difference keeps the two spans from billing the same prompt twice.
+    """
+    agent, _ = _paused_order_agent(_paused_run_responses())
+
+    first = agent.run("where is order 1?")
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    agent.continue_run(run_response=first)
+
+    finished = span_exporter.get_finished_spans()
+    spans = _agent_spans(finished)
+    assert len(spans) == 2
+    first_input = spans[0].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    first_output = spans[0].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    # Anthropic reports cache reads outside input_tokens: 6 + 1,000, then 2.
+    assert (first_input, first_output) == (1006, 2)
+    # The continuation used 9 input and 1 output; its result says 15 and 3.
+    assert (resumed_input, resumed_output) == (9, 1)
+
+
+def test_acontinue_run_records_only_the_usage_it_added(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async continuation reports the same delta as the sync one."""
+    agent, _ = _paused_order_agent(_paused_run_responses())
+
+    first = asyncio.run(agent.arun("where is order 1?"))
+    awaiting = list(getattr(first, "tools_awaiting_external_execution", ()))
+    if not awaiting:
+        pytest.skip("this agno does not pause the run on an external tool")
+    awaiting[0].result = "delivered yesterday"
+    asyncio.run(agent.acontinue_run(run_response=first))
+
+    finished = span_exporter.get_finished_spans()
+    spans = _agent_spans(finished)
+    assert len(spans) == 2
+    resumed_input = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS
+    ]
+    resumed_output = spans[1].attributes[
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
+    ]
+    assert (resumed_input, resumed_output) == (9, 1)
+
+
+def test_continue_run_keeps_model_and_output_model_baselines_apart(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A continuation offsets the ``model`` and ``output_model`` roles apart.
+
+    agno tracks the two roles separately even when both use the same provider
+    and model id, and keys ``details`` by role. Keyed by provider and id alone,
+    one role's counters overwrite the other's baseline, and the continuation
+    reports 17 input tokens where it used 13.
+    """
+    pytest.importorskip("agno.metrics")
+    import agno.agent
+    from agno.agent import RunOutput
+    from agno.metrics import ModelMetrics
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_response=...) drives the 3.x dispatch seam"
+        )
+
+    RunMetrics = _run_metrics_cls()
+    paused_metrics = RunMetrics(
+        input_tokens=8,
+        output_tokens=2,
+        details={
+            "model": [
+                ModelMetrics(
+                    provider="OpenAI",
+                    id="gpt-x",
+                    input_tokens=6,
+                    output_tokens=1,
+                )
+            ],
+            "output_model": [
+                ModelMetrics(
+                    provider="OpenAI",
+                    id="gpt-x",
+                    input_tokens=2,
+                    output_tokens=1,
+                )
+            ],
+        },
+    )
+    paused = RunOutput(
+        content="paused", model_provider="OpenAI", metrics=paused_metrics
+    )
+
+    def resume(*args: Any, **kwargs: Any) -> Any:
+        # agno keeps accumulating into the paused run's metrics object while
+        # the continuation runs, so its result carries both roles' totals.
+        paused_metrics.input_tokens = 17
+        paused_metrics.output_tokens = 4
+        paused_metrics.details = {
+            "model": [
+                ModelMetrics(
+                    provider="OpenAI",
+                    id="gpt-x",
+                    input_tokens=15,
+                    output_tokens=3,
+                )
+            ],
+            "output_model": [
+                ModelMetrics(
+                    provider="OpenAI",
+                    id="gpt-x",
+                    input_tokens=6,
+                    output_tokens=1,
+                )
+            ],
+        }
+        return paused
+
+    agent = Agent(name="role-agent", model=MockModel(id="gpt-x"))
+    with patch("agno.agent._run.continue_run_dispatch", side_effect=resume):
+        agent.continue_run(run_response=paused)
+
+    finished = span_exporter.get_finished_spans()
+    span = _agent_spans(finished)[0]
+    # 9 more prompt tokens on the model role and 4 on the output_model one.
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 13
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 2
+
+
+def test_agent_run_adds_gemini_reasoning_tokens_to_output_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Gemini reports candidate tokens apart from thought tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-gemini-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="579",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("Add 123 and 456")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 74
+    )
+
+
+def test_agent_run_does_not_add_reasoning_tokens_output_already_counts(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """OpenAI-schema output totals already include reasoning tokens."""
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(name="test-reasoning-agent", model=MockModel(id="gpt-5"))
+    run_output = RunOutput(
+        content="answer",
+        model_provider="OpenAI",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    )
+
+
+def test_agent_arun_adds_gemini_reasoning_tokens_to_output_usage(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """The async agent path includes Gemini reasoning in output usage too."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-async-gemini-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="579",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+    dispatch_target = (
+        "agno.agent._run.arun_dispatch"
+        if hasattr(agno.agent, "_run")
+        and hasattr(agno.agent._run, "arun_dispatch")
+        else "agno.agent.agent.Agent._arun"
+    )
+    with patch(dispatch_target, new=AsyncMock(return_value=run_output)):
+        asyncio.run(agent.arun("Add 123 and 456"))
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 74
+    )
+
+
+def test_agent_run_details_normalize_reasoning_tokens_per_model(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A mixed-provider run adds only the reasoning its models exclude."""
+    pytest.importorskip("agno.metrics")
+    from agno.agent import RunOutput
+    from agno.metrics import ModelMetrics
+
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-mixed-usage-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    run_output = RunOutput(
+        content="answer",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31,
+            output_tokens=30,
+            reasoning_tokens=60,
+            details={
+                "model": [
+                    ModelMetrics(
+                        provider="Google",
+                        id="gemini-2.5-flash",
+                        input_tokens=31,
+                        output_tokens=20,
+                        reasoning_tokens=54,
+                    )
+                ],
+                "output_model": [
+                    ModelMetrics(
+                        provider="OpenAI",
+                        id="gpt-x",
+                        output_tokens=10,
+                        reasoning_tokens=6,
+                    )
+                ],
+            },
+        ),
+    )
+
+    with _patch_agent_run(run_output):
+        agent.run("hello")
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 31
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 84
+    )
+
+
+def test_continue_run_subtracts_reasoning_tokens_from_baseline(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """A Gemini continuation records only the reasoning it added."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_response=...) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-reasoning-continuation-agent",
+        model=MockModel(id="gemini-2.5-flash"),
+    )
+    paused = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=31, output_tokens=20, reasoning_tokens=54
+        ),
+    )
+    resumed = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Google",
+        metrics=RunMetrics(
+            input_tokens=40, output_tokens=30, reasoning_tokens=64
+        ),
+    )
+
+    with patch("agno.agent._run.continue_run_dispatch", return_value=resumed):
+        agent.continue_run(run_response=paused)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 9
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    )
+
+
+@pytest.mark.parametrize(
+    "fork,status", [(True, "paused"), (False, "completed")]
+)
+def test_forked_continuation_records_its_own_usage(
+    instrument_agno,
+    span_exporter,
+    fork: bool,
+    status: str,
+) -> None:
+    """A fork starts from fresh metrics, so the paused counters are not subtracted."""
+    import agno.agent
+    from agno.agent import RunOutput
+    from agno.run.base import RunStatus
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_response=...) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-fork-continuation-agent",
+        model=MockModel(id="claude-sonnet-4-5"),
+    )
+    paused = RunOutput(
+        run_id="run-1",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        status=RunStatus.paused if status == "paused" else RunStatus.completed,
+        metrics=RunMetrics(
+            input_tokens=6, output_tokens=2, cache_read_tokens=1000
+        ),
+    )
+    resumed = RunOutput(
+        run_id="run-2",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=9, output_tokens=1, cache_read_tokens=1000
+        ),
+    )
+    call_kwargs: dict[str, object] = {"fork": True} if fork else {}
+
+    with patch("agno.agent._run.continue_run_dispatch", return_value=resumed):
+        agent.continue_run(run_response=paused, **call_kwargs)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == (
+        1009
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_forked_continuation_by_run_id_records_its_own_usage(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """An explicit fork resumed by id starts fresh metrics, so record its usage."""
+    import agno.agent
+    from agno.agent import RunOutput
+
+    if not hasattr(agno.agent, "_run"):
+        pytest.skip(
+            "continue_run(run_id=..., fork=True) drives the 3.x dispatch seam"
+        )
+    RunMetrics = _run_metrics_cls()
+    agent = Agent(
+        name="test-fork-by-run-id-agent",
+        model=MockModel(id="claude-sonnet-4-5"),
+    )
+    resumed = RunOutput(
+        run_id="run-2",
+        session_id="sess-1",
+        model_provider="Anthropic",
+        metrics=RunMetrics(
+            input_tokens=9, output_tokens=1, cache_read_tokens=1000
+        ),
+    )
+
+    if use_async:
+        with patch(
+            "agno.agent._run.acontinue_run_dispatch",
+            new=AsyncMock(return_value=resumed),
+        ):
+            asyncio.run(
+                agent.acontinue_run(
+                    run_id="run-1", session_id="sess-1", fork=True
+                )
+            )
+    else:
+        with patch(
+            "agno.agent._run.continue_run_dispatch", return_value=resumed
+        ):
+            agent.continue_run(run_id="run-1", session_id="sess-1", fork=True)
+
+    span = _agent_spans(span_exporter.get_finished_spans())[0]
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == (
+        1009
+    )
+    assert span.attributes.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 1
 
 
 def _run_dict_inputs(
