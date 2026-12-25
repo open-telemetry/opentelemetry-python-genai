@@ -25,7 +25,6 @@ from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
-    _is_active_completion_hook,
     get_content_attributes,
 )
 from opentelemetry.util.genai.completion_hook import (
@@ -190,18 +189,6 @@ class RealtimeInferenceInvocation(_BaseInferenceInvocation):
     @realtime_session_id.setter
     def realtime_session_id(self, value: str | None) -> None:
         self._data.realtime_session_id = value
-
-    @property
-    def should_capture_content(self) -> bool:
-        """Return True when message content should be captured for realtime_inference.
-
-        Because ``realtime_inference`` does not emit a
-        ``gen_ai.client.inference.operation.details`` event, ``EVENT_ONLY`` mode
-        captures content only when a completion hook is active.
-        """
-        return self._should_capture_content_on_span or (
-            _is_active_completion_hook(self._completion_hook)
-        )
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         attrs = self._get_common_attributes()

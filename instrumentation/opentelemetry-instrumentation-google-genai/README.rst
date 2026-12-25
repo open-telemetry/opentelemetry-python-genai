@@ -58,7 +58,7 @@ Check out the `manual example <examples/manual>`_ for more details.
 Instrumenting all clients
 *************************
 
-When using the instrumentor, all clients will automatically trace GenAI ``generate_content``, ``embed_content``, ``interactions.create`` and ``interactions.get`` operations.
+When using the instrumentor, all clients will automatically trace GenAI ``generate_content``, ``embed_content``, ``interactions.create``, ``interactions.get``, and ``aio.live.connect`` operations.
 You can also optionally capture prompts and responses as log events.
 
 Make sure to configure OpenTelemetry tracing, logging, and metrics to capture all telemetry emitted by the instrumentation.
@@ -87,6 +87,20 @@ and an ``execute_tool`` span for each tool call the SDK executes.
 Only tool calls that the SDK executes are traced, if you disable the automatic function calling and instead
 do the function calling in your application, our instrumentation cannot trace them.
 
+For Gemini Live (``aio.live.connect``), client-side outbound audio and text inputs
+(``send_client_content``, ``send_realtime_input``, and non-tool ``send``) are omitted from
+``gen_ai.input.messages`` on ``realtime_inference`` spans because the Gemini Live protocol does not
+expose per-turn or per-generation correlation IDs to reliably match outbound client sends to inbound
+server generations. When content capture and input audio transcription are enabled, server-reported
+``input_transcription`` is captured in ``gen_ai.input.messages`` alongside tool responses sent via
+``send_tool_response`` (or ``send``).
+
+For non-conversational Gemini Live translation and transcription models (models whose names contain
+``-live-translate`` or ``-transcribe-live``), ``realtime_inference`` spans are skipped by default
+because audio streams continuously without conversational turn boundaries; session lifecycle events
+(``gen_ai.client.realtime_session.started`` and ``gen_ai.client.realtime_session.ended``) are still
+emitted.
+
 
 Enabling message content
 ************************
@@ -112,6 +126,12 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     GoogleGenAiSdkInstrumentor().instrument(
         content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
     )
+
+Gemini Live content capture
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Gemini Live (``aio.live.connect``) records message and audio content only on ``realtime_inference`` spans, so it's captured in ``SPAN_ONLY`` or ``SPAN_AND_EVENT`` mode, or by a ``CompletionHook``. Output audio is truncated at 4 MiB per ``realtime_inference`` span.
+Set ``OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`` (or ``OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`` for spans only) to truncate individual string and binary attribute values.
 
 
 Configuration recording
