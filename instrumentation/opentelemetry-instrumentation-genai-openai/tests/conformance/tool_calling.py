@@ -1,115 +1,59 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: openai-v2 chat completion with tool calls."""
-
-from __future__ import annotations
-
 import json
 from typing import Any
 
 from openai import OpenAI
 
-from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import Scenario
-from opentelemetry.test_util_genai.instrumentor import instrument
-
 DEFAULT_MODEL = "gpt-4o-mini"
-WEATHER_TOOL_PROMPT = [
+# Tool outputs are pinned to the recorded cassette's second request body.
+WEATHER_BY_LOCATION: dict[str, str] = {
+    "Seattle, WA": "50 degrees and raining",
+    "San Francisco, CA": "70 degrees and sunny",
+}
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_current_weather",
+        "description": "Get the current weather in a given location",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "The city and state, e.g. Boston, MA",
+                },
+            },
+            "required": ["location"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+client = OpenAI()
+messages: list[Any] = [
     {"role": "system", "content": "You're a helpful assistant."},
     {
         "role": "user",
         "content": "What's the weather in Seattle and San Francisco today?",
     },
 ]
-# Tool outputs are pinned to the recorded cassette's second request body.
-WEATHER_BY_LOCATION: dict[str, str] = {
-    "Seattle, WA": "50 degrees and raining",
-    "San Francisco, CA": "70 degrees and sunny",
-}
-
-
-def _get_current_weather_tool_definition() -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": "get_current_weather",
-            "description": "Get the current weather in a given location",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "location": {
-                        "type": "string",
-                        "description": "The city and state, e.g. Boston, MA",
-                    },
-                },
-                "required": ["location"],
-                "additionalProperties": False,
-            },
-        },
-    }
-
-
-def _execute_weather_tool(arguments: str) -> str:
-    location = json.loads(arguments)["location"]
-    return WEATHER_BY_LOCATION[location]
-
-
-class ToolCallingScenario(Scenario):
-    expected_spans = {"chat": 2}
-    expected_metrics = (
-        "gen_ai.client.inference.duration",
-        "gen_ai.client.inference.operation.input_tokens",
-        "gen_ai.client.inference.operation.output_tokens",
-        "gen_ai.client.inference.usage.input_tokens",
-        "gen_ai.client.inference.usage.output_tokens",
+first = client.chat.completions.create(
+    messages=messages,
+    model=DEFAULT_MODEL,
+    tool_choice="auto",
+    tools=[WEATHER_TOOL],
+)
+assistant_message = first.choices[0].message
+messages.append(assistant_message.model_dump(exclude_none=True))
+for tc in assistant_message.tool_calls or []:
+    location = json.loads(tc.function.arguments)["location"]
+    messages.append(
+        {
+            "role": "tool",
+            "content": WEATHER_BY_LOCATION[location],
+            "tool_call_id": tc.id,
+        }
     )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            OpenAIInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            with vcr.use_cassette("tool_calling_conformance.yaml"):
-                client = OpenAI()
-                messages: list[Any] = list(WEATHER_TOOL_PROMPT)
-
-                first = client.chat.completions.create(
-                    messages=messages,
-                    model=DEFAULT_MODEL,
-                    tool_choice="auto",
-                    tools=[_get_current_weather_tool_definition()],
-                )
-
-                assistant_message = first.choices[0].message
-                messages.append(
-                    assistant_message.model_dump(exclude_none=True)
-                )
-                for tc in assistant_message.tool_calls or []:
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "content": _execute_weather_tool(
-                                tc.function.arguments
-                            ),
-                            "tool_call_id": tc.id,
-                        }
-                    )
-
-                client.chat.completions.create(
-                    messages=messages,
-                    model=DEFAULT_MODEL,
-                )
+client.chat.completions.create(messages=messages, model=DEFAULT_MODEL)

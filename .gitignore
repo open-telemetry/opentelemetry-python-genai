@@ -80,3 +80,6 @@ MIGRATION_REPORT.md
 dev/uv.lock
 examples/**/uv.lock
 
+# Conformance run output (weaver reports, data.json)
+instrumentation/*/tests/conformance/output/
+instrumentation/*/tests/conformance/data.json

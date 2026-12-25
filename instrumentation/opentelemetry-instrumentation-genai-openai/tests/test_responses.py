@@ -954,6 +954,66 @@ def test_responses_retrieve_streaming_no_content(
     assert len(log_exporter.get_finished_logs()) == 0
 
 
+def test_responses_retrieve_streaming_records_stream_on_span_only(
+    span_exporter, metric_reader, openai_client, instrument_no_content, vcr
+):
+    """Fetch is not inference: no chunk timing metrics and no stream on metrics."""
+    _skip_if_not_latest()
+
+    with vcr.use_cassette(RETRIEVE_STREAM_CASSETTE):
+        stream = openai_client.responses.retrieve(
+            RETRIEVE_STREAM_RESPONSE_ID,
+            stream=True,
+            starting_after=RETRIEVE_STREAM_CURSOR,
+        )
+        _collect_completed_response(stream)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+    metrics = _collect_metrics(metric_reader)
+    assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
+    (point,) = metrics[
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    ].data.data_points
+    assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in point.attributes
+
+
+def test_responses_create_records_input_image_blob(
+    span_exporter, openai_client, instrument_with_content, vcr
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("responses_multimodal_conformance.yaml"):
+        openai_client.responses.create(
+            model="gpt-4.1",
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "What is in this image?",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": COMPUTER_SCREENSHOT_DATA_URL,
+                        },
+                    ],
+                }
+            ],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    (message,) = _load_span_messages(
+        span, GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    image_parts = [part for part in message["parts"] if part["type"] == "blob"]
+    assert [(p["modality"], p["mime_type"]) for p in image_parts] == [
+        ("image", "image/png")
+    ]
+
+
 @pytest.mark.parametrize("accessor", ["raw", "streaming"])
 def test_responses_retrieve_streaming_raw_accessor_closed_without_parsing(
     span_exporter, openai_client, instrument_with_content, vcr, accessor
