@@ -70,5 +70,6 @@ class InvokeModelScenario(Scenario):
                             "top_p": 0.9,
                         }
                     ),
+                    serviceTier="default",
                 )
                 response["body"].read()

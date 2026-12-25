@@ -1,0 +1,87 @@
+interactions:
+- request:
+    body: |-
+      {
+        "schemaVersion": "messages-v1",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "text": "Say this is a test"
+              }
+            ]
+          }
+        ],
+        "inferenceConfig": {
+          "maxTokens": 10,
+          "temperature": 0.8,
+          "topP": 0.9
+        }
+      }
+    headers:
+      Content-Length:
+      - '180'
+      User-Agent:
+      - !!binary |
+        Qm90bzMvMS40My4xMjMgbWQvQm90b2NvcmUjMS40My4xMjMgdWEvMi4xIG9zL2xpbnV4IzcuMS42
+        LTFyb2RldGUxLWFtZDY0IG1kL2FyY2gjeDg2XzY0IGxhbmcvcHl0aG9uIzMuMTQuMyBtZC9weWlt
+        cGwjQ1B5dGhvbiBtL24sYixELFogY2ZnL3JldHJ5LW1vZGUjbGVnYWN5IEJvdG9jb3JlLzEuNDMu
+        MTIz
+      X-Amz-Date:
+      - !!binary |
+        MjAyNjExMDlUMjIwNTEyWg==
+      X-Amzn-Bedrock-Service-Tier:
+      - flex
+      amz-sdk-invocation-id:
+      - !!binary |
+        M2M5ZjFkMmEtN2I0ZS00YzhhLTlmMGQtNmUxYjJhNWM4ZDQ3
+      amz-sdk-request:
+      - !!binary |
+        YXR0ZW1wdD0x
+      authorization:
+      - Bearer test_aws_authorization
+    method: POST
+    uri: https://bedrock-runtime.us-east-1.amazonaws.com/model/us.amazon.nova-2-lite-v1%3A0/invoke
+  response:
+    body:
+      string: |-
+        {
+          "output": {
+            "message": {
+              "content": [
+                {
+                  "text": "This is a test. How can I help you"
+                }
+              ],
+              "role": "assistant"
+            }
+          },
+          "stopReason": "max_tokens",
+          "usage": {
+            "inputTokens": 5,
+            "outputTokens": 10,
+            "totalTokens": 15,
+            "cacheReadInputTokenCount": 0,
+            "cacheWriteInputTokenCount": 0
+          }
+        }
+    headers:
+      Connection:
+      - keep-alive
+      Content-Type:
+      - application/json
+      Date:
+      - Mon, 09 Nov 2026 22:05:13 GMT
+      X-Amzn-Bedrock-Input-Token-Count:
+      - '5'
+      X-Amzn-Bedrock-Invocation-Latency:
+      - '412'
+      X-Amzn-Bedrock-Output-Token-Count:
+      - '10'
+      X-Amzn-Bedrock-Service-Tier:
+      - flex
+    status:
+      code: 200
+      message: OK
+version: 1

@@ -16,7 +16,7 @@ import aiobotocore.session
 import pytest
 import pytest_asyncio
 from aiobotocore.response import StreamingBody as AioStreamingBody
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, IncompleteReadError
 from botocore.stub import Stubber
 
 from opentelemetry import trace
@@ -640,6 +640,34 @@ async def test_async_invoke_model_lazy_read(
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_read_failure_keeps_service_tier(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    body = _anthropic_body()
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "serviceTier": "flex",
+            "body": AioStreamingBody(_FakeHTTPResponse(body), len(body) + 1),
+        },
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = await async_bedrock_client.invoke_model(
+            modelId=MODEL_ID, body="{}"
+        )
+        with pytest.raises(IncompleteReadError):
+            await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
 
 
 @pytest.mark.asyncio
