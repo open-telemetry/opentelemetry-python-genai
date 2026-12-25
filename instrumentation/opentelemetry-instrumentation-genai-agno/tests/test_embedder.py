@@ -21,7 +21,10 @@ except ImportError:
     EmbeddingError = None
 from agno.knowledge.embedder.azure_openai import AzureOpenAIEmbedder
 from agno.knowledge.embedder.base import Embedder
+from agno.knowledge.embedder.google import GeminiEmbedder
 from agno.knowledge.embedder.openai import OpenAIEmbedder
+from google import genai
+from google.genai import types as genai_types
 
 try:
     from agno.knowledge.embedder.openai_like import OpenAILikeEmbedder
@@ -914,6 +917,7 @@ def test_embedder_server_address_default_openai_endpoint(
     assert SERVER_PORT not in span.attributes
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "options",
     [
@@ -929,19 +933,77 @@ def test_embedder_server_address_before_client_exists(
     instrument_agno,
     span_exporter,
     options,
+    asynchronous,
 ) -> None:
-    """The first call reads the endpoint without building the client early."""
-    clients_at_call: list[object] = []
+    """The first call reports the endpoint of the client agno then builds."""
+    requested: list[tuple[str, int | None]] = []
 
-    class _LazyClientEmbedder(OpenAIEmbedder):
-        def response(self, text: str) -> Any:
-            clients_at_call.append(self.openai_client)
-            self.openai_client = _openai_client()
-            return super().response(text)
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requested.append((request.url.host, request.url.port))
+        return httpx.Response(200, json=_EMBEDDINGS_PAYLOAD)
 
-    _LazyClientEmbedder(api_key="fake", **options).get_embedding("text")
+    transport = httpx.MockTransport(_respond)
+    http_client = (
+        httpx.AsyncClient(transport=transport)
+        if asynchronous
+        else httpx.Client(transport=transport)
+    )
+    embedder = OpenAIEmbedder(
+        api_key="fake",
+        base_url=options["base_url"],
+        client_params={
+            **options.get("client_params", {}),
+            "http_client": http_client,
+        },
+    )
 
-    assert clients_at_call == [None]
+    if asynchronous:
+        asyncio.run(embedder.async_get_embedding("text"))
+    else:
+        embedder.get_embedding("text")
+
+    assert requested == [("proxy.example.com", 8443)]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
+    assert span.attributes[SERVER_PORT] == 8443
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_gemini_embedder_server_address_from_client(
+    instrument_agno,
+    span_exporter,
+    asynchronous,
+) -> None:
+    """An injected client wins over the endpoint in ``client_params``."""
+    requested: list[tuple[str, int | None]] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requested.append((request.url.host, request.url.port))
+        return httpx.Response(
+            200, json={"embeddings": [{"values": [0.1, 0.2]}]}
+        )
+
+    transport = httpx.MockTransport(_respond)
+    embedder = GeminiEmbedder(
+        gemini_client=genai.Client(
+            api_key="fake",
+            http_options=genai_types.HttpOptions(
+                base_url="https://proxy.example.com:8443",
+                httpx_client=httpx.Client(transport=transport),
+                httpx_async_client=httpx.AsyncClient(transport=transport),
+            ),
+        ),
+        client_params={
+            "http_options": {"base_url": "https://unused.example.com"}
+        },
+    )
+
+    if asynchronous:
+        asyncio.run(embedder.async_get_embedding("text"))
+    else:
+        embedder.get_embedding("text")
+
+    assert requested == [("proxy.example.com", 8443)]
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
     assert span.attributes[SERVER_PORT] == 8443

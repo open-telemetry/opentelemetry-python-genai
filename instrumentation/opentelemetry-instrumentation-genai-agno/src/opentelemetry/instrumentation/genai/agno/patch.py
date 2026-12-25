@@ -2008,6 +2008,9 @@ def _resolve_embedder_endpoint(
     client = _get_property_value(
         instance, "async_client" if is_async else "openai_client"
     )
+    if client is None:
+        # GeminiEmbedder uses one client for sync and async calls.
+        client = _get_property_value(instance, "gemini_client")
     return _resolve_endpoint(instance, client)
 
 
