@@ -23,6 +23,7 @@ def _make_invocation():
     return SimpleNamespace(
         attributes={},
         request_model=None,
+        finish_reasons=None,
         stop=lambda: None,
         fail=lambda error: None,
         _on_stream_chunk=lambda chunk_at: None,

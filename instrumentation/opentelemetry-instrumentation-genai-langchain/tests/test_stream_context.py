@@ -33,6 +33,7 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 
@@ -791,6 +792,12 @@ async def test_runnable_stream_close(
     (workflow,) = _spans(span_exporter, _LC_SCOPE)
     (http,) = _spans(span_exporter, _HTTP_SCOPE)
     _child(http, workflow)
+    if asynchronous and kind == "lambda":
+        assert workflow.status.status_code == StatusCode.UNSET
+        assert error_attributes.ERROR_TYPE not in workflow.attributes
+        assert workflow.attributes[
+            gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("interrupted",)
     _assert_no_runs()
 
 
@@ -824,4 +831,73 @@ async def test_composite_stream_attaches_each_context_once(
     assert context.get_current() is before
     assert attached
     assert not any(attached)
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_agent_stream_early_close_records_interrupted_finish_reason(
+    clients, span_exporter, asynchronous: bool
+) -> None:
+    async def aproduce(text: str) -> AsyncIterator[str]:
+        yield text
+        yield "rest"
+
+    class _SyncIterator:
+        def __init__(self, values: list[str], config: dict[str, Any]) -> None:
+            self._values = values
+            self._config = config
+            self._index = 0
+            self._run_manager: Any = None
+
+        def __iter__(self) -> _SyncIterator:
+            return self
+
+        def __next__(self) -> str:
+            if self._run_manager is None:
+                manager = CallbackManager.configure(
+                    inheritable_callbacks=self._config.get("callbacks"),
+                    inheritable_metadata=self._config.get("metadata"),
+                )
+                self._run_manager = manager.on_chain_start(
+                    {"name": "streamer"},
+                    {"input": self._values[0]},
+                    run_id=self._config.get("run_id"),
+                    name="streamer",
+                )
+            if self._index >= len(self._values):
+                self._run_manager.on_chain_end({"output": self._values[-1]})
+                raise StopIteration
+            value = self._values[self._index]
+            self._index += 1
+            return value
+
+    class _SyncAgentStreamLambda(RunnableLambda[str, str]):
+        def transform(
+            self, input: Iterator[str], config: Any = None, **kwargs: Any
+        ) -> Iterator[str]:
+            return _SyncIterator([next(input), "rest"], config or {})
+
+    # When closing a stream early leaves the agent invocation open without an
+    # end/error callback firing, both sync and async stream wrappers must pass
+    # closed_early to _RunScope.finish so "interrupted" is recorded.
+    config = {"metadata": {"agent_name": "streamer"}}
+    if asynchronous:
+        stream = RunnableLambda(aproduce).astream("part", config=config)
+        assert await anext(stream) == "part"
+        await stream.aclose()
+    else:
+        stream = _SyncAgentStreamLambda(lambda text: text).stream(
+            "part", config=config
+        )
+        assert next(stream) == "part"
+        stream.close()
+
+    (span,) = _spans(span_exporter, _LC_SCOPE)
+    assert span.name == "invoke_agent streamer"
+    assert span.status.status_code == StatusCode.UNSET
+    assert error_attributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[
+        gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("interrupted",)
     _assert_no_runs()

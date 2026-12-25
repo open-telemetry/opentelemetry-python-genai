@@ -34,6 +34,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
+    ContentCapturingMode,
     InputMessage,
     MessagePart,
     OutputMessage,
@@ -393,24 +394,60 @@ def test_chat_stream_request_runs_under_the_chat_span(
 
 
 def test_chat_stream_closed_after_caller_error_ends_span(
-    instrument_no_content, span_exporter, vcr
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    vcr,
+    content_capture,
 ):
-    with vcr.use_cassette(
-        "test_chat_stream_records_the_drained_response.yaml"
+    with (
+        instrument(
+            OllamaInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture.name,
+        ),
+        vcr.use_cassette("test_chat_stream_records_the_drained_response.yaml"),
     ):
         stream = ollama.Client(host=HOST).chat(
             model=CHAT_MODEL, messages=MESSAGES, stream=True
         )
+        first_chunk = None
         with pytest.raises(ValueError):
-            for _ in stream:
+            for chunk in stream:
+                first_chunk = chunk
                 raise ValueError("boom")
         assert span_exporter.get_finished_spans() == ()
         stream.close()
 
     # An error raised in the loop body never reaches the stream, so closing
     # it ends the span like any other early close.
+    assert first_chunk is not None
+    assert first_chunk.message.content == "Hello"
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
+    assert error_attributes.ERROR_TYPE not in span.attributes
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert _messages(span, GenAI.GEN_AI_INPUT_MESSAGES) == [
+            {
+                "role": "user",
+                "parts": [{"type": "text", "content": MESSAGES[0]["content"]}],
+            }
+        ]
+        assert _messages(span, GenAI.GEN_AI_OUTPUT_MESSAGES) == [
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello"}],
+            }
+        ]
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 def test_chat_stream_records_tool_calls(

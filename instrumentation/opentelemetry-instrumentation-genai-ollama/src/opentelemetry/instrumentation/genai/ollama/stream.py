@@ -30,6 +30,7 @@ class _ChatStreamMixin:
 
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_content: list[str]
     _self_thinking: list[str]
     _self_tool_calls: list[MessagePart]
@@ -84,6 +85,11 @@ class _ChatStreamMixin:
 
     def _on_stream_end(self) -> None:
         self._record_response()
+        if (
+            not self._self_invocation.finish_reasons
+            and not self._self_exhausted
+        ):
+            self._self_invocation.finish_reasons = ["interrupted"]
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:

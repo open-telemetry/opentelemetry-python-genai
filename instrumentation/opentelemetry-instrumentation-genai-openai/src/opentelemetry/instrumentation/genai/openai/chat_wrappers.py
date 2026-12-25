@@ -65,6 +65,7 @@ class _ChatStreamMixin:
 
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
+    _self_exhausted: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
     _self_usage: CompletionUsage | None
@@ -151,7 +152,6 @@ class _ChatStreamMixin:
         for choice in self._self_choice_buffers:
             message = OutputMessage(
                 role=Role.ASSISTANT.value,
-                finish_reason=map_finish_reason(choice.finish_reason),
                 parts=[],
             )
             if choice.text_content:
@@ -195,13 +195,25 @@ class _ChatStreamMixin:
             set_chat_usage(
                 invocation=self._self_invocation, usage=self._self_usage
             )
-        finish_reasons = [
-            map_finish_reason(choice.finish_reason)
-            for choice in self._self_choice_buffers
-            if choice.finish_reason
-        ]
-        if finish_reasons:
-            self._self_invocation.finish_reasons = finish_reasons
+        closed_early = error is None and not self._self_exhausted
+        if closed_early:
+            self._self_invocation.finish_reasons = (
+                [
+                    map_finish_reason(choice.finish_reason)
+                    if choice.finish_reason
+                    else "interrupted"
+                    for choice in self._self_choice_buffers
+                ]
+                if self._self_choice_buffers
+                else ["interrupted"]
+            )
+        else:
+            finish_reasons = [
+                map_finish_reason(choice.finish_reason)
+                for choice in self._self_choice_buffers
+            ]
+            if finish_reasons:
+                self._self_invocation.finish_reasons = finish_reasons
 
         self._set_output_messages()
 

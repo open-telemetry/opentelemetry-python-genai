@@ -244,7 +244,7 @@ async def test_caller_side_error_in_aclosing_reraises_and_ends_span(
     assert span.status.status_code == StatusCode.UNSET
     attributes = dict(span.attributes or {})
     assert error_attributes.ERROR_TYPE not in attributes
-    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
+    assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
     output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "partial"
     assert output_messages[0].get("finish_reason") is None
@@ -293,7 +293,7 @@ async def test_early_close_finalizes_span_with_partial_output(
     output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "early-output"
     assert output_messages[0].get("finish_reason") is None
-    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
+    assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
     assert stream.ag_frame is None
 
 
@@ -313,7 +313,9 @@ async def test_stream_preserves_async_generator_contract(
         await stream.aclose()
 
     (span,) = span_exporter.get_finished_spans()
-    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "interrupted",
+    )
 
 
 @pytest.mark.asyncio

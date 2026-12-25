@@ -14,6 +14,7 @@ import pytest
 from botocore.stub import Stubber
 
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
 from opentelemetry.instrumentation.genai.bedrock.patch import (
     _handle_invoke_model,
 )
@@ -29,6 +30,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 
@@ -823,3 +825,66 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+def test_invoke_model_stream_unexpected_eof_records_error_finish_reason(
+    bedrock_client,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture: str,
+) -> None:
+    events = [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "Partial"},
+                    }
+                ).encode("utf-8")
+            }
+        }
+    ]
+    params = {
+        "modelId": "anthropic.claude-3-sonnet-20240229-v1:0",
+        "body": json.dumps(
+            {
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        ),
+    }
+    with Stubber(bedrock_client) as stubber:
+        stubber._validate_response = lambda *args, **kwargs: None
+        stubber.add_response(
+            "invoke_model_with_response_stream", {"body": iter(events)}, params
+        )
+        with instrument(
+            BedrockInstrumentor(),
+            tracer_provider=tracer_provider,
+            logger_provider=logger_provider,
+            meter_provider=meter_provider,
+            content_capture=content_capture,
+        ):
+            response = bedrock_client.invoke_model_with_response_stream(
+                **params
+            )
+            assert list(response["body"]) == events
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == ("error",)
+    if content_capture == "SPAN_ONLY":
+        assert attrs[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+            {
+                "role": "assistant",
+                "parts": ({"type": "text", "content": "Partial"},),
+            },
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attrs

@@ -27,6 +27,7 @@ from google.genai.types import (
     Content,
     ContentListUnion,
     ContentListUnionDict,
+    FinishReason,
     GenerateContentConfig,
     GenerateContentConfigOrDict,
     GenerateContentResponse,
@@ -676,8 +677,8 @@ def _create_turn_invocation(
     # usage frame with empty parts instead of draining to StopIteration; end
     # that completed turn before starting the next turn.
     if outer_state.active_stream is not None:
-        outer_state.active_stream._flush_output_messages()
-    if outer_state.active_turn is not None:
+        outer_state.active_stream._finalize_turn()
+    elif outer_state.active_turn is not None:
         outer_state.active_turn.stop()
     outer_state.active_stream = None
     _, server_address = _get_client_info(instance)
@@ -886,6 +887,39 @@ def _merge_streamed_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return [merged[index] for index in sorted(merged)]
 
 
+def _finalize_generate_content_stream(
+    invocation: InferenceInvocation,
+    telemetry_handler: TelemetryHandler,
+    candidates: list[Candidate],
+    *,
+    exhausted: bool,
+) -> None:
+    if not exhausted:
+        if candidates:
+            reasons_by_index: dict[int, FinishReason | None] = {}
+            for candidate in candidates:
+                index = candidate.index or 0
+                if candidate.finish_reason is not None:
+                    reasons_by_index[index] = candidate.finish_reason
+                elif index not in reasons_by_index:
+                    reasons_by_index[index] = None
+            ordered_reasons = [
+                reasons_by_index[index] for index in sorted(reasons_by_index)
+            ]
+            if any(not reason for reason in ordered_reasons):
+                invocation.finish_reasons = [
+                    reason.value.lower() if reason else "interrupted"
+                    for reason in ordered_reasons
+                ]
+        elif not invocation.finish_reasons:
+            invocation.finish_reasons = ["interrupted"]
+    if telemetry_handler.should_capture_content() and candidates:
+        invocation.output_messages = to_output_messages(
+            candidates=_merge_streamed_candidates(candidates)
+        )
+    invocation.stop()
+
+
 class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
     def __init__(
         self,
@@ -898,7 +932,7 @@ class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
         self._self_telemetry_handler = telemetry_handler
         self._self_finish_reasons: list[str] = []
         self._self_candidates: list[Candidate] = []
-        self._self_output_flushed = False
+        self._self_turn_finalized = False
 
     def _process_chunk(self, chunk: GenerateContentResponse) -> None:
         _apply_response_attributes(
@@ -909,21 +943,19 @@ class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
         if chunk.candidates:
             self._self_candidates.extend(chunk.candidates)
 
-    def _flush_output_messages(self) -> None:
-        if self._self_output_flushed:
+    def _finalize_turn(self, *, exhausted: bool = True) -> None:
+        if self._self_turn_finalized:
             return
-        self._self_output_flushed = True
-        if (
-            self._self_telemetry_handler.should_capture_content()
-            and self._self_candidates
-        ):
-            self._self_invocation.output_messages = to_output_messages(
-                candidates=_merge_streamed_candidates(self._self_candidates)
-            )
+        self._self_turn_finalized = True
+        _finalize_generate_content_stream(
+            self._self_invocation,
+            self._self_telemetry_handler,
+            self._self_candidates,
+            exhausted=exhausted,
+        )
 
     def _on_stream_end(self) -> None:
-        self._flush_output_messages()
-        self._self_invocation.stop()
+        self._finalize_turn(exhausted=self._self_exhausted)
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_invocation.fail(error)
@@ -945,7 +977,7 @@ class AsyncGenerateContentStreamWrapper(
         self._self_telemetry_handler = telemetry_handler
         self._self_finish_reasons: list[str] = []
         self._self_candidates: list[Candidate] = []
-        self._self_output_flushed = False
+        self._self_turn_finalized = False
 
     def _process_chunk(self, chunk: GenerateContentResponse) -> None:
         _apply_response_attributes(
@@ -956,21 +988,19 @@ class AsyncGenerateContentStreamWrapper(
         if chunk.candidates:
             self._self_candidates.extend(chunk.candidates)
 
-    def _flush_output_messages(self) -> None:
-        if self._self_output_flushed:
+    def _finalize_turn(self, *, exhausted: bool = True) -> None:
+        if self._self_turn_finalized:
             return
-        self._self_output_flushed = True
-        if (
-            self._self_telemetry_handler.should_capture_content()
-            and self._self_candidates
-        ):
-            self._self_invocation.output_messages = to_output_messages(
-                candidates=_merge_streamed_candidates(self._self_candidates)
-            )
+        self._self_turn_finalized = True
+        _finalize_generate_content_stream(
+            self._self_invocation,
+            self._self_telemetry_handler,
+            self._self_candidates,
+            exhausted=exhausted,
+        )
 
     def _on_stream_end(self) -> None:
-        self._flush_output_messages()
-        self._self_invocation.stop()
+        self._finalize_turn(exhausted=self._self_exhausted)
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_invocation.fail(error)
@@ -982,6 +1012,7 @@ class _OuterStreamMixin:
     _self_allow_list: AllowList
     _self_model: str
     _self_contents: ContentListUnion | ContentListUnionDict | None
+    _self_exhausted: bool
 
     def _init_outer_stream(
         self,
@@ -1006,10 +1037,9 @@ class _OuterStreamMixin:
     def _on_stream_end(self) -> None:
         active_stream = self._self_outer_state.active_stream
         if active_stream is not None:
-            active_stream._flush_output_messages()
-        active_turn = self._self_outer_state.active_turn
-        if active_turn is not None:
-            active_turn.stop()
+            active_stream._finalize_turn(exhausted=self._self_exhausted)
+        elif self._self_outer_state.active_turn is not None:
+            self._self_outer_state.active_turn.stop()
         self._self_outer_state.active_stream = None
 
     def _on_stream_error(self, error: BaseException) -> None:
