@@ -96,7 +96,8 @@ Scenarios replay the package's VCR cassettes through `genai-cassette-server` fro
 its base URL: `${MOCK_SERVER_URL}/cassettes/<name>[,<name>...]/<api prefix>`.
 
 - Requests match on method, path, and query, across the named cassettes in order.
-- Every recorded interaction is replayed once. Name a cassette twice to replay it twice.
+- Every recorded interaction is replayed once. Name a cassette twice to replay it twice. Once
+  all of them have been replayed, the next request starts over.
 - An unmatched request gets a 404, so the scenario fails instead of reaching the network.
 - Reuse the cassettes unit tests already record; add `<scenario>_conformance.yaml` cassettes only
   for requests no unit test records. Record and scrub them the same way as unit-test cassettes.

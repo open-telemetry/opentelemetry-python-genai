@@ -7,7 +7,8 @@ A scenario selects cassettes through its base URL:
 ``${MOCK_SERVER_URL}/cassettes/<name>[,<name>...]/<api path>``. Requests are
 replayed with vcrpy, matched on method, path and query against the named
 cassettes in order. Every interaction is replayed once; name a cassette twice
-to replay it twice.
+to replay it twice. Once all of them have been replayed, the next request
+starts over, so several scenarios can share a cassette list.
 
 Run as ``genai-cassette-server --port <port> --cassettes <dir>``. A relative
 ``--cassettes`` directory is resolved against the workspace root, since the
@@ -74,7 +75,8 @@ class _Replayer:
 
     def _cassette(self, names: str) -> Cassette:
         with self._lock:
-            if names not in self._cassettes:
+            cassette = self._cassettes.get(names)
+            if cassette is None or cassette.all_played:
                 self._cassettes[names] = Cassette.load(
                     path=str(self._directory / names),
                     serializer=yamlserializer,
@@ -122,13 +124,18 @@ def _handler(replayer: _Replayer) -> type[BaseHTTPRequestHandler]:
             )
 
         def _send(
-            self, status: int, headers: dict[str, list[str]], body: bytes
+            self,
+            status: int,
+            headers: dict[str, str | list[str]],
+            body: bytes,
         ) -> None:
             self.send_response(status)
             for name, values in headers.items():
-                if name.lower() not in _DROPPED_RESPONSE_HEADERS:
-                    for value in values:
-                        self.send_header(name, value)
+                if name.lower() in _DROPPED_RESPONSE_HEADERS:
+                    continue
+                # Headers rewritten by a cassette scrubber are plain strings.
+                for value in [values] if isinstance(values, str) else values:
+                    self.send_header(name, value)
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
