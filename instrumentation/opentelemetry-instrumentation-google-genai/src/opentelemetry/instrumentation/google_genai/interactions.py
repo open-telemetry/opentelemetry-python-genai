@@ -328,7 +328,9 @@ def _apply_response_service_tier(
 
 
 def _apply_usage(
-    invocation: InferenceInvocation | RemoteAgentInvocation,
+    invocation: InferenceInvocation
+    | RemoteAgentInvocation
+    | FetchResponseInvocation,
     hop_usages: Sequence[Usage],
 ) -> None:
     """Record token usage summed across automatic continuation hops.
@@ -357,10 +359,11 @@ def _apply_usage(
         usage.total_cached_tokens for usage in hop_usages
     )
 
-    if isinstance(invocation, InferenceInvocation):
+    if not isinstance(invocation, RemoteAgentInvocation):
         invocation.thinking_tokens = _sum_tokens(
             usage.total_thought_tokens for usage in hop_usages
         )
+    if isinstance(invocation, InferenceInvocation):
         invocation.set_input_tokens(
             _modality_tokens(
                 hop_usages,
@@ -755,9 +758,8 @@ def _apply_fetched_interaction_attributes(
 ) -> None:
     """Record the attributes of a *fetched* interaction on its invocation.
 
-    Deliberately separate from _apply_interaction_response_attributes: the token
-    counts carried by a fetched interaction belong to the original generation
-    and must not be reported again here.
+    The token counts describe the original generation, so they are recorded on
+    the span without emitting usage metrics.
 
     Args:
         response: The fetched interaction.
@@ -772,6 +774,8 @@ def _apply_fetched_interaction_attributes(
     invocation.response_status = _interaction_response_status(status)
     finish_reason = _interaction_finish_reason(status)
     invocation.finish_reasons = [finish_reason] if finish_reason else None
+    if response.usage is not None:
+        _apply_usage(invocation, [response.usage])
 
     if telemetry_handler.should_capture_content():
         # gen_ai.tool.definitions is opt-in, so dumping the tools is wasted
