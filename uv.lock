@@ -4722,7 +4722,7 @@ requires-dist = [
     { name = "opentelemetry-util-genai", editable = "util/opentelemetry-util-genai" },
     { name = "pytest", specifier = ">=8" },
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "vcrpy", specifier = ">=7.0" },
+    { name = "vcrpy", specifier = ">=10.0" },
 ]
 
 [[package]]

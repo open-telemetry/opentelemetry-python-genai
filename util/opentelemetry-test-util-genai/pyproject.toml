@@ -22,7 +22,7 @@ dependencies = [
   "opentelemetry-util-genai >= 1.0b0",
   "pytest >= 8",
   "PyYAML >= 6.0.2",
-  "vcrpy >= 7.0",
+  "vcrpy >= 10.0",
 ]
 
 [project.scripts]
