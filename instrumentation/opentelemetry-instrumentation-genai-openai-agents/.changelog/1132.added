@@ -1,0 +1,1 @@
+Record `gen_ai.tool.definitions` on agent spans when using the Responses API model. Requires both span content capture and the Agents SDK's `trace_include_sensitive_data`. Omitted when tools change between model calls.
