@@ -7,7 +7,8 @@ import json
 import logging
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any
+from types import CodeType
+from typing import Any, Protocol, cast
 
 from google.genai.models import AsyncModels, Models
 from google.genai.types import EmbedContentResponse
@@ -38,13 +39,27 @@ _RAW_RESPONSE_BODY: ContextVar[str | None] = ContextVar(
 _logger = logging.getLogger(__name__)
 
 
+class _HasCode(Protocol):
+    __code__: CodeType
+
+
+class _WrappedWithCode(Protocol):
+    __wrapped__: _HasCode
+
+
 class _EmbeddingMethodsSnapshot:
     def __init__(self) -> None:
-        self._original_embed_content = Models.embed_content
-        self._original_embed_content_code = Models.embed_content.__code__
-        self._original_async_embed_content = AsyncModels.embed_content
-        self._original_async_embed_content_code = (
-            AsyncModels.embed_content.__code__
+        self._original_embed_content: _HasCode = cast(
+            _HasCode, getattr(Models, "embed_content")
+        )
+        self._original_embed_content_code: CodeType = (
+            self._original_embed_content.__code__
+        )
+        self._original_async_embed_content: _HasCode = cast(
+            _HasCode, getattr(AsyncModels, "embed_content")
+        )
+        self._original_async_embed_content_code: CodeType = (
+            self._original_async_embed_content.__code__
         )
         if _HAS_EMBED_USAGE_METADATA:
             self._client_methods = None
@@ -65,8 +80,10 @@ class _EmbeddingMethodsSnapshot:
             self._original_async_embed_content_code
         )
 
-        Models.embed_content = self._original_embed_content
-        AsyncModels.embed_content = self._original_async_embed_content
+        setattr(Models, "embed_content", self._original_embed_content)
+        setattr(
+            AsyncModels, "embed_content", self._original_async_embed_content
+        )
         if self._client_methods is not None:
             base_api_client, request, async_request = self._client_methods
             base_api_client.request = request
@@ -76,9 +93,8 @@ class _EmbeddingMethodsSnapshot:
 # Magic incantation used by native Google ADK instrumentation to identify
 # instrumented functions and suppress its own internal tracing when OTel is active.
 def _set_co_filename(wrapped: object) -> None:
-    wrapped.__wrapped__.__code__ = wrapped.__wrapped__.__code__.replace(
-        co_filename=__file__.replace("\\", "/")
-    )
+    fn = cast(_WrappedWithCode, wrapped).__wrapped__
+    fn.__code__ = fn.__code__.replace(co_filename=__file__.replace("\\", "/"))
 
 
 def _apply_embedding_response_attributes(
@@ -106,9 +122,9 @@ def _apply_embedding_response_attributes(
             body_dict = json.loads(raw_body)
             raw_usage_metadata = body_dict.get("usageMetadata")
             if isinstance(raw_usage_metadata, dict):
-                invocation.input_tokens = raw_usage_metadata.get(
-                    "promptTokenCount"
-                )
+                invocation.input_tokens = cast(
+                    dict[str, Any], raw_usage_metadata
+                ).get("promptTokenCount")
         except Exception:
             _logger.debug(
                 "Could not parse usageMetadata from the raw embedding "
@@ -216,13 +232,23 @@ def instrument_embeddings(
 
     if not _HAS_EMBED_USAGE_METADATA:
 
-        def instrumented_request(wrapped, instance, args, kwargs):
+        def instrumented_request(
+            wrapped: Callable[..., Any],
+            instance: object,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
             response = wrapped(*args, **kwargs)
             if response and getattr(response, "body", None):
                 _RAW_RESPONSE_BODY.set(response.body)
             return response
 
-        async def instrumented_async_request(wrapped, instance, args, kwargs):
+        async def instrumented_async_request(
+            wrapped: Callable[..., Any],
+            instance: object,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
             response = await wrapped(*args, **kwargs)
             if response and getattr(response, "body", None):
                 _RAW_RESPONSE_BODY.set(response.body)

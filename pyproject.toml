@@ -161,6 +161,7 @@ include = [
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client",
+  "instrumentation/opentelemetry-instrumentation-google-genai",
   "util/opentelemetry-util-genai",
 ]
 # We should also add type hints to the test suite - It helps on finding bugs.
@@ -194,6 +195,10 @@ exclude = [
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw/examples/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/examples/**/*.py",
+  "instrumentation/opentelemetry-instrumentation-google-genai/src/opentelemetry/instrumentation/google_genai/generate_content.py",
+  "instrumentation/opentelemetry-instrumentation-google-genai/src/opentelemetry/instrumentation/google_genai/interactions.py",
+  "instrumentation/opentelemetry-instrumentation-google-genai/tests/**/*.py",
+  "instrumentation/opentelemetry-instrumentation-google-genai/examples/**/*.py",
   "util/opentelemetry-util-genai/tests/**/*.py",
 ]
 

@@ -7,13 +7,7 @@ import functools
 import inspect
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any
-
-from google.genai.types import (
-    ToolListUnion,
-    ToolListUnionDict,
-    ToolOrDict,
-)
+from typing import Any, TypeVar, cast
 
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.utils import (
@@ -23,6 +17,7 @@ from opentelemetry.util.genai.utils import (
 
 ToolFunction = Callable[..., Any]
 ToolStartHook = Callable[[], AbstractContextManager[None]]
+_ToolT = TypeVar("_ToolT")
 
 
 def _wrap_tool_function(
@@ -88,31 +83,38 @@ def _wrap_tool_function(
 
 
 def wrapped_tool(
-    tool_or_tools: ToolFunction
-    | ToolOrDict
-    | ToolListUnion
-    | ToolListUnionDict
-    | None,
+    tool_or_tools: _ToolT,
     telemetry_handler: TelemetryHandler,
     *,
     on_tool_start: ToolStartHook | None = None,
-):
+) -> _ToolT:
     if tool_or_tools is None:
-        return None
+        return cast(_ToolT, None)
     if isinstance(tool_or_tools, list):
-        return [
-            wrapped_tool(tool, telemetry_handler, on_tool_start=on_tool_start)
-            for tool in tool_or_tools
-        ]
+        return cast(
+            _ToolT,
+            [
+                wrapped_tool(
+                    tool, telemetry_handler, on_tool_start=on_tool_start
+                )
+                for tool in cast(list[Any], tool_or_tools)
+            ],
+        )
     if isinstance(tool_or_tools, dict):
-        return {
-            key: wrapped_tool(
-                tool, telemetry_handler, on_tool_start=on_tool_start
-            )
-            for (key, tool) in tool_or_tools.items()
-        }
+        return cast(
+            _ToolT,
+            {
+                key: wrapped_tool(
+                    tool, telemetry_handler, on_tool_start=on_tool_start
+                )
+                for (key, tool) in cast(dict[str, Any], tool_or_tools).items()
+            },
+        )
     if callable(tool_or_tools):
-        return _wrap_tool_function(
-            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
+        return cast(
+            _ToolT,
+            _wrap_tool_function(
+                tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
+            ),
         )
     return tool_or_tools
