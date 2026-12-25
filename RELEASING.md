@@ -55,7 +55,7 @@ version.
    workflow against `main`.
    - Opens one combined PR on `main` that drops `.dev` suffixes (including the
      `opentelemetry-util-genai` pin) and runs `towncrier build` for every package
-     in `[release_packages]`. Packages
+     in `[tool.opentelemetry.release]` in `pyproject.toml`. Packages
      without fragments get a "No significant changes" entry.
    - Labels the PR `release`.
 2. Review and merge the prepare PR.
@@ -79,7 +79,7 @@ maintainer decision and applies to all packages at once:
 uv run --only-group packaging ./scripts/version_utils.py bump --major
 ```
 
-It moves every `version.py` and `eachdist.ini` to `(X+1).0b0.dev` and the
+It moves every `version.py` to `(X+1).0b0.dev` and the
 instrumentations' `opentelemetry-util-genai` pin to `>= (X+1).0b0.dev, <(X+1).1`.
 Open a PR with the result, merge it, then follow the normal [release](#release)
 flow.
@@ -128,8 +128,8 @@ this.
 
 When a new package is ready to ship:
 
-1. Add its name to the `packages=` list under `[release_packages]` in
-   `eachdist.ini`. Packages not listed here are skipped by the release
+1. Add its name to `packages` under `[tool.opentelemetry.release]` in the root
+   `pyproject.toml`. Packages not listed here are skipped by the release
    workflows.
 2. Add the package to the dropdown options in `release-package.yml` and
    `prepare-backport-patch.yml`.

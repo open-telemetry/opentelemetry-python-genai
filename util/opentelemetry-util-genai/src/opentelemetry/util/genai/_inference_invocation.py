@@ -6,7 +6,7 @@ from __future__ import annotations
 import timeit
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
@@ -21,10 +21,12 @@ from opentelemetry.util.genai._inference_base import (
 )
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
+    _GEN_AI_RESPONSE_CACHED,
     ContextData,
     Error,
     _is_active_completion_hook,
     _resolve_suppressed_content_and_hook,
+    _strip_cached_usage_attributes,
     get_content_attributes,
 )
 from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
@@ -107,6 +109,7 @@ class InferenceData(ContextData):
     usage_text_output_tokens: int | None = None
     request_service_tier: str | None = None
     response_service_tier: str | None = None
+    response_cached: Literal[True] | None = None
 
 
 class InferenceInvocation(_BaseInferenceInvocation):
@@ -306,6 +309,23 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.response_service_tier = value
 
     @property
+    def response_cached(self) -> bool:
+        """Whether the entire response was served from a response cache.
+
+        Set to ``True`` only for full-response cache hits, not partial hits or
+        prompt/prefix caching. Token usage is not reported on cached responses.
+        Set it before the first streamed chunk so streaming timing metrics are
+        skipped.
+        """
+        return bool(self.data.response_cached)
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        # Store None for False so ContextData.merge never lets an outer or
+        # middle cache miss overwrite an inner cache hit.
+        self.data.response_cached = True if value else None
+
+    @property
     def ttfc_seconds(self) -> float | None:
         return self.data.response_time_to_first_chunk
 
@@ -416,7 +436,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self.data.request_stream = True
         self.data.response_time_to_first_chunk = self._ttfc_seconds
 
-        if not self._start_span:
+        if not self._start_span or self._is_response_cached():
             return
 
         attributes = self._get_metric_attributes()
@@ -439,6 +459,21 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 attributes=attributes,
                 context=self._span_context,
             )
+
+    def _is_response_cached(self) -> bool:
+        if self.data.response_cached:
+            return True
+        ctx_data = get_value(
+            CLIENT_INFERENCE_CONTEXT_KEY, context=self._span_context
+        )
+        return isinstance(ctx_data, InferenceData) and bool(
+            ctx_data.response_cached
+        )
+
+    def _get_token_usage_attributes(self) -> dict[str, AttributeValue]:
+        if self.data.response_cached:
+            return {}
+        return super()._get_token_usage_attributes()
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         attrs = self._get_common_attributes()
@@ -489,6 +524,10 @@ class InferenceInvocation(_BaseInferenceInvocation):
             (
                 GenAI.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
                 self.data.response_time_to_first_chunk,
+            ),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self.data.response_cached else None,
             ),
         )
         attrs.update({k: v for k, v in optional_attrs if v is not None})
@@ -548,6 +587,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
             attrs[_GEN_AI_RESPONSE_SERVICE_TIER] = (
                 self.data.response_service_tier
             )
+        if self.data.response_cached:
+            attrs[_GEN_AI_RESPONSE_CACHED] = True
         if self.data.server_address is not None:
             attrs[server_attributes.SERVER_ADDRESS] = self.data.server_address
         if self.data.server_port is not None:
@@ -559,6 +600,17 @@ class InferenceInvocation(_BaseInferenceInvocation):
         self, attributes: dict[str, AttributeValue]
     ) -> None:
         """Record aggregate histograms and positive modality-aware usage counters."""
+        if self.data.response_cached:
+            for histogram in (
+                self._instruments.inference_input_tokens,
+                self._instruments.inference_output_tokens,
+            ):
+                histogram.record(
+                    0,
+                    attributes=attributes,
+                    context=self._span_context,
+                )
+            return
         input_tokens = self.input_tokens
         if input_tokens is None:
             input_tokens = sum(
@@ -688,6 +740,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attributes.update(self._get_attributes())
         attributes.update(self._get_message_attributes(for_span=True))
         attributes.update(self.attributes)
+        if self.data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
         start_keys = set(self._start_attributes)
         span_attributes = {
             k: v for k, v in attributes.items() if k not in start_keys
@@ -719,6 +773,8 @@ class InferenceInvocation(_BaseInferenceInvocation):
         attributes.update(self._get_attributes())
         attributes.update(self._get_message_attributes(for_span=False))
         attributes.update(self.attributes)
+        if self.data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
         if _is_active_completion_hook(self._completion_hook):
             # Hooks run before emission and may mutate the content models.
             attributes = dict(BoundedAttributes(attributes=attributes))
@@ -782,6 +838,20 @@ class SuppressedInferenceInvocation(InferenceInvocation):
             _attach_to_context=_attach_to_context,
             conversation_id=conversation_id,
         )
+
+    @property
+    def response_cached(self) -> bool:
+        return super().response_cached
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        self.data.response_cached = True if value else None
+        if value:
+            ctx_data = get_value(
+                CLIENT_INFERENCE_CONTEXT_KEY, context=self._span_context
+            )
+            if isinstance(ctx_data, InferenceData):
+                ctx_data.response_cached = True
 
     def _on_stream_chunk(self, chunk_at: float) -> None:
         super()._on_stream_chunk(chunk_at)
