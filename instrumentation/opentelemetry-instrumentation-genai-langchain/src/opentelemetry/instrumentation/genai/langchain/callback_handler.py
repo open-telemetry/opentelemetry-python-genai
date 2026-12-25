@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
@@ -33,9 +33,9 @@ from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
     resolve_agent_name,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
-    _ai_message_parts,
     _first_string,
     _message_name,
+    _message_parts,
     _normalize_role,
     extract_token_details,
     extract_token_usage,
@@ -373,8 +373,8 @@ def _record_inference_result(
     service_tier: str | None,
 ) -> None:
     invocation.output_messages = output_messages
-    if finish_reasons:
-        invocation.finish_reasons = finish_reasons
+    # An explicit empty list prevents fallback to partial message-level reasons.
+    invocation.finish_reasons = finish_reasons
 
     generation_model, generation_response_id = _generation_response_fields(
         response
@@ -880,10 +880,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         self,
         llm_invocation: InferenceInvocation,
         response: LLMResult,
-        missing_finish_reason: str = "error",
+        missing_finish_reason: str | None = None,
     ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
+        generation_count = 0
         served_model: str | None = None
         response_service_tier = _response_service_tier(response.llm_output)
         for generation in getattr(response, "generations", []):
@@ -957,17 +958,16 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             )
                         )
                     finish_reason = finish_reason or missing_finish_reason
+                    generation_count += 1
+                    if not finish_reason and isinstance(message, AIMessage):
+                        finish_reason = "error"
 
                     name_str = _message_name(chat_generation.message)
 
-                    # Build parts via ``_ai_message_parts`` so text, reasoning
-                    # and tool calls are all preserved. Only decode content when
-                    # capture is enabled; finish reason, usage, model and id are
-                    # collected unconditionally below.
+                    # ChatGeneration accepts any BaseMessage. Only AIMessage
+                    # provides tool calls and usage metadata.
                     if self._telemetry_handler.should_capture_content():
-                        message_parts = _ai_message_parts(
-                            chat_generation.message
-                        )
+                        message_parts = _message_parts(message)
                         # Skip empty messages, consistent with
                         # ``to_output_messages``.
                         if message_parts:
@@ -979,11 +979,17 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 name=name_str,
                             )
                             output_messages.append(output_message)
-                    finish_reasons.append(finish_reason)
+                    if finish_reason:
+                        finish_reasons.append(finish_reason)
 
                     # Get token usage if available
-                    if chat_generation.message.usage_metadata:
-                        usage_metadata = chat_generation.message.usage_metadata
+                    if (
+                        isinstance(message, AIMessage)
+                        and message.usage_metadata
+                    ):
+                        usage_metadata = cast(
+                            dict[str, Any], message.usage_metadata
+                        )
                         input_tokens = usage_metadata.get("input_tokens", 0)
                         if not isinstance(input_tokens, int) or isinstance(
                             input_tokens, bool
@@ -999,8 +1005,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
                         # Cache, reasoning, and modality token break-downs
                         token_details = _apply_token_details(
-                            llm_invocation,
-                            cast(Mapping[str, Any], usage_metadata),
+                            llm_invocation, usage_metadata
                         )
 
                         raw_usage = (
@@ -1044,6 +1049,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                             llm_invocation, response, generation_info
                         )
 
+        # A partial list would misalign reasons with their choices.
+        if len(finish_reasons) != generation_count:
+            finish_reasons = []
         _record_inference_result(
             llm_invocation,
             response,
