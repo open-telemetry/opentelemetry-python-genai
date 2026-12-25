@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import unittest
-import unittest.mock
 
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
@@ -20,6 +19,8 @@ from opentelemetry.util.genai.types import (
     ToolCallResponsePart,
     UriPart,
 )
+
+from .util import create_mock_interaction
 
 
 @unittest.skipIf(
@@ -150,10 +151,9 @@ class TestInteractionsParser(unittest.TestCase):
         self.assertEqual(messages, [])
 
     def test_response_to_messages(self) -> None:
-        mock_interaction = unittest.mock.MagicMock()
-        mock_interaction.output_text = "Model response text"
-
-        messages = _interactions_response_to_messages(mock_interaction)
+        messages = _interactions_response_to_messages(
+            create_mock_interaction(output_text="Model response text")
+        )
 
         self.assertEqual(messages[0].role, "assistant")
         self.assertEqual(messages[0].finish_reason, "stop")
