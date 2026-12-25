@@ -3,8 +3,11 @@
 
 """Unit tests for OpenAI Async Embeddings API instrumentation."""
 
+from unittest import mock
+
 import pytest
 from openai import AsyncOpenAI, NotFoundError
+from openai._legacy_response import LegacyAPIResponse
 
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
@@ -202,22 +205,31 @@ async def test_async_embeddings_error_handling(
 
 @pytest.mark.asyncio
 @pytest.mark.vcr()
+@pytest.mark.parametrize(
+    "raw", [False, True], ids=["create", "with_raw_response"]
+)
 async def test_async_embeddings_token_metrics(
     span_exporter,
     metric_reader,
     async_openai_client,
     instrument_no_content,
     vcr,
+    raw,
 ):
     """Test that token usage metrics are correctly recorded for async embeddings"""
     latest_experimental_enabled = is_experimental_mode()
     input_text = "This is a test for async embeddings token metrics"
 
+    embeddings = async_openai_client.embeddings
+    if raw:
+        embeddings = embeddings.with_raw_response
     with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
-        response = await async_openai_client.embeddings.create(
+        response = await embeddings.create(
             model=DEFAULT_EMBEDDING_MODEL,
             input=input_text,
         )
+    if raw:
+        response = response.parse()
 
     # Verify spans
     spans = span_exporter.get_finished_spans()
@@ -291,3 +303,52 @@ async def test_async_embeddings_with_encoding_format(
         in spans[0].attributes
     )
     assert isinstance(response.data[0].embedding, str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cassette, extra_kwargs",
+    [
+        ("test_async_embeddings_no_content.yaml", {}),
+        (
+            "test_async_embeddings_with_encoding_format.yaml",
+            {"encoding_format": "base64"},
+        ),
+    ],
+    ids=["float", "base64"],
+)
+async def test_async_embeddings_with_raw_response_without_parse(
+    span_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    extra_kwargs,
+):
+    """Recorded when the caller only reads headers, without running parse()."""
+    with (
+        vcr.use_cassette(cassette),
+        mock.patch.object(LegacyAPIResponse, "parse", autospec=True) as parse,
+    ):
+        raw_response = (
+            await async_openai_client.embeddings.with_raw_response.create(
+                model=DEFAULT_EMBEDDING_MODEL,
+                input="This is a test for async embeddings",
+                **extra_kwargs,
+            )
+        )
+        assert raw_response.headers
+    parse.assert_not_called()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_embedding_attributes(
+        span,
+        DEFAULT_EMBEDDING_MODEL,
+        is_experimental_mode(),
+        raw_response.parse(),
+    )
+    # The helper skips the dimension check when the attribute is missing.
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 1536
+    )

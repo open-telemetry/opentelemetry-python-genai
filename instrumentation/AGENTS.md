@@ -178,6 +178,12 @@ Follow [Streaming responses](../util/opentelemetry-util-genai/AGENTS.md#streamin
 `SyncStreamWrapper` / `AsyncStreamWrapper`, create the invocation with `_attach_to_context=False`,
 and don't call `invocation.stop()` when the SDK returns the stream.
 
+An instrumented stream must behave exactly like the uninstrumented one. Don't add protocols the
+SDK stream lacks (e.g. `with` on a generator), don't close a stream the application didn't close,
+and don't change what iteration, `close()`, or errors do. Detect the end of a stream only through
+what the application does without instrumentation: draining it, a stream error, exiting `with`,
+`close()` / `aclose()`, `throw()` / `athrow()`, or garbage collection.
+
 ### Context propagation
 
 - When the instrumented call returns, its span must not be current in the caller's context, on
@@ -229,9 +235,10 @@ Instrumentation runs on every call of the instrumented library.
   other instrumentations). Keep your own helpers private. For the instrumented library, prefer
   its public API and use internals only when there is no good public way to do it.
 - Exception: protected stream-wrapper hooks and helpers meant for subclasses (`_process_chunk`,
-  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`),
-  `_self_*` attributes, and `_attach_to_context`. They're internal to end users but part of the
-  contract between util and instrumentations.
+  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`,
+  `_execution_context` as long as the override enters `super()`), `_self_*` attributes, and
+  `_attach_to_context`. They're internal to end users but part of the contract between util and
+  instrumentations.
 
 ## Exception handling
 
@@ -303,9 +310,14 @@ Instrumentation runs on every call of the instrumented library.
 - For every public API instrumented, cover sync/async variants when both exist.
 - Cover happy path and error scenarios.
 - For streamed responses, cover two exception paths — a stream-side error raised by the SDK
-  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised inside the
-  `with …stream(…) as stream:` block before the stream is drained. Assert both re-raise unchanged
-  and still finalize the span with the matching `error.type`.
+  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised before the
+  stream is drained. Assert both re-raise unchanged.
+  - If the SDK stream supports `with`, raise the caller error inside `with …stream(…) as stream:`
+    and assert the span gets its `error.type`.
+  - If it doesn't (generators, botocore event streams), cover a caller that closes the stream
+    (`closing` / `aclosing` / `close()`) and one that drops it, and assert the span ends in both.
+- Use test fakes that match the real SDK stream's protocols: add `__enter__` / `__exit__` only
+  when the SDK stream has them.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
 - Tests that accompany a fix or behavior change should fail without it. Tests that only add
   coverage are fine. Assert exact values when the value is the contract; use presence, absence,
@@ -378,6 +390,14 @@ via Weaver live-check. Each scenario module defines a subclass of
 `opentelemetry.test_util_genai.conformance.Scenario` that sets
 `expected_spans`, `expected_metrics`, and implements
 `run(*, tracer_provider, meter_provider, logger_provider, vcr)`.
+
+Do not duplicate unit tests in `Scenario.validate()`. Weaver checks attribute
+names, value types, span names, metric instruments, and content schemas, and
+the base `validate()` checks `expected_spans` counts and `expected_metrics`.
+Leave exact attribute values, message payloads, metric sums, and negative
+assertions to unit tests. Override `validate()` only when Weaver cannot
+require an optional attribute or message part on its own, such as non-text
+part types, tool parts, or `gen_ai.tool.definitions`.
 
 Ship a scenario for **every** semconv operation the library emits, even an
 operation currently blocked by a util-genai or semconv gap. Skipping the

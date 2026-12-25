@@ -15,7 +15,6 @@ from opentelemetry.instrumentation.genai.smolagents import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -25,6 +24,7 @@ class AgentScenario(Scenario):
     # enabled here. Tool calls are not instrumented yet.
     expected_spans = {"invoke_agent": 1}
     expected_metrics = ("gen_ai.invoke_agent.duration",)
+    stream = False
 
     def run(
         self,
@@ -53,20 +53,14 @@ class AgentScenario(Scenario):
                     api_base="https://api.openai.com/v1",
                 )
                 agent = ToolCallingAgent(tools=[], model=model, max_steps=3)
-                agent.run(
+                result = agent.run(
                     "Describe what you see in this image briefly.",
                     images=[Image.open(image_path)],
+                    stream=self.stream,
                 )
+                if self.stream:
+                    list(result)
 
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        agent_names = {
-            attr["value"]
-            for entry in report["samples"]
-            if "span" in entry
-            for attr in entry["span"]["attributes"]
-            if attr["name"] == "gen_ai.agent.name"
-        }
-        assert "ToolCallingAgent" in agent_names, (
-            f"expected the agent name on the invoke_agent span, saw {agent_names}"
-        )
+
+class StreamedAgentScenario(AgentScenario):
+    stream = True

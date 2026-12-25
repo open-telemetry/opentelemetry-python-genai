@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib.metadata
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -34,6 +36,11 @@ from opentelemetry.semconv._incubating.attributes.error_attributes import (
 )
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import StatusCode
+
+_IS_AGNO_V2 = importlib.metadata.version("agno").startswith("2.")
+_requires_agno_v3 = pytest.mark.skipif(
+    _IS_AGNO_V2, reason="Agno 2.x does not report these response fields"
+)
 
 
 class _SyncModel(MockModel):
@@ -551,7 +558,7 @@ def test_model_stream_error_caller_side(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller-side errors inside context manager mark the span with ERROR status and preserve reported finish reasons."""
+    """Test that a caller error inside 'with closing(stream):' re-raises, ends the span without error, and keeps reported finish reasons."""
 
     class InfiniteStreamModel(MockModel):
         def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -568,8 +575,10 @@ def test_model_stream_error_caller_side(
     model = InfiniteStreamModel(id="caller-err-model", provider="OpenAI")
 
     with pytest.raises(RuntimeError, match="Caller aborted"):
-        with model.response_stream(
-            messages=[Message(role="user", content="Hi")],
+        with contextlib.closing(
+            model.response_stream(
+                messages=[Message(role="user", content="Hi")],
+            )
         ) as stream:
             for chunk in stream:
                 if chunk.content is not None:
@@ -579,8 +588,8 @@ def test_model_stream_error_caller_side(
     assert len(spans) == 1
     span = spans[0]
 
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ERROR_TYPE) == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in span.attributes
     assert span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     ) == ("length",)
@@ -686,7 +695,7 @@ def test_model_aresponse_stream_error_caller_side(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller-side errors inside async context manager mark the span with ERROR status and preserve reported finish reasons."""
+    """Test that a caller error inside 'async with aclosing(stream):' re-raises, ends the span without error, and keeps reported finish reasons."""
 
     class AsyncInfiniteStreamModel(MockModel):
         async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -705,8 +714,10 @@ def test_model_aresponse_stream_error_caller_side(
     )
 
     async def _run() -> None:
-        async with model.aresponse_stream(
-            messages=[Message(role="user", content="Hi")],
+        async with contextlib.aclosing(
+            model.aresponse_stream(
+                messages=[Message(role="user", content="Hi")],
+            )
         ) as stream:
             async for chunk in stream:
                 if chunk.content is not None:
@@ -719,8 +730,8 @@ def test_model_aresponse_stream_error_caller_side(
     assert len(spans) == 1
     span = spans[0]
 
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get(ERROR_TYPE) == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in span.attributes
     assert span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     ) == ("length",)
@@ -2276,6 +2287,271 @@ def test_real_openai_chat_sync_and_async(
     )
 
 
+@_requires_agno_v3
+def test_real_openai_chat_request_params_and_usage_details(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Real OpenAIChat records request params and all usage detail token counts."""
+    import httpx
+    import openai
+    from agno.models.openai import OpenAIChat
+
+    payload = {
+        "id": "chatcmpl-usage-details",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-2024-08-06",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 15,
+            "total_tokens": 35,
+            "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 3,
+                "audio_tokens": 4,
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": 5,
+                "audio_tokens": 6,
+            },
+        },
+    }
+    client = openai.OpenAI(
+        api_key="test-key",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+    model = OpenAIChat(
+        id="gpt-4o",
+        client=client,
+        temperature=0.7,
+        top_p=0.9,
+        max_tokens=256,
+        frequency_penalty=0.5,
+        presence_penalty=0.2,
+        seed=42,
+        stop=["END"],
+    )
+    model.response(messages=[Message(role="user", content="hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    expected = {
+        GenAIAttributes.GEN_AI_RESPONSE_ID: "chatcmpl-usage-details",
+        GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE: 0.7,
+        GenAIAttributes.GEN_AI_REQUEST_TOP_P: 0.9,
+        GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS: 256,
+        GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY: 0.5,
+        GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY: 0.2,
+        GenAIAttributes.GEN_AI_REQUEST_SEED: 42,
+        GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 20,
+        GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 15,
+        GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 8,
+        "gen_ai.usage.cache_write.input_tokens": 3,
+        GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 5,
+        "gen_ai.usage.audio.input_tokens": 4,
+        "gen_ai.usage.audio.output_tokens": 6,
+    }
+    assert {k: span.attributes.get(k) for k in expected} == expected
+    assert span.attributes.get(
+        GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES
+    ) == ("END",)
+
+
+@_requires_agno_v3
+def test_real_gemini_request_params_and_usage_details(
+    instrument_agno,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    """Real Gemini records direct request params, cached and reasoning tokens."""
+    import httpx
+    from agno.models.google import Gemini
+    from google import genai
+    from google.genai.types import HttpOptions
+
+    for env_var in (
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    payload = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 30,
+            "cachedContentTokenCount": 10,
+            "candidatesTokenCount": 12,
+            "thoughtsTokenCount": 8,
+            "totalTokenCount": 50,
+        },
+    }
+    client = genai.Client(
+        api_key="test-key",
+        http_options=HttpOptions(
+            httpx_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=payload)
+                )
+            )
+        ),
+    )
+    model = Gemini(
+        id="gemini-2.5-flash",
+        client=client,
+        temperature=0.4,
+        top_p=0.85,
+        top_k=40,
+        max_output_tokens=128,
+        stop_sequences=["HALT"],
+    )
+    model.response(messages=[Message(role="user", content="hello")])
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "gcp.gemini"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE) == 0.4
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_P) == 0.85
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_K) == 40
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS) == 128
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES) == (
+        "HALT",
+    )
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 30
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 20
+    assert (
+        attrs.get(GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS) == 10
+    )
+    assert attrs.get(GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS) == 8
+
+
+@_requires_agno_v3
+def test_real_openrouter_and_moonshot_multimodal_blobs(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Inline image, document and video bytes are captured as blobs with the adapter's provider name."""
+    import base64
+
+    import httpx
+    import openai
+    from agno.media import File, Image, Video
+    from agno.models.moonshot import MoonShot
+    from agno.models.openrouter import OpenRouter
+
+    png_bytes = b"\x89PNG\r\n\x1a\n"
+    pdf_bytes = b"%PDF-1.4\nmultimodal"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42"
+    out_png_b64 = base64.b64encode(png_bytes).decode()
+    payload = {
+        "id": "chatcmpl-multimodal",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-2024-08-06",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Described media.",
+                    "images": [
+                        {
+                            "image_url": {
+                                "url": f"data:image/png;base64,{out_png_b64}"
+                            }
+                        }
+                    ],
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 30,
+            "completion_tokens": 12,
+            "total_tokens": 42,
+        },
+    }
+    client = openai.OpenAI(
+        api_key="test-key",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json=payload)
+            )
+        ),
+    )
+
+    def _blobs(messages: Any) -> list[tuple[str, bytes]]:
+        return [
+            (part["modality"], part["content"])
+            for msg in messages
+            for part in msg["parts"]
+            if part["type"] == "blob"
+        ]
+
+    OpenRouter(id="gpt-4o", client=client).response(
+        messages=[
+            Message(
+                role="user",
+                content="Describe",
+                images=[Image(content=png_bytes, format="png")],
+                files=[
+                    File(
+                        content=pdf_bytes,
+                        mime_type="application/pdf",
+                        filename="report.pdf",
+                    )
+                ],
+            )
+        ]
+    )
+    (openrouter_span,) = span_exporter.get_finished_spans()
+    attrs = openrouter_span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openrouter"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "gpt-4o"
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_INPUT_MESSAGES]) == [
+        ("image", png_bytes),
+        ("document", pdf_bytes),
+    ]
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]) == [
+        ("image", png_bytes)
+    ]
+
+    span_exporter.clear()
+
+    MoonShot(id="kimi-k2.5", client=client).response(
+        messages=[
+            Message(
+                role="user",
+                content="Describe this video",
+                videos=[Video(content=mp4_bytes, format="mp4")],
+            )
+        ]
+    )
+    (moonshot_span,) = span_exporter.get_finished_spans()
+    attrs = moonshot_span.attributes
+    assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "moonshot_ai"
+    assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "kimi-k2.5"
+    assert _blobs(attrs[GenAIAttributes.GEN_AI_INPUT_MESSAGES]) == [
+        ("video", mp4_bytes)
+    ]
+
+
 def test_real_openai_chat_stream_sync_and_async(
     instrument_agno_content_capture,
     span_exporter,
@@ -2846,6 +3122,11 @@ def test_real_openai_chat_audio_response_and_stream_not_double_encoded(
     model.response(messages=[Message(role="user", content="Speak")])
 
     (sync_span,) = span_exporter.get_finished_spans()
+    if not _IS_AGNO_V2:
+        assert (
+            sync_span.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
+            == "chatcmpl-audio-1"
+        )
     sync_out: Any = sync_span.attributes[
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     ]
@@ -2987,12 +3268,15 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
     """Test that stream.throw() and stream.athrow() on response_stream/aresponse_stream finalize and close the inner stream."""
     import gc
 
+    from opentelemetry.trace import get_current_span
+
     sync_closed = False
     async_closed = False
+    sync_cleanup_span = None
 
     class _ThrowStreamModel(MockModel):
         def invoke_stream(self, *args: Any, **kwargs: Any) -> Any:
-            nonlocal sync_closed
+            nonlocal sync_closed, sync_cleanup_span
             try:
                 yield ModelResponse(
                     content="chunk 1",
@@ -3004,6 +3288,7 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
                 yield ModelResponse(content="chunk 2")
             finally:
                 sync_closed = True
+                sync_cleanup_span = get_current_span()
 
         async def ainvoke_stream(self, *args: Any, **kwargs: Any) -> Any:
             nonlocal async_closed
@@ -3038,6 +3323,10 @@ def test_model_stream_throw_and_athrow_finalize_inner_wrapper(
 
     (sync_span,) = span_exporter.get_finished_spans()
     assert sync_span.status.status_code == StatusCode.ERROR
+    assert (
+        sync_cleanup_span.get_span_context().span_id
+        == sync_span.context.span_id
+    )
     assert sync_span.attributes.get(ERROR_TYPE) == "ValueError"
     assert sync_span.attributes.get(
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
@@ -4924,11 +5213,11 @@ def test_model_stream_abandoned_after_caller_error_in_bare_iteration(
     assert duration_counts_by_error_type == {ErrorTypeValues.OTHER.value: 4}
 
 
-def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
+def test_model_async_stream_aclosing_cleanup_error_and_cancellation(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """In async with model.aresponse_stream(...), regular delegate cleanup Exceptions are swallowed while CancelledError propagates."""
+    """In async with aclosing(model.aresponse_stream(...)), regular delegate cleanup Exceptions are swallowed while CancelledError propagates."""
     from agno.models.base import Model
 
     events: list[str] = []
@@ -4985,8 +5274,10 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         model = _OuterDelegateModel(id="ctx-exc-body", provider="Custom")
         model.close_error = RuntimeError("delegate close failed")
         with pytest.raises(ValueError, match="caller body failure"):
-            async with model.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream:
                 async for chunk in stream:
                     if getattr(chunk, "content", None):
@@ -4994,15 +5285,17 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         assert events == ["base_close_error", "outer_closed"]
 
         # 2. Body raises ValueError while delegate cleanup raises CancelledError:
-        #    CancelledError propagates instead of being swallowed, while the span records ValueError.
+        #    CancelledError propagates instead of being swallowed.
         events.clear()
         model2 = _OuterDelegateModel(id="ctx-cancel-body", provider="Custom")
         model2.close_error = asyncio.CancelledError("delegate close cancelled")
         with pytest.raises(
             asyncio.CancelledError, match="delegate close cancelled"
         ):
-            async with model2.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model2.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream2:
                 async for chunk in stream2:
                     if getattr(chunk, "content", None):
@@ -5016,8 +5309,10 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
         with pytest.raises(
             asyncio.CancelledError, match="delegate close cancelled"
         ):
-            async with model3.aresponse_stream(
-                messages=[Message(role="user", content="hi")]
+            async with contextlib.aclosing(
+                model3.aresponse_stream(
+                    messages=[Message(role="user", content="hi")]
+                )
             ) as stream3:
                 async for chunk in stream3:
                     if getattr(chunk, "content", None):
@@ -5028,15 +5323,14 @@ def test_model_async_stream_context_manager_cleanup_error_and_cancellation(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 3
-    assert spans[0].status.status_code == StatusCode.ERROR
-    assert spans[0].attributes.get(ERROR_TYPE) == "ValueError"
-    assert spans[1].status.status_code == StatusCode.ERROR
-    assert spans[1].attributes.get(ERROR_TYPE) == "ValueError"
-    assert spans[2].status.status_code == StatusCode.ERROR
-    assert (
-        spans[2].attributes.get(ERROR_TYPE)
-        == "asyncio.exceptions.CancelledError"
-    )
+    assert spans[0].status.status_code != StatusCode.ERROR
+    assert ERROR_TYPE not in spans[0].attributes
+    for span in spans[1:]:
+        assert span.status.status_code == StatusCode.ERROR
+        assert (
+            span.attributes.get(ERROR_TYPE)
+            == "asyncio.exceptions.CancelledError"
+        )
 
 
 def test_recorded_openai_chat_streaming_and_cached_tokens(
@@ -5048,11 +5342,22 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
     import openai
     from agno.models.openai import OpenAIChat
 
+    request_params: dict[str, Any] = {
+        "temperature": 0.5,
+        "top_p": 0.8,
+        "max_tokens": 128,
+        "frequency_penalty": 0.1,
+        "presence_penalty": 0.2,
+        "seed": 7,
+        "stop": ["STOP"],
+    }
+
     # 1. Sync and async streaming replay with real reasoning tokens
     with vcr.use_cassette("openai_chat_streaming_reasoning.yaml"):
         sync_model = OpenAIChat(
             id="gpt-5.1",
             client=openai.OpenAI(api_key="test_openai_api_key"),
+            **request_params,
         )
         sync_chunks = list(
             sync_model.response_stream(
@@ -5070,6 +5375,7 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
         async_model = OpenAIChat(
             id="gpt-5.1",
             async_client=openai.AsyncOpenAI(api_key="test_openai_api_key"),
+            **request_params,
         )
         collected: list[Any] = []
         async for chunk in async_model.aresponse_stream(
@@ -5100,6 +5406,19 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
         assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "gpt-5.1"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE) == 0.5
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TOP_P) == 0.8
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS) == 128
+        assert (
+            attrs.get(GenAIAttributes.GEN_AI_REQUEST_FREQUENCY_PENALTY) == 0.1
+        )
+        assert (
+            attrs.get(GenAIAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY) == 0.2
+        )
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_SEED) == 7
+        assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES) == (
+            "STOP",
+        )
         assert attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS) == 29
         assert attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS) == 92
         assert (
@@ -5269,9 +5588,28 @@ def test_recorded_openai_responses_streaming_and_tool_calling(
             turn2.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
             == "resp_06846aae2b482d8e006a9b1775645c87d08005ec0fb2110764"
         )
-        for span in (turn1, turn2):
-            assert span.attributes.get("server.address") == "api.openai.com"
-            assert "server.port" not in span.attributes
+        for span, (input_tokens, output_tokens) in (
+            (turn1, (64, 52)),
+            (turn2, (138, 60)),
+        ):
+            attrs = span.attributes
+            assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
+                == "gpt-4o-mini"
+            )
+            assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in attrs
+            assert attrs.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS)
+                == input_tokens
+            )
+            assert (
+                attrs.get(GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS)
+                == output_tokens
+            )
+            assert attrs.get("server.address") == "api.openai.com"
+            assert "server.port" not in attrs
         turn1_call_ids = [
             part["id"]
             for msg in (

@@ -6,7 +6,9 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import sys
 
+import openai
 import pytest
 
 try:
@@ -70,8 +72,10 @@ from .test_utils import (
     assert_all_attributes,
     assert_cache_attributes,
     assert_fetch_response_attributes,
+    assert_fetch_usage_details,
     assert_inference_event_without_content,
     assert_messages_attribute,
+    assert_pending_fetch,
     assert_reasoning_attributes,
     format_simple_expected_output_message,
     get_responses_custom_tool_definition,
@@ -754,12 +758,54 @@ def test_responses_retrieve_basic(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
     )
+    assert_fetch_usage_details(span.attributes)
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+
+
+def test_responses_retrieve_usage_details(
+    span_exporter, openai_client, instrument_no_content, vcr
+):
+    _skip_if_not_latest()
+    with vcr.use_cassette(
+        "responses_fetch_conformance.yaml", record_mode="none"
+    ):
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=response.id,
+        response_model=response.model,
+        input_tokens=1_536,
+        output_tokens=40,
+        response_status="completed",
+        finish_reasons=("stop",),
+        response_service_tier=response.service_tier,
+    )
+    assert_fetch_usage_details(
+        span.attributes, cache_read=1_024, cache_write=128, reasoning=32
+    )
+
+
+def test_responses_retrieve_pending_without_usage(
+    span_exporter, metric_reader, openai_client, instrument_no_content, vcr
+):
+    _skip_if_not_latest()
+    with vcr.use_cassette(
+        "responses_fetch_in_progress.yaml", record_mode="none"
+    ):
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+
+    assert response.status == "in_progress"
+    assert response.usage is None
+    assert_pending_fetch(span_exporter, metric_reader)
 
 
 @pytest.mark.vcr()
@@ -800,6 +846,8 @@ def test_responses_retrieve_incomplete(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="incomplete",
         finish_reasons=("length",),
         response_service_tier=response.service_tier,
@@ -822,6 +870,8 @@ def test_responses_retrieve_failed_generation_is_not_a_fetch_error(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="failed",
         finish_reasons=("error",),
         response_service_tier=response.service_tier,
@@ -852,6 +902,8 @@ def test_responses_retrieve_streaming(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         request_stream=True,
@@ -889,6 +941,8 @@ def test_responses_retrieve_streaming_no_content(
         span,
         response_id=RETRIEVE_STREAM_RESPONSE_ID,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         request_stream=True,
@@ -1057,6 +1111,8 @@ def test_responses_retrieve_raw_response(
         span,
         response_id=response.id,
         response_model=response.model,
+        input_tokens=response.usage.input_tokens if response.usage else None,
+        output_tokens=response.usage.output_tokens if response.usage else None,
         response_status="completed",
         finish_reasons=("stop",),
         response_service_tier=response.service_tier,
@@ -1167,8 +1223,18 @@ def test_responses_retrieve_does_not_record_token_usage_metric(
     _skip_if_not_latest()
 
     with vcr.use_cassette("test_responses_retrieve_basic[content_mode0].yaml"):
-        openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
+        response = openai_client.responses.retrieve(RETRIEVE_RESPONSE_ID)
 
+    assert response.usage is not None
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == response.usage.input_tokens
+    )
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == response.usage.output_tokens
+    )
     metrics = _collect_metrics(metric_reader)
     assert set(metrics) == {gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION}
 
@@ -1437,6 +1503,52 @@ def test_responses_create_streaming(
         request_service_tier="default",
         response_service_tier=getattr(response, "service_tier", None),
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="openai SDK too old to support 'tools' parameter on Responses.create",
+)
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15) and openai.__version__.startswith("1."),
+    reason="openai 1.x SDK bug: setting __discriminator__ on typing.Union fails on Python 3.15",
+)
+def test_responses_create_records_server_tool_call(
+    span_exporter, openai_client, instrument_with_content, vcr
+):
+    _skip_if_not_latest()
+
+    with vcr.use_cassette("responses_server_tool_calling_conformance.yaml"):
+        response = openai_client.responses.create(
+            model="gpt-4o-mini",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "web_search"}],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    tool_message, text_message = _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert tool_message["parts"] == [
+        {
+            "type": "server_tool_call",
+            "id": "ws_06c917418b3ed119006af335ca865487d28a7b3cc64c107d7b",
+            "name": "web_search",
+            "server_tool_call": {
+                "type": "web_search",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "OpenTelemetry overview and features",
+                    "queries": ["OpenTelemetry overview and features"],
+                },
+            },
+        },
+    ]
+    assert text_message["parts"] == [
+        {"type": "text", "content": response.output_text}
+    ]
 
 
 def test_responses_with_raw_response_streaming(
