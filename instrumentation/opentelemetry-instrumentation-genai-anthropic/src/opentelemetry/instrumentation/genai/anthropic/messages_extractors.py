@@ -318,21 +318,10 @@ def extract_params(  # pylint: disable=too-many-locals
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
-        body_temperature = body.get("temperature")
-        if (
-            temperature is None
-            and isinstance(body_temperature, (int, float))
-            and not isinstance(body_temperature, bool)
-        ):
-            temperature = float(body_temperature)
-
-        body_top_p = body.get("top_p")
-        if (
-            top_p is None
-            and isinstance(body_top_p, (int, float))
-            and not isinstance(body_top_p, bool)
-        ):
-            top_p = float(body_top_p)
+        if temperature is None:
+            temperature = _as_double(body.get("temperature"))
+        if top_p is None:
+            top_p = _as_double(body.get("top_p"))
 
         body_top_k = body.get("top_k")
         if (
