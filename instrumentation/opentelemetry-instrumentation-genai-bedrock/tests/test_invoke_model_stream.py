@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import io
 import json
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.eventstream import EventStream
 from botocore.stub import Stubber
 
 from opentelemetry import trace
@@ -31,6 +33,8 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from .bedrock_bodies import LLAMA_MODEL_ID, LLAMA_REQUEST
 
 
 def test_stream_wrapper_anthropic_messages(
@@ -782,10 +786,15 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
             modelId="anthropic.claude-3-sonnet-20240229-v1:0",
             body=json.dumps(request_body),
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
         assert isinstance(response["body"], BedrockInvokeModelStreamWrapper)
-        stream_events = list(response["body"])
+        stream_events = []
+        for event in response["body"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            stream_events.append(event)
         assert len(stream_events) == 4
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -823,3 +832,70 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+def test_invoke_model_caller_error_closes_transport(
+    bedrock_client, instrument_with_content, span_exporter, monkeypatch
+) -> None:
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID, body=io.BytesIO(LLAMA_REQUEST)
+    )
+    stream = response["body"]
+    assert isinstance(stream, EventStream)
+    raw = stream.__wrapped__._raw_stream
+    close = raw.close
+    closes: list[int] = []
+
+    def record_close() -> None:
+        closes.append(trace.get_current_span().get_span_context().span_id)
+        close()
+
+    monkeypatch.setattr(raw, "close", record_close)
+    error = RuntimeError("caller error")
+    with pytest.raises(RuntimeError) as caught:
+        with contextlib.closing(stream):
+            assert next(iter(stream))
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            raise error
+    assert caught.value is error
+    assert trace.get_current_span() is trace.INVALID_SPAN
+    (span,) = span_exporter.get_finished_spans()
+    assert closes == [span.context.span_id]
+    assert span.status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+def test_invoke_model_stream_error_restores_caller_context(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    error = ConnectionError("connection reset")
+
+    def failing_events():
+        yield {"chunk": {"bytes": b'{"outputText": "chunk"}'}}
+        raise error
+
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        {"contentType": "application/json", "body": failing_events()},
+    )
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId="amazon.titan-text-lite-v1", body="{}"
+        )
+        events = iter(response["body"])
+        assert next(events)
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        with pytest.raises(ConnectionError) as caught:
+            next(events)
+        assert caught.value is error
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"

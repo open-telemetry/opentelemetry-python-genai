@@ -4,22 +4,27 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import gc
 import io
 import json
 import os
+import struct
+import zlib
 from typing import Any
 
 import aiobotocore
 import aiobotocore.session
 import pytest
 import pytest_asyncio
+from aiobotocore.awsrequest import AioAWSResponse
+from aiobotocore.eventstream import AioEventStream
 from aiobotocore.response import StreamingBody as AioStreamingBody
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.bedrock.patch import (
     patch_bedrock,
     unpatch_bedrock,
@@ -84,6 +89,16 @@ class _FakeHTTPContent:
         return self._pos >= len(self._data)
 
 
+class _RecordingHTTPContent(_FakeHTTPContent):
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.seen: list[int] = []
+
+    async def read(self, n: int = -1) -> bytes:
+        self.seen.append(trace.get_current_span().get_span_context().span_id)
+        return await super().read(n)
+
+
 class _FakeHTTPResponse:
     """Transport-level stand-in so tests exercise the SDK's real body class.
 
@@ -92,15 +107,20 @@ class _FakeHTTPResponse:
     one under test.
     """
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(
+        self, data: bytes, observed_close: list[Any] | None = None
+    ) -> None:
         self.content = _FakeHTTPContent(data)
         self.url = "https://bedrock-runtime.us-east-1.amazonaws.com/"
         self.closed = False
+        self._observed_close = observed_close
 
     def at_eof(self) -> bool:
         return self.content.at_eof()
 
     def close(self) -> None:
+        if self._observed_close is not None:
+            self._observed_close.append(trace.get_current_span())
         self.closed = True
 
     async def __aenter__(self) -> _FakeHTTPResponse:
@@ -132,6 +152,105 @@ class _MockAsyncEventStream:
             return next(self._iter)
         except StopIteration:
             raise StopAsyncIteration
+
+
+class _RawAsyncEventStreamContent:
+    def __init__(self, frames: list[bytes], observed: list[int]) -> None:
+        self._frames = frames
+        self._observed = observed
+
+    async def iter_chunks(self):
+        for frame in self._frames:
+            self._observed.append(
+                trace.get_current_span().get_span_context().span_id
+            )
+            yield frame, True
+
+
+class _RawAsyncEventStreamBody:
+    """Raw response body backing a real aiobotocore AioEventStream."""
+
+    def __init__(
+        self,
+        frames: list[bytes],
+        observed: list[int],
+        close_observed: list[int],
+    ) -> None:
+        self.content = _RawAsyncEventStreamContent(frames, observed)
+        self.closed = False
+        self._close_observed = close_observed
+
+    def close(self) -> None:
+        self._close_observed.append(
+            trace.get_current_span().get_span_context().span_id
+        )
+        self.closed = True
+
+
+def _encode_async_eventstream_event(
+    event_type: str, payload: dict[str, Any]
+) -> bytes:
+    def encode_bytes(value: Any) -> str:
+        if isinstance(value, bytes):
+            return base64.b64encode(value).decode("ascii")
+        raise TypeError(
+            f"unsupported eventstream payload value: {type(value)}"
+        )
+
+    def header(name: str, value: str) -> bytes:
+        name_bytes = name.encode("utf-8")
+        value_bytes = value.encode("utf-8")
+        return (
+            struct.pack("!B", len(name_bytes))
+            + name_bytes
+            + struct.pack("!BH", 7, len(value_bytes))
+            + value_bytes
+        )
+
+    headers = (
+        header(":event-type", event_type)
+        + header(":content-type", "application/json")
+        + header(":message-type", "event")
+    )
+    body = json.dumps(payload, default=encode_bytes).encode("utf-8")
+    total_length = 12 + len(headers) + len(body) + 4
+    prelude = struct.pack("!II", total_length, len(headers))
+    message = prelude + struct.pack("!I", zlib.crc32(prelude) & 0xFFFFFFFF)
+    message += headers + body
+    return message + struct.pack("!I", zlib.crc32(message) & 0xFFFFFFFF)
+
+
+@contextlib.contextmanager
+def _stub_raw_async_eventstream(
+    client: Any,
+    operation: str,
+    events: list[tuple[str, dict[str, Any]]],
+    observed: list[int],
+    close_observed: list[int],
+):
+    raw_body = _RawAsyncEventStreamBody(
+        [
+            _encode_async_eventstream_event(event_type, payload)
+            for event_type, payload in events
+        ],
+        observed,
+        close_observed,
+    )
+
+    def respond(request: Any, **_kwargs: Any) -> AioAWSResponse:
+        return AioAWSResponse(
+            request.url,
+            200,
+            {"content-type": "application/vnd.amazon.eventstream"},
+            raw_body,
+        )
+
+    event_name = f"before-send.bedrock-runtime.{operation}"
+    client.meta.events.register(event_name, respond)
+    try:
+        yield raw_body
+    finally:
+        client.meta.events.unregister(event_name, respond)
 
 
 class _FailingAsyncEventStream:
@@ -477,9 +596,13 @@ async def test_async_converse_stream_error(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         with pytest.raises(RuntimeError, match="Stream read failure"):
             async for _ in response["stream"]:
                 pass
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -503,10 +626,15 @@ async def test_async_converse_stream_caller_error(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         with pytest.raises(ValueError, match="caller error"):
             with contextlib.closing(response["stream"]) as stream:
                 async for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise ValueError("caller error")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -573,10 +701,16 @@ async def test_async_converse_stream_closing_success(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         with contextlib.closing(response["stream"]) as stream:
-            chunks = [chunk async for chunk in stream]
+            chunks = []
+            async for chunk in stream:
+                assert trace.get_current_span() is trace.INVALID_SPAN
+                chunks.append(chunk)
             assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     assert mock_stream.closed
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -639,6 +773,167 @@ async def test_async_invoke_model_lazy_read(
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_read_in_task_restores_context(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+    tracer_provider,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A read consumed in another asyncio task restores that task's context."""
+    body_content = _anthropic_body("Async invoke response")
+    raw_response = _FakeHTTPResponse(body_content)
+    content = _RecordingHTTPContent(body_content)
+    raw_response.content = content
+
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": AioStreamingBody(raw_response, len(body_content)),
+        },
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = await async_bedrock_client.invoke_model(
+            modelId=MODEL_ID, body="{}"
+        )
+
+        tracer = tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("caller") as caller_span:
+
+            async def consume() -> bytes:
+                before = context.get_current()
+                assert context.get_current() is before
+                data = await response["body"].read()
+                # asyncio.create_task() copies the context, so an assertion in
+                # the parent cannot observe an invocation left current inside
+                # this task. Check the restoration where the read happened.
+                assert context.get_current() is before
+                return data
+
+            assert await asyncio.create_task(consume()) == body_content
+            assert trace.get_current_span() is caller_span
+
+    assert "Failed to detach context" not in caplog.text
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    chat_spans = [s for s in spans if s.name == f"chat {MODEL_ID}"]
+    assert len(chat_spans) == 1
+    (chat_span,) = chat_spans
+    assert {s.name for s in spans} == {"caller", f"chat {MODEL_ID}"}
+    assert content.seen
+    assert set(content.seen) == {chat_span.context.span_id}
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_read_keeps_caller_span_for_suppressed_invocation(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+    tracer_provider,
+) -> None:
+    """A suppressed invocation must not be reactivated around a later read.
+
+    An inner ``invoke_model`` started inside another inference is suppressed
+    (it never attached itself). The outer invocation is stopped before the
+    caller drains the body, so activating the inner invocation would
+    reinstate the ended outer span instead of the caller's current one.
+    """
+    body_content = _anthropic_body("Async invoke response")
+    raw_response = _FakeHTTPResponse(body_content)
+    content = _RecordingHTTPContent(body_content)
+    raw_response.content = content
+
+    outer_handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": AioStreamingBody(raw_response, len(body_content)),
+        },
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        with outer_handler.inference(
+            provider="aws.bedrock", request_model="outer-model"
+        ):
+            response = await async_bedrock_client.invoke_model(
+                modelId=MODEL_ID, body="{}"
+            )
+            assert isinstance(
+                response["body"], AsyncBedrockStreamingBodyWrapper
+            )
+
+        tracer = tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("caller") as caller_span:
+            assert await response["body"].read() == body_content
+            assert trace.get_current_span() is caller_span
+
+    assert content.seen
+    assert set(content.seen) == {caller_span.get_span_context().span_id}
+    assert sorted(s.name for s in span_exporter.get_finished_spans()) == [
+        "caller",
+        "chat outer-model",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_close", [True, False])
+async def test_async_invoke_model_close_activates_invocation_span(
+    async_close: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+    tracer_provider,
+) -> None:
+    """Transport cleanup runs under the chat span, then restores caller."""
+    body_content = _anthropic_body("Async invoke response")
+    observed_close: list[Any] = []
+    raw_response = _FakeHTTPResponse(body_content, observed_close)
+
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": AioStreamingBody(raw_response, len(body_content)),
+        },
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = await async_bedrock_client.invoke_model(
+            modelId=MODEL_ID, body="{}"
+        )
+
+        tracer = tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("caller") as caller_span:
+            if async_close:
+                await response["body"].aclose()
+            else:
+                response["body"].close()
+            assert trace.get_current_span() is caller_span
+
+    assert raw_response.closed
+    chat_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == f"chat {MODEL_ID}"
+    )
+    assert observed_close
+    assert all(
+        span.get_span_context().span_id == chat_span.get_span_context().span_id
+        for span in observed_close
+    )
+    assert (
+        chat_span.get_span_context().span_id
+        != caller_span.get_span_context().span_id
     )
 
 
@@ -897,9 +1192,14 @@ async def test_async_invoke_model_context_manager(
             modelId=MODEL_ID, body="{}"
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         async with response["body"] as body:
             assert body is response["body"]
+            assert trace.get_current_span() is trace.INVALID_SPAN
             assert await body.read() == body_content
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -932,8 +1232,13 @@ async def test_async_invoke_model_async_iteration(
             modelId=MODEL_ID, body="{}"
         )
 
-        chunks = [chunk async for chunk in response["body"]]
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        chunks = []
+        async for chunk in response["body"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            chunks.append(chunk)
         assert b"".join(chunks) == body_content
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1108,12 +1413,17 @@ async def test_async_invoke_model_stream_success(
                 modelId=MODEL_ID, body="{}"
             )
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
         assert isinstance(
             response["body"], AsyncBedrockInvokeModelStreamWrapper
         )
-        chunks = [chunk async for chunk in response["body"]]
+        chunks = []
+        async for chunk in response["body"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            chunks.append(chunk)
         assert len(chunks) == len(INVOKE_MODEL_STREAM_EVENTS)
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1153,9 +1463,13 @@ async def test_async_invoke_model_stream_error(
             )
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         with pytest.raises(RuntimeError, match="Stream read failure"):
             async for _ in response["body"]:
                 pass
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1168,28 +1482,42 @@ async def test_async_invoke_model_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    with _stub(
+    reads: list[int] = []
+    closes: list[int] = []
+    events = [
+        ("chunk", event["chunk"]) for event in INVOKE_MODEL_STREAM_EVENTS
+    ]
+    with _stub_raw_async_eventstream(
         async_bedrock_client,
-        "invoke_model_with_response_stream",
-        {"body": _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)},
-        modelId=MODEL_ID,
-        body="{}",
-    ):
+        "InvokeModelWithResponseStream",
+        events,
+        reads,
+        closes,
+    ) as raw_body:
         response = (
             await async_bedrock_client.invoke_model_with_response_stream(
                 modelId=MODEL_ID, body="{}"
             )
         )
+        assert isinstance(response["body"].__wrapped__, AioEventStream)
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
         with pytest.raises(ValueError, match="caller error"):
             with contextlib.closing(response["body"]) as stream:
                 async for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise ValueError("caller error")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
+    assert raw_body.closed
+    assert reads == [spans[0].context.span_id]
+    assert closes == [spans[0].context.span_id]
 
 
 @pytest.mark.asyncio
@@ -1253,10 +1581,16 @@ async def test_async_invoke_model_stream_closing_success(
             )
         )
 
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         with contextlib.closing(response["body"]) as stream:
-            chunks = [chunk async for chunk in stream]
+            chunks = []
+            async for chunk in stream:
+                assert trace.get_current_span() is trace.INVALID_SPAN
+                chunks.append(chunk)
             assert len(chunks) == len(INVOKE_MODEL_STREAM_EVENTS)
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     assert mock_stream.closed
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1268,7 +1602,7 @@ async def test_async_invoke_model_stream_sync_close(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    mock_stream = _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)
+    mock_stream = _RecordingAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1281,9 +1615,13 @@ async def test_async_invoke_model_stream_sync_close(
                 modelId=MODEL_ID, body="{}"
             )
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
         response["body"].close()
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert mock_stream.closed
+    (span,) = span_exporter.get_finished_spans()
+    assert mock_stream.close_seen == [span.context.span_id]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
 
@@ -1537,10 +1875,70 @@ class _RecordingAsyncEventStream(_MockAsyncEventStream):
     def __init__(self, events: list[dict[str, Any]]) -> None:
         super().__init__(events)
         self.seen: list[int] = []
+        self.close_seen: list[int] = []
+
+    def close(self) -> None:
+        self.close_seen.append(_current_span_id())
+        super().close()
 
     async def __anext__(self) -> dict[str, Any]:
         self.seen.append(_current_span_id())
         return await super().__anext__()
+
+
+@pytest.mark.asyncio
+async def test_async_converse_stream_in_task_activates_reads_and_close(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    tracer_provider,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Event-stream reads and cleanup in another task activate chat span and restore task context."""
+    reads: list[int] = []
+    closes: list[int] = []
+    events = [
+        (event_type, payload)
+        for event in CONVERSE_STREAM_EVENTS
+        for event_type, payload in event.items()
+    ]
+    with _stub_raw_async_eventstream(
+        async_bedrock_client,
+        "ConverseStream",
+        events,
+        reads,
+        closes,
+    ) as raw_body:
+        response = await async_bedrock_client.converse_stream(
+            modelId=NOVA_MODEL_ID, messages=[]
+        )
+        assert isinstance(response["stream"].__wrapped__, AioEventStream)
+
+        tracer = tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("caller") as caller_span:
+
+            async def consume_first_and_close() -> None:
+                before = context.get_current()
+                assert context.get_current() is before
+                with contextlib.closing(response["stream"]) as event_stream:
+                    assert context.get_current() is before
+                    async for _ in event_stream:
+                        assert context.get_current() is before
+                        break
+                assert context.get_current() is before
+
+            await asyncio.create_task(consume_first_and_close())
+            assert trace.get_current_span() is caller_span
+
+    assert "Failed to detach context" not in caplog.text
+    chat_span = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == f"chat {NOVA_MODEL_ID}"
+    )
+    assert raw_body.closed
+    assert reads == [chat_span.context.span_id]
+    assert closes == [chat_span.context.span_id]
 
 
 @pytest.mark.asyncio
@@ -1570,21 +1968,12 @@ async def test_async_converse_stream_span_is_not_current_between_reads(
     assert set(stream.seen) == {span.context.span_id}
 
 
-class _RecordingHTTPContent(_FakeHTTPContent):
-    def __init__(self, data: bytes) -> None:
-        super().__init__(data)
-        self.seen: list[int] = []
-
-    async def read(self, n: int = -1) -> bytes:
-        self.seen.append(_current_span_id())
-        return await super().read(n)
-
-
 @pytest.mark.asyncio
 async def test_async_invoke_model_body_read_runs_under_the_span(
     async_bedrock_client,
     instrument_no_content,
     span_exporter,
+    tracer_provider,
 ) -> None:
     seen = _record_current_span_on_call(async_bedrock_client, "InvokeModel")
     payload = _anthropic_body()
@@ -1605,13 +1994,22 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
             modelId=MODEL_ID, body="{}"
         )
         assert not trace.get_current_span().get_span_context().is_valid
-        assert await response["body"].read() == payload
+        tracer = tracer_provider.get_tracer(__name__)
+        with tracer.start_as_current_span("caller") as caller_span:
+            assert trace.get_current_span() is caller_span
+            assert await response["body"].read() == payload
+            assert trace.get_current_span() is caller_span
         assert not trace.get_current_span().get_span_context().is_valid
 
-    (span,) = span_exporter.get_finished_spans()
-    assert seen == [span.context.span_id]
+    spans = span_exporter.get_finished_spans()
+    assert (
+        len(spans) == 2
+    )  # One caller span and exactly one Bedrock chat span.
+    chat_span = next(s for s in spans if s.name == f"chat {MODEL_ID}")
+    assert chat_span.context.span_id != caller_span.get_span_context().span_id
+    assert seen == [chat_span.context.span_id]
     assert content.seen
-    assert set(content.seen) == {span.context.span_id}
+    assert set(content.seen) == {chat_span.context.span_id}
 
 
 @pytest.mark.asyncio

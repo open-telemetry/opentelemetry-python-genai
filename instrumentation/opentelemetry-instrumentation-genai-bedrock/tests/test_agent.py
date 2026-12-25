@@ -108,7 +108,9 @@ class _RawEventStreamBody:
         frames: list[bytes],
         *,
         error: BaseException | None = None,
+        observed: list[int] | None = None,
     ) -> None:
+        self._observed = observed
         self._frames = frames
         self._error = error
         self.frames_yielded = 0
@@ -117,6 +119,10 @@ class _RawEventStreamBody:
     def stream(self) -> Iterator[bytes]:
         for frame in self._frames:
             self.frames_yielded += 1
+            if self._observed is not None:
+                self._observed.append(
+                    trace.get_current_span().get_span_context().span_id
+                )
             yield frame
         if self._error is not None:
             raise self._error
@@ -174,6 +180,7 @@ def _stub_agent_eventstream(
     events: list[tuple[str, dict[str, Any]]] | None = None,
     error: BaseException | None = None,
     asynchronous: bool = False,
+    observed: list[int] | None = None,
 ) -> Iterator[_RawEventStreamBody | _AsyncRawEventStreamBody]:
     """Intercept ``before-send`` with raw binary frames so SDK parsing runs."""
     if events is not None:
@@ -199,7 +206,7 @@ def _stub_agent_eventstream(
         raw_body = _AsyncRawEventStreamBody(frames, error=error)
         response_cls: type[AWSResponse | AioAWSResponse] = AioAWSResponse
     else:
-        raw_body = _RawEventStreamBody(frames, error=error)
+        raw_body = _RawEventStreamBody(frames, error=error, observed=observed)
         response_cls = AWSResponse
 
     def _respond(request: Any, **_kwargs: Any) -> AWSResponse | AioAWSResponse:
@@ -247,8 +254,13 @@ def test_invoke_agent_sync_with_content(
             inputText="Hi",
         )
         assert isinstance(response["completion"], EventStream)
-        chunks = list(response["completion"])
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        chunks = []
+        for chunk in response["completion"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            chunks.append(chunk)
         assert len(chunks) == 2
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -411,11 +423,16 @@ def test_invoke_agent_sync_caller_error_during_stream(
             sessionId="session-123",
             inputText="Hi",
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         assert isinstance(response["completion"], EventStream)
         with pytest.raises(RuntimeError, match="caller error"):
             with closing(response["completion"]) as stream:
                 for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise RuntimeError("caller error")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert raw_body.closed
 
@@ -865,11 +882,15 @@ def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
     tracer_provider,
 ) -> None:
     handler = TelemetryHandler(tracer_provider=tracer_provider)
+    observed: list[int] = []
     with _stub_agent_eventstream(
         agent_client,
         "InvokeInlineAgent",
         "session-inline-nested",
-        [b"chunk 1"],
+        [
+            b"chunk 1",
+        ],
+        observed=observed,
     ):
         with handler.workflow(
             "outer-workflow", conversation_id="outer-session"
@@ -884,6 +905,9 @@ def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
             )
             assert isinstance(response["completion"], EventStream)
             for _ in response["completion"]:
+                # The invoke_agent span is only current during stream reads,
+                # so caller work here belongs to the enclosing workflow and
+                # inherits its conversation id, not the agent's.
                 with handler.inference(provider="aws.bedrock"):
                     pass
 
@@ -910,6 +934,7 @@ def test_invoke_inline_agent_sync_call_between_reads_is_not_nested(
         workflow_span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "outer-session"
     )
+    assert observed == [agent_span.context.span_id]
 
 
 # --- Sync retrieve tests ---
@@ -1194,7 +1219,12 @@ async def test_async_invoke_agent_with_content(
             inputText="Hello async agent",
         )
         assert isinstance(response["completion"], AioEventStream)
-        collected = [chunk async for chunk in response["completion"]]
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        collected = []
+        async for chunk in response["completion"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            collected.append(chunk)
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert len(collected) == 2
 
@@ -1356,11 +1386,16 @@ async def test_async_invoke_agent_caller_error_during_stream(
             sessionId="async-session-123",
             inputText="Hello async agent",
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         assert isinstance(response["completion"], AioEventStream)
         with pytest.raises(RuntimeError, match="caller error"):
             with closing(response["completion"]) as stream:
                 async for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise RuntimeError("caller error")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert raw_body.closed
 
@@ -1860,6 +1895,9 @@ async def test_async_invoke_inline_agent_call_between_reads_is_not_nested(
             )
             assert isinstance(response["completion"], AioEventStream)
             async for _ in response["completion"]:
+                # The invoke_agent span is only current during stream reads,
+                # so caller work here belongs to the enclosing workflow and
+                # inherits its conversation id, not the agent's.
                 with handler.inference(provider="aws.bedrock"):
                     pass
 
@@ -2402,8 +2440,13 @@ def test_retrieve_and_generate_stream_sync_with_content(
         )
         assert isinstance(response["stream"], EventStream)
         assert len(span_exporter.get_finished_spans()) == 0
-        events = list(response["stream"])
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        events = []
+        for event in response["stream"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            events.append(event)
         assert len(events) == 2
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2528,11 +2571,16 @@ def test_retrieve_and_generate_stream_sync_caller_error(
                 },
             },
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         assert isinstance(response["stream"], EventStream)
         with pytest.raises(ValueError, match="caller failed"):
             with closing(response["stream"]) as stream:
                 for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise ValueError("caller failed")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert raw_body.closed
 
@@ -2709,8 +2757,13 @@ async def test_async_retrieve_and_generate_stream_with_content(
         )
         assert isinstance(response["stream"], AioEventStream)
         assert len(span_exporter.get_finished_spans()) == 0
-        events = [event async for event in response["stream"]]
+        assert trace.get_current_span() is trace.INVALID_SPAN
+        events = []
+        async for event in response["stream"]:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+            events.append(event)
         assert len(events) == 2
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2790,11 +2843,16 @@ async def test_async_retrieve_and_generate_stream_caller_error(
                 },
             },
         )
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
         assert isinstance(response["stream"], AioEventStream)
         with pytest.raises(RuntimeError, match="async caller failed"):
             with closing(response["stream"]) as stream:
                 async for _ in stream:
+                    assert trace.get_current_span() is trace.INVALID_SPAN
                     raise RuntimeError("async caller failed")
+
+        assert trace.get_current_span() is trace.INVALID_SPAN
 
     assert raw_body.closed
 

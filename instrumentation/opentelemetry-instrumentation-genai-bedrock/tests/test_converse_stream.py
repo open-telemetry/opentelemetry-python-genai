@@ -267,8 +267,17 @@ def test_converse_stream_close_before_consumption(
     bedrock_client,
     instrument_with_content,
     span_exporter,
+    monkeypatch,
 ) -> None:
     messages = [{"role": "user", "content": [{"text": "Say this is a test"}]}]
+    close_seen: list[int] = []
+    original_close = EventStream.close
+
+    def record_close(stream: EventStream) -> None:
+        close_seen.append(trace.get_current_span().get_span_context().span_id)
+        original_close(stream)
+
+    monkeypatch.setattr(EventStream, "close", record_close)
 
     response = bedrock_client.converse_stream(
         messages=messages,
@@ -281,13 +290,16 @@ def test_converse_stream_close_before_consumption(
         },
     )
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     response["stream"].close()
+    assert trace.get_current_span() is trace.INVALID_SPAN
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "chat amazon.nova-micro-v1:0"
     assert span.status.status_code == StatusCode.UNSET
+    assert close_seen == [span.context.span_id]
 
 
 @pytest.mark.vcr
@@ -319,7 +331,10 @@ def test_converse_stream_with_invalid_model(
 
 
 @pytest.mark.vcr
+@pytest.mark.cassette("test_converse_stream_handles_event_stream_error")
+@pytest.mark.parametrize("read_first", [False, True])
 def test_converse_stream_handles_event_stream_error(
+    read_first,
     bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -337,17 +352,22 @@ def test_converse_stream_handles_event_stream_error(
         },
     )
 
-    with mock.patch.object(
-        EventStream,
-        "_parse_event",
-        side_effect=EventStreamError(
-            {"modelStreamErrorException": {}}, "ConverseStream"
-        ),
-    ):
-        with pytest.raises(EventStreamError):
-            for _event in response["stream"]:
-                pass
+    assert trace.get_current_span() is trace.INVALID_SPAN
 
+    events = iter(response["stream"])
+    if read_first:
+        assert next(events)
+        assert trace.get_current_span() is trace.INVALID_SPAN
+
+    error = EventStreamError(
+        {"modelStreamErrorException": {}}, "ConverseStream"
+    )
+    with mock.patch.object(EventStream, "_parse_event", side_effect=error):
+        with pytest.raises(EventStreamError) as caught:
+            next(events)
+    assert caught.value is error
+
+    assert trace.get_current_span() is trace.INVALID_SPAN
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
@@ -378,11 +398,15 @@ def test_converse_stream_caller_side_error(
         },
     )
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
+
     with pytest.raises(RuntimeError, match="caller aborted stream"):
         with contextlib.closing(response["stream"]) as stream:
             for _event in stream:
+                assert trace.get_current_span() is trace.INVALID_SPAN
                 raise RuntimeError("caller aborted stream")
 
+    assert trace.get_current_span() is trace.INVALID_SPAN
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
