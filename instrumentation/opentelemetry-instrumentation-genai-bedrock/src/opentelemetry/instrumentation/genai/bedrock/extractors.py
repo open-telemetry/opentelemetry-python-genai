@@ -265,6 +265,95 @@ def extract_content_block(block: dict[str, Any]) -> MessagePart | None:
     return None
 
 
+def _parse_tool_arguments(raw_args: object) -> object:
+    if isinstance(raw_args, str):
+        if not raw_args:
+            return {}
+        try:
+            return json.loads(raw_args)
+        except Exception:
+            return raw_args
+    if raw_args is not None:
+        return raw_args
+    return {}
+
+
+def _extract_choice_finish_reason(choice: dict[str, Any]) -> str | None:
+    raw = _first_not_none(
+        choice.get("finish_reason"), choice.get("stop_reason")
+    )
+    return map_finish_reason(raw) if isinstance(raw, str) else None
+
+
+def _extract_choice_tool_calls(
+    tool_calls: object,
+) -> list[ToolCallRequestPart]:
+    if not _is_list(tool_calls):
+        return []
+    parts: list[ToolCallRequestPart] = []
+    for tool_call in tool_calls:
+        if not _is_dict(tool_call):
+            continue
+        func = tool_call.get("function")
+        if _is_dict(func):
+            name = func.get("name")
+            raw_args = func.get("arguments")
+        else:
+            name = tool_call.get("name")
+            raw_args = tool_call.get("arguments")
+        call_id = tool_call.get("id")
+        parts.append(
+            ToolCallRequestPart(
+                id=str(call_id) if call_id is not None else None,
+                name=str(name) if name is not None else "",
+                arguments=_parse_tool_arguments(raw_args),
+            )
+        )
+    return parts
+
+
+def _extract_choice_message(
+    choice: dict[str, Any],
+    fallback_finish_reason: str | None = None,
+) -> OutputMessage | None:
+    choice_finish_reason = (
+        _extract_choice_finish_reason(choice) or fallback_finish_reason
+    )
+    msg = choice.get("message")
+    if _is_dict(msg):
+        raw_role = msg.get("role")
+        role = (
+            raw_role if isinstance(raw_role, str) and raw_role else "assistant"
+        )
+        parts: list[MessagePart] = []
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            parts.append(ReasoningPart(content=reasoning))
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content:
+                parts.append(TextPart(content=content))
+        elif _is_list(content):
+            parts.extend(_extract_parts(content))
+        refusal = msg.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            parts.append(TextPart(content=refusal))
+        parts.extend(_extract_choice_tool_calls(msg.get("tool_calls")))
+        return OutputMessage(
+            role=role,
+            parts=parts,
+            finish_reason=choice_finish_reason,
+        )
+    text = choice.get("text")
+    if isinstance(text, str):
+        return OutputMessage(
+            role="assistant",
+            parts=[TextPart(content=text)],
+            finish_reason=choice_finish_reason,
+        )
+    return None
+
+
 def _extract_parts(content: Any) -> list[MessagePart]:
     if isinstance(content, str):
         return [TextPart(content=content)]
@@ -744,9 +833,19 @@ def extract_invoke_model_response(
         if _is_dict(finish_obj):
             raw_finish_reason = finish_obj.get("reason")
 
+    choices = body.get("choices")
     finish_reason = map_finish_reason(raw_finish_reason)
     if finish_reason:
         invocation.finish_reasons = [finish_reason]
+    elif _is_list(choices) and choices:
+        choice_finish_reasons = [
+            reason
+            for choice in choices
+            if _is_dict(choice)
+            and (reason := _extract_choice_finish_reason(choice)) is not None
+        ]
+        if choice_finish_reasons:
+            invocation.finish_reasons = choice_finish_reasons
 
     # Response ID (e.g. Anthropic msg_...)
     if "id" in body and isinstance(body["id"], str):
@@ -861,6 +960,17 @@ def extract_invoke_model_response(
                     finish_reason=finish_reason or "error",
                 )
             ]
+    # OpenAI / Mistral Chat Completion / DeepSeek choices
+    elif _is_list(choices) and choices:
+        output_messages = [
+            msg
+            for choice in choices
+            if _is_dict(choice)
+            and (msg := _extract_choice_message(choice, finish_reason))
+            is not None
+        ]
+        if output_messages:
+            invocation.output_messages = output_messages
 
 
 def is_embedding_model(model_id: str | None) -> bool:
