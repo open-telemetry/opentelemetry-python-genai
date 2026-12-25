@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 import pytest
 import yaml
 from google.genai import Client
@@ -927,6 +931,89 @@ async def test_async_interactions_get(client, otel_mocker: OTelMocker):
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == response.id
     assert span.attributes["gen_ai.response.status"] == response.status
+
+
+def _output_transport(content: dict[str, str]) -> httpx.MockTransport:
+    """Answer every request with a model output made of ``content``."""
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "id": "interaction-1",
+                "created": "2026-09-20T19:14:31Z",
+                "updated": "2026-09-20T19:14:31Z",
+                "status": "completed",
+                "model": _STREAM_MODEL,
+                "steps": [{"type": "model_output", "content": [content]}],
+            },
+        )
+    )
+
+
+def _assert_no_output_messages(otel_mocker: OTelMocker) -> None:
+    [span] = otel_mocker.get_finished_spans()
+    assert "error.type" not in span.attributes
+    assert span.attributes["gen_ai.response.model"] == _STREAM_MODEL
+    assert "gen_ai.output.messages" not in span.attributes
+
+
+# The SDK before 2.9 parses a content type it doesn't know as a text block.
+_CONTENT_WITHOUT_TEXT = [{"type": "text"}, {"type": "unknown"}]
+
+
+@pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
+@pytest.mark.parametrize("method", ["create", "get"])
+def test_sync_interactions_output_without_text(
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    method: str,
+    content: dict[str, str],
+) -> None:
+    with (
+        httpx.Client(transport=_output_transport(content)) as transport,
+        Client(
+            api_key=_FAKE_API_KEY,
+            vertexai=False,
+            http_options=HttpOptions(httpx_client=transport),
+        ) as client,
+    ):
+        if method == "create":
+            response = client.interactions.create(
+                model=_STREAM_MODEL, input="Hello"
+            )
+        else:
+            response = client.interactions.get("interaction-1")
+
+    assert response.id == "interaction-1"
+    _assert_no_output_messages(otel_mocker)
+
+
+@pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
+@pytest.mark.parametrize("method", ["create", "get"])
+@pytest.mark.asyncio
+async def test_async_interactions_output_without_text(
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    method: str,
+    content: dict[str, str],
+) -> None:
+    async with httpx.AsyncClient(
+        transport=_output_transport(content)
+    ) as transport:
+        with Client(
+            api_key=_FAKE_API_KEY,
+            vertexai=False,
+            http_options=HttpOptions(httpx_async_client=transport),
+        ) as client:
+            if method == "create":
+                response = await client.aio.interactions.create(
+                    model=_STREAM_MODEL, input="Hello"
+                )
+            else:
+                response = await client.aio.interactions.get("interaction-1")
+
+    assert response.id == "interaction-1"
+    _assert_no_output_messages(otel_mocker)
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
