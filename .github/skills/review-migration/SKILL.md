@@ -259,7 +259,7 @@ async `def`, `Stream` / `AsyncStream` wrappers).
 For each distinct GenAI semconv operation the migrated package emits (`chat`,
 `embeddings`, `execute_tool`, `invoke_agent`, `invoke_workflow`,
 `create_agent`, …) there should be at least one happy-path scenario file under
-`tests/conformance/<op>.py` driven by `run_conformance(...)`. New attributes, content-part
+`tests/conformance/<op>.py` with an entry in `tests/conformance/conformance.yaml`. New attributes, content-part
 types, modes, and streaming variants must be exercised by scenarios; extend an existing
 scenario when practical rather than requiring a separate file for each variant.
 

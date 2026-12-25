@@ -22,7 +22,11 @@ dependencies = [
   "opentelemetry-util-genai >= 1.0b0",
   "pytest >= 8",
   "PyYAML >= 6.0.2",
+  "vcrpy >= 10.0",
 ]
+
+[project.scripts]
+genai-cassette-server = "opentelemetry.test_util_genai.cassette_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opentelemetry"]

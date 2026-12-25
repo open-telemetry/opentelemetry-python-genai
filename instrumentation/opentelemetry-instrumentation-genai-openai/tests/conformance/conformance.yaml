@@ -1,0 +1,385 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: openai
+instrumentation_library: opentelemetry-instrumentation-genai-openai
+
+# Replays the recorded cassettes; each scenario names its cassettes in OPENAI_BASE_URL.
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-openai/tests/cassettes
+
+env:
+  OPENAI_API_KEY: test_openai_api_key
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
+    expected_violations:
+      - &chat_api_type
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: openai.api.type
+        reason: >-
+          openai.api.type is only recorded on Responses API spans, not on
+          Chat Completions or legacy Completions spans.
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.service_tier: auto
+            gen_ai.response.service_tier: default
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference_streaming.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_completion_streaming/v1
+    expected_violations:
+      - *chat_api_type
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events:
+      - gen_ai.client.inference.operation.details
+
+  text_completion:
+    run: opentelemetry-instrument python text_completion.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_completion_with_content,test_completion_streaming/v1
+    expected_violations:
+      - &text_completion_api_type
+        id: genai_expected_attribute_missing
+        context:
+          operation: text_completion
+          missing_attribute: openai.api.type
+        reason: >-
+          openai.api.type is only recorded on Responses API spans, not on
+          Chat Completions or legacy Completions spans.
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: text_completion
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events:
+      - gen_ai.client.inference.operation.details
+
+  chat_completions_multimodal:
+    run: opentelemetry-instrument python chat_completions_multimodal.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/chat_completions_multimodal_conformance/v1
+    expected_violations:
+      - *chat_api_type
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_multimodal:
+    run: opentelemetry-instrument python responses_multimodal.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_multimodal_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  chat_completions_structured_output:
+    run: opentelemetry-instrument python chat_completions_structured_output.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_structured_output_with_content/v1
+    expected_violations:
+      - *chat_api_type
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.output.type: json
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_structured_output:
+    run: opentelemetry-instrument python responses_structured_output.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_responses_parse_basic[content_mode0]/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.output.type: json
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  embedding:
+    run: opentelemetry-instrument python embedding.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/embedding_conformance,embedding_conformance/v1
+    expected_violations:
+      - &encoding_formats
+        id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.request.encoding_formats
+        reason: >-
+          gen_ai.request.encoding_formats is recorded only when the caller passes
+          encoding_format, not for the base64 default the SDK sends.
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: embeddings
+        expect:
+          count: 2
+          attributes:
+            gen_ai.response.model: text-embedding-3-small
+            gen_ai.usage.input_tokens: 7
+            gen_ai.embeddings.dimension.count: 1536
+    metrics:
+      - gen_ai.client.embeddings.duration
+      - gen_ai.client.embeddings.operation.input_tokens
+    events: []
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
+    expected_violations:
+      - *chat_api_type
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_conversation:
+    run: opentelemetry-instrument python responses_conversation.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_conversation_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_compaction:
+    run: opentelemetry-instrument python responses_compaction.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_responses_create_records_server_compaction[content_mode0]/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.conversation.compacted: true
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_fetch:
+    run: opentelemetry-instrument python responses_fetch.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_fetch_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: fetch_response
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.operation.duration
+    events: []
+
+  responses_fetch_streaming:
+    run: opentelemetry-instrument python responses_fetch_streaming.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_responses_retrieve_streaming[content_mode0]/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: fetch_response
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics:
+      - gen_ai.client.operation.duration
+    events: []
+
+  responses_stream:
+    run: opentelemetry-instrument python responses_stream.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_stream_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_streaming:
+    run: opentelemetry-instrument python responses_streaming.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_responses_create_streaming[content_mode0]/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_tool_calling:
+    run: opentelemetry-instrument python responses_tool_calling.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_tool_calling_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  responses_server_tool_calling:
+    run: opentelemetry-instrument python responses_server_tool_calling.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_server_tool_calling_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details

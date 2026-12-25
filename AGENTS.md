@@ -103,10 +103,11 @@ Copy the shape from an existing package — paths in `tox.ini` are repo-root-rel
     `py314-test-instrumentation-genai-<lib>-conformance` entry.
   - `[testenv] deps`: add the factor-conditional test-requirements lines
     (`<lib>-{oldest,latest,conformance}: -r …/tests/requirements.<factor>.txt` plus
-    `{[testenv]test_deps}` / `{[testenv]pytest_deps}`). Requirements install here - **not**
-    in `commands_pre`.
-  - `[testenv] commands`: add the pytest line (it `--ignore`s `tests/test_conformance.py`) and
-    the separate `…-conformance` pytest line.
+    `{[testenv]test_deps}` / `{[testenv]pytest_deps}`, and
+    `-r {toxinidir}/dev-requirements-conformance-runner.txt` for `conformance`). Requirements
+    install here - **not** in `commands_pre`.
+  - `[testenv] commands`: add the pytest line and the separate `…-conformance` line running
+    `pytest …/tests/conformance/conformance.yaml`.
   - `[testenv:typecheck] deps`: add `{toxinidir}/instrumentation/<pkg>[instruments]`.
 - **`[tool.pyright]`** (in root `pyproject.toml`): `include` is opt-in and added to
   *progressively* as a package gets fully typed. When a package is in `include`, also add its
@@ -136,7 +137,7 @@ uv run pre-commit run ruff --all-files
 # Test one package (append -oldest / -latest for the version-matrix variants)
 uv run tox -e py312-test-instrumentation-genai-openai-latest
 
-# Run a package's conformance scenarios (only *-conformance envs collect test_conformance.py)
+# Run a package's conformance scenarios (only *-conformance envs collect conformance.yaml)
 uv run tox -e py314-test-instrumentation-genai-openai-conformance
 
 # Type check (pyright)
