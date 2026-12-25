@@ -1260,13 +1260,7 @@ class _FetchStreamMixin(_InteractionStreamMixin):
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
-        try:
-            self._record_response()
-        except Exception:  # pylint: disable=broad-exception-caught
-            # An unreadable response must not replace the caller's error.
-            _logger.debug(
-                "Failed to record the fetched interaction", exc_info=True
-            )
+        self._record_response()
         super()._on_stream_error(error)
 
 
