@@ -23,6 +23,7 @@ from opentelemetry.instrumentation.google_genai.interactions import (
 )
 from opentelemetry.logs import get_logger_provider
 from opentelemetry.metrics import get_meter_provider
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
@@ -866,16 +867,41 @@ _INTERACTION_ID = (
 )
 
 
-def _fetch_span(otel_mocker: OTelMocker):
+def _assert_fetch_usage(span: ReadableSpan, usage: Any) -> None:
+    expected: dict[str, int] = {}
+    if usage is not None:
+        assert usage.total_input_tokens
+        assert usage.total_output_tokens
+        thoughts = usage.total_thought_tokens or 0
+        cached = usage.total_cached_tokens or 0
+        expected = {
+            GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: usage.total_input_tokens
+            + (getattr(usage, "total_tool_use_tokens", None) or 0),
+            GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: (
+                usage.total_output_tokens + thoughts
+            ),
+        }
+        if thoughts:
+            expected[GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] = (
+                thoughts
+            )
+        if cached:
+            expected[GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] = (
+                cached
+            )
+    assert {
+        name: value
+        for name, value in span.attributes.items()
+        if name.startswith("gen_ai.usage.")
+    } == expected
+
+
+def _fetch_span(otel_mocker: OTelMocker, usage: Any = None):
     span = otel_mocker.get_span_named("fetch_response")
     assert span is not None
     assert span.attributes["gen_ai.operation.name"] == "fetch_response"
     assert span.attributes["gen_ai.provider.name"] == "gemini"
-    # A fetch performs no inference, so the fetched interaction's token counts
-    # must not be reported.
-    assert not [
-        name for name in span.attributes if name.startswith("gen_ai.usage.")
-    ]
+    _assert_fetch_usage(span, usage)
     return span
 
 
@@ -888,7 +914,7 @@ def test_sync_interactions_get(
     assert response.id == _INTERACTION_ID
     assert response.status == "completed"
 
-    span = _fetch_span(otel_mocker)
+    span = _fetch_span(otel_mocker, response.usage)
     # Compare against the SDK's own parsed values: what matters is that the
     # instrumentation propagated them, not which model recorded the cassette.
     assert span.attributes["gen_ai.response.id"] == response.id
@@ -924,7 +950,7 @@ async def test_async_interactions_get(client, otel_mocker: OTelMocker):
 
     assert response.id == _INTERACTION_ID
 
-    span = _fetch_span(otel_mocker)
+    span = _fetch_span(otel_mocker, response.usage)
     assert span.attributes["gen_ai.response.id"] == response.id
     assert span.attributes["gen_ai.response.status"] == response.status
 
@@ -1021,7 +1047,7 @@ def test_sync_interactions_get_failed_status(client, otel_mocker: OTelMocker):
 
     assert response.status == "failed"
 
-    span = _fetch_span(otel_mocker)
+    span = _fetch_span(otel_mocker, response.usage)
     assert span.attributes["gen_ai.response.status"] == "failed"
     assert span.attributes["gen_ai.response.finish_reasons"] == ("error",)
     assert "error.type" not in span.attributes
@@ -1066,7 +1092,7 @@ def test_sync_interactions_get_streaming(
     assert len(completed) == 1
     interaction = completed[0].interaction
 
-    span = _fetch_span(otel_mocker)
+    span = _fetch_span(otel_mocker, interaction.usage)
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert isinstance(
         span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
@@ -2313,11 +2339,7 @@ def _assert_fetched_tools_and_function_result_spans(
     ):
         assert span.attributes["gen_ai.operation.name"] == "fetch_response"
         assert span.attributes["gen_ai.provider.name"] == "gemini"
-        assert not [
-            name
-            for name in span.attributes
-            if name.startswith("gen_ai.usage.")
-        ]
+        _assert_fetch_usage(span, fetched.usage)
         assert span.attributes["gen_ai.response.id"] == fetched.id
         assert span.attributes["gen_ai.response.status"] == expected_status
         assert (
