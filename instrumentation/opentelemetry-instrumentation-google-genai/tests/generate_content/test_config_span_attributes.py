@@ -125,6 +125,37 @@ class ConfigSpanAttributesTestCase(TestCase):
             ]
         )
 
+    @mock.patch.dict(
+        os.environ,
+        {
+            "OTEL_GOOGLE_GENAI_GENERATE_CONTENT_CONFIG_INCLUDES": (
+                "gcp.gen_ai.operation.config.automatic_function_calling.*"
+            ),
+            "OTEL_GOOGLE_GENAI_GENERATE_CONTENT_CONFIG_EXCLUDES": (
+                "gcp.gen_ai.operation.config.automatic_function_calling.maximum_remote_calls"
+            ),
+        },
+    )
+    def test_wildcard_config_allowlist_respects_exclusions(self):
+        span = self.generate_and_get_span(
+            config={
+                "automatic_function_calling": {
+                    "ignore_call_history": True,
+                    "maximum_remote_calls": 4,
+                }
+            }
+        )
+        self.assertIs(
+            span.attributes[
+                "gcp.gen_ai.operation.config.automatic_function_calling.ignore_call_history"
+            ],
+            True,
+        )
+        self.assertNotIn(
+            "gcp.gen_ai.operation.config.automatic_function_calling.maximum_remote_calls",
+            span.attributes,
+        )
+
     def test_dynamic_config_options_not_included_without_allow_list(self):
         span = self.generate_and_get_span(
             config={
