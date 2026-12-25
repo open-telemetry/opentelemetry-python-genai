@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 from typing import Any
 
 from .fetch_base import TestCase
@@ -20,6 +21,16 @@ class TestFetchResponseSync(TestCase):
     ) -> None:
         with self.client.interactions.get(*args, **kwargs):
             raise RuntimeError("caller blew up")
+
+    def run_streaming_fetch_dropped_on_completion(
+        self, *args: Any, **kwargs: Any
+    ) -> None:
+        stream = self.client.interactions.get(*args, **kwargs)
+        for event in stream:
+            if event.event_type == "interaction.completed":
+                break
+        del stream
+        gc.collect()
 
     def drain_stream(self, *args: Any, **kwargs: Any) -> Any:
         stream = self.client.interactions.get(*args, **kwargs)
