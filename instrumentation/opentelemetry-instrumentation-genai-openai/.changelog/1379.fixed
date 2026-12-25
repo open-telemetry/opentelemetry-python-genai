@@ -1,0 +1,1 @@
+Preserve the finish reason when a streamed OpenAI chat completion ends with a null `delta`.
