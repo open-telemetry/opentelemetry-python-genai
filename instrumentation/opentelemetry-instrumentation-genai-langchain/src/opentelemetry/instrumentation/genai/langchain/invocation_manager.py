@@ -1,10 +1,14 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+import logging
+import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 from uuid import UUID
 
 from opentelemetry.context import Context
@@ -16,7 +20,36 @@ from opentelemetry.util.genai.invocation import (
     WorkflowInvocation,
 )
 
+if TYPE_CHECKING:
+    from langsmith.run_trees import RunTree
+
 __all__ = ["_InvocationManager", "_PromptContext"]
+
+_logger = logging.getLogger(__name__)
+_current_run_tree_getter: Callable[[], RunTree | None] | None = None
+
+
+def _get_current_run_tree() -> RunTree | None:
+    global _current_run_tree_getter
+    if sys.modules.get("langsmith.run_helpers") is None:
+        return None
+    getter = _current_run_tree_getter
+    if getter is None:
+        from langsmith.run_helpers import get_current_run_tree
+
+        getter = get_current_run_tree
+        _current_run_tree_getter = getter
+    return getter()
+
+
+def _parse_dotted_order_uuid(segment: str) -> UUID | None:
+    if len(segment) < 36:
+        return None
+    try:
+        return UUID(segment[-36:])
+    except ValueError:
+        return None
+
 
 _AnyInvocation: TypeAlias = (
     InferenceInvocation
@@ -83,6 +116,46 @@ class _InvocationManager:
     def get_parent_run_id(self, run_id: UUID) -> UUID | None:
         invocation_state = self._invocations.get(run_id)
         return invocation_state.parent_run_id if invocation_state else None
+
+    def resolve_parent_run_id(self, parent_run_id: UUID | None) -> UUID | None:
+        if parent_run_id is None or parent_run_id in self._invocations:
+            return parent_run_id
+        # LangSmith @traceable runs (including create_agent middleware) do not
+        # emit LangChain callbacks. Their dotted order still includes callback
+        # ancestors, even when reconstructed via from_dotted_order without
+        # parent_run links.
+        try:
+            run_tree = _get_current_run_tree()
+            dotted_order = (
+                run_tree.dotted_order if run_tree is not None else ""
+            )
+        except Exception:
+            _logger.debug(
+                "Failed to resolve parent run id from LangSmith run tree",
+                exc_info=True,
+            )
+            return parent_run_id
+        if not dotted_order:
+            return parent_run_id
+        segments = dotted_order.split(".")
+        # Scan right-to-left so malformed trailing descendants do not abort
+        # lookup and duplicate segments resolve to the nearest strict ancestor.
+        parent_index: int | None = None
+        for index in range(len(segments) - 1, -1, -1):
+            if _parse_dotted_order_uuid(segments[index]) == parent_run_id:
+                parent_index = index
+                break
+        if parent_index is None:
+            return parent_run_id
+        for index in range(parent_index - 1, -1, -1):
+            ancestor_id = _parse_dotted_order_uuid(segments[index])
+            if ancestor_id is None:
+                return parent_run_id
+            if ancestor_id in self._invocations:
+                return ancestor_id
+        # Confirmed LangSmith-only chain with no live LangChain ancestor (for
+        # example, an outer @traceable wrapping a workflow or StateGraph).
+        return None
 
     def get_parent_context(self, parent_run_id: UUID | None) -> Context | None:
         current = parent_run_id

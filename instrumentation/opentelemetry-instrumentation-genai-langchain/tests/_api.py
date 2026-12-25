@@ -26,6 +26,7 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_core.runnables import Runnable, RunnableConfig
 from pydantic import Field
 
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -147,3 +148,32 @@ def finished_chat(exporter: InMemorySpanExporter) -> ReadableSpan:
     assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS]
     return span
+
+
+def assert_agent_counts(
+    metric_reader: InMemoryMetricReader,
+    expected: dict[str, tuple[int, int]],
+) -> None:
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+    metrics = {
+        metric.name: metric
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    for index, name in enumerate(
+        (
+            "gen_ai.invoke_agent.inference_calls",
+            "gen_ai.invoke_agent.tool_calls",
+        )
+    ):
+        points = metrics[name].data.data_points
+        assert len(points) == len(expected)
+        assert {
+            point.attributes[GenAI.GEN_AI_AGENT_NAME]: point.sum
+            for point in points
+        } == {agent: counts[index] for agent, counts in expected.items()}
+        for point in points:
+            assert point.count == 1
+            assert type(point.sum) is int
