@@ -1293,6 +1293,69 @@ async def test_async_interactions_get_stream_interrupted(
 @pytest.mark.parametrize(
     "content_mode", ["capture_content", "no_content_capture"]
 )
+def test_sync_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        with client.interactions.get(created.id, stream=True) as stream:
+            for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        async with await client.aio.interactions.get(
+            created.id, stream=True
+        ) as stream:
+            async for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
 def test_sync_interactions_get_stream_abandoned_on_completion(
     client: Client,
     otel_mocker: OTelMocker,
