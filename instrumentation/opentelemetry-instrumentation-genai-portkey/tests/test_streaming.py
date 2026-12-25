@@ -24,6 +24,9 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
@@ -169,6 +172,10 @@ def test_sync_chat_streaming_basic(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.name == "chat gpt-4o"
         assert (
             span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
@@ -295,7 +302,7 @@ def test_sync_streaming_caller_error_in_context_manager(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        p = Portkey(api_key="test_pk")
+        p = Portkey(api_key="test_pk", provider="openai")
 
         chunk1 = SimpleNamespace(
             id="stream-chunk-err",
@@ -324,6 +331,10 @@ def test_sync_streaming_caller_error_in_context_manager(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
@@ -339,7 +350,7 @@ def test_sync_streaming_midstream_sdk_error(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        p = Portkey(api_key="test_pk")
+        p = Portkey(api_key="test_pk", provider="openai")
 
         chunk1 = SimpleNamespace(
             id="stream-chunk-err",
@@ -369,6 +380,10 @@ def test_sync_streaming_midstream_sdk_error(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE)
@@ -390,7 +405,7 @@ async def test_async_streaming_caller_error_in_context_manager(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        ap = AsyncPortkey(api_key="test_pk")
+        ap = AsyncPortkey(api_key="test_pk", provider="openai")
 
         chunk1 = SimpleNamespace(
             id="async-stream-err",
@@ -419,6 +434,10 @@ async def test_async_streaming_caller_error_in_context_manager(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
@@ -443,7 +462,7 @@ async def test_async_streaming_midstream_sdk_error(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        ap = AsyncPortkey(api_key="test_pk")
+        ap = AsyncPortkey(api_key="test_pk", provider="openai")
 
         chunk1 = SimpleNamespace(
             id="async-stream-err",
@@ -474,6 +493,10 @@ async def test_async_streaming_midstream_sdk_error(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE)

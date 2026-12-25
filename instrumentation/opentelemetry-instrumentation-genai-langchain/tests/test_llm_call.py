@@ -8,6 +8,7 @@ from importlib.metadata import version as _pkg_version
 from typing import Optional
 
 import botocore.session
+import httpx
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -2368,3 +2369,86 @@ def test_mistral_provider_name(
         span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
         == "mistral"
     )
+
+
+_CHAT_COMPLETION_PAYLOAD = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "test-model",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "answer"},
+            "finish_reason": "stop",
+        }
+    ],
+}
+_RESPONSE_PAYLOAD = {
+    "id": "resp-test",
+    "object": "response",
+    "created_at": 1,
+    "model": "test-model",
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg-test",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "text": "answer", "annotations": []}
+            ],
+        }
+    ],
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("options", "payload", "api_type"),
+    [
+        pytest.param(
+            {}, _CHAT_COMPLETION_PAYLOAD, "chat_completions", id="chat"
+        ),
+        pytest.param(
+            {"use_responses_api": True},
+            _RESPONSE_PAYLOAD,
+            "responses",
+            id="responses",
+            marks=pytest.mark.skipif(
+                not _supports_responses_api,
+                reason="langchain-openai predates the Responses API",
+            ),
+        ),
+    ],
+)
+def test_openai_api_type_sync_and_async(
+    span_exporter,
+    start_instrumentation,
+    asynchronous,
+    options,
+    payload,
+    api_type,
+):
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(200, json=payload)
+    )
+    model = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        http_client=httpx.Client(transport=transport),
+        http_async_client=httpx.AsyncClient(transport=transport),
+        **options,
+    )
+
+    if asynchronous:
+        asyncio.run(model.ainvoke("hi"))
+    else:
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[openai_attributes.OPENAI_API_TYPE] == api_type

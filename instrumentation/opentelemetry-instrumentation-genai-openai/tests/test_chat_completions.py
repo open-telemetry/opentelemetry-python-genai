@@ -348,6 +348,10 @@ def test_chat_completion_no_content(
         )
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,
@@ -442,6 +446,10 @@ def test_chat_completion_404(
             )
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
 
     assert_all_attributes(
         spans[0], llm_model_value, latest_experimental_enabled
@@ -1479,6 +1487,10 @@ def test_chat_completion_streaming_user_exception_propagates(
                     raise RuntimeError("user failure")
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,
@@ -1579,6 +1591,10 @@ def test_chat_completion_streaming_not_complete(
 
     response.close()
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,

@@ -420,6 +420,7 @@ def test_sync_chat_completions_content_capture(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert OpenAIAttributes.OPENAI_API_TYPE not in span.attributes
         assert (
             span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
             == "portkey"
@@ -587,6 +588,10 @@ def test_sync_chat_completions_error_handling(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
@@ -682,6 +687,10 @@ async def test_async_chat_completions_error_handling(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "ValueError"
 
