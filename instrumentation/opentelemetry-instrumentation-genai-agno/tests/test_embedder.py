@@ -8,10 +8,12 @@ from __future__ import annotations
 import array
 import asyncio
 import base64
+import sys
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import ollama
 import openai
 import pytest
 
@@ -22,6 +24,7 @@ except ImportError:
 from agno.knowledge.embedder.azure_openai import AzureOpenAIEmbedder
 from agno.knowledge.embedder.base import Embedder
 from agno.knowledge.embedder.google import GeminiEmbedder
+from agno.knowledge.embedder.ollama import OllamaEmbedder
 from agno.knowledge.embedder.openai import OpenAIEmbedder
 from google import genai
 from google.genai import types as genai_types
@@ -73,6 +76,20 @@ def _create_mock_response(
     else:
         resp.usage = None
     return resp
+
+
+def _duration_endpoints(metric_reader: Any) -> set[tuple[Any, Any]]:
+    return {
+        (
+            point.attributes.get(SERVER_ADDRESS),
+            point.attributes.get(SERVER_PORT),
+        )
+        for resource_metric in metric_reader.get_metrics_data().resource_metrics
+        for scope_metric in resource_metric.scope_metrics
+        for metric in scope_metric.metrics
+        if metric.name == "gen_ai.client.embeddings.duration"
+        for point in metric.data.data_points
+    }
 
 
 def test_embedder_get_embedding_sync(
@@ -275,6 +292,7 @@ def test_embedder_nested_call_suppression_async(
 def test_embedder_error_handling(
     instrument_agno,
     span_exporter,
+    metric_reader,
 ) -> None:
     """Test that an error raised by get_embedding marks the span as failed."""
     mock_client = MagicMock()
@@ -283,7 +301,7 @@ def test_embedder_error_handling(
     )
     embedder = AzureOpenAIEmbedder(
         api_key="fake",
-        azure_endpoint="https://test.openai.azure.com",
+        azure_endpoint="https://test.openai.azure.com:8443",
         openai_client=mock_client,
     )
 
@@ -300,11 +318,17 @@ def test_embedder_error_handling(
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ERROR_TYPE) == expected_error_type
+    assert span.attributes[SERVER_ADDRESS] == "test.openai.azure.com"
+    assert span.attributes[SERVER_PORT] == 8443
+    assert _duration_endpoints(metric_reader) == {
+        ("test.openai.azure.com", 8443)
+    }
 
 
 def test_embedder_async_error_handling(
     instrument_agno,
     span_exporter,
+    metric_reader,
 ) -> None:
     mock_client = MagicMock()
     mock_client.embeddings.create = AsyncMock(
@@ -312,7 +336,7 @@ def test_embedder_async_error_handling(
     )
     embedder = AzureOpenAIEmbedder(
         api_key="fake",
-        azure_endpoint="https://test.openai.azure.com",
+        azure_endpoint="https://test.openai.azure.com:8443",
         async_client=mock_client,
     )
     expected_error = EmbeddingError or ValueError
@@ -327,6 +351,11 @@ def test_embedder_async_error_handling(
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.ERROR
     assert spans[0].attributes.get(ERROR_TYPE) == expected_error_type
+    assert spans[0].attributes[SERVER_ADDRESS] == "test.openai.azure.com"
+    assert spans[0].attributes[SERVER_PORT] == 8443
+    assert _duration_endpoints(metric_reader) == {
+        ("test.openai.azure.com", 8443)
+    }
 
 
 def test_embedder_provider_extraction_azure(
@@ -888,18 +917,7 @@ def test_embedder_server_address_from_client(
         for span in spans
     ] == expected
 
-    duration_endpoints = {
-        (
-            point.attributes.get(SERVER_ADDRESS),
-            point.attributes.get(SERVER_PORT),
-        )
-        for resource_metric in metric_reader.get_metrics_data().resource_metrics
-        for scope_metric in resource_metric.scope_metrics
-        for metric in scope_metric.metrics
-        if metric.name == "gen_ai.client.embeddings.duration"
-        for point in metric.data.data_points
-    }
-    assert duration_endpoints == set(expected)
+    assert _duration_endpoints(metric_reader) == set(expected)
 
 
 def test_embedder_server_address_default_openai_endpoint(
@@ -1007,6 +1025,85 @@ def test_gemini_embedder_server_address_from_client(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
     assert span.attributes[SERVER_PORT] == 8443
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("injected", [False, True])
+def test_ollama_embedder_server_address(
+    instrument_agno,
+    span_exporter,
+    injected,
+    asynchronous,
+) -> None:
+    """An injected client wins, then ``client_kwargs``, then ``host``."""
+    requested: list[tuple[str, int | None]] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requested.append((request.url.host, request.url.port))
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2]]})
+
+    proxy = {
+        "host": "https://proxy.example.com:8443",
+        "transport": httpx.MockTransport(_respond),
+    }
+    options: dict[str, Any] = {"client_kwargs": proxy}
+    if injected:
+        options = {
+            "client_kwargs": {"host": "https://unused.example.com"},
+            "ollama_client": ollama.Client(**proxy),
+            "async_client": ollama.AsyncClient(**proxy),
+        }
+    embedder = OllamaEmbedder(
+        host="https://unused.example.com", dimensions=2, **options
+    )
+
+    if asynchronous:
+        asyncio.run(embedder.async_get_embedding("text"))
+    else:
+        embedder.get_embedding("text")
+
+    assert requested == [("proxy.example.com", 8443)]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
+    assert span.attributes[SERVER_PORT] == 8443
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_vllm_embedder_server_address_from_client(
+    instrument_agno,
+    span_exporter,
+    monkeypatch,
+    asynchronous,
+) -> None:
+    # vllm is only needed for local models, but agno imports it regardless.
+    monkeypatch.setitem(sys.modules, "vllm", MagicMock())
+    monkeypatch.setitem(sys.modules, "vllm.outputs", MagicMock())
+    from agno.knowledge.embedder.vllm import (
+        VLLMEmbedder,
+    )
+
+    embedder = VLLMEmbedder(
+        base_url="https://unused.example.com/v1",
+        remote_client=_openai_client(
+            base_url="https://sync.example.com:8443/v1"
+        ),
+        async_remote_client=_async_openai_client(
+            base_url="https://async.example.com:9443/v1"
+        ),
+    )
+
+    if asynchronous:
+        asyncio.run(embedder.async_get_embedding("text"))
+        expected = ("async.example.com", 9443)
+    else:
+        embedder.get_embedding("text")
+        expected = ("sync.example.com", 8443)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[SERVER_ADDRESS],
+        span.attributes[SERVER_PORT],
+    ) == expected
 
 
 def test_embedder_server_address_omitted_when_unknown(

@@ -2005,12 +2005,26 @@ def _resolve_embedder_endpoint(
 ) -> tuple[str | None, int | None]:
     # Embedders expose `client` and `aclient` as properties that build the SDK
     # client on access, so read the fields that hold an existing client.
-    client = _get_property_value(
-        instance, "async_client" if is_async else "openai_client"
+    # GeminiEmbedder uses one client for sync and async calls.
+    fields = (
+        ("async_client", "async_remote_client", "gemini_client")
+        if is_async
+        else (
+            "openai_client",
+            "ollama_client",
+            "remote_client",
+            "gemini_client",
+        )
     )
-    if client is None:
-        # GeminiEmbedder uses one client for sync and async calls.
-        client = _get_property_value(instance, "gemini_client")
+    for field in fields:
+        client = _get_property_value(instance, field)
+        if client is not None:
+            break
+    else:
+        client = None
+    if client is not None and _extract_client_base_url(client) is None:
+        # Ollama clients keep the endpoint on the httpx client they wrap.
+        client = getattr(client, "_client", None)
     return _resolve_endpoint(instance, client)
 
 
@@ -2024,6 +2038,9 @@ def _resolve_endpoint(
             return addr, port
 
     client_params = _get_property_value(instance, "client_params")
+    if client_params is None:
+        # OllamaEmbedder names the same overrides `client_kwargs`.
+        client_params = _get_property_value(instance, "client_kwargs")
     typed_client_params = (
         cast(Mapping[str, Any], client_params)
         if isinstance(client_params, Mapping)
