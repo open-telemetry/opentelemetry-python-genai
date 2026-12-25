@@ -1,6 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import io
 import json
 import os
@@ -1172,6 +1173,241 @@ async def test_async_interactions_get_stream_response_closed_early(
     await stream.response.aclose()
 
     _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
+def _assert_failed_fetch_span(
+    otel_mocker: OTelMocker,
+    content_mode: str,
+    error_type: str,
+    events: list[Any],
+) -> None:
+    span = _fetch_span(otel_mocker)
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == error_type
+    [duration] = [
+        point
+        for metric in otel_mocker.get_metrics_data_named(
+            "gen_ai.client.operation.duration"
+        )
+        for point in metric.data.data_points
+        if point.attributes["gen_ai.operation.name"] == "fetch_response"
+    ]
+    if events[-1].event_type == "interaction.completed":
+        model = events[-1].interaction.model
+        assert span.attributes["gen_ai.response.model"] == model
+        assert span.attributes["gen_ai.response.status"] == "completed"
+        assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+        assert span.attributes["gen_ai.response.service_tier"] == "standard"
+        assert duration.attributes["gen_ai.response.model"] == model
+    else:
+        assert "gen_ai.response.status" not in span.attributes
+        assert "gen_ai.response.model" not in duration.attributes
+    if content_mode == "no_content_capture":
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    received_text = "".join(
+        event.delta.text for event in events if _is_text_delta(event)
+    )
+    assert received_text
+    [message] = get_content_attribute(
+        span.attributes, "gen_ai.output.messages"
+    )
+    assert message["parts"] == [{"type": "text", "content": received_text}]
+
+
+# 7 fails after the text delta; 9 fails after the completion event.
+_FETCH_FAIL_AFTER = [7, 9]
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize("fail_after", _FETCH_FAIL_AFTER)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_interrupted(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+    fail_after: int,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    error = ConnectionError("connection reset during stream")
+    _inject_stream_error(stream, fail_after, error)
+
+    events: list[Any] = []
+    with pytest.raises(ConnectionError) as raised:
+        for event in stream:
+            events.append(event)
+
+    assert raised.value is error
+    _assert_failed_fetch_span(
+        otel_mocker, content_mode, "ConnectionError", events
+    )
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize("fail_after", _FETCH_FAIL_AFTER)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_interrupted(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+    fail_after: int,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    error = ConnectionError("connection reset during stream")
+    _inject_stream_error(stream, fail_after, error)
+
+    events: list[Any] = []
+    with pytest.raises(ConnectionError) as raised:
+        async for event in stream:
+            events.append(event)
+
+    assert raised.value is error
+    _assert_failed_fetch_span(
+        otel_mocker, content_mode, "ConnectionError", events
+    )
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        with client.interactions.get(created.id, stream=True) as stream:
+            for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        async with await client.aio.interactions.get(
+            created.id, stream=True
+        ) as stream:
+            async for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_abandoned_on_completion(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    events: list[Any] = []
+    for event in stream:
+        events.append(event)
+        if event.event_type == "interaction.completed":
+            break
+    del stream
+    gc.collect()
+
+    _assert_failed_fetch_span(otel_mocker, content_mode, "_OTHER", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_abandoned_on_completion(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    events: list[Any] = []
+    async for event in stream:
+        events.append(event)
+        if event.event_type == "interaction.completed":
+            break
+    del stream
+    gc.collect()
+
+    _assert_failed_fetch_span(otel_mocker, content_mode, "_OTHER", events)
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
