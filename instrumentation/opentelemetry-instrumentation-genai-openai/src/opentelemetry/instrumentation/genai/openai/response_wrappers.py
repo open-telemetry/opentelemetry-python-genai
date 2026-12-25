@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeGuard, TypeVar, cast
 
 from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
@@ -39,6 +41,8 @@ except ImportError:
     get_served_model = None
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from openai.lib.streaming.responses._events import (  # pylint: disable=no-name-in-module
         ResponseStreamEvent,
     )
@@ -59,6 +63,11 @@ if TYPE_CHECKING:
     )
 
     _ResponseInvocation = InferenceInvocation | FetchResponseInvocation
+
+    class _IncrementalHasher(Protocol):
+        def update(self, data: bytes, /) -> None: ...
+        def digest(self) -> bytes: ...
+
 
 _logger = logging.getLogger(__name__)
 
@@ -118,10 +127,232 @@ def _get_stream_response(stream):
             return None
 
 
+_RESPONSE_DELTA_EVENT_PAYLOAD_KINDS: dict[str, str] = {
+    "response.output_text.delta": "text",
+    "response.refusal.delta": "refusal",
+    "response.reasoning_text.delta": "reasoning_text",
+    "response.reasoning_summary_text.delta": "reasoning_summary",
+    "response.audio.delta": "audio",
+    "response.audio.transcript.delta": "audio_transcript",
+    "response.function_call_arguments.delta": "arguments",
+    "response.custom_tool_call_input.delta": "arguments",
+    "response.code_interpreter_call_code.delta": "code",
+    "response.mcp_call_arguments.delta": "arguments",
+    "response.shell_call_command.delta": "commands",
+}
+
+
+def _is_non_empty_str(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value)
+
+
+def _get_attr(obj: object, name: str) -> object:
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _has_non_empty_str_item(values: object) -> bool:
+    if not isinstance(values, Iterable) or isinstance(
+        values, (str, bytes, bytearray)
+    ):
+        return False
+    return any(_is_non_empty_str(value) for value in values)
+
+
+def _normalize_for_digest(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex()
+    if isinstance(value, Mapping):
+        return {
+            str(k): _normalize_for_digest(v)
+            for k, v in cast(Mapping[object, object], value).items()
+        }
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return _normalize_for_digest(model_dump(exclude_none=True))
+    if isinstance(value, Iterable):
+        return [_normalize_for_digest(item) for item in value]
+    return repr(value)
+
+
+def _digest_payload(value: object) -> bytes:
+    if isinstance(value, str):
+        return hashlib.sha256(
+            b"s:" + value.encode("utf-8", errors="surrogatepass")
+        ).digest()
+    encoded = json.dumps(
+        _normalize_for_digest(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(b"j:" + encoded).digest()
+
+
+def _digest_sequence(digests: Sequence[bytes]) -> bytes:
+    return hashlib.sha256(b"".join(digests)).digest()
+
+
+def _fold_part_digests(
+    kind: str,
+    part_digests: Sequence[bytes],
+    fold_parts: Callable[[str, Sequence[bytes]], bytes] | None,
+) -> bytes:
+    if fold_parts is not None:
+        return fold_parts(kind, part_digests)
+    return _digest_sequence(part_digests)
+
+
+def _response_content_part_payload_digests(part: object) -> dict[str, bytes]:
+    digests: dict[str, bytes] = {}
+    text = _get_attr(part, "text")
+    if _is_non_empty_str(text):
+        part_type = _get_attr(part, "type")
+        kind = "reasoning_text" if part_type == "reasoning_text" else "text"
+        digests[kind] = _digest_payload(text)
+    refusal = _get_attr(part, "refusal")
+    if _is_non_empty_str(refusal):
+        digests["refusal"] = _digest_payload(refusal)
+    return digests
+
+
+def _web_search_action_payload(action: object) -> tuple[object, ...] | None:
+    if action is None:
+        return None
+    query = _get_attr(action, "query")
+    queries = _get_attr(action, "queries")
+    url = _get_attr(action, "url")
+    pattern = _get_attr(action, "pattern")
+    if (
+        _is_non_empty_str(query)
+        or _has_non_empty_str_item(queries)
+        or _is_non_empty_str(url)
+        or _is_non_empty_str(pattern)
+    ):
+        return (query, queries, url, pattern)
+    return None
+
+
+def _response_item_payload_digests(
+    item: object,
+    *,
+    fold_parts: Callable[[str, Sequence[bytes]], bytes] | None = None,
+) -> dict[str, bytes]:
+    item_type = _get_attr(item, "type")
+    digests: dict[str, bytes] = {}
+    if item_type in ("function_call", "mcp_call", "mcp_approval_request"):
+        name = _get_attr(item, "name")
+        if _is_non_empty_str(name):
+            digests["name"] = _digest_payload(name)
+        arguments = _get_attr(item, "arguments")
+        if _is_non_empty_str(arguments):
+            digests["arguments"] = _digest_payload(arguments)
+    elif item_type == "custom_tool_call":
+        name = _get_attr(item, "name")
+        if _is_non_empty_str(name):
+            digests["name"] = _digest_payload(name)
+        tool_input = _get_attr(item, "input")
+        if _is_non_empty_str(tool_input):
+            digests["arguments"] = _digest_payload(tool_input)
+    elif item_type == "computer_call":
+        action = _get_attr(item, "action")
+        actions = _get_attr(item, "actions")
+        if action or actions:
+            digests["action"] = _digest_payload((action, actions))
+    elif item_type == "web_search_call":
+        payload = _web_search_action_payload(_get_attr(item, "action"))
+        if payload is not None:
+            digests["arguments"] = _digest_payload(payload)
+    elif item_type == "file_search_call":
+        queries = _get_attr(item, "queries")
+        if _has_non_empty_str_item(queries):
+            digests["arguments"] = _digest_payload(queries)
+    elif item_type in ("code_interpreter_call", "program"):
+        code = _get_attr(item, "code")
+        if _is_non_empty_str(code):
+            digests["code"] = _digest_payload(code)
+    elif item_type == "tool_search_call":
+        arguments = _get_attr(item, "arguments")
+        if arguments:
+            digests["arguments"] = _digest_payload(arguments)
+    elif item_type == "shell_call":
+        action = _get_attr(item, "action")
+        commands = (
+            _get_attr(action, "commands") if action is not None else None
+        )
+        if _has_non_empty_str_item(commands):
+            digests["commands"] = _digest_payload(commands)
+    elif item_type == "local_shell_call":
+        action = _get_attr(item, "action")
+        command = _get_attr(action, "command") if action is not None else None
+        if _has_non_empty_str_item(command):
+            digests["commands"] = _digest_payload(command)
+    elif item_type == "apply_patch_call":
+        operation = _get_attr(item, "operation")
+        if operation is not None:
+            path = _get_attr(operation, "path")
+            diff = _get_attr(operation, "diff")
+            if _is_non_empty_str(path) or _is_non_empty_str(diff):
+                digests["arguments"] = _digest_payload((path, diff))
+    elif item_type == "image_generation_call":
+        result = _get_attr(item, "result")
+        if _is_non_empty_str(result):
+            digests["image"] = _digest_payload(result)
+    elif item_type == "reasoning":
+        encrypted = _get_attr(item, "encrypted_content")
+        if _is_non_empty_str(encrypted):
+            digests["reasoning_encrypted"] = _digest_payload(encrypted)
+        summary = _get_attr(item, "summary")
+        if isinstance(summary, Iterable):
+            summary_digests = [
+                _digest_payload(text)
+                for block in summary
+                if _is_non_empty_str(text := _get_attr(block, "text"))
+            ]
+            if summary_digests:
+                digests["reasoning_summary"] = _fold_part_digests(
+                    "reasoning_summary", summary_digests, fold_parts
+                )
+        content = _get_attr(item, "content")
+        if isinstance(content, Iterable):
+            content_digests = [
+                _digest_payload(text)
+                for block in content
+                if _is_non_empty_str(text := _get_attr(block, "text"))
+            ]
+            if content_digests:
+                digests["reasoning_text"] = _fold_part_digests(
+                    "reasoning_text", content_digests, fold_parts
+                )
+    elif item_type == "message":
+        content = _get_attr(item, "content")
+        if isinstance(content, Iterable):
+            per_kind: dict[str, list[bytes]] = {}
+            for part in content:
+                for (
+                    kind,
+                    part_digest,
+                ) in _response_content_part_payload_digests(part).items():
+                    per_kind.setdefault(kind, []).append(part_digest)
+            for kind, part_digests in per_kind.items():
+                digests[kind] = _fold_part_digests(
+                    kind, part_digests, fold_parts
+                )
+    return digests
+
+
 class _ResponseStreamMixin(Generic[TextFormatT]):
     _self_invocation: _ResponseInvocation
     _self_capture_content: bool
     _self_response_telemetry_finalized: bool
+    # Maps output_index -> {payload_kind: digest_or_none}, where None marks a
+    # kind streamed via incremental deltas whose terminal snapshot is a recap.
+    _self_output_item_payloads: dict[int, dict[str, bytes | None]]
+    _self_output_item_part_hashers: dict[tuple[int, str], _IncrementalHasher]
+    _self_chunk_has_output: bool
 
     def __init__(
         self,
@@ -131,6 +362,9 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_response_telemetry_finalized = False
+        self._self_output_item_payloads = {}
+        self._self_output_item_part_hashers = {}
+        self._self_chunk_has_output = False
 
     def _stop(
         self, result: ParsedResponse[TextFormatT] | Response | None
@@ -180,7 +414,119 @@ class _ResponseStreamMixin(Generic[TextFormatT]):
         self._self_response_telemetry_finalized = True
 
     def _process_chunk(self, chunk: ResponseStreamEvent[TextFormatT]) -> None:
+        self._self_chunk_has_output = self._track_chunk_output(chunk)
         self.process_event(chunk)
+
+    def _record_part_digests(
+        self,
+        output_index: int | None,
+        kind: str,
+        part_digests: Sequence[bytes],
+    ) -> bytes:
+        if output_index is None:
+            return _digest_sequence(part_digests)
+        key = (output_index, kind)
+        hasher = self._self_output_item_part_hashers.get(key)
+        if hasher is None:
+            hasher = hashlib.sha256()
+            self._self_output_item_part_hashers[key] = hasher
+        for part_digest in part_digests:
+            hasher.update(part_digest)
+        return hasher.digest()
+
+    def _track_chunk_output(
+        self, chunk: ResponseStreamEvent[TextFormatT]
+    ) -> bool:
+        event_type = getattr(chunk, "type", None)
+        if not isinstance(event_type, str):
+            return False
+        raw_index = getattr(chunk, "output_index", None)
+        output_index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+            else None
+        )
+        payload_digests: dict[str, bytes | None] = {}
+        if (
+            delta_kind := _RESPONSE_DELTA_EVENT_PAYLOAD_KINDS.get(event_type)
+        ) is not None:
+            if _is_non_empty_str(getattr(chunk, "delta", None)):
+                payload_digests[delta_kind] = None
+        elif event_type == "response.shell_call_command.added":
+            if _is_non_empty_str(getattr(chunk, "command", None)):
+                payload_digests["commands"] = None
+        elif event_type == "response.image_generation_call.partial_image":
+            partial_image_b64 = getattr(chunk, "partial_image_b64", None)
+            if _is_non_empty_str(partial_image_b64):
+                payload_digests["image"] = _digest_payload(partial_image_b64)
+        elif event_type == "response.content_part.added":
+            part = getattr(chunk, "part", None)
+            if part is not None:
+                for (
+                    kind,
+                    part_digest,
+                ) in _response_content_part_payload_digests(part).items():
+                    payload_digests[kind] = self._record_part_digests(
+                        output_index, kind, (part_digest,)
+                    )
+        elif event_type == "response.reasoning_summary_part.added":
+            part = getattr(chunk, "part", None)
+            text = _get_attr(part, "text") if part is not None else None
+            if _is_non_empty_str(text):
+                payload_digests["reasoning_summary"] = (
+                    self._record_part_digests(
+                        output_index,
+                        "reasoning_summary",
+                        (_digest_payload(text),),
+                    )
+                )
+        elif event_type == "response.output_item.added":
+            item = getattr(chunk, "item", None)
+            if item is not None:
+                payload_digests.update(
+                    _response_item_payload_digests(
+                        item,
+                        fold_parts=lambda kind, part_digests: (
+                            self._record_part_digests(
+                                output_index, kind, part_digests
+                            )
+                        ),
+                    )
+                )
+        elif event_type == "response.output_item.done":
+            item = getattr(chunk, "item", None)
+            if item is not None:
+                item_digests = _response_item_payload_digests(item)
+                seen = (
+                    self._self_output_item_payloads.get(output_index)
+                    if output_index is not None
+                    else None
+                )
+                for kind, digest in item_digests.items():
+                    if (
+                        seen is None
+                        or kind not in seen
+                        or (seen[kind] is not None and seen[kind] != digest)
+                    ):
+                        payload_digests[kind] = digest
+
+        if payload_digests and output_index is not None:
+            seen_for_index = self._self_output_item_payloads.setdefault(
+                output_index, {}
+            )
+            for kind, digest in payload_digests.items():
+                if (
+                    digest is None
+                    or seen_for_index.get(kind) is not None
+                    or kind not in seen_for_index
+                ):
+                    seen_for_index[kind] = digest
+        return bool(payload_digests)
+
+    def _is_output_chunk(
+        self, chunk: ResponseStreamEvent[TextFormatT]
+    ) -> bool:
+        return self._self_chunk_has_output
 
     def _on_stream_end(self) -> None:
         self._stop(None)
@@ -280,13 +626,14 @@ class ResponseStreamWrapper(
 
 
 class _FetchResponseStreamMixin(Generic[TextFormatT]):
-    """Finalization overrides for a streamed ``responses.retrieve``.
+    """Stream overrides for a streamed ``responses.retrieve``.
 
     The stream replays a response generated by an earlier operation, so the
-    fetch-response attributes are recorded instead of the inference ones, and a
+    fetch-response attributes are recorded instead of the inference ones, a
     replayed ``response.failed`` describes that original generation rather than
-    a failure of this fetch. Replayed items, compaction included, likewise
-    belong to that generation.
+    a failure of this fetch, and chunk-output tracking is skipped because chunk
+    timing applies only to inference. Replayed items, compaction included,
+    likewise belong to that generation.
     """
 
     _self_invocation: FetchResponseInvocation
@@ -308,6 +655,11 @@ class _FetchResponseStreamMixin(Generic[TextFormatT]):
         self, response: ParsedResponse[TextFormatT] | Response | None
     ) -> None:
         self._stop(response)
+
+    def _track_chunk_output(
+        self, chunk: ResponseStreamEvent[TextFormatT]
+    ) -> bool:
+        return False
 
 
 class FetchResponseStreamWrapper(

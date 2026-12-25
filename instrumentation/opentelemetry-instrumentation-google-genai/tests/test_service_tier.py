@@ -583,7 +583,12 @@ def test_interactions_stream_service_tier(
         {
             "event_type": "step.delta",
             "index": 0,
-            "delta": {"type": "text", "text": "Hello!"},
+            "delta": {"type": "text", "text": "Hello"},
+        },
+        {
+            "event_type": "step.delta",
+            "index": 0,
+            "delta": {"type": "text", "text": "!"},
         },
         {"event_type": "step.stop", "index": 0},
         {
