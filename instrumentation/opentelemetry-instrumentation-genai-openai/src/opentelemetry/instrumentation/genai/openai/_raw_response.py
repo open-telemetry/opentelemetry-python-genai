@@ -9,11 +9,13 @@ import functools
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
+from types import CoroutineType
 from typing import (
     TYPE_CHECKING,
     Any,
     Protocol,
     Union,
+    cast,
     runtime_checkable,
 )
 
@@ -63,7 +65,11 @@ class RawResponseLike(ParsableResponse, Protocol):
     http_response: _http_lib.Response
 
 
-class RawResponseStreamProxy(ObjectProxy):
+class _CloseableStreamWrapper(Protocol):
+    def close(self) -> Any: ...
+
+
+class RawResponseStreamProxy(ObjectProxy[RawResponseLike]):
     """Proxy for a streaming ``with_raw_response`` result.
 
     The OpenAI SDK returns a raw-response object (a ``LegacyAPIResponse``) from
@@ -91,14 +97,14 @@ class RawResponseStreamProxy(ObjectProxy):
     def __init__(
         self,
         raw_response: RawResponseLike,
-        wrap_stream: Callable[[AnyStream], object],
+        wrap_stream: Callable[[AnyStream], _CloseableStreamWrapper],
         finalize: Callable[[], Any],
     ) -> None:
         super().__init__(raw_response)
         self._self_wrap_stream = wrap_stream
         # Swapped for the wrapper's ``close`` once there is one.
         self._self_finalize: Callable[[], Any] | None = finalize
-        self._self_parsed: object | None = None
+        self._self_parsed: _CloseableStreamWrapper | None = None
         self._self_parse_returns_awaitable = False
         self._install_close_fallback(raw_response)
 
@@ -107,31 +113,35 @@ class RawResponseStreamProxy(ObjectProxy):
         # the underlying response has so the appropriate one finalizes the span.
         http_response = raw_response.http_response
         close = getattr(http_response, "close", None)
-        if close is not None:
-            http_response.close = self._wrap_sync_close(close)
+        if callable(close):
+            http_response.close = self._wrap_sync_close(
+                cast(Callable[[], None], close)
+            )
         aclose = getattr(http_response, "aclose", None)
-        if aclose is not None:
-            http_response.aclose = self._wrap_async_close(aclose)
+        if callable(aclose):
+            http_response.aclose = self._wrap_async_close(
+                cast(Callable[[], Awaitable[None]], aclose)
+            )
 
     def _wrap_sync_close(
-        self, original: Callable[..., object]
-    ) -> Callable[..., object]:
+        self, original: Callable[[], None]
+    ) -> Callable[[], None]:
         @functools.wraps(original)
-        def _close(*args: object, **kwargs: object) -> object:
+        def _close() -> None:
             try:
-                return original(*args, **kwargs)
+                original()
             finally:
                 self._finalize_close_fallback()
 
         return _close
 
     def _wrap_async_close(
-        self, original: Callable[..., Awaitable[object]]
-    ) -> Callable[..., Awaitable[object]]:
+        self, original: Callable[[], Awaitable[None]]
+    ) -> Callable[[], CoroutineType[Any, Any, None]]:
         @functools.wraps(original)
-        async def _aclose(*args: object, **kwargs: object) -> object:
+        async def _aclose() -> None:
             try:
-                return await original(*args, **kwargs)
+                await original()
             finally:
                 await self._afinalize_close_fallback()
 
@@ -210,11 +220,12 @@ class RawResponseStreamProxy(ObjectProxy):
 
     def _wrap_parsed(self, stream: Any) -> object:
         if isinstance(stream, (Stream, AsyncStream)):
+            typed_stream = cast(AnyStream, stream)
             if self._self_finalize is None:
                 # Already ended while parse() was pending, so a wrapper would
                 # collect attributes with nowhere left to record them.
-                return stream
-            wrapper = self._self_wrap_stream(stream)
+                return typed_stream
+            wrapper = self._self_wrap_stream(typed_stream)
             self._self_parsed = wrapper
             self._self_finalize = wrapper.close
             return wrapper
@@ -236,7 +247,7 @@ class StreamWrapperFactory(Protocol):
         stream: AnyStream,
         invocation: _StreamingInvocation,
         capture_content: bool,
-    ) -> object: ...
+    ) -> _CloseableStreamWrapper: ...
 
 
 def _stop_inside(invocation: _StreamingInvocation) -> None:

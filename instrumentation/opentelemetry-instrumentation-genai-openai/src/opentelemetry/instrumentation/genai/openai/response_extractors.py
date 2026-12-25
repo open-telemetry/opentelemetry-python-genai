@@ -199,7 +199,9 @@ _OUTPUT_ITEM_EVENT_TYPES = frozenset(
 )
 
 
-def set_stream_event_attributes(invocation, event: object) -> None:
+def set_stream_event_attributes(
+    invocation: InferenceInvocation | FetchResponseInvocation, event: object
+) -> None:
     """Record what a stream event settles before the terminal response.
 
     A stream closed or interrupted early never delivers the terminal response,
@@ -996,7 +998,7 @@ def _set_response_usage(
 
 
 def set_invocation_response_attributes(
-    invocation,
+    invocation: InferenceInvocation | FetchResponseInvocation,
     response: object,
     capture_content: bool,
     request_kwargs: dict[str, object] | None = None,
@@ -1030,7 +1032,7 @@ def set_invocation_response_attributes(
 
 
 def set_fetch_response_attributes(
-    invocation,
+    invocation: InferenceInvocation | FetchResponseInvocation,
     response: object,
     capture_content: bool,
     request_kwargs: dict[str, object] | None = None,
