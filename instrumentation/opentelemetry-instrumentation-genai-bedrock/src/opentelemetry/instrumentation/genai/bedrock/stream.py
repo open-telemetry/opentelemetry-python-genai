@@ -53,8 +53,8 @@ else:
 
 
 def _build_stream_parts(
-    all_indices: list[int],
-    text_blocks: dict[int, str],
+    all_indices: set[int],
+    text_blocks: dict[int, list[str]],
     reasoning_blocks: dict[int, str],
     tool_blocks: dict[int, dict[str, Any]],
 ) -> list[MessagePart]:
@@ -63,7 +63,7 @@ def _build_stream_parts(
         if idx in reasoning_blocks:
             parts.append(ReasoningPart(content=reasoning_blocks[idx]))
         if idx in text_blocks:
-            parts.append(TextPart(content=text_blocks[idx]))
+            parts.append(TextPart(content="".join(text_blocks[idx])))
         if idx in tool_blocks:
             tool_info = tool_blocks[idx]
             raw_input = "".join(tool_info.get("input_chunks", []))
@@ -85,6 +85,123 @@ def _build_stream_parts(
     return parts
 
 
+_CONVERSE_EVENT_KEYS = frozenset(
+    (
+        "messageStart",
+        "contentBlockStart",
+        "contentBlockDelta",
+        "contentBlockStop",
+        "messageStop",
+        "metadata",
+    )
+)
+
+_ANTHROPIC_EVENT_TYPES = frozenset(
+    (
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "message_delta",
+    )
+)
+
+
+def _process_converse_event(
+    stream: _BedrockConverseStreamMixin | _BedrockInvokeModelStreamMixin,
+    chunk: dict[str, Any],
+) -> None:
+    msg_start = chunk.get("messageStart")
+    if _is_dict(msg_start) and isinstance(msg_start.get("role"), str):
+        stream._self_role = msg_start["role"]
+
+    cb_start = chunk.get("contentBlockStart")
+    if stream._self_capture_content and _is_dict(cb_start):
+        idx = cb_start.get("contentBlockIndex", 0)
+        start = cb_start.get("start", {})
+        if isinstance(idx, int) and _is_dict(start):
+            stream._self_all_block_indices.add(idx)
+            tool_use = start.get("toolUse")
+            if _is_dict(tool_use):
+                stream._self_text_run_index = None
+                stream._self_tool_blocks[idx] = {
+                    "toolUseId": tool_use.get("toolUseId"),
+                    "name": tool_use.get("name", ""),
+                    "input_chunks": [],
+                }
+
+    cb_delta = chunk.get("contentBlockDelta")
+    if stream._self_capture_content and _is_dict(cb_delta):
+        idx = cb_delta.get("contentBlockIndex", 0)
+        delta = cb_delta.get("delta")
+        if isinstance(idx, int) and _is_dict(delta):
+            _process_converse_delta(stream, idx, delta)
+
+    msg_stop = chunk.get("messageStop")
+    if _is_dict(msg_stop) and isinstance(msg_stop.get("stopReason"), str):
+        stream._self_stop_reason = msg_stop["stopReason"]
+
+    metadata = chunk.get("metadata")
+    usage = metadata.get("usage") if _is_dict(metadata) else None
+    if _is_dict(usage):
+        if "inputTokens" in usage:
+            stream._self_input_tokens = _safe_int(usage["inputTokens"])
+        if "outputTokens" in usage:
+            stream._self_output_tokens = _safe_int(usage["outputTokens"])
+        # Converse streams name these ...InputTokens; Nova invoke streams
+        # name them ...InputTokenCount.
+        for key in ("cacheReadInputTokens", "cacheReadInputTokenCount"):
+            if key in usage:
+                stream._self_cache_read_input_tokens = _safe_int(usage[key])
+        for key in ("cacheWriteInputTokens", "cacheWriteInputTokenCount"):
+            if key in usage:
+                stream._self_cache_write_input_tokens = _safe_int(usage[key])
+
+
+def _process_converse_delta(
+    stream: _BedrockConverseStreamMixin | _BedrockInvokeModelStreamMixin,
+    idx: int,
+    delta: dict[str, Any],
+) -> None:
+    if "text" in delta:
+        text = delta["text"]
+        if not isinstance(text, str):
+            return
+        if stream._self_coalesce_text:
+            # Nova invoke_model streams put each text chunk in its own
+            # content block, so consecutive text blocks form one part.
+            if stream._self_text_run_index is None:
+                stream._self_text_run_index = idx
+            idx = stream._self_text_run_index
+        stream._self_all_block_indices.add(idx)
+        # Keep fragments in a list and join once at finalization, so a
+        # long coalesced run is not re-copied on every delta.
+        stream._self_text_blocks.setdefault(idx, []).append(text)
+    elif "reasoningContent" in delta:
+        rc_delta = delta["reasoningContent"]
+        if _is_dict(rc_delta) and isinstance(rc_delta.get("text"), str):
+            stream._self_text_run_index = None
+            stream._self_all_block_indices.add(idx)
+            stream._self_reasoning_blocks[idx] = (
+                stream._self_reasoning_blocks.get(idx, "") + rc_delta["text"]
+            )
+    elif "toolUse" in delta:
+        tool_delta = delta["toolUse"]
+        if not _is_dict(tool_delta):
+            return
+        input_str = tool_delta.get("input", "")
+        if not isinstance(input_str, str):
+            return
+        stream._self_text_run_index = None
+        stream._self_all_block_indices.add(idx)
+        if idx not in stream._self_tool_blocks:
+            stream._self_tool_blocks[idx] = {
+                "toolUseId": None,
+                "name": "",
+                "input_chunks": [],
+            }
+        stream._self_tool_blocks[idx]["input_chunks"].append(input_str)
+
+
 class _BedrockConverseStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
@@ -94,10 +211,12 @@ class _BedrockConverseStreamMixin:
     _self_output_tokens: int | None
     _self_cache_read_input_tokens: int | None
     _self_cache_write_input_tokens: int | None
-    _self_text_blocks: dict[int, str]
+    _self_text_blocks: dict[int, list[str]]
     _self_reasoning_blocks: dict[int, str]
     _self_tool_blocks: dict[int, dict[str, Any]]
-    _self_all_block_indices: list[int]
+    _self_all_block_indices: set[int]
+    _self_coalesce_text: bool
+    _self_text_run_index: int | None
 
     def _init_converse_stream(
         self,
@@ -116,74 +235,12 @@ class _BedrockConverseStreamMixin:
         self._self_text_blocks = {}
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
-        self._self_all_block_indices = []
+        self._self_all_block_indices = set()
+        self._self_coalesce_text = False
+        self._self_text_run_index = None
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
-        if "messageStart" in chunk and "role" in chunk["messageStart"]:
-            self._self_role = chunk["messageStart"]["role"]
-
-        if self._self_capture_content and "contentBlockStart" in chunk:
-            cb_start = chunk["contentBlockStart"]
-            idx = cb_start.get("contentBlockIndex", 0)
-            if idx not in self._self_all_block_indices:
-                self._self_all_block_indices.append(idx)
-            start = cb_start.get("start", {})
-            if "toolUse" in start:
-                tool_use = start["toolUse"]
-                self._self_tool_blocks[idx] = {
-                    "toolUseId": tool_use.get("toolUseId"),
-                    "name": tool_use.get("name", ""),
-                    "input_chunks": [],
-                }
-
-        if self._self_capture_content and "contentBlockDelta" in chunk:
-            cb_delta = chunk["contentBlockDelta"]
-            idx = cb_delta.get("contentBlockIndex", 0)
-            if idx not in self._self_all_block_indices:
-                self._self_all_block_indices.append(idx)
-            delta = cb_delta.get("delta", {})
-            if "text" in delta:
-                self._self_text_blocks[idx] = (
-                    self._self_text_blocks.get(idx, "") + delta["text"]
-                )
-            elif "reasoningContent" in delta:
-                rc_delta = delta["reasoningContent"]
-                if _is_dict(rc_delta) and "text" in rc_delta:
-                    self._self_reasoning_blocks[idx] = (
-                        self._self_reasoning_blocks.get(idx, "")
-                        + rc_delta["text"]
-                    )
-            elif "toolUse" in delta:
-                tool_delta = delta["toolUse"]
-                input_str = tool_delta.get("input", "")
-                if idx not in self._self_tool_blocks:
-                    self._self_tool_blocks[idx] = {
-                        "toolUseId": None,
-                        "name": "",
-                        "input_chunks": [],
-                    }
-                self._self_tool_blocks[idx]["input_chunks"].append(input_str)
-
-        if "messageStop" in chunk:
-            msg_stop = chunk["messageStop"]
-            if "stopReason" in msg_stop:
-                self._self_stop_reason = msg_stop["stopReason"]
-
-        if "metadata" in chunk:
-            metadata = chunk["metadata"]
-            usage = metadata.get("usage", {})
-            if "inputTokens" in usage:
-                self._self_input_tokens = _safe_int(usage["inputTokens"])
-            if "outputTokens" in usage:
-                self._self_output_tokens = _safe_int(usage["outputTokens"])
-            if "cacheReadInputTokens" in usage:
-                self._self_cache_read_input_tokens = _safe_int(
-                    usage["cacheReadInputTokens"]
-                )
-            if "cacheWriteInputTokens" in usage:
-                self._self_cache_write_input_tokens = _safe_int(
-                    usage["cacheWriteInputTokens"]
-                )
+        _process_converse_event(self, chunk)
 
     def _on_stream_end(self) -> None:
         finish_reason = map_finish_reason(self._self_stop_reason)
@@ -269,10 +326,12 @@ class _BedrockInvokeModelStreamMixin:
     _self_cache_read_input_tokens: int | None
     _self_cache_write_input_tokens: int | None
     _self_accumulated_text: list[str]
-    _self_text_blocks: dict[int, str]
+    _self_text_blocks: dict[int, list[str]]
     _self_reasoning_blocks: dict[int, str]
     _self_tool_blocks: dict[int, dict[str, Any]]
-    _self_all_block_indices: list[int]
+    _self_all_block_indices: set[int]
+    _self_coalesce_text: bool
+    _self_text_run_index: int | None
 
     def _init_invoke_model_stream(
         self,
@@ -292,7 +351,9 @@ class _BedrockInvokeModelStreamMixin:
         self._self_text_blocks = {}
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
-        self._self_all_block_indices = []
+        self._self_all_block_indices = set()
+        self._self_coalesce_text = True
+        self._self_text_run_index = None
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
         raw_bytes = (
@@ -307,7 +368,6 @@ class _BedrockInvokeModelStreamMixin:
         if not _is_dict(chunk_data):
             return
 
-        # 1. Check amazon-bedrock-invocationMetrics
         metrics = chunk_data.get("amazon-bedrock-invocationMetrics")
         if _is_dict(metrics):
             if "inputTokenCount" in metrics:
@@ -317,8 +377,18 @@ class _BedrockInvokeModelStreamMixin:
                     metrics["outputTokenCount"]
                 )
 
-        # 2. Anthropic Messages format
         msg_type = chunk_data.get("type")
+        if isinstance(msg_type, str) and msg_type in _ANTHROPIC_EVENT_TYPES:
+            self._process_anthropic_event(msg_type, chunk_data)
+        elif _CONVERSE_EVENT_KEYS.intersection(chunk_data):
+            # Amazon Nova streams the Converse event shapes
+            _process_converse_event(self, chunk_data)
+        else:
+            self._process_legacy_stream_chunk(chunk_data)
+
+    def _process_anthropic_event(
+        self, msg_type: str, chunk_data: dict[str, Any]
+    ) -> None:
         if msg_type == "message_start":
             message = chunk_data.get("message", {})
             if _is_dict(message):
@@ -356,8 +426,7 @@ class _BedrockInvokeModelStreamMixin:
         elif msg_type == "content_block_start":
             if self._self_capture_content:
                 idx = chunk_data.get("index", 0)
-                if idx not in self._self_all_block_indices:
-                    self._self_all_block_indices.append(idx)
+                self._self_all_block_indices.add(idx)
                 cb = chunk_data.get("content_block", {})
                 if _is_dict(cb):
                     cb_type = cb.get("type")
@@ -368,7 +437,7 @@ class _BedrockInvokeModelStreamMixin:
                             "input_chunks": [],
                         }
                     elif cb_type == "text" and "text" in cb:
-                        self._self_text_blocks[idx] = cb["text"]
+                        self._self_text_blocks[idx] = [cb["text"]]
                     elif cb_type in ("thinking", "redacted_thinking"):
                         thinking = cb.get("thinking") or cb.get("data") or ""
                         self._self_reasoning_blocks[idx] = thinking
@@ -376,12 +445,11 @@ class _BedrockInvokeModelStreamMixin:
             delta = chunk_data.get("delta", {})
             if _is_dict(delta) and self._self_capture_content:
                 idx = chunk_data.get("index", 0)
-                if idx not in self._self_all_block_indices:
-                    self._self_all_block_indices.append(idx)
+                self._self_all_block_indices.add(idx)
                 delta_type = delta.get("type")
                 if delta_type == "text_delta" and "text" in delta:
-                    self._self_text_blocks[idx] = (
-                        self._self_text_blocks.get(idx, "") + delta["text"]
+                    self._self_text_blocks.setdefault(idx, []).append(
+                        delta["text"]
                     )
                 elif delta_type == "thinking_delta" and "thinking" in delta:
                     self._self_reasoning_blocks[idx] = (
@@ -402,8 +470,8 @@ class _BedrockInvokeModelStreamMixin:
                         delta["partial_json"]
                     )
                 elif "text" in delta:
-                    self._self_text_blocks[idx] = (
-                        self._self_text_blocks.get(idx, "") + delta["text"]
+                    self._self_text_blocks.setdefault(idx, []).append(
+                        delta["text"]
                     )
         elif msg_type == "message_delta":
             delta = chunk_data.get("delta", {})
@@ -413,7 +481,8 @@ class _BedrockInvokeModelStreamMixin:
             if _is_dict(usage) and "output_tokens" in usage:
                 self._self_output_tokens = _safe_int(usage["output_tokens"])
 
-        # 3. Legacy Claude / Titan / Llama / Mistral / Cohere stream chunks
+    def _process_legacy_stream_chunk(self, chunk_data: dict[str, Any]) -> None:
+        # Legacy Claude / Titan / Llama / Mistral / Cohere stream chunks
         if "completion" in chunk_data and isinstance(
             chunk_data["completion"], str
         ):
@@ -455,7 +524,7 @@ class _BedrockInvokeModelStreamMixin:
         elif (
             "text" in chunk_data
             and isinstance(chunk_data["text"], str)
-            and msg_type is None
+            and chunk_data.get("type") is None
         ):
             if self._self_capture_content:
                 self._self_accumulated_text.append(chunk_data["text"])
