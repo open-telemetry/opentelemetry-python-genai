@@ -432,6 +432,11 @@ def assert_all_attributes(
         == span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
     )
 
+    if operation_name == TEXT_COMPLETION_OPERATION_NAME:
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "completions"
+        )
+
     provider_name_attr_name = (
         "gen_ai.provider.name"
         if latest_experimental_enabled
