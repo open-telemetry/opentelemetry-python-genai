@@ -648,24 +648,6 @@ def _interactions_input_to_messages(
     return [InputMessage(role=Role.USER.value, parts=parts)]
 
 
-def _get_interaction_output_text(interaction: Interaction) -> str:
-    if getattr(interaction, "output_text", None):
-        return interaction.output_text
-
-    texts = []
-    if interaction.steps:
-        for step in interaction.steps:
-            if getattr(step, "type", None) == "model_output":
-                content = getattr(step, "content", None)
-                if content:
-                    for item in content:
-                        if getattr(item, "type", None) == "text" and hasattr(
-                            item, "text"
-                        ):
-                            texts.append(item.text)
-    return "".join(texts)
-
-
 # It doesn't make sense for this to be a list of OutputMessage (per semconv),
 # because this API doesn't return conversation history as output (unlike the generate_content API).
 # Model's response is returned as a list of steps:
@@ -687,9 +669,6 @@ def _interactions_response_to_messages(
                 text = item.text
                 parts.append(TextPart(content=text))
 
-    if not any(isinstance(part, TextPart) for part in parts):
-        if output_text := _get_interaction_output_text(interaction):
-            parts.append(TextPart(content=output_text))
     if not parts:
         return []
     return [
