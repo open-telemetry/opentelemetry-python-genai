@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import deque
 from typing import Any
 
 import anyio
@@ -96,6 +97,7 @@ def result(
     errors: list[str] | None = None,
     stop_reason: str | None = "end_turn",
     api_error_status: int | None = None,
+    model_usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tokens: dict[str, Any] | None = None
     if usage is not None:
@@ -126,6 +128,8 @@ def result(
         message["errors"] = errors
     if api_error_status is not None:
         message["api_error_status"] = api_error_status
+    if model_usage is not None:
+        message["modelUsage"] = model_usage
     return message
 
 
@@ -175,7 +179,7 @@ class ReplayTransport(Transport):
         self.messages = copy.deepcopy(messages)
         self.delay = delay
         self.fail_after = fail_after
-        self.pending: list[dict[str, Any]] = []
+        self.pending: deque[dict[str, Any]] = deque()
 
     async def connect(self) -> None:
         return None
@@ -200,12 +204,12 @@ class ReplayTransport(Transport):
                 if self.fail_after is not None and index >= self.fail_after:
                     raise RuntimeError("transport broke")
                 while self.pending:
-                    yield self.pending.pop(0)
+                    yield self.pending.popleft()
                 if self.delay:
                     await anyio.sleep(self.delay)
                 yield message
             while self.pending:
-                yield self.pending.pop(0)
+                yield self.pending.popleft()
 
         return gen()
 

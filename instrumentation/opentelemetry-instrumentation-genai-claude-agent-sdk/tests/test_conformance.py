@@ -21,11 +21,15 @@ from opentelemetry.test_util_genai.conformance import (
 )
 
 from .conformance.invoke_agent import InvokeAgentScenario
+from .conformance.streamed_prompt import StreamedPromptScenario
 
 
 @pytest.mark.parametrize(
     "scenario",
-    [pytest.param(InvokeAgentScenario())],
+    [
+        pytest.param(InvokeAgentScenario()),
+        pytest.param(StreamedPromptScenario()),
+    ],
     ids=lambda s: type(s).__name__,
 )
 def test_conformance(
