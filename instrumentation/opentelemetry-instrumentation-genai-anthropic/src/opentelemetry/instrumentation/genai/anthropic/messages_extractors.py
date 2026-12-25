@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import typing
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, NewType, TypeVar, cast, get_origin
 from urllib.parse import urlparse
 
 try:
@@ -51,9 +52,11 @@ if TYPE_CHECKING:
     )
     from anthropic.resources.messages import AsyncMessages, Messages
     from anthropic.types import (
+        JSONOutputFormatParam,
         Message,
         MessageParam,
         MetadataParam,
+        OutputConfigParam,
         TextBlockParam,
         ThinkingConfigParam,
         ToolChoiceParam,
@@ -61,9 +64,11 @@ if TYPE_CHECKING:
         Usage,
     )
     from anthropic.types.beta import (
+        BetaJSONOutputFormatParam,
         BetaMessage,
         BetaMessageParam,
         BetaMetadataParam,
+        BetaOutputConfigParam,
         BetaTextBlockParam,
         BetaThinkingConfigParam,
         BetaToolChoiceParam,
@@ -82,6 +87,7 @@ class MessageRequestParams:
     stop_sequences: Sequence[str] | None = None
     stream: bool | None = None
     service_tier: str | None = None
+    output_type: str | None = None
     messages: Iterable[MessageParam | BetaMessageParam] | None = None
     system: str | Iterable[TextBlockParam | BetaTextBlockParam] | None = None
     tools: Iterable[ToolUnionParam | BetaToolUnionParam] | None = None
@@ -271,8 +277,163 @@ _T = TypeVar("_T")
 _UNSET_TYPES = (NotGiven, Omit)
 
 
+def _build_type_form_types() -> tuple[type, ...]:
+    types: list[type] = [type, NewType, TypeVar]
+    type_alias_type = getattr(typing, "TypeAliasType", None)
+    if isinstance(type_alias_type, type):
+        types.append(type_alias_type)
+    try:
+        import typing_extensions  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return tuple(types)
+    ext_type_alias_type = getattr(typing_extensions, "TypeAliasType", None)
+    if (
+        isinstance(ext_type_alias_type, type)
+        and ext_type_alias_type not in types
+    ):
+        types.append(ext_type_alias_type)
+    return tuple(types)
+
+
+_OUTPUT_FORMAT_TYPE_FORMS = _build_type_form_types()
+
+
+def _typed_dict_has_key(cls: object, key: str) -> bool:
+    required: object = getattr(cls, "__required_keys__", None)
+    optional: object = getattr(cls, "__optional_keys__", None)
+    return (isinstance(required, Container) and key in required) or (
+        isinstance(optional, Container) and key in optional
+    )
+
+
+def _sdk_merges_output_format_into_output_config() -> bool:
+    """Whether the installed Anthropic SDK maps named ``output_format`` to ``output_config``.
+
+    Anthropic 0.74–0.76 sent beta ``output_format`` under the top-level
+    ``"output_format"`` body key (``OutputConfigParam`` did not exist and
+    ``BetaOutputConfigParam`` had no ``format`` field). Anthropic 0.77+ added
+    ``output_config.format`` and merges named ``output_format`` into
+    ``"output_config"``.
+    """
+    try:
+        from anthropic.types import (  # pylint: disable=import-outside-toplevel
+            OutputConfigParam as RuntimeOutputConfigParam,
+        )
+
+        if _typed_dict_has_key(RuntimeOutputConfigParam, "format"):
+            return True
+    except ImportError:
+        pass
+    try:
+        from anthropic.types.beta import (  # pylint: disable=import-outside-toplevel
+            BetaOutputConfigParam as RuntimeBetaOutputConfigParam,
+        )
+
+        return _typed_dict_has_key(RuntimeBetaOutputConfigParam, "format")
+    except ImportError:
+        return False
+
+
+_SDK_MERGES_OUTPUT_FORMAT_INTO_OUTPUT_CONFIG = (
+    _sdk_merges_output_format_into_output_config()
+)
+
+
 def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
+
+
+def _output_type_from_format_mapping(
+    format_spec: JSONOutputFormatParam
+    | BetaJSONOutputFormatParam
+    | Mapping[str, object]
+    | None,
+) -> str | None:
+    if format_spec is not None and format_spec.get("type") == "json_schema":
+        return GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    return None
+
+
+def _extract_output_type_from_config(
+    output_config: OutputConfigParam
+    | BetaOutputConfigParam
+    | Mapping[str, object]
+    | None,
+) -> str | None:
+    if not isinstance(output_config, Mapping):
+        return None
+    format_spec = _none_if_unset(output_config.get("format"))
+    if isinstance(format_spec, Mapping):
+        return _output_type_from_format_mapping(
+            cast("Mapping[str, object]", format_spec)
+        )
+    return None
+
+
+def _extract_output_type_from_output_format(
+    output_format: object | None,
+) -> str | None:
+    resolved = _none_if_unset(output_format)
+    if resolved is None:
+        return None
+    if isinstance(resolved, Mapping):
+        return _output_type_from_format_mapping(
+            cast("Mapping[str, object]", resolved)
+        )
+    if (
+        isinstance(resolved, _OUTPUT_FORMAT_TYPE_FORMS)
+        or get_origin(resolved) is not None
+    ):
+        return GenAIAttributes.GenAiOutputTypeValues.JSON.value
+    return None
+
+
+def _extract_output_type(
+    output_config: OutputConfigParam | BetaOutputConfigParam | None,
+    output_format: object | None,
+    extra_body: Mapping[object, object] | None,
+) -> str | None:
+    output_config_type = _extract_output_type_from_config(
+        _none_if_unset(output_config)
+    )
+    named_output_format_type = _extract_output_type_from_output_format(
+        output_format
+    )
+    if _SDK_MERGES_OUTPUT_FORMAT_INTO_OUTPUT_CONFIG:
+        if output_config_type is None:
+            output_config_type = named_output_format_type
+        output_format_type: str | None = None
+    else:
+        output_format_type = named_output_format_type
+
+    if extra_body is not None:
+        # The SDK strips NotGiven from extra_body before shallow-merging it
+        # over the request body, where explicit values and Omit replace the
+        # corresponding top-level key completely.
+        if "output_config" in extra_body and not isinstance(
+            extra_body["output_config"], NotGiven
+        ):
+            body_output_config = _none_if_unset(extra_body["output_config"])
+            output_config_type = (
+                _extract_output_type_from_config(
+                    cast("Mapping[str, object]", body_output_config)
+                )
+                if isinstance(body_output_config, Mapping)
+                else None
+            )
+        if "output_format" in extra_body and not isinstance(
+            extra_body["output_format"], NotGiven
+        ):
+            body_output_format = _none_if_unset(extra_body["output_format"])
+            output_format_type = (
+                _output_type_from_format_mapping(
+                    cast("Mapping[str, object]", body_output_format)
+                )
+                if isinstance(body_output_format, Mapping)
+                else None
+            )
+
+    return output_config_type or output_format_type
 
 
 def extract_params(  # pylint: disable=too-many-locals
@@ -281,6 +442,8 @@ def extract_params(  # pylint: disable=too-many-locals
     messages: Iterable[MessageParam | BetaMessageParam] | None = None,
     model: str | None = None,
     metadata: MetadataParam | BetaMetadataParam | None = None,
+    output_config: OutputConfigParam | BetaOutputConfigParam | None = None,
+    output_format: object | None = None,
     service_tier: str | None = None,
     stop_sequences: Sequence[str] | None = None,
     stream: bool | None = None,
@@ -304,9 +467,13 @@ def extract_params(  # pylint: disable=too-many-locals
     top_k = _none_if_unset(top_k)
     top_p = _none_if_unset(top_p)
     service_tier = _none_if_unset(service_tier)
+    body = (
+        cast(Mapping[object, object], extra_body)
+        if isinstance(extra_body, Mapping)
+        else None
+    )
 
-    if isinstance(extra_body, Mapping):
-        body = cast(Mapping[object, object], extra_body)
+    if body is not None:
         body_temperature = body.get("temperature")
         if (
             temperature is None
@@ -336,6 +503,8 @@ def extract_params(  # pylint: disable=too-many-locals
         if isinstance(body_service_tier, str):
             service_tier = body_service_tier
 
+    output_type = _extract_output_type(output_config, output_format, body)
+
     return MessageRequestParams(
         model=model,
         max_tokens=max_tokens,
@@ -345,6 +514,7 @@ def extract_params(  # pylint: disable=too-many-locals
         stop_sequences=stop_sequences,
         stream=stream,
         service_tier=service_tier,
+        output_type=output_type,
         messages=messages,
         system=system,
         tools=tools,

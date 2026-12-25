@@ -1009,3 +1009,226 @@ def test_beta_server_tool_parts_have_semconv_serialized_shape():
             "type": "server_tool_call_response",
         },
     ]
+
+
+def test_extract_params_output_format_forms():
+    import typing
+    from typing import NewType, TypeVar
+
+    from pydantic import BaseModel
+
+    from opentelemetry.semconv._incubating.attributes import (
+        gen_ai_attributes as GenAIAttributes,
+    )
+
+    try:
+        type_alias_cls = typing.TypeAliasType
+    except AttributeError:
+        from typing_extensions import TypeAliasType as type_alias_cls
+
+    class _Model(BaseModel):
+        greeting: str
+
+    GreetingNewType = NewType("GreetingNewType", _Model)
+    GreetingTypeAlias = type_alias_cls("GreetingTypeAlias", _Model)
+    GreetingTypeVar = TypeVar("GreetingTypeVar", bound=_Model)
+    json_schema_mapping = {
+        "type": "json_schema",
+        "schema": {"type": "object"},
+    }
+
+    for valid in (
+        _Model,
+        list[_Model],
+        GreetingNewType,
+        GreetingTypeAlias,
+        GreetingTypeVar,
+        json_schema_mapping,
+    ):
+        params = extract_params(output_format=valid)
+        assert (
+            params.output_type
+            == GenAIAttributes.GenAiOutputTypeValues.JSON.value
+        )
+
+    for invalid in (
+        None,
+        "json_schema",
+        123,
+        _Model(greeting="hi"),
+        {"type": "text"},
+        {},
+        object(),
+    ):
+        params = extract_params(output_format=invalid)
+        assert params.output_type is None
+
+
+@pytest.mark.parametrize(
+    ("merges_into_config", "output_format", "extra_body", "expected"),
+    [
+        # Anthropic 0.74-0.76: named output_format is sent under "output_format".
+        pytest.param(
+            False,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_format": None},
+            None,
+            id="legacy_mapping_cleared_by_extra_output_format_none",
+        ),
+        pytest.param(
+            False,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_format": {"type": "text"}},
+            None,
+            id="legacy_mapping_cleared_by_extra_output_format_other",
+        ),
+        pytest.param(
+            False,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_config": None},
+            "json",
+            id="legacy_mapping_preserved_when_extra_clears_output_config",
+        ),
+        pytest.param(
+            False,
+            dict,
+            {"output_format": None},
+            None,
+            id="legacy_type_cleared_by_extra_output_format_none",
+        ),
+        pytest.param(
+            False,
+            dict,
+            {"output_config": None},
+            "json",
+            id="legacy_type_preserved_when_extra_clears_output_config",
+        ),
+        pytest.param(
+            False,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {
+                "output_format": None,
+                "output_config": {
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {"type": "object"},
+                    }
+                },
+            },
+            "json",
+            id="legacy_extra_output_config_sets_json_when_format_cleared",
+        ),
+        # Anthropic 0.77+: named output_format is merged into "output_config".
+        pytest.param(
+            True,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_config": None},
+            None,
+            id="modern_mapping_cleared_by_extra_output_config_none",
+        ),
+        pytest.param(
+            True,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_config": {"effort": "low"}},
+            None,
+            id="modern_mapping_cleared_by_extra_output_config_effort",
+        ),
+        pytest.param(
+            True,
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"output_format": None},
+            "json",
+            id="modern_mapping_preserved_when_extra_clears_output_format",
+        ),
+        pytest.param(
+            True,
+            dict,
+            {"output_config": None},
+            None,
+            id="modern_type_cleared_by_extra_output_config_none",
+        ),
+        pytest.param(
+            True,
+            dict,
+            {"output_format": None},
+            "json",
+            id="modern_type_preserved_when_extra_clears_output_format",
+        ),
+        pytest.param(
+            True,
+            dict,
+            {
+                "output_config": None,
+                "output_format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object"},
+                },
+            },
+            "json",
+            id="modern_extra_output_format_sets_json_when_config_cleared",
+        ),
+    ],
+)
+def test_extract_params_extra_body_precedence_matches_sdk_body_key(
+    monkeypatch, merges_into_config, output_format, extra_body, expected
+):
+    from opentelemetry.instrumentation.genai.anthropic import (
+        messages_extractors,
+    )
+
+    monkeypatch.setattr(
+        messages_extractors,
+        "_SDK_MERGES_OUTPUT_FORMAT_INTO_OUTPUT_CONFIG",
+        merges_into_config,
+    )
+    params = extract_params(
+        output_format=output_format,
+        extra_body=extra_body,
+    )
+    assert params.output_type == expected
+
+
+def test_extract_params_extra_body_unset_sentinels(monkeypatch):
+    from anthropic import NOT_GIVEN, Omit
+
+    from opentelemetry.instrumentation.genai.anthropic import (
+        messages_extractors,
+    )
+
+    schema = {"type": "json_schema", "schema": {"type": "object"}}
+
+    monkeypatch.setattr(
+        messages_extractors,
+        "_SDK_MERGES_OUTPUT_FORMAT_INTO_OUTPUT_CONFIG",
+        True,
+    )
+    assert (
+        extract_params(
+            output_format=dict, extra_body={"output_config": Omit()}
+        ).output_type
+        is None
+    )
+    assert (
+        extract_params(
+            output_format=dict, extra_body={"output_config": NOT_GIVEN}
+        ).output_type
+        == "json"
+    )
+
+    monkeypatch.setattr(
+        messages_extractors,
+        "_SDK_MERGES_OUTPUT_FORMAT_INTO_OUTPUT_CONFIG",
+        False,
+    )
+    assert (
+        extract_params(
+            output_format=schema, extra_body={"output_format": Omit()}
+        ).output_type
+        is None
+    )
+    assert (
+        extract_params(
+            output_format=schema, extra_body={"output_format": NOT_GIVEN}
+        ).output_type
+        == "json"
+    )

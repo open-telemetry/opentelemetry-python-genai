@@ -682,12 +682,14 @@ def extract_invoke_model_response(
             _first_not_none(
                 usage.get("cache_read_input_tokens"),
                 usage.get("cacheReadInputTokens"),
+                usage.get("cacheReadInputTokenCount"),
             )
         )
         invocation.cache_write_input_tokens = _safe_int(
             _first_not_none(
                 usage.get("cache_creation_input_tokens"),
                 usage.get("cacheWriteInputTokens"),
+                usage.get("cacheWriteInputTokenCount"),
             )
         )
 
