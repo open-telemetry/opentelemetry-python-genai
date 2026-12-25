@@ -86,6 +86,15 @@ _KNOWN_PROVIDERS: dict[str, str] = {
     "watsonx": GenAiProviderNameValues.IBM_WATSONX_AI.value,
     "perplexity": GenAiProviderNameValues.PERPLEXITY.value,
     "xai": GenAiProviderNameValues.X_AI.value,
+    # LiteLLM has its own prefixes for some routes to the providers above.
+    "azure_ai": GenAiProviderNameValues.AZURE_AI_INFERENCE.value,
+    "azure_text": GenAiProviderNameValues.AZURE_AI_OPENAI.value,
+    "codestral": "mistral",
+    "cohere_chat": GenAiProviderNameValues.COHERE.value,
+    "ollama_chat": "ollama",
+    "vertex_ai_beta": GenAiProviderNameValues.GCP_VERTEX_AI.value,
+    "watsonx_text": GenAiProviderNameValues.IBM_WATSONX_AI.value,
+    "moonshot": "moonshot_ai",
 }
 
 
