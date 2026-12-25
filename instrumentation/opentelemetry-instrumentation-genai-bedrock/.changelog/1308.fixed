@@ -1,0 +1,1 @@
+Record the output message, finish reason and response id for non streaming `invoke_model` responses from Cohere Command R and R+.
