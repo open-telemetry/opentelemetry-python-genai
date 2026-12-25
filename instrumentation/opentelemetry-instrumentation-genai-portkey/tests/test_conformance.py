@@ -23,6 +23,7 @@ from opentelemetry.test_util_genai.conformance import (
     run_conformance,
 )
 
+from .conformance.embedding import EmbeddingScenario
 from .conformance.inference import InferenceScenario
 from .conformance.inference_streaming import InferenceStreamingScenario
 from .conformance.tool_calling import ToolCallingScenario
@@ -31,6 +32,7 @@ from .conformance.tool_calling import ToolCallingScenario
 @pytest.mark.parametrize(
     "scenario",
     [
+        EmbeddingScenario(),
         InferenceScenario(),
         InferenceStreamingScenario(),
         ToolCallingScenario(),

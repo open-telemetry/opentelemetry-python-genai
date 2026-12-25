@@ -40,6 +40,12 @@ Usage
         variables={"user_input": "Hello!"},
     )
 
+    # Embeddings example
+    embedding_response = client.embeddings.create(
+        model="text-embedding-3-small",
+        input="Hello!",
+    )
+
 Configuration
 -------------
 
@@ -47,7 +53,8 @@ Token Usage
 ***********
 
 Chat and prompt completions record detailed usage when Portkey returns it,
-for synchronous, asynchronous, and streaming calls:
+for synchronous, asynchronous, and streaming calls (embeddings record
+``gen_ai.usage.input_tokens`` and embedding metrics):
 
 - ``usage.prompt_tokens_details.cache_write_tokens`` records
   ``gen_ai.usage.cache_write.input_tokens``, falling back to

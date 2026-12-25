@@ -16,7 +16,10 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.genai.invocation import InferenceInvocation
+from opentelemetry.util.genai.invocation import (
+    EmbeddingInvocation,
+    InferenceInvocation,
+)
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -34,7 +37,14 @@ from opentelemetry.util.genai.types import (
 from opentelemetry.util.genai.utils import decode_base64, image_from_url
 
 if TYPE_CHECKING:
-    from portkey_ai import AsyncPortkey, Portkey
+    from portkey_ai.api_resources.apis.embeddings import (
+        AsyncEmbeddings,
+        Embeddings,
+    )
+    from portkey_ai.api_resources.base_client import APIClient, AsyncAPIClient
+    from portkey_ai.api_resources.types.embeddings_type import (
+        CreateEmbeddingResponse,
+    )
 
 
 # Mapping from Portkey ``provider`` values to the well-known
@@ -99,17 +109,21 @@ def is_streaming(kwargs: dict[str, Any]) -> bool:
     return bool(stream)
 
 
-def get_provider(client_instance: Portkey | AsyncPortkey) -> str:
+def get_provider(
+    client_instance: APIClient | AsyncAPIClient,
+    *,
+    default: str = "portkey",
+) -> str:
     """Derive the provider name from the Portkey client instance."""
     provider = getattr(client_instance, "provider", None)
     if provider and isinstance(provider, str):
         provider_lower = provider.lower()
         return _PROVIDER_NAME_OVERRIDES.get(provider_lower, provider_lower)
-    return "portkey"
+    return default
 
 
 def get_server_address_and_port(
-    client_instance: Portkey | AsyncPortkey,
+    client_instance: APIClient | AsyncAPIClient,
 ) -> tuple[str | None, int | None]:
     """Extract the server host and port from client base_url."""
     base_url = getattr(client_instance, "base_url", None)
@@ -447,6 +461,82 @@ def create_inference_invocation(
 
     _apply_request_parameters(invocation, kwargs)
     return invocation
+
+
+def create_embedding_invocation(
+    handler: TelemetryHandler,
+    instance: Embeddings | AsyncEmbeddings,
+    kwargs: Mapping[str, object],
+) -> EmbeddingInvocation:
+    """Create an EmbeddingInvocation for an embeddings request."""
+    client = instance._client
+    provider = get_provider(client, default="unknown")
+    address, port = get_server_address_and_port(client)
+
+    model = get_value(kwargs.get("model"))
+    request_model = (
+        model if isinstance(model, str) and model else "portkey-default"
+    )
+
+    invocation = handler.embedding(
+        provider=provider,
+        request_model=request_model,
+        server_address=address,
+        server_port=port,
+        _attach_to_context=False,
+    )
+
+    dimensions = _as_int(get_value(kwargs.get("dimensions")))
+    if dimensions is not None and dimensions > 0:
+        invocation.dimension_count = dimensions
+
+    encoding_format = get_value(kwargs.get("encoding_format"))
+    if isinstance(encoding_format, str) and encoding_format:
+        invocation.encoding_formats = [encoding_format]
+
+    return invocation
+
+
+def set_embedding_response_properties(
+    invocation: EmbeddingInvocation,
+    result: CreateEmbeddingResponse,
+) -> None:
+    """Populate invocation attributes from an embeddings response."""
+    # portkey-ai 1.x returns GenericResponse without default optional fields,
+    # so read response fields via get_property_value.
+    model = get_property_value(result, "model")
+    if isinstance(model, str) and model:
+        invocation.response_model_name = model
+
+    data = get_property_value(result, "data")
+    if isinstance(data, Sequence) and not isinstance(
+        data, (str, bytes, bytearray)
+    ):
+        data_seq = cast("Sequence[object]", data)
+        if len(data_seq) > 0:
+            embedding = get_property_value(data_seq[0], "embedding")
+            if isinstance(embedding, str):
+                decoded = decode_base64(embedding)
+                if (
+                    decoded is not None
+                    and len(decoded) > 0
+                    and len(decoded) % 4 == 0
+                ):
+                    invocation.dimension_count = len(decoded) // 4
+            elif isinstance(embedding, Sequence) and not isinstance(
+                embedding, (bytes, bytearray)
+            ):
+                embedding_seq = cast("Sequence[object]", embedding)
+                if len(embedding_seq) > 0:
+                    invocation.dimension_count = len(embedding_seq)
+
+    usage = get_property_value(result, "usage")
+    if usage is not None:
+        prompt_tokens = _get_token_count(usage, "prompt_tokens")
+        if prompt_tokens is None:
+            prompt_tokens = _get_token_count(usage, "total_tokens")
+        if prompt_tokens is not None:
+            invocation.input_tokens = prompt_tokens
 
 
 _SERVICE_TIER_HEADER = "x-gemini-service-tier"
