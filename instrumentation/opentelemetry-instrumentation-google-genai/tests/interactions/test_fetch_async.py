@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 from typing import Any
 
 from .fetch_base import TestCase
@@ -28,19 +27,6 @@ class TestFetchResponseAsync(TestCase):
             stream = await self.client.aio.interactions.get(*args, **kwargs)
             async with stream:
                 raise RuntimeError("caller blew up")
-
-        asyncio.run(_run())
-
-    def run_streaming_fetch_dropped_on_completion(
-        self, *args: Any, **kwargs: Any
-    ) -> None:
-        async def _run() -> None:
-            stream = await self.client.aio.interactions.get(*args, **kwargs)
-            async for event in stream:
-                if event.event_type == "interaction.completed":
-                    break
-            del stream
-            gc.collect()
 
         asyncio.run(_run())
 

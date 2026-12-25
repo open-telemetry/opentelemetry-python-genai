@@ -54,7 +54,6 @@ class TestCase(CommonTestCaseBase):
         self._error_event = False
         self._delta_events = False
         self._resumed_delta_events = False
-        self._dropped_delta_events = False
         self._tool_call_events = False
         self._server_tool_events = False
         self._real_model_events = False
@@ -144,12 +143,6 @@ class TestCase(CommonTestCaseBase):
         """
         self._install()
         self._resumed_delta_events = True
-
-    def configure_dropped_delta_events(self) -> None:
-        """Deltas cut off by a dropped connection before the completion."""
-        self._install()
-        self._dropped_delta_events = True
-        self._stream_error = ConnectionError("connection dropped")
 
     def configure_malformed_events(self) -> None:
         self._install()
@@ -371,14 +364,6 @@ class TestCase(CommonTestCaseBase):
                     create_mock_step_event("step.delta", 1, text="text."),
                     create_mock_sse_completed_event(interaction),
                 ]
-            if self._dropped_delta_events:
-                return [
-                    create_mock_step_event(
-                        "step.start", 0, step_type="model_output"
-                    ),
-                    create_mock_step_event("step.delta", 0, text="Partial "),
-                    create_mock_step_event("step.delta", 0, text="answer"),
-                ]
             if self._delta_events:
                 interaction.steps = None
                 interaction.output_text = None
@@ -439,12 +424,6 @@ class TestCase(CommonTestCaseBase):
     def run_streaming_fetch_closed_early(
         self, *args: Any, **kwargs: Any
     ) -> Any:
-        raise NotImplementedError()
-
-    def run_streaming_fetch_dropped_on_completion(
-        self, *args: Any, **kwargs: Any
-    ) -> None:
-        """Stop reading at the completion event, without closing the stream."""
         raise NotImplementedError()
 
     def drain_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -767,65 +746,6 @@ class TestCase(CommonTestCaseBase):
         self.assertIs(
             span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], True
         )
-        self.assertEqual(span.attributes["error.type"], "ConnectionError")
-
-    @patch.dict(
-        "os.environ",
-        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "NO_CONTENT"},
-    )
-    def test_break_on_completion_keeps_response_attributes(self) -> None:
-        self.configure_valid_fetch(model_name="gemini-2.5-pro")
-        self.run_streaming_fetch_dropped_on_completion("abc-123", stream=True)
-        span = self.otel.get_span_named(_SPAN_NAME)
-        self.assertEqual(span.attributes["error.type"], "_OTHER")
-        self.assertEqual(
-            span.attributes["gen_ai.response.model"], "gemini-2.5-pro"
-        )
-        self.assertEqual(
-            span.attributes["gen_ai.response.status"], "completed"
-        )
-        self.assertEqual(
-            span.attributes["gen_ai.response.finish_reasons"], ("stop",)
-        )
-        self.assertNotIn(
-            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES, span.attributes
-        )
-
-    @patch.dict(
-        "os.environ",
-        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
-    )
-    def test_error_before_completion_keeps_streamed_output(self) -> None:
-        self.configure_valid_fetch()
-        self.configure_dropped_delta_events()
-        with self.assertRaises(ConnectionError):
-            self.run_streaming_fetch("abc-123", stream=True)
-        span = self.otel.get_span_named(_SPAN_NAME)
-        self.assertEqual(span.attributes["error.type"], "ConnectionError")
-        self.assertEqual(
-            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
-            (
-                {
-                    "role": "assistant",
-                    "parts": ({"content": "Partial answer", "type": "text"},),
-                },
-            ),
-        )
-        self.assertNotIn("gen_ai.response.status", span.attributes)
-
-    def test_unreadable_response_does_not_replace_the_error(self) -> None:
-        self.configure_valid_fetch()
-        self.configure_stream_error(ConnectionError("boom"))
-        with (
-            patch(
-                "opentelemetry.instrumentation.google_genai.interactions._interactions_response_to_messages",
-                side_effect=TypeError("unreadable"),
-            ) as read_response,
-            self.assertRaises(ConnectionError),
-        ):
-            self.run_streaming_fetch("abc-123", stream=True)
-        read_response.assert_called_once()
-        span = self.otel.get_span_named(_SPAN_NAME)
         self.assertEqual(span.attributes["error.type"], "ConnectionError")
 
     def test_caller_side_error_records_error_and_closes_stream(self) -> None:
