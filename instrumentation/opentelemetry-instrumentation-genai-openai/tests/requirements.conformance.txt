@@ -1,8 +1,0 @@
--r requirements.latest.txt
-# Scenarios in conformance/conformance.yaml run under `opentelemetry-instrument`
-# with the runner and GenAI domain from open-telemetry/semantic-conventions-conformance.
-# genai-conformance depends on the mock server, which isn't on PyPI either.
-opentelemetry-distro >= 0.67b0, <1
-opentelemetry-conformance[pytest] @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@952eb418ccab35686f22166e26757d9643b49e50#subdirectory=tools/runner
-opentelemetry-genai-mock-server @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@952eb418ccab35686f22166e26757d9643b49e50#subdirectory=tools/gen-ai/mock-server
-genai-conformance @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@952eb418ccab35686f22166e26757d9643b49e50#subdirectory=tools/gen-ai/runner

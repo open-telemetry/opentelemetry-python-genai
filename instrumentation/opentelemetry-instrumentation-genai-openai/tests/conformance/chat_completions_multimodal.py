@@ -18,7 +18,9 @@ OpenAI().chat.completions.create(
                 {"type": "text", "text": "What is in this image?"},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{_REAL_PNG_B64}"},
+                    "image_url": {
+                        "url": f"data:image/png;base64,{_REAL_PNG_B64}"
+                    },
                 },
             ],
         }

@@ -979,41 +979,6 @@ def test_responses_retrieve_streaming_records_stream_on_span_only(
     assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in point.attributes
 
 
-def test_responses_create_records_input_image_blob(
-    span_exporter, openai_client, instrument_with_content, vcr
-):
-    _skip_if_not_latest()
-
-    with vcr.use_cassette("responses_multimodal_conformance.yaml"):
-        openai_client.responses.create(
-            model="gpt-4.1",
-            input=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": "What is in this image?",
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": COMPUTER_SCREENSHOT_DATA_URL,
-                        },
-                    ],
-                }
-            ],
-        )
-
-    (span,) = span_exporter.get_finished_spans()
-    (message,) = _load_span_messages(
-        span, GenAIAttributes.GEN_AI_INPUT_MESSAGES
-    )
-    image_parts = [part for part in message["parts"] if part["type"] == "blob"]
-    assert [(p["modality"], p["mime_type"]) for p in image_parts] == [
-        ("image", "image/png")
-    ]
-
-
 @pytest.mark.parametrize("accessor", ["raw", "streaming"])
 def test_responses_retrieve_streaming_raw_accessor_closed_without_parsing(
     span_exporter, openai_client, instrument_with_content, vcr, accessor

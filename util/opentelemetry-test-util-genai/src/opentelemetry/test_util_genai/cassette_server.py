@@ -61,7 +61,9 @@ class _ConcatenatingPersister:
     def save_cassette(
         cassette_path: str, cassette_dict: Any, serializer: Any
     ) -> None:
-        raise RuntimeError(f"replay never records, but {cassette_path} was saved")
+        raise RuntimeError(
+            f"replay never records, but {cassette_path} was saved"
+        )
 
 
 class _Replayer:
@@ -139,7 +141,7 @@ def _handler(replayer: _Replayer) -> type[BaseHTTPRequestHandler]:
                 message.encode("utf-8"),
             )
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             _logger.info(format, *args)
 
         do_GET = _handle
