@@ -49,6 +49,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     raw_usage_matches_message_usage,
     raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
+    resolve_server_address_and_port,
     response_fields_from_generation,
     response_id_fallback_from_generation,
     to_input_messages,
@@ -790,6 +791,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if "ls_max_tokens" in metadata:
                 max_tokens = metadata.get("ls_max_tokens")
 
+        server_address, server_port = resolve_server_address_and_port(
+            serialized
+        )
         parent_context = self._invocation_manager.get_parent_context(
             parent_run_id
         )
@@ -800,6 +804,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             provider,
             request_model=request_model,
             operation_name=operation_name,
+            server_address=server_address,
+            server_port=server_port,
             context=parent_context,
             conversation_id=_conversation_id(metadata),
             _attach_to_context=False,

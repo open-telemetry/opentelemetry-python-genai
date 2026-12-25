@@ -35,7 +35,6 @@ class TextCompletionStreamingScenario(Scenario):
         "gen_ai.client.inference.time_to_first_chunk",
         "gen_ai.client.inference.time_per_output_chunk",
     )
-    # langchain can't populate server.address on text_completion spans.
     # langchain-openai's completion stream keeps only text and finish_reason
     # from each chunk, so the response id, response model and usage never
     # reach the callbacks.
@@ -45,7 +44,6 @@ class TextCompletionStreamingScenario(Scenario):
             message_substring=attribute,
         )
         for attribute in (
-            "server.address",
             "gen_ai.response.id",
             "gen_ai.response.model",
             "gen_ai.usage.input_tokens",
