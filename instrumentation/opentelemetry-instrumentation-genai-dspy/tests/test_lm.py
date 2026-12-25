@@ -11,7 +11,6 @@ import threading
 from collections.abc import Mapping
 from contextlib import closing
 from typing import Any
-from unittest import mock
 
 import dspy
 import pytest
@@ -53,16 +52,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
-
-_USES_CUSTOM_ENGINE = not hasattr(dspy.BaseLM, "forward")
-
-
-class AttrDict(dict):
-    """Dictionary supporting attribute access for cross-DSPy-version compatibility."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.__dict__ = self
 
 
 def _build_lm15_usage(usage_spec: Mapping[str, Any] | object) -> Any:
@@ -188,23 +177,14 @@ class FakeLM(dspy.LM):
     ) -> None:
         self._responses = list(responses or ["Paris"])
         self._idx = 0
-        if _USES_CUSTOM_ENGINE:
-            kwargs.pop("api_key", None)
-            kwargs.setdefault("cache", False)
-            super().__init__(
-                model=model,
-                model_type=model_type,
-                engine=_ScriptedEngine(self._complete_lm15),
-                async_engine=_ScriptedAsyncEngine(self._complete_lm15),
-                **kwargs,
-            )
-        else:
-            super().__init__(
-                model=model,
-                api_key="fake-api-key",
-                model_type=model_type,
-                **kwargs,
-            )
+        kwargs.setdefault("cache", False)
+        super().__init__(
+            model=model,
+            model_type=model_type,
+            engine=_ScriptedEngine(self._complete_lm15),
+            async_engine=_ScriptedAsyncEngine(self._complete_lm15),
+            **kwargs,
+        )
 
     def _next_usage_spec(self) -> Mapping[str, Any] | object:
         return {
@@ -233,34 +213,6 @@ class FakeLM(dspy.LM):
             usage=_build_lm15_usage(usage_spec),
             provider_data=provider_data,
         )
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        resp_text = self._responses[self._idx % len(self._responses)]
-        self._idx += 1
-        choice = AttrDict(
-            {
-                "message": AttrDict(
-                    {
-                        "content": str(resp_text),
-                        "role": "assistant",
-                        "reasoning_content": None,
-                        "tool_calls": None,
-                    }
-                ),
-                "finish_reason": "stop",
-            }
-        )
-        return AttrDict(
-            {
-                "choices": [choice],
-                "model": "gpt-4o-2024-05-13",
-                "id": "chatcmpl-123",
-                "usage": self._next_usage_spec(),
-            }
-        )
-
-    async def aforward(self, *args: Any, **kwargs: Any) -> Any:
-        return self.forward(*args, **kwargs)
 
 
 def test_lm_call_sync_prompt(
@@ -323,17 +275,12 @@ def test_lm_call_sync_messages(
         content_capture="SPAN_ONLY",
     ):
         lm = FakeLM(responses=["Berlin"])
-        if _USES_CUSTOM_ENGINE:
-            res = lm(
-                dspy.lm15.Request(
-                    model=lm.model,
-                    messages=[dspy.lm15.Message.user("Capital of Germany?")],
-                )
+        res = lm(
+            dspy.lm15.Request(
+                model=lm.model,
+                messages=[dspy.lm15.Message.user("Capital of Germany?")],
             )
-        else:
-            res = lm(
-                messages=[{"role": "user", "content": "Capital of Germany?"}]
-            )
+        )
 
     assert res is not None
 
@@ -360,23 +307,6 @@ async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
     meter_provider: MeterProvider,
     span_exporter,
 ) -> None:
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "audio",
-                    "data": "aGVsbG8=",
-                    "media_type": "audio/wav",
-                },
-                {
-                    "type": "video",
-                    "data": "aGVsbG8=",
-                    "media_type": "video/mp4",
-                },
-            ],
-        }
-    ]
     with instrument(
         DSPyInstrumentor(),
         tracer_provider=tracer_provider,
@@ -385,28 +315,23 @@ async def test_lm_inline_audio_video_exported_as_contentless_blob_parts(
         content_capture="SPAN_ONLY" if capture_content else "NO_CONTENT",
     ):
         lm = FakeLM(responses=["Described"])
-        if _USES_CUSTOM_ENGINE:
-            request = dspy.lm15.Request(
-                model=lm.model,
-                messages=[
-                    dspy.lm15.Message(
-                        role="user",
-                        parts=[
-                            dspy.lm15.AudioPart(
-                                data="aGVsbG8=", media_type="audio/wav"
-                            ),
-                            dspy.lm15.VideoPart(
-                                data="aGVsbG8=", media_type="video/mp4"
-                            ),
-                        ],
-                    )
-                ],
-            )
-            res = await lm.acall(request) if asynchronous else lm(request)
-        elif asynchronous:
-            res = await lm.acall(messages=messages)
-        else:
-            res = lm(messages=messages)
+        request = dspy.lm15.Request(
+            model=lm.model,
+            messages=[
+                dspy.lm15.Message(
+                    role="user",
+                    parts=[
+                        dspy.lm15.AudioPart(
+                            data="aGVsbG8=", media_type="audio/wav"
+                        ),
+                        dspy.lm15.VideoPart(
+                            data="aGVsbG8=", media_type="video/mp4"
+                        ),
+                    ],
+                )
+            ],
+        )
+        res = await lm.acall(request) if asynchronous else lm(request)
 
     assert res is not None
     (span,) = span_exporter.get_finished_spans()
@@ -467,24 +392,16 @@ def test_lm_call_request_parameters(
     assert span.attributes[GenAI.GEN_AI_REQUEST_CHOICE_COUNT] == 2
 
 
-def _make_request(lm: FakeLM, **kwargs: Any) -> Any:
-    if hasattr(dspy, "lm15"):
-        return dspy.lm15.Request(
-            model=lm.model,
-            messages=[
-                dspy.lm15.Message(
-                    role="user",
-                    parts=[dspy.lm15.TextPart(text="Capital of France?")],
-                )
-            ],
-            config=dspy.lm15.Config(**kwargs),
-        )
-    from dspy.clients.base_lm import LMRequest
-
-    return LMRequest.from_call(
+def _make_request(lm: FakeLM, **kwargs: Any) -> dspy.lm15.Request:
+    return dspy.lm15.Request(
         model=lm.model,
-        prompt="Capital of France?",
-        **kwargs,
+        messages=[
+            dspy.lm15.Message(
+                role="user",
+                parts=[dspy.lm15.TextPart(text="Capital of France?")],
+            )
+        ],
+        config=dspy.lm15.Config(**kwargs),
     )
 
 
@@ -528,32 +445,17 @@ async def test_explicit_request_parameters(
         lm = FakeLM(temperature=0.9, max_tokens=100)
         request = _make_request(lm, **{parameter: value})
 
-        if _USES_CUSTOM_ENGINE:
-            if use_async:
-                await lm.acall(request=request)
-                recorded_request = lm.async_engine.requests[-1]
-            else:
-                lm(request=request)
-                recorded_request = lm.engine.requests[-1]
-            assert getattr(recorded_request.config, parameter) == value
+        if use_async:
+            await lm.acall(request=request)
+            recorded_request = lm.async_engine.requests[-1]
         else:
-            method = "aforward" if use_async else "forward"
-            with mock.patch.object(
-                lm, method, wraps=getattr(lm, method)
-            ) as forward:
-                if use_async:
-                    await lm.acall(request=request)
-                else:
-                    lm(request=request)
-            expected_kwarg = forward.call_args.kwargs.get(
-                parameter
-            ) or forward.call_args.kwargs.get("max_completion_tokens")
-            assert expected_kwarg == value
+            lm(request=request)
+            recorded_request = lm.engine.requests[-1]
+        assert getattr(recorded_request.config, parameter) == value
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[attribute] == value
-    if _USES_CUSTOM_ENGINE:
-        assert unset_attribute not in span.attributes
+    assert unset_attribute not in span.attributes
     input_messages = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
     assert len(input_messages) == 1
     assert input_messages[0]["role"] == "user"
@@ -585,22 +487,17 @@ def test_lm_call_typed_response(
                 "completion_tokens_details": {"audio_tokens": 3},
             },
         )
-        if hasattr(dspy, "lm15"):
-            req = dspy.lm15.Request(
-                model="openai/gpt-4o",
-                messages=[
-                    dspy.lm15.Message(
-                        role="user",
-                        parts=[dspy.lm15.TextPart(text="Capital of Italy?")],
-                    )
-                ],
-            )
-            res = lm(req)
-            assert hasattr(res, "text") or hasattr(res, "outputs")
-        else:
-            with dspy.context(experimental=True):
-                res = lm("Capital of Italy?")
-            assert hasattr(res, "outputs")
+        req = dspy.lm15.Request(
+            model="openai/gpt-4o",
+            messages=[
+                dspy.lm15.Message(
+                    role="user",
+                    parts=[dspy.lm15.TextPart(text="Capital of Italy?")],
+                )
+            ],
+        )
+        res = lm(req)
+        assert res.text == "Rome"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -714,36 +611,29 @@ def test_lm_call_error(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
 ) -> None:
-    if _USES_CUSTOM_ENGINE:
-        from dspy.utils.exceptions import LMUnexpectedError
+    from dspy.utils.exceptions import LMUnexpectedError
 
-        def _fail(_request: Any) -> Any:
-            raise RuntimeError("Model unreachable")
+    def _fail(_request: Any) -> Any:
+        raise RuntimeError("Model unreachable")
 
-        lm = dspy.LM(
-            "openai/gpt-4o",
-            engine=_ScriptedEngine(_fail),
-            num_retries=0,
-            cache=False,
-        )
-        with pytest.raises(LMUnexpectedError, match="Model unreachable"):
-            lm("Hello")
-        expected_error_type = "dspy.utils.exceptions.LMUnexpectedError"
-    else:
-        lm = FakeLM()
-        with mock.patch.object(
-            lm, "forward", side_effect=RuntimeError("Model unreachable")
-        ):
-            with pytest.raises(RuntimeError, match="Model unreachable"):
-                lm("Hello")
-        expected_error_type = "RuntimeError"
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        engine=_ScriptedEngine(_fail),
+        num_retries=0,
+        cache=False,
+    )
+    with pytest.raises(LMUnexpectedError, match="Model unreachable"):
+        lm("Hello")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
 
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[error_attributes.ERROR_TYPE] == expected_error_type
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == "dspy.utils.exceptions.LMUnexpectedError"
+    )
 
 
 @pytest.mark.anyio
@@ -792,17 +682,12 @@ async def test_lm_acall_async_messages(
         content_capture="SPAN_ONLY",
     ):
         lm = FakeLM(responses=["London"])
-        if _USES_CUSTOM_ENGINE:
-            res = await lm.acall(
-                dspy.lm15.Request(
-                    model=lm.model,
-                    messages=[dspy.lm15.Message.user("Capital of UK?")],
-                )
+        res = await lm.acall(
+            dspy.lm15.Request(
+                model=lm.model,
+                messages=[dspy.lm15.Message.user("Capital of UK?")],
             )
-        else:
-            res = await lm.acall(
-                messages=[{"role": "user", "content": "Capital of UK?"}]
-            )
+        )
 
     assert res is not None
 
@@ -829,22 +714,17 @@ async def test_lm_acall_async_typed_response(
             "completion_tokens_details": {"audio_tokens": 3},
         },
     )
-    if hasattr(dspy, "lm15"):
-        req = dspy.lm15.Request(
-            model="openai/gpt-4o",
-            messages=[
-                dspy.lm15.Message(
-                    role="user",
-                    parts=[dspy.lm15.TextPart(text="Capital of Canada?")],
-                )
-            ],
-        )
-        res = await lm.acall(req)
-        assert hasattr(res, "text") or hasattr(res, "outputs")
-    else:
-        with dspy.context(experimental=True):
-            res = await lm.acall("Capital of Canada?")
-        assert hasattr(res, "outputs")
+    req = dspy.lm15.Request(
+        model="openai/gpt-4o",
+        messages=[
+            dspy.lm15.Message(
+                role="user",
+                parts=[dspy.lm15.TextPart(text="Capital of Canada?")],
+            )
+        ],
+    )
+    res = await lm.acall(req)
+    assert res.text == "Ottawa"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -862,37 +742,30 @@ async def test_lm_acall_async_error(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
 ) -> None:
-    if _USES_CUSTOM_ENGINE:
-        from dspy.utils.exceptions import LMUnexpectedError
+    from dspy.utils.exceptions import LMUnexpectedError
 
-        async def _afail(_request: Any) -> Any:
-            raise ConnectionError("Network timeout")
+    async def _afail(_request: Any) -> Any:
+        raise ConnectionError("Network timeout")
 
-        lm = dspy.LM(
-            "openai/gpt-4o",
-            engine=_ScriptedEngine(lambda _req: None),
-            async_engine=_ScriptedAsyncEngine(_afail),
-            num_retries=0,
-            cache=False,
-        )
-        with pytest.raises(LMUnexpectedError, match="Network timeout"):
-            await lm.acall("Hello")
-        expected_error_type = "dspy.utils.exceptions.LMUnexpectedError"
-    else:
-        lm = FakeLM()
-        with mock.patch.object(
-            lm, "aforward", side_effect=ConnectionError("Network timeout")
-        ):
-            with pytest.raises(ConnectionError, match="Network timeout"):
-                await lm.acall("Hello")
-        expected_error_type = "ConnectionError"
+    lm = dspy.LM(
+        "openai/gpt-4o",
+        engine=_ScriptedEngine(lambda _req: None),
+        async_engine=_ScriptedAsyncEngine(_afail),
+        num_retries=0,
+        cache=False,
+    )
+    with pytest.raises(LMUnexpectedError, match="Network timeout"):
+        await lm.acall("Hello")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
 
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[error_attributes.ERROR_TYPE] == expected_error_type
+    assert (
+        span.attributes[error_attributes.ERROR_TYPE]
+        == "dspy.utils.exceptions.LMUnexpectedError"
+    )
 
 
 def test_lm_content_capture_disabled(
@@ -925,12 +798,7 @@ def test_dummy_lm_not_instrumented(
 ) -> None:
     dummy = DummyLM([{"answer": "Paris"}])
     res = dummy("What is the capital of France?")
-    expected = (
-        ["<answer>\nParis\n</answer>"]
-        if _USES_CUSTOM_ENGINE
-        else ["[[ ## answer ## ]]\nParis"]
-    )
-    assert res == expected
+    assert res == ["<answer>\nParis\n</answer>"]
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 0
@@ -1026,74 +894,35 @@ def test_extract_message_rich_parts() -> None:
         ToolCallResponsePart,
     )
 
-    # 1. Tool result message dict
+    # 1. Tool result message
     tool_msg = _extract_single_message(
-        {"role": "tool", "tool_call_id": "call_123", "content": "42"}
+        dspy.lm15.Message(
+            role="tool",
+            parts=[
+                dspy.lm15.ToolResultPart(
+                    id="call_123", content=[dspy.lm15.TextPart(text="42")]
+                )
+            ],
+        )
     )
     assert tool_msg is not None
     assert tool_msg.role == "tool"
     assert len(tool_msg.parts) == 1
     assert isinstance(tool_msg.parts[0], ToolCallResponsePart)
     assert tool_msg.parts[0].id == "call_123"
-    assert tool_msg.parts[0].response == "42"
+    assert tool_msg.parts[0].response == (dspy.lm15.TextPart(text="42"),)
 
-    # 2. Assistant message dict with tool calls and reasoning
-    asst_msg = _extract_single_message(
-        {
-            "role": "assistant",
-            "content": "Let me check.",
-            "reasoning_content": "Thinking about the question...",
-            "tool_calls": [
-                {
-                    "id": "call_abc",
-                    "type": "function",
-                    "function": {
-                        "name": "lookup",
-                        "arguments": '{"query": "weather"}',
-                    },
-                }
-            ],
-        }
+    # 2. Message object with thinking and tool call
+    lm_msg = dspy.lm15.Message(
+        role="assistant",
+        parts=[
+            dspy.lm15.ThinkingPart(text="Analyzing request"),
+            dspy.lm15.ToolCallPart(
+                id="call_99", name="fetch", input={"id": 1}
+            ),
+            dspy.lm15.TextPart(text="Done"),
+        ],
     )
-    assert asst_msg is not None
-    assert asst_msg.role == "assistant"
-    assert len(asst_msg.parts) == 3
-    assert isinstance(asst_msg.parts[0], ToolCallRequestPart)
-    assert asst_msg.parts[0].name == "lookup"
-    assert asst_msg.parts[0].arguments == {"query": "weather"}
-    assert isinstance(asst_msg.parts[1], ReasoningPart)
-    assert asst_msg.parts[1].content == "Thinking about the question..."
-    assert isinstance(asst_msg.parts[2], TextPart)
-    assert asst_msg.parts[2].content == "Let me check."
-
-    # 3. LMMessage / Message object with thinking and tool call
-    if hasattr(dspy, "lm15"):
-        lm_msg = dspy.lm15.Message(
-            role="assistant",
-            parts=[
-                dspy.lm15.ThinkingPart(text="Analyzing request"),
-                dspy.lm15.ToolCallPart(
-                    id="call_99", name="fetch", input={"id": 1}
-                ),
-                dspy.lm15.TextPart(text="Done"),
-            ],
-        )
-    else:
-        from dspy.core.types import (
-            LMMessage,
-            LMTextPart,
-            LMThinkingPart,
-            LMToolCallPart,
-        )
-
-        lm_msg = LMMessage(
-            role="assistant",
-            parts=[
-                LMThinkingPart(text="Analyzing request"),
-                LMToolCallPart(id="call_99", name="fetch", args={"id": 1}),
-                LMTextPart(text="Done"),
-            ],
-        )
     extracted_lm_msg = _extract_single_message(lm_msg)
     assert extracted_lm_msg is not None
     assert len(extracted_lm_msg.parts) == 3
@@ -1102,46 +931,30 @@ def test_extract_message_rich_parts() -> None:
     assert isinstance(extracted_lm_msg.parts[1], ToolCallRequestPart)
     assert extracted_lm_msg.parts[1].id == "call_99"
     assert extracted_lm_msg.parts[1].name == "fetch"
+    assert extracted_lm_msg.parts[1].arguments == {"id": 1}
     assert isinstance(extracted_lm_msg.parts[2], TextPart)
     assert extracted_lm_msg.parts[2].content == "Done"
 
-    # 4. extract_lm_output_messages with LMResponse / Response
-    if hasattr(dspy, "lm15"):
-        lm_resp = dspy.lm15.Response(
-            id="chatcmpl-123",
-            model="gpt-4o",
-            message=dspy.lm15.Message(
-                role="assistant",
-                parts=[
-                    dspy.lm15.ThinkingPart(text="Output thinking"),
-                    dspy.lm15.TextPart(text="Result text"),
-                    dspy.lm15.ToolCallPart(
-                        id="call_out", name="calc", input={"a": 2}
-                    ),
-                ],
-            ),
-            finish_reason="tool_call",
-            usage=dspy.lm15.Usage(
-                input_tokens=10, output_tokens=5, total_tokens=15
-            ),
-        )
-    else:
-        from dspy.core.types import (
-            LMResponse,
-            LMThinkingPart,
-            LMToolCallPart,
-        )
-
-        lm_resp = LMResponse.from_text("Result text")
-        lm_resp.outputs[0].parts.insert(
-            0, LMThinkingPart(text="Output thinking")
-        )
-        lm_resp.outputs[0].parts.append(
-            LMToolCallPart(id="call_out", name="calc", args={"a": 2})
-        )
-    output_msgs = extract_lm_output_messages(
-        lm_resp, finish_reason="tool_calls"
+    # 3. extract_lm_output_messages with Response
+    lm_resp = dspy.lm15.Response(
+        id="chatcmpl-123",
+        model="gpt-4o",
+        message=dspy.lm15.Message(
+            role="assistant",
+            parts=[
+                dspy.lm15.ThinkingPart(text="Output thinking"),
+                dspy.lm15.TextPart(text="Result text"),
+                dspy.lm15.ToolCallPart(
+                    id="call_out", name="calc", input={"a": 2}
+                ),
+            ],
+        ),
+        finish_reason="tool_call",
+        usage=dspy.lm15.Usage(
+            input_tokens=10, output_tokens=5, total_tokens=15
+        ),
     )
+    output_msgs = extract_lm_output_messages(lm_resp)
     assert len(output_msgs) == 1
     assert len(output_msgs[0].parts) == 3
     assert isinstance(output_msgs[0].parts[0], ReasoningPart)
@@ -1150,62 +963,35 @@ def test_extract_message_rich_parts() -> None:
     assert output_msgs[0].parts[1].content == "Result text"
     assert isinstance(output_msgs[0].parts[2], ToolCallRequestPart)
     assert output_msgs[0].parts[2].name == "calc"
-    assert output_msgs[0].finish_reason in ("tool_calls", "tool_call")
+    assert output_msgs[0].parts[2].arguments == {"a": 2}
+    assert output_msgs[0].finish_reason == "tool_call"
 
-    # 5. extract_lm_output_messages with legacy dict item
-    legacy_msgs = extract_lm_output_messages(
-        [
+    # 4. extract_lm_output_messages with convenience output dict item
+    convenience_item = {
+        "text": "Answer",
+        "reasoning_content": "Deep thought",
+        "tool_calls": [
             {
-                "text": "Answer",
-                "reasoning_content": "Deep thought",
-                "tool_calls": [
-                    {
-                        "id": "tc_1",
-                        "function": {"name": "search", "arguments": "{}"},
-                    }
-                ],
-                "finish_reason": "stop",
+                "id": "tc_1",
+                "type": "function",
+                "function": {"name": "search", "arguments": '{"q": "otel"}'},
             }
-        ]
+        ],
+    }
+    dict_msgs = extract_lm_output_messages(
+        [convenience_item], finish_reasons=["stop"]
     )
-    assert len(legacy_msgs) == 1
-    assert len(legacy_msgs[0].parts) == 3
-    assert isinstance(legacy_msgs[0].parts[0], TextPart)
-    assert isinstance(legacy_msgs[0].parts[1], ReasoningPart)
-    assert isinstance(legacy_msgs[0].parts[2], ToolCallRequestPart)
-
-    # 6. capture_content=False omits tool call arguments
-    no_content_msg = _extract_single_message(
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "call_abc",
-                    "type": "function",
-                    "function": {
-                        "name": "lookup",
-                        "arguments": '{"query": "weather"}',
-                    },
-                }
-            ],
-        },
-        capture_content=False,
-    )
-    assert no_content_msg is not None
-    assert isinstance(no_content_msg.parts[0], ToolCallRequestPart)
-    assert no_content_msg.parts[0].arguments is None
-
-    no_content_out = extract_lm_output_messages(
-        lm_resp, finish_reason="tool_calls", capture_content=False
-    )
-    assert len(no_content_out) == 1
-    assert isinstance(no_content_out[0].parts[2], ToolCallRequestPart)
-    assert no_content_out[0].parts[2].arguments is None
+    assert len(dict_msgs) == 1
+    assert len(dict_msgs[0].parts) == 3
+    assert isinstance(dict_msgs[0].parts[0], TextPart)
+    assert isinstance(dict_msgs[0].parts[1], ReasoningPart)
+    assert isinstance(dict_msgs[0].parts[2], ToolCallRequestPart)
+    assert dict_msgs[0].parts[2].arguments == {"q": "otel"}
+    assert dict_msgs[0].finish_reason == "stop"
 
 
 def test_extract_multimodal_and_generic_parts() -> None:
     from opentelemetry.instrumentation.genai.dspy.utils import (
-        _extract_part,
         _extract_single_message,
         extract_lm_output_messages,
     )
@@ -1215,53 +1001,25 @@ def test_extract_multimodal_and_generic_parts() -> None:
         UriPart,
     )
 
-    # 1. UriPart for URL specified (image, audio, video, document, dict)
-    if hasattr(dspy, "lm15"):
-        lm_msg = dspy.lm15.Message(
-            role="user",
-            parts=[
-                dspy.lm15.ImagePart(
-                    url="https://example.com/img.png", media_type="image/png"
-                ),
-                dspy.lm15.AudioPart(
-                    url="https://example.com/audio.mp3", media_type="audio/mp3"
-                ),
-                dspy.lm15.VideoPart(
-                    url="https://example.com/video.mp4", media_type="video/mp4"
-                ),
-                dspy.lm15.DocumentPart(
-                    url="https://example.com/doc.pdf",
-                    media_type="application/pdf",
-                ),
-            ],
-        )
-    else:
-        from dspy.core.types import (
-            LMAudioPart,
-            LMDocumentPart,
-            LMImagePart,
-            LMMessage,
-            LMVideoPart,
-        )
-
-        lm_msg = LMMessage(
-            role="user",
-            parts=[
-                LMImagePart(
-                    url="https://example.com/img.png", media_type="image/png"
-                ),
-                LMAudioPart(
-                    url="https://example.com/audio.mp3", media_type="audio/mp3"
-                ),
-                LMVideoPart(
-                    url="https://example.com/video.mp4", media_type="video/mp4"
-                ),
-                LMDocumentPart(
-                    url="https://example.com/doc.pdf",
-                    media_type="application/pdf",
-                ),
-            ],
-        )
+    # 1. UriPart for URL specified (image, audio, video, document)
+    lm_msg = dspy.lm15.Message(
+        role="user",
+        parts=[
+            dspy.lm15.ImagePart(
+                url="https://example.com/img.png", media_type="image/png"
+            ),
+            dspy.lm15.AudioPart(
+                url="https://example.com/audio.mp3", media_type="audio/mp3"
+            ),
+            dspy.lm15.VideoPart(
+                url="https://example.com/video.mp4", media_type="video/mp4"
+            ),
+            dspy.lm15.DocumentPart(
+                url="https://example.com/doc.pdf",
+                media_type="application/pdf",
+            ),
+        ],
+    )
     msg = _extract_single_message(lm_msg)
     assert msg is not None
     assert len(msg.parts) == 4
@@ -1286,95 +1044,31 @@ def test_extract_multimodal_and_generic_parts() -> None:
         uri="https://example.com/doc.pdf",
     )
 
-    # Dict with image_url
-    dict_msg = _extract_single_message(
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "https://example.com/pic.jpg"},
-                }
-            ],
-        }
-    )
-    assert dict_msg is not None
-    assert dict_msg.parts[0] == UriPart(
-        mime_type=None, modality="image", uri="https://example.com/pic.jpg"
-    )
-
     # Data URL (data:<mime>;base64,...) decoded into BlobPart
-    data_url_dict_msg = _extract_single_message(
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64,aGVsbG8="},
-                }
-            ],
-        }
-    )
-    assert data_url_dict_msg is not None
-    assert data_url_dict_msg.parts[0] == BlobPart(
-        mime_type="image/png", modality="image", content=b"hello"
-    )
-
-    if hasattr(dspy, "lm15"):
-        data_url_part_msg = _extract_single_message(
-            dspy.lm15.Message(
-                role="user",
-                parts=[
-                    dspy.lm15.ImagePart(url="data:image/png;base64,aGVsbG8=")
-                ],
-            )
+    data_url_part_msg = _extract_single_message(
+        dspy.lm15.Message(
+            role="user",
+            parts=[dspy.lm15.ImagePart(url="data:image/png;base64,aGVsbG8=")],
         )
-    else:
-        from dspy.core.types import LMImagePart, LMMessage
-
-        data_url_part_msg = _extract_single_message(
-            LMMessage(
-                role="user",
-                parts=[LMImagePart(url="data:image/png;base64,aGVsbG8=")],
-            )
-        )
+    )
     assert data_url_part_msg is not None
     assert data_url_part_msg.parts[0] == BlobPart(
         mime_type="image/png", modality="image", content=b"hello"
     )
 
-    # 2. BlobPart for inline data (images, documents, binary, source)
-    if hasattr(dspy, "lm15"):
-        blob_msg = dspy.lm15.Message(
-            role="user",
-            parts=[
-                dspy.lm15.ImagePart(data="aGVsbG8=", media_type="image/png"),
-                dspy.lm15.DocumentPart(
-                    data="aGVsbG8=", media_type="application/pdf"
-                ),
-                dspy.lm15.BinaryPart(
-                    data="aGVsbG8=", media_type="application/octet-stream"
-                ),
-            ],
-        )
-    else:
-        from dspy.core.types import (
-            LMBinaryPart,
-            LMDocumentPart,
-            LMImagePart,
-            LMMessage,
-        )
-
-        blob_msg = LMMessage(
-            role="user",
-            parts=[
-                LMImagePart(data="aGVsbG8=", media_type="image/png"),
-                LMDocumentPart(data="aGVsbG8=", media_type="application/pdf"),
-                LMBinaryPart(
-                    data="aGVsbG8=", media_type="application/octet-stream"
-                ),
-            ],
-        )
+    # 2. BlobPart for inline data (images, documents, binary)
+    blob_msg = dspy.lm15.Message(
+        role="user",
+        parts=[
+            dspy.lm15.ImagePart(data="aGVsbG8=", media_type="image/png"),
+            dspy.lm15.DocumentPart(
+                data="aGVsbG8=", media_type="application/pdf"
+            ),
+            dspy.lm15.BinaryPart(
+                data="aGVsbG8=", media_type="application/octet-stream"
+            ),
+        ],
+    )
     extracted_blob = _extract_single_message(blob_msg)
     assert extracted_blob is not None
     assert len(extracted_blob.parts) == 3
@@ -1390,56 +1084,14 @@ def test_extract_multimodal_and_generic_parts() -> None:
         content=b"hello",
     )
 
-    # LMSourcePart extracted directly and from dict
-    try:
-        from dspy.core.types import LMSourcePart
-
-        assert _extract_part(
-            LMSourcePart(
-                type="source", data="aGVsbG8=", media_type="text/html"
-            )
-        ) == BlobPart(
-            mime_type="text/html", modality="document", content=b"hello"
-        )
-    except ImportError:
-        pass
-
-    source_dict_msg = _extract_single_message(
-        {
-            "role": "user",
-            "parts": [
-                {
-                    "type": "source",
-                    "data": "aGVsbG8=",
-                    "media_type": "text/html",
-                }
-            ],
-        }
-    )
-    assert source_dict_msg is not None
-    assert source_dict_msg.parts[0] == BlobPart(
-        mime_type="text/html", modality="document", content=b"hello"
-    )
-
     # 3. Inline audio / video recorded as BlobPart without content
-    if hasattr(dspy, "lm15"):
-        av_msg = dspy.lm15.Message(
-            role="user",
-            parts=[
-                dspy.lm15.AudioPart(data="aGVsbG8=", media_type="audio/wav"),
-                dspy.lm15.VideoPart(data="aGVsbG8=", media_type="video/mp4"),
-            ],
-        )
-    else:
-        from dspy.core.types import LMAudioPart, LMMessage, LMVideoPart
-
-        av_msg = LMMessage(
-            role="user",
-            parts=[
-                LMAudioPart(data="aGVsbG8=", media_type="audio/wav"),
-                LMVideoPart(data="aGVsbG8=", media_type="video/mp4"),
-            ],
-        )
+    av_msg = dspy.lm15.Message(
+        role="user",
+        parts=[
+            dspy.lm15.AudioPart(data="aGVsbG8=", media_type="audio/wav"),
+            dspy.lm15.VideoPart(data="aGVsbG8=", media_type="video/mp4"),
+        ],
+    )
     extracted_av = _extract_single_message(av_msg)
     assert extracted_av is not None
     assert len(extracted_av.parts) == 2
@@ -1452,111 +1104,57 @@ def test_extract_multimodal_and_generic_parts() -> None:
     assert extracted_av.parts[0].content is None
     assert extracted_av.parts[1].content is None
 
-    # 4. GenericPart fallback for other parts (refusal, citation, custom dict, invalid b64)
-    if hasattr(dspy, "lm15"):
-        refusal_msg = dspy.lm15.Message(
-            role="assistant",
-            parts=[
-                dspy.lm15.RefusalPart(text="I cannot fulfill this request."),
-            ],
-        )
-    else:
-        from dspy.core.types import LMMessage, LMRefusalPart
-
-        refusal_msg = LMMessage(
-            role="assistant",
-            parts=[
-                LMRefusalPart(text="I cannot fulfill this request."),
-            ],
-        )
+    # 4. GenericPart fallback for other parts (refusal, citation, data)
+    refusal_msg = dspy.lm15.Message(
+        role="assistant",
+        parts=[dspy.lm15.RefusalPart(text="I cannot fulfill this request.")],
+    )
     extracted_refusal = _extract_single_message(refusal_msg)
     assert extracted_refusal is not None
     assert extracted_refusal.parts[0] == GenericPart(type="refusal")
 
-    refusal_dict_msg = _extract_single_message(
-        {
-            "role": "assistant",
-            "parts": [{"type": "refusal", "text": "I refuse."}],
-        }
+    other_msg = dspy.lm15.Message(
+        role="assistant",
+        parts=[
+            dspy.lm15.CitationPart(text="cite", title="title"),
+            dspy.lm15.CitationPart(
+                url="https://example.com/src", title="source"
+            ),
+            dspy.lm15.DataPart(value={"answer": 42}),
+        ],
     )
-    assert refusal_dict_msg is not None
-    assert refusal_dict_msg.parts[0] == GenericPart(type="refusal")
-
-    invalid_b64_msg = _extract_single_message(
-        {
-            "role": "user",
-            "parts": [{"type": "image", "data": "invalid-base64-!@#$"}],
-        }
-    )
-    assert invalid_b64_msg is not None
-    assert invalid_b64_msg.parts[0] == GenericPart(type="image")
-
-    if hasattr(dspy, "lm15"):
-        other_msg = dspy.lm15.Message(
-            role="assistant",
-            parts=[
-                dspy.lm15.CitationPart(text="cite", title="title"),
-            ],
-        )
-    else:
-        from dspy.core.types import LMCitationPart, LMMessage
-
-        other_msg = LMMessage(
-            role="assistant",
-            parts=[
-                LMCitationPart(text="cite", title="title"),
-            ],
-        )
     extracted_other = _extract_single_message(other_msg)
     assert extracted_other is not None
-    assert len(extracted_other.parts) == 1
-    assert extracted_other.parts[0] == GenericPart(type="citation")
+    assert extracted_other.parts == [
+        GenericPart(type="citation"),
+        UriPart(
+            mime_type=None,
+            modality="document",
+            uri="https://example.com/src",
+        ),
+        GenericPart(type="data"),
+    ]
 
-    custom_dict_msg = _extract_single_message(
-        {
-            "role": "user",
-            "content": [
-                {"type": "custom_extension", "val": 123},
+    # 5. Output messages with multimodal and generic parts in Response
+    lm_resp = dspy.lm15.Response(
+        id="chatcmpl-out",
+        model="gpt-4o",
+        message=dspy.lm15.Message(
+            role="assistant",
+            parts=[
+                dspy.lm15.TextPart(text="Text output"),
+                dspy.lm15.ImagePart(
+                    url="https://example.com/out.png",
+                    media_type="image/png",
+                ),
+                dspy.lm15.CitationPart(text="source", title="title"),
             ],
-        }
+        ),
+        finish_reason="stop",
+        usage=dspy.lm15.Usage(
+            input_tokens=10, output_tokens=5, total_tokens=15
+        ),
     )
-    assert custom_dict_msg is not None
-    assert len(custom_dict_msg.parts) == 1
-    assert custom_dict_msg.parts[0] == GenericPart(type="custom_extension")
-
-    # 5. Output messages with multimodal and generic parts in Response / LMResponse
-    if hasattr(dspy, "lm15"):
-        lm_resp = dspy.lm15.Response(
-            id="chatcmpl-out",
-            model="gpt-4o",
-            message=dspy.lm15.Message(
-                role="assistant",
-                parts=[
-                    dspy.lm15.TextPart(text="Text output"),
-                    dspy.lm15.ImagePart(
-                        url="https://example.com/out.png",
-                        media_type="image/png",
-                    ),
-                    dspy.lm15.CitationPart(text="source", title="title"),
-                ],
-            ),
-            finish_reason="stop",
-            usage=dspy.lm15.Usage(
-                input_tokens=10, output_tokens=5, total_tokens=15
-            ),
-        )
-    else:
-        from dspy.core.types import LMCitationPart, LMImagePart, LMResponse
-
-        lm_resp = LMResponse.from_text("Text output")
-        lm_resp.outputs[0].parts.append(
-            LMImagePart(
-                url="https://example.com/out.png", media_type="image/png"
-            )
-        )
-        lm_resp.outputs[0].parts.append(
-            LMCitationPart(text="source", title="title")
-        )
     out_msgs = extract_lm_output_messages(lm_resp)
     assert len(out_msgs) == 1
     assert len(out_msgs[0].parts) == 3
@@ -1589,19 +1187,12 @@ def test_lm_multiple_choices_different_finish_reasons(
     class MultiChoiceLM(dspy.LM):
         def __init__(self) -> None:
             self._choice_idx = 0
-            if _USES_CUSTOM_ENGINE:
-                super().__init__(
-                    model="openai/gpt-4o",
-                    model_type="chat",
-                    engine=_ScriptedEngine(self._complete_lm15),
-                    cache=False,
-                )
-            else:
-                super().__init__(
-                    model="openai/gpt-4o",
-                    api_key="fake-api-key",
-                    model_type="chat",
-                )
+            super().__init__(
+                model="openai/gpt-4o",
+                model_type="chat",
+                engine=_ScriptedEngine(self._complete_lm15),
+                cache=False,
+            )
 
         def _complete_lm15(self, _request: Any) -> Any:
             choices = [
@@ -1616,44 +1207,6 @@ def test_lm_multiple_choices_different_finish_reasons(
                 message=dspy.lm15.Message.assistant(dspy.lm15.TextPart(text)),
                 finish_reason=finish_reason,
                 usage=dspy.lm15.Usage(input_tokens=5, output_tokens=10),
-            )
-
-        def forward(self, *args: Any, **kwargs: Any) -> Any:
-            c1 = AttrDict(
-                {
-                    "message": AttrDict(
-                        {
-                            "content": "First choice",
-                            "reasoning_content": None,
-                            "tool_calls": None,
-                        }
-                    ),
-                    "finish_reason": "stop",
-                }
-            )
-            c2 = AttrDict(
-                {
-                    "message": AttrDict(
-                        {
-                            "content": "Second choice",
-                            "reasoning_content": None,
-                            "tool_calls": None,
-                        }
-                    ),
-                    "finish_reason": "length",
-                }
-            )
-            return AttrDict(
-                {
-                    "choices": [c1, c2],
-                    "model": "gpt-4o-2024-05-13",
-                    "id": "chatcmpl-multi",
-                    "usage": {
-                        "prompt_tokens": 10,
-                        "completion_tokens": 20,
-                        "total_tokens": 30,
-                    },
-                }
             )
 
     with instrument(
@@ -1694,20 +1247,13 @@ async def test_lm_concurrent_history_isolation(
 
     class InterleavedLM(dspy.LM):
         def __init__(self) -> None:
-            if _USES_CUSTOM_ENGINE:
-                super().__init__(
-                    model="openai/gpt-4o",
-                    model_type="chat",
-                    engine=_ScriptedEngine(lambda _req: None),
-                    async_engine=_ScriptedAsyncEngine(self._acomplete_lm15),
-                    cache=False,
-                )
-            else:
-                super().__init__(
-                    model="openai/gpt-4o",
-                    api_key="fake-api-key",
-                    model_type="chat",
-                )
+            super().__init__(
+                model="openai/gpt-4o",
+                model_type="chat",
+                engine=_ScriptedEngine(lambda _req: None),
+                async_engine=_ScriptedAsyncEngine(self._acomplete_lm15),
+                cache=False,
+            )
 
         async def _acomplete_lm15(self, request: Any) -> Any:
             call_id = (request.config.extensions or {}).get("call_id")
@@ -1725,27 +1271,6 @@ async def test_lm_concurrent_history_isolation(
                     output_tokens=5,
                 ),
             )
-
-        async def aforward(self, *args: Any, **kwargs: Any) -> Any:
-            call_id = kwargs.get("call_id")
-            delay = 0.05 if call_id == "call-1" else 0.01
-            await asyncio.sleep(delay)
-
-            resp = mock.MagicMock()
-            c = mock.MagicMock()
-            c.message.content = f"Result for {call_id}"
-            c.message.reasoning_content = None
-            c.message.tool_calls = None
-            c.finish_reason = "stop"
-
-            resp.choices = [c]
-            resp.model = f"gpt-4o-{call_id}"
-            resp.id = f"id-{call_id}"
-            resp.usage = {
-                "prompt_tokens": 5 if call_id == "call-1" else 10,
-                "completion_tokens": 5,
-            }
-            return resp
 
     with instrument(
         DSPyInstrumentor(),
@@ -1834,7 +1359,6 @@ def test_lm_call_does_not_inherit_earlier_instance_history(
     assert GenAI.GEN_AI_RESPONSE_ID not in attrs
 
 
-@pytest.mark.skipif(not hasattr(dspy, "lm15"), reason="requires DSPy 3.4+")
 def test_lm15_tool_result_id(instrument_dspy) -> None:
     from dspy.lm15 import Message, Request, TextPart, ToolResultPart
 
@@ -1851,7 +1375,7 @@ def test_lm15_tool_result_id(instrument_dspy) -> None:
         ],
     )
 
-    messages = extract_lm_input_messages({"request": request})
+    messages = extract_lm_input_messages(request=request)
 
     assert messages[1].parts[0].id == "call_1"
 
@@ -2104,7 +1628,6 @@ async def test_lm_call_cached_and_reasoning_tokens(
         assert GenAI.GEN_AI_OUTPUT_MESSAGES in span.attributes
 
 
-@pytest.mark.skipif(not hasattr(dspy, "lm15"), reason="requires DSPy 3.4+")
 def test_lm_native_backend_finish_reason(
     instrument_dspy, span_exporter
 ) -> None:
@@ -2130,7 +1653,6 @@ def test_lm_native_backend_finish_reason(
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("length",)
 
 
-@pytest.mark.skipif(not hasattr(dspy, "lm15"), reason="requires DSPy 3.4+")
 def test_lm_native_backend_finish_reasons_multiple(
     instrument_dspy, span_exporter
 ) -> None:
@@ -2195,9 +1717,6 @@ async def test_lm_acall_disable_history_keeps_response_metadata(
     assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 5
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_lm_native_multi_candidate_usage_breakdown(
@@ -2334,9 +1853,6 @@ async def test_lm_native_multi_candidate_usage_breakdown(
         assert key not in cached_span.attributes
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_lm_cached_explicit_request_omits_usage(
@@ -2419,9 +1935,6 @@ async def test_lm_cached_explicit_request_omits_usage(
         assert key not in hit_span.attributes
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "mode",
@@ -2578,9 +2091,6 @@ async def test_lm_streamify_completion(
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "mode",
@@ -2659,9 +2169,6 @@ async def test_lm_streamify_interruption(
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ streaming engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "mode",
@@ -2794,9 +2301,6 @@ async def test_lm_streamify_early_closure(
         assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
 
 
-@pytest.mark.skipif(
-    not _USES_CUSTOM_ENGINE, reason="requires DSPy 3.5+ custom engine"
-)
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])

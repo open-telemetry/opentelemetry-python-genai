@@ -7,14 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Protocol,
-    TypeGuard,
-    cast,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 from urllib.parse import urlsplit
 
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
@@ -41,32 +34,44 @@ from opentelemetry.util.genai.utils import decode_base64, image_from_url
 if TYPE_CHECKING:
     from dspy.adapters.types.tool import Tool
     from dspy.clients.base_lm import BaseLM
+    from dspy.lm15 import (
+        AudioPart,
+        BinaryPart,
+        CitationPart,
+        DataPart,
+        DocumentPart,
+        ImagePart,
+        Message,
+        RefusalPart,
+        Request,
+        Response,
+        ThinkingPart,
+        ToolCallPart,
+        ToolResultPart,
+        VideoPart,
+    )
+    from dspy.lm15 import TextPart as LM15TextPart
     from dspy.primitives.prediction import Prediction
 
     from opentelemetry.util.genai.invocation import InferenceInvocation
 
-
-@runtime_checkable
-class LMRequestProtocol(Protocol):
-    """Structural protocol for DSPy LM request objects across DSPy versions.
-
-    DSPy 3.3 uses ``dspy.clients.base_lm.LMRequest`` and DSPy 3.4+ uses
-    ``dspy.lm15.Request``. Both share the same request shape (messages,
-    model, and config). Using a runtime-checkable protocol allows clean
-    isinstance() checks across versions without brittle version-specific imports.
-    """
-
-    @property
-    def messages(self) -> Sequence[object]: ...
-
-    @property
-    def model(self) -> str | None: ...
-
-    @property
-    def config(self) -> object | None: ...
+    _LM15Part = (
+        LM15TextPart
+        | ThinkingPart
+        | RefusalPart
+        | CitationPart
+        | DataPart
+        | ImagePart
+        | AudioPart
+        | VideoPart
+        | DocumentPart
+        | BinaryPart
+        | ToolCallPart
+        | ToolResultPart
+    )
 
 
-SENTINEL_TOOL_NAMES: frozenset[str] = frozenset({"finish", "submit"})
+SENTINEL_TOOL_NAMES: frozenset[str] = frozenset({"submit"})
 
 _KNOWN_PROVIDERS: dict[str, str] = {
     "openai": GenAiProviderNameValues.OPENAI.value,
@@ -278,600 +283,180 @@ def resolve_request_model(
 
 
 def _extract_tool_call_part(
-    tc: object,
-    capture_content: bool = True,
-) -> ToolCallRequestPart | None:
-    """Extract a ToolCallRequestPart from a tool call dictionary or object."""
-    if _is_mapping(tc):
+    tc: Mapping[str, object] | ToolCallPart,
+) -> ToolCallRequestPart:
+    """Extract a ToolCallRequestPart from a convenience-output dict or ToolCallPart."""
+    if isinstance(tc, Mapping):
         call_id = tc.get("id")
         func = tc.get("function")
-        if _is_mapping(func):
-            name = str(func.get("name", ""))
-            args_raw = func.get("arguments")
-        else:
-            name = str(tc.get("name", ""))
-            args_raw = tc.get("args")
-            if args_raw is None:
-                args_raw = tc.get("arguments")
-            if args_raw is None:
-                args_raw = tc.get("input")
-
-        args = None
-        if capture_content:
-            args = args_raw
-            if isinstance(args_raw, str):
-                try:
-                    args = json.loads(args_raw)
-                except (json.JSONDecodeError, TypeError):
-                    args = args_raw
+        name = str(func.get("name", "")) if _is_mapping(func) else ""
+        args_raw = func.get("arguments") if _is_mapping(func) else None
+        args: object = args_raw
+        if isinstance(args_raw, str):
+            try:
+                args = json.loads(args_raw)
+            except (json.JSONDecodeError, TypeError):
+                args = args_raw
         return ToolCallRequestPart(
             id=str(call_id) if call_id else None,
             name=name,
             arguments=args,
         )
-    if hasattr(tc, "name"):
-        call_id = getattr(tc, "id", None)
-        name = str(getattr(tc, "name", ""))
-        args = None
-        if capture_content:
-            args = getattr(tc, "args", None)
-            if args is None:
-                args = getattr(tc, "arguments", None)
-            if args is None:
-                args = getattr(tc, "input", None)
-        return ToolCallRequestPart(
-            id=str(call_id) if call_id else None,
-            name=name,
-            arguments=args,
-        )
-    return None
+    return ToolCallRequestPart(
+        id=tc.id,
+        name=tc.name,
+        arguments=tc.input,
+    )
 
 
-def _derive_modality(
-    p_type: str | None, media_type: str | None
-) -> Modality | str:
-    if p_type in ("image", "image_url"):
-        return "image"
-    if p_type in ("audio", "input_audio"):
-        return "audio"
-    if p_type == "video":
-        return "video"
-    if p_type == "document":
-        return "document"
-    if media_type and "/" in media_type:
+def _derive_modality(p_type: str, media_type: str) -> Modality | str:
+    if p_type in ("image", "audio", "video", "document"):
+        return p_type
+    if "/" in media_type:
         prefix = media_type.split("/")[0]
         if prefix in ("image", "video", "audio", "document"):
             return prefix
     return "document"
 
 
-def _to_bytes(data: object) -> bytes | None:
-    if isinstance(data, bytes):
-        return data
-    if isinstance(data, str):
-        return decode_base64(data)
-    return None
-
-
-def _extract_part(
-    p: object,
-    capture_content: bool = True,
-) -> MessagePart | None:
-    """Extract a MessagePart from a part object or dictionary."""
-    if isinstance(p, str):
-        return TextPart(content=p)
-
-    if _is_mapping(p):
-        p_type = p.get("type")
-        p_type_str = str(p_type) if p_type is not None else None
-
-        if p_type_str == "text" or ("text" in p and not p_type):
-            content = p.get("text") or p.get("content")
-            if isinstance(content, str):
-                return TextPart(content=content)
-        if p_type_str in ("thinking", "reasoning") or (
-            "reasoning" in p and not p_type
-        ):
-            content = p.get("thinking") or p.get("reasoning") or p.get("text")
-            if isinstance(content, str):
-                return ReasoningPart(content=content)
-        if p_type_str == "refusal":
-            return GenericPart(type="refusal")
-        if p_type_str == "tool_call" or "function" in p:
-            return _extract_tool_call_part(p, capture_content=capture_content)
-        if (
-            p_type_str == "tool_result"
-            or "tool_call_id" in p
-            or p.get("role") == "tool"
-        ):
-            call_id = p.get("tool_call_id") or p.get("call_id") or p.get("id")
-            content = p.get("content") or p.get("response")
-            return ToolCallResponsePart(
-                id=str(call_id) if call_id else None,
-                response=content,
-            )
-
-        # URL specified -> UriPart
-        url = p.get("url") or p.get("path")
-        if not url and p_type_str == "image_url":
-            img_url = p.get("image_url")
-            if _is_mapping(img_url):
-                url = img_url.get("url")
-            elif isinstance(img_url, str):
-                url = img_url
-
-        media_type = p.get("media_type") or p.get("mime_type")
-        media_type_str = str(media_type) if media_type else None
-
+def _extract_part(p: _LM15Part) -> MessagePart:
+    """Extract a MessagePart from a dspy.lm15 message part."""
+    if p.type == "text":
+        return TextPart(content=p.text)
+    if p.type == "thinking":
+        return ReasoningPart(content=p.text)
+    if p.type == "tool_call":
+        return _extract_tool_call_part(p)
+    if p.type == "tool_result":
+        return ToolCallResponsePart(id=p.id, response=p.content)
+    if p.type == "citation":
+        if p.url:
+            return UriPart(mime_type=None, modality="document", uri=p.url)
+    elif (
+        p.type == "image"
+        or p.type == "audio"
+        or p.type == "video"
+        or p.type == "document"
+        or p.type == "binary"
+    ):
+        modality = _derive_modality(p.type, p.media_type)
+        url = p.url or p.path
         if url:
-            modality = _derive_modality(p_type_str, media_type_str)
             if isinstance(url, str) and url.startswith("data:"):
                 part = image_from_url(url, modality=modality)
                 if part:
                     return part
             return UriPart(
-                mime_type=media_type_str,
+                mime_type=p.media_type,
                 modality=modality,
                 uri=str(url),
             )
-
-        # Inline data
-        data = p.get("data")
-        if data is None and p_type_str in ("audio", "input_audio"):
-            data = p.get("input_audio")
-
-        if p_type_str in ("audio", "video") and data is not None:
-            # Inline audio and video payloads are omitted from telemetry spans
-            # because they can be massive.
-            return BlobPart(
-                mime_type=media_type_str,
-                modality=_derive_modality(p_type_str, media_type_str),
-            )
-
-        if data is not None:
-            content_bytes = _to_bytes(data)
+        if p.data is not None:
+            if p.type in ("audio", "video"):
+                # Inline audio and video payloads are omitted from telemetry spans
+                # because their large size causes excessive memory overhead and span bloat.
+                return BlobPart(mime_type=p.media_type, modality=modality)
+            content_bytes = decode_base64(p.data)
             if content_bytes is not None:
-                modality = _derive_modality(p_type_str, media_type_str)
                 return BlobPart(
-                    mime_type=media_type_str,
+                    mime_type=p.media_type,
                     modality=modality,
                     content=content_bytes,
                 )
-
-        # Fallback to GenericPart for any unhandled dictionary part
-        return GenericPart(type=p_type_str or "custom")
-
-    # Object handling (DSPy LMBasePart subclasses, etc.)
-    p_type = getattr(p, "type", None)
-    p_type_str = str(p_type) if p_type is not None else None
-
-    if p_type_str == "text":
-        text = getattr(p, "text", None)
-        if isinstance(text, str):
-            return TextPart(content=text)
-    elif p_type_str == "thinking":
-        text = getattr(p, "text", None)
-        if isinstance(text, str):
-            return ReasoningPart(content=text)
-    elif p_type_str == "refusal":
-        return GenericPart(type="refusal")
-    elif p_type_str == "tool_call" or (
-        hasattr(p, "args") and hasattr(p, "name")
-    ):
-        return _extract_tool_call_part(p, capture_content=capture_content)
-    elif (
-        p_type_str == "tool_result"
-        or hasattr(p, "call_id")
-        or hasattr(p, "tool_call_id")
-    ):
-        call_id = (
-            getattr(p, "tool_call_id", None)
-            or getattr(p, "call_id", None)
-            or getattr(p, "id", None)
-        )
-        content = getattr(p, "content", None)
-        return ToolCallResponsePart(
-            id=str(call_id) if call_id else None,
-            response=content,
-        )
-
-    # URL specified -> UriPart
-    url = getattr(p, "url", None) or getattr(p, "path", None)
-    media_type = getattr(p, "media_type", None)
-    media_type_str = str(media_type) if media_type else None
-
-    if url:
-        modality = _derive_modality(p_type_str, media_type_str)
-        if isinstance(url, str) and url.startswith("data:"):
-            part = image_from_url(url, modality=modality)
-            if part:
-                return part
-        return UriPart(
-            mime_type=media_type_str,
-            modality=modality,
-            uri=str(url),
-        )
-
-    # Inline data
-    data = getattr(p, "data", None)
-    if p_type_str in ("audio", "video") and data is not None:
-        # Inline audio and video payloads are omitted from telemetry spans
-        # because their large size causes excessive memory overhead and span bloat.
-        return BlobPart(
-            mime_type=media_type_str,
-            modality=_derive_modality(p_type_str, media_type_str),
-        )
-
-    if data is not None:
-        content_bytes = _to_bytes(data)
-        if content_bytes is not None:
-            modality = _derive_modality(p_type_str, media_type_str)
-            return BlobPart(
-                mime_type=media_type_str,
-                modality=modality,
-                content=content_bytes,
-            )
-
-    if p_type_str is None:
-        text = getattr(p, "text", None)
-        if isinstance(text, str):
-            return TextPart(content=text)
-
-    # Fallback to GenericPart for any other part that we haven't covered
-    fallback_type = p_type_str or type(p).__name__
-    return GenericPart(type=fallback_type)
+    return GenericPart(type=p.type)
 
 
-def _extract_single_message(
-    msg: object,
-    capture_content: bool = True,
-) -> InputMessage | None:
-    if _is_mapping(msg):
-        role = str(msg.get("role", "user"))
-        name = msg.get("name")
-        parts: list[MessagePart] = []
-
-        if role == "tool" or "tool_call_id" in msg:
-            call_id = msg.get("tool_call_id") or msg.get("id")
-            content = msg.get("content")
-            parts.append(
-                ToolCallResponsePart(
-                    id=str(call_id) if call_id else None,
-                    response=content,
-                )
-            )
-        else:
-            tool_calls = msg.get("tool_calls")
-            if _is_sequence(tool_calls):
-                for tc in tool_calls:
-                    tcp = _extract_tool_call_part(
-                        tc, capture_content=capture_content
-                    )
-                    if tcp:
-                        parts.append(tcp)
-
-            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-            if isinstance(reasoning, str) and reasoning:
-                parts.append(ReasoningPart(content=reasoning))
-
-            raw_parts = msg.get("parts")
-            if _is_sequence(raw_parts):
-                for p in raw_parts:
-                    extracted_p = _extract_part(
-                        p, capture_content=capture_content
-                    )
-                    if extracted_p:
-                        parts.append(extracted_p)
-
-            content = msg.get("content")
-            if _is_sequence(content):
-                for p in content:
-                    extracted_p = _extract_part(
-                        p, capture_content=capture_content
-                    )
-                    if extracted_p:
-                        parts.append(extracted_p)
-            elif isinstance(content, str):
-                parts.append(TextPart(content=content))
-            elif content is not None and not parts:
-                parts.append(TextPart(content=str(content)))
-
-        if parts:
-            return InputMessage(
-                role=role,
-                parts=parts,
-                name=str(name) if name is not None else None,
-            )
-        return None
-
-    role = getattr(msg, "role", None)
-    if role is None:
-        return None
-    name = getattr(msg, "name", None)
-    parts: list[MessagePart] = []
-    raw_msg_parts = getattr(msg, "parts", None)
-    if _is_sequence(raw_msg_parts):
-        for p in raw_msg_parts:
-            extracted = _extract_part(p, capture_content=capture_content)
-            if extracted:
-                parts.append(extracted)
-
-    msg_text = getattr(msg, "text", None)
-    if not parts and isinstance(msg_text, str) and msg_text:
-        parts.append(TextPart(content=msg_text))
-
-    if parts:
-        return InputMessage(
-            role=str(role),
-            parts=parts,
-            name=str(name) if name is not None else None,
-        )
-
-    return None
+def _extract_single_message(msg: Message) -> InputMessage:
+    return InputMessage(
+        role=msg.role,
+        parts=[_extract_part(p) for p in msg.parts],
+    )
 
 
-def extract_lm_request_config(
-    request: LMRequestProtocol | None,
-) -> dict[str, object]:
+def extract_lm_request_config(request: Request) -> dict[str, object]:
     """Extract configuration dictionary from a DSPy request object."""
-    if request is None:
-        return {}
-    config_dict: dict[str, object] = {}
     config = request.config
-    sources: list[object] = []
-    if config is not None:
-        sources.append(config)
-        dump_fn = getattr(config, "model_dump", None) or getattr(
-            config, "dict", None
-        )
-        if callable(dump_fn):
-            try:
-                dumped = dump_fn()
-                if _is_mapping(dumped):
-                    sources.append(dumped)
-            except Exception:
-                pass
-    else:
-        sources.append(request)
-
-    for attr in (
-        "temperature",
-        "max_tokens",
-        "top_p",
-        "frequency_penalty",
-        "presence_penalty",
-        "seed",
-        "stop",
-        "n",
-    ):
-        for src in sources:
-            val: object | None = None
-            if _is_mapping(src):
-                val = src.get(attr)
-            else:
-                val = getattr(src, attr, None)
-            if val is not None and val != () and val != []:
-                config_dict[attr] = val
-
-    return config_dict
+    values: dict[str, object] = {
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "top_p": config.top_p,
+        "frequency_penalty": config.frequency_penalty,
+        "presence_penalty": config.presence_penalty,
+        "seed": config.seed,
+        "stop": config.stop or None,
+    }
+    return {key: val for key, val in values.items() if val is not None}
 
 
 def extract_lm_input_messages(
-    bound: Mapping[str, object],
-    capture_content: bool = True,
+    *,
+    request: Request | None = None,
+    prompt: str | None = None,
 ) -> list[InputMessage]:
-    """Extract InputMessage list from bound LM call arguments."""
-    items_raw = bound.get("items") or bound.get("args")
-    items: Sequence[object] = items_raw if _is_sequence(items_raw) else ()
-
-    request: LMRequestProtocol | None = None
-    for candidate in (
-        bound.get("request"),
-        items[0] if items else None,
-        bound.get("prompt"),
-    ):
-        if isinstance(candidate, LMRequestProtocol):
-            request = candidate
-            break
-
+    """Extract InputMessage list from a DSPy LM Request or prompt string."""
     if request is not None:
-        raw_req_msgs = request.messages
-        if _is_sequence(raw_req_msgs):
-            msgs: list[InputMessage] = []
-            for m in raw_req_msgs:
-                extracted = _extract_single_message(
-                    m, capture_content=capture_content
-                )
-                if extracted:
-                    msgs.append(extracted)
-            if msgs:
-                return msgs
-
-    messages = bound.get("messages")
-    if _is_sequence(messages):
-        msgs: list[InputMessage] = []
-        for m in messages:
-            extracted = _extract_single_message(
-                m, capture_content=capture_content
-            )
-            if extracted:
-                msgs.append(extracted)
-        if msgs:
-            return msgs
-
-    prompt = bound.get("prompt")
-    if prompt is None and items and isinstance(items[0], str):
-        prompt = items[0]
+        return [_extract_single_message(m) for m in request.messages]
 
     if prompt is not None:
-        return [
-            InputMessage(role="user", parts=[TextPart(content=str(prompt))])
-        ]
-
-    if items:
-        msgs: list[InputMessage] = []
-        for a in items:
-            extracted = _extract_single_message(
-                a, capture_content=capture_content
-            )
-            if extracted:
-                msgs.append(extracted)
-        if msgs:
-            return msgs
+        return [InputMessage(role="user", parts=[TextPart(content=prompt)])]
 
     return []
 
 
 def extract_lm_output_messages(
-    result: object,
-    finish_reason: str | None = None,
-    finish_reasons: Sequence[str | None] | None = None,
-    capture_content: bool = True,
+    result: Response | Sequence[str | Mapping[str, object] | None],
+    finish_reasons: Sequence[str] | None = None,
 ) -> list[OutputMessage]:
-    """Extract OutputMessage list from LM call result."""
-    if isinstance(result, str):
-        fr = finish_reasons[0] if finish_reasons else finish_reason
+    """Extract OutputMessage list from a DSPy LM call result."""
+    if not isinstance(result, Sequence):
+        extracted_msg = _extract_single_message(result.message)
         return [
             OutputMessage(
                 role="assistant",
-                parts=[TextPart(content=result)],
-                finish_reason=str(fr) if fr else None,
+                parts=extracted_msg.parts,
+                finish_reason=result.finish_reason,
             )
         ]
 
-    if _is_mapping(result) or not isinstance(result, Sequence):
-        outputs = getattr(result, "outputs", None)
-        if isinstance(outputs, Sequence):
-            msgs: list[OutputMessage] = []
-            for idx, out in enumerate(cast(Sequence[object], outputs)):
-                parts: list[MessagePart] = []
-                out_parts = getattr(out, "parts", None)
-                if isinstance(out_parts, Sequence):
-                    for p in cast(Sequence[object], out_parts):
-                        extracted = _extract_part(
-                            p, capture_content=capture_content
-                        )
-                        if extracted:
-                            parts.append(extracted)
-                if not parts:
-                    text = getattr(out, "text", None)
-                    if isinstance(text, str):
-                        parts.append(TextPart(content=text))
-                    rc = getattr(out, "reasoning_content", None)
-                    if isinstance(rc, str) and rc:
-                        parts.append(ReasoningPart(content=rc))
-                    tcs = getattr(out, "tool_calls", None)
-                    if isinstance(tcs, Sequence):
-                        for tc in cast(Sequence[object], tcs):
-                            tcp = _extract_tool_call_part(
-                                tc, capture_content=capture_content
-                            )
-                            if tcp:
-                                parts.append(tcp)
-                fallback_fr = (
-                    finish_reasons[idx]
-                    if finish_reasons and idx < len(finish_reasons)
-                    else finish_reason
-                )
-                fr = getattr(out, "finish_reason", None) or fallback_fr
-                if parts:
-                    msgs.append(
-                        OutputMessage(
-                            role="assistant",
-                            parts=parts,
-                            finish_reason=str(fr) if fr else None,
-                        )
-                    )
-            return msgs
-
-        message = getattr(result, "message", None)
-        if message is not None:
-            extracted_msg = _extract_single_message(
-                message, capture_content=capture_content
-            )
-            if extracted_msg:
-                fr = getattr(result, "finish_reason", None) or finish_reason
-                return [
-                    OutputMessage(
-                        role="assistant",
-                        parts=extracted_msg.parts,
-                        finish_reason=str(fr) if fr else None,
-                    )
-                ]
-
-        text = getattr(result, "text", None)
-        if isinstance(text, str):
-            fr = getattr(result, "finish_reason", None) or finish_reason
-            return [
-                OutputMessage(
-                    role="assistant",
-                    parts=[TextPart(content=text)],
-                    finish_reason=str(fr) if fr else None,
-                )
-            ]
-
-        return []
-
     msgs: list[OutputMessage] = []
-    seq_result = cast(Sequence[object], result)
-    for idx, item in enumerate(seq_result):
-        fallback_fr = (
+    for idx, item in enumerate(result):
+        fr = (
             finish_reasons[idx]
             if finish_reasons and idx < len(finish_reasons)
-            else finish_reason
+            else None
         )
         if isinstance(item, str):
             msgs.append(
                 OutputMessage(
                     role="assistant",
                     parts=[TextPart(content=item)],
-                    finish_reason=str(fallback_fr) if fallback_fr else None,
+                    finish_reason=fr or None,
                 )
             )
         elif _is_mapping(item):
             parts: list[MessagePart] = []
-            raw_parts = item.get("parts")
-            if _is_sequence(raw_parts):
-                for p in raw_parts:
-                    extracted_p = _extract_part(
-                        p, capture_content=capture_content
-                    )
-                    if extracted_p:
-                        parts.append(extracted_p)
+            text = item.get("text")
+            if isinstance(text, str):
+                parts.append(TextPart(content=text))
 
-            content = item.get("content") or item.get("text")
-            if _is_sequence(content):
-                for p in content:
-                    extracted_p = _extract_part(
-                        p, capture_content=capture_content
-                    )
-                    if extracted_p:
-                        parts.append(extracted_p)
-            elif isinstance(content, str):
-                parts.append(TextPart(content=content))
-
-            reasoning = item.get("reasoning_content") or item.get("reasoning")
+            reasoning = item.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning:
                 parts.append(ReasoningPart(content=reasoning))
 
             tool_calls = item.get("tool_calls")
             if _is_sequence(tool_calls):
                 for tc in tool_calls:
-                    tcp = _extract_tool_call_part(
-                        tc, capture_content=capture_content
-                    )
-                    if tcp:
-                        parts.append(tcp)
+                    if _is_mapping(tc):
+                        parts.append(_extract_tool_call_part(tc))
 
             if not parts:
                 parts.append(TextPart(content=str(item)))
 
-            fr = item.get("finish_reason") or fallback_fr
             msgs.append(
                 OutputMessage(
                     role="assistant",
                     parts=parts,
-                    finish_reason=str(fr) if fr else None,
+                    finish_reason=fr or None,
                 )
             )
         else:
@@ -879,7 +464,7 @@ def extract_lm_output_messages(
                 OutputMessage(
                     role="assistant",
                     parts=[TextPart(content=str(item))],
-                    finish_reason=str(fallback_fr) if fallback_fr else None,
+                    finish_reason=fr or None,
                 )
             )
     return msgs
@@ -1125,11 +710,7 @@ def extract_output_content(
                     filtered_dict[key_str] = output_dict[key_str]
         if not filtered_dict:
             for k_str, v_val in output_dict.items():
-                if k_str not in (
-                    "trajectory",
-                    "history",
-                    "termination_reason",
-                ):
+                if k_str not in ("history", "termination_reason"):
                     filtered_dict[k_str] = v_val
 
         if filtered_dict:

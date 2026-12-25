@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
-import inspect
 from typing import Any
 
 import dspy
@@ -29,19 +28,14 @@ MODEL = "openai/gpt-4o-mini"
 PROMPT = "Describe the weather."
 ANSWER = "This is a response from the mock server."
 STREAM_ANSWER = "This is a mock streamed response."
-ENGINES = ["lm15"] if hasattr(dspy, "lm15") else []
+ENGINES = ["lm15"]
 if importlib.util.find_spec("litellm"):
     ENGINES.append("litellm")
-DEFAULT_MODEL_TYPE = (
-    inspect.signature(dspy.LM.__init__).parameters["model_type"].default
-)
-MODEL_TYPES = [None, "chat"] if DEFAULT_MODEL_TYPE == "auto" else [None]
+MODEL_TYPES = [None, "chat"]
 
 
 def _uses_responses(model_type: str | None) -> bool:
-    if model_type is not None:
-        return model_type == "responses"
-    return DEFAULT_MODEL_TYPE == "auto"
+    return model_type in (None, "responses")
 
 
 def make_lm(
@@ -50,12 +44,11 @@ def make_lm(
     model_type: str | None = None,
 ) -> dspy.LM:
     extra: dict[str, Any] = {}
-    if hasattr(dspy, "lm15"):
-        extra["engine"] = engine
     if model_type is not None:
         extra["model_type"] = model_type
     return dspy.LM(
         MODEL,
+        engine=engine,
         **extra,
         api_base=server.url,
         api_key="local-test-key",
@@ -70,20 +63,15 @@ def make_lm(
 def call_lm(lm: dspy.LM, *, asynchronous: bool, explicit: bool) -> Any:
     argument: Any = PROMPT
     if explicit:
-        if hasattr(dspy, "lm15"):
-            argument = dspy.lm15.Request(
-                model=MODEL,
-                messages=[
-                    dspy.lm15.Message(
-                        role="user", parts=[dspy.lm15.TextPart(text=PROMPT)]
-                    )
-                ],
-                config=dspy.lm15.Config(temperature=0.2, max_tokens=40),
-            )
-        else:
-            argument = dspy.LMRequest.from_call(
-                model=MODEL, prompt=PROMPT, temperature=0.2, max_tokens=40
-            )
+        argument = dspy.lm15.Request(
+            model=MODEL,
+            messages=[
+                dspy.lm15.Message(
+                    role="user", parts=[dspy.lm15.TextPart(text=PROMPT)]
+                )
+            ],
+            config=dspy.lm15.Config(temperature=0.2, max_tokens=40),
+        )
     if asynchronous:
         return asyncio.run(lm.acall(argument))
     return lm(argument)
@@ -276,16 +264,12 @@ def test_http_after_uninstrumentation(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.skipif(
-    not hasattr(dspy, "lm15"), reason="Native backend requires DSPy 3.4"
-)
 def test_native_http_error(
     mock_server: MockServer,
     instrument_dspy: DSPyInstrumentor,
     span_exporter: Any,
     asynchronous: bool,
 ) -> None:
-    uses_responses = _uses_responses(None)
     lm = make_lm(mock_server)
     with pytest.raises(LMInvalidRequestError, match="mock server rejected"):
         if asynchronous:
@@ -294,16 +278,10 @@ def test_native_http_error(
             lm("[MOCK_BAD_REQUEST]")
 
     assert len(mock_server.requests) == 1
-    if uses_responses:
-        assert mock_server.requests[0]["path"] == "/v1/responses"
-        assert "[MOCK_BAD_REQUEST]" in str(
-            mock_server.requests[0]["body"]["input"]
-        )
-    else:
-        assert mock_server.requests[0]["path"] == "/v1/chat/completions"
-        assert mock_server.requests[0]["body"]["messages"] == [
-            {"role": "user", "content": "[MOCK_BAD_REQUEST]"}
-        ]
+    assert mock_server.requests[0]["path"] == "/v1/responses"
+    assert "[MOCK_BAD_REQUEST]" in str(
+        mock_server.requests[0]["body"]["input"]
+    )
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.ERROR

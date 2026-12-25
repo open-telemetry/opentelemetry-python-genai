@@ -262,9 +262,7 @@ def test_tool_kwargs_not_mutated_by_caller(
     assert args_dict.get("msg") == "world"
 
 
-@pytest.mark.parametrize("sentinel_name", ["finish", "submit"])
 def test_sentinel_tool_skips_span_creation_sync(
-    sentinel_name: str,
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
@@ -279,7 +277,7 @@ def test_sentinel_tool_skips_span_creation_sync(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        tool = dspy.Tool(sentinel_fn, name=sentinel_name)
+        tool = dspy.Tool(sentinel_fn, name="submit")
         result = tool()
         assert result == "done"
 
@@ -288,9 +286,7 @@ def test_sentinel_tool_skips_span_creation_sync(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("sentinel_name", ["finish", "submit"])
 async def test_sentinel_tool_skips_span_creation_async(
-    sentinel_name: str,
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
@@ -305,12 +301,53 @@ async def test_sentinel_tool_skips_span_creation_async(
         logger_provider=logger_provider,
         meter_provider=meter_provider,
     ):
-        tool = dspy.Tool(async_sentinel_fn, name=sentinel_name)
+        tool = dspy.Tool(async_sentinel_fn, name="submit")
         result = await tool.acall()
         assert result == "done"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 0
+
+
+@pytest.mark.anyio
+async def test_user_tool_named_finish_is_instrumented(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    from tests.test_react import MockSyncPredict
+
+    def finish_fn() -> str:
+        return "done"
+
+    async def async_finish_fn() -> str:
+        return "done"
+
+    finish_tool = dspy.Tool(finish_fn, name="finish")
+
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        react = dspy.ReAct("question -> answer", tools=[finish_tool])
+        react.react = MockSyncPredict(tool_name="finish", tool_args={})
+        assert react(question="Done?").answer == "4"
+        assert (
+            await dspy.Tool(async_finish_fn, name="finish").acall() == "done"
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert [s.name for s in spans] == [
+        "execute_tool finish",
+        "invoke_agent",
+        "execute_tool finish",
+    ]
+    tool_defs = (spans[1].attributes or {})[GenAI.GEN_AI_TOOL_DEFINITIONS]
+    assert [d["name"] for d in tool_defs] == ["finish"]
 
 
 def test_nested_tool_spans_keep_parent_and_do_not_leak(
