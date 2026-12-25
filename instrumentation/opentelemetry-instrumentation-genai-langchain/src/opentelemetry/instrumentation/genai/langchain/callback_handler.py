@@ -24,6 +24,7 @@ from opentelemetry.instrumentation.genai.langchain.agent_context import (
 )
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
+    _is_agent,
     _PromptContext,
 )
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
@@ -1316,7 +1317,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         while current is not None and current not in visited:
             visited.add(current)
             entity = self._invocation_manager.get_invocation(current)
-            if isinstance(entity, LocalAgentInvocation):
+            if _is_agent(entity):
                 agent_name = self._invocation_manager.get_agent_name(current)
                 if not found_nearest_agent:
                     nearest_agent_name = agent_name

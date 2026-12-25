@@ -1,0 +1,1 @@
+Tell workflows from agents by `operation_name` instead of class, as required by `opentelemetry-util-genai` where `WorkflowInvocation` is an alias of `LocalAgentInvocation`.

@@ -425,8 +425,17 @@ class AgentInvocation(GenAIInvocation, ABC):
         """Record invocation metrics."""
 
 
-class _InternalAgentInvocation(AgentInvocation):
-    """In-process agent or workflow invocation (INTERNAL span kind).
+class LocalAgentInvocation(AgentInvocation):
+    """Represents an in-process agent or workflow invocation (INTERNAL span kind).
+
+    Workflows are recorded with ``gen_ai.operation.name`` set to
+    ``invoke_workflow`` and the workflow name as ``gen_ai.agent.name``.
+
+    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
+    or workflow invocation.
+
+    Use handler.invoke_local_agent() or handler.workflow() rather than
+    constructing this directly.
 
     Reference:
         https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
@@ -525,47 +534,7 @@ class _InternalAgentInvocation(AgentInvocation):
         self._record_call_metrics(call_attributes)
 
 
-class LocalAgentInvocation(_InternalAgentInvocation):
-    """Represents an in-process agent invocation (INTERNAL span kind).
-
-    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
-    or workflow invocation.
-
-    Use handler.invoke_local_agent() rather than constructing this directly.
-
-    Reference:
-        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
-    """
-
-
-# A sibling of LocalAgentInvocation, not an alias: released instrumentations
-# tell workflows from agents with isinstance checks between the two classes.
-class WorkflowInvocation(_InternalAgentInvocation):
-    """Represents a workflow invocation: a predetermined sequence of
-    operations (e.g. agent, LLM, tool, and retrieval invocations) that
-    accepts input(s) and produces final output(s).
-
-    Recorded as an ``invoke_agent`` INTERNAL span with
-    ``gen_ai.operation.name`` set to ``invoke_workflow`` and the workflow name
-    as ``gen_ai.agent.name``.
-
-    Sets ``gen_ai.agent.invocation.root`` on the outermost in-process agent
-    or workflow invocation.
-
-    Use handler.workflow(name) rather than constructing this directly.
-
-    Reference:
-        https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md#invoke-agent-internal-span
-    """
-
-    @property
-    def workflow_name(self) -> str | None:
-        """The workflow name provided at construction time.
-
-        .. deprecated:: 1.4b0
-            Use :attr:`agent_name` instead.
-        """
-        return self.agent_name
+WorkflowInvocation = LocalAgentInvocation
 
 
 class RemoteAgentInvocation(AgentInvocation):
