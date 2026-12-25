@@ -1,0 +1,1 @@
+Avoid calling unawaited `AsyncAPIResponse.parse()` on non-streaming async `chat.completions.with_streaming_response.create()` calls.
