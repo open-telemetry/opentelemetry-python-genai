@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, cast
 from uuid import UUID
 
@@ -36,6 +36,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _ai_message_parts,
     _first_string,
     _message_name,
+    _messages_field,
     _normalize_role,
     extract_token_details,
     extract_token_usage,
@@ -62,6 +63,7 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     WorkflowInvocation,
 )
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.types import (
     Error,
     InputMessage,
@@ -502,8 +504,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                 conversation_id=conversation_id,
                 _attach_to_context=False,
             )
-            if capture_content:
-                workflow.input_messages = make_input_message(inputs)
             self._invocation_manager.add_invocation_state(
                 run_id, parent_run_id, workflow
             )
@@ -536,9 +536,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                         conversation_id=conversation_id,
                         _attach_to_context=False,
                     )
-                    if capture_content:
-                        agent.input_messages = make_input_message(inputs)
-
                     if metadata:
                         agent.agent_description = metadata.get(
                             "agent_description"
@@ -564,8 +561,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     conversation_id=conversation_id,
                     _attach_to_context=False,
                 )
-                if capture_content:
-                    agent.input_messages = make_input_message(inputs)
                 self._invocation_manager.add_invocation_state(
                     run_id, parent_run_id, agent
                 )
@@ -587,6 +582,21 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             )
 
         invocation = self._invocation_manager.get_invocation(run_id)
+        if capture_content and isinstance(
+            invocation, (WorkflowInvocation, LocalAgentInvocation)
+        ):
+            # Custom runnables read the same mapping. Even a list can
+            # contain a generator in a message's content.
+            messages = _messages_field(inputs)
+            if messages is None:
+                invocation.input_messages = make_input_message(inputs)
+            else:
+                capture = IteratorCapture.from_property(inputs, "messages")
+                if capture.wrapped is not messages:
+                    self._invocation_manager.set_input_capture(run_id, capture)
+                elif not isinstance(messages, Iterator):
+                    invocation.input_messages = make_input_message(inputs)
+
         # Only create_agent/create_react_agent graphs report every model and tool call
         # through callbacks; other agents may call models directly, so their counts are unknown.
         if agent_announcement is not None and isinstance(
@@ -603,6 +613,25 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         ):
             self._invocation_manager.set_prompt_context(run_id, prompt_context)
 
+    def _finish_chain_input(
+        self, run_id: UUID
+    ) -> WorkflowInvocation | LocalAgentInvocation | None:
+        invocation = self._invocation_manager.get_invocation(run_id)
+        if not isinstance(
+            invocation, (WorkflowInvocation, LocalAgentInvocation)
+        ):
+            self._invocation_manager.delete_invocation_state(run_id)
+            return None
+
+        if capture := self._invocation_manager.pop_input_capture(run_id):
+            invocation.input_messages = (
+                capture.extract(
+                    lambda messages: make_input_message({"messages": messages})
+                )
+                or []
+            )
+        return invocation
+
     def on_chain_end(
         self,
         outputs: dict[str, Any],
@@ -612,16 +641,15 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> Any:
         self._invocation_manager.publish_prompt_context(run_id)
-        invocation = self._invocation_manager.get_invocation(run_id=run_id)
-        if invocation is None or not isinstance(
-            invocation, (WorkflowInvocation, LocalAgentInvocation)
-        ):
-            # If the invocation does not exist, we cannot set attributes or end it
-            self._invocation_manager.delete_invocation_state(run_id)
+        invocation = self._finish_chain_input(run_id)
+        if invocation is None:
             return
 
         if self._telemetry_handler.should_capture_content():
-            invocation.output_messages = make_last_output_message(outputs)
+            # Only the caller can consume a lazy output after the span ends.
+            messages = _messages_field(outputs)
+            if not isinstance(messages, Iterator):
+                invocation.output_messages = make_last_output_message(outputs)
 
         invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id)
@@ -634,12 +662,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> Any:
-        invocation = self._invocation_manager.get_invocation(run_id=run_id)
-        if invocation is None or not isinstance(
-            invocation, (WorkflowInvocation, LocalAgentInvocation)
-        ):
-            # If the invocation does not exist, we cannot set attributes or end it
-            self._invocation_manager.delete_invocation_state(run_id)
+        invocation = self._finish_chain_input(run_id)
+        if invocation is None:
             return
 
         invocation.fail(error)

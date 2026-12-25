@@ -15,6 +15,7 @@ from opentelemetry.util.genai.invocation import (
     ToolInvocation,
     WorkflowInvocation,
 )
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
 __all__ = ["_InvocationManager", "_PromptContext"]
 
@@ -41,6 +42,7 @@ class _InvocationState:
     ended: bool = False
     agent_name: str | None = None
     prompt_context: _PromptContext | None = None
+    input_capture: IteratorCapture | None = None
     pending_prompt_contexts: list[_PromptContext] = field(
         default_factory=lambda: list[_PromptContext]()
     )
@@ -113,6 +115,21 @@ class _InvocationManager:
                 ):
                     return
                 current = self.get_parent_run_id(current)
+
+    def set_input_capture(
+        self, run_id: UUID, capture: IteratorCapture
+    ) -> None:
+        state = self._invocations.get(run_id)
+        if state is not None:
+            state.input_capture = capture
+
+    def pop_input_capture(self, run_id: UUID) -> IteratorCapture | None:
+        state = self._invocations.get(run_id)
+        if state is None:
+            return None
+        capture = state.input_capture
+        state.input_capture = None
+        return capture
 
     def set_prompt_context(
         self, run_id: UUID, prompt_context: _PromptContext

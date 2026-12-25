@@ -9,6 +9,8 @@ import base64
 import json
 import math
 import uuid
+from collections.abc import Iterator
+from io import StringIO
 from typing import Any
 from unittest import mock
 
@@ -452,6 +454,168 @@ async def test_chain_input_and_output_capture(
         ]
     else:
         assert GenAI.GEN_AI_OUTPUT_MESSAGES not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("run_name", ["custom_workflow", "math_agent"])
+async def test_chain_preserves_message_iterators(
+    asynchronous: bool,
+    run_name: str,
+    content_capture: ContentCapturingMode,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    # Custom runnables can consume an iterator. LangGraph expects a list.
+    inputs = [HumanMessage(content="hello")]
+    outputs = [AIMessage(content="reply")]
+    replies = iter(outputs)
+    chain = RunnableLambda(
+        lambda state: {"seen": list(state["messages"]), "messages": replies}
+    ).with_config(run_name=run_name)
+
+    messages = iter(inputs)
+    state = {"messages": messages}
+    result = await invoke(chain, state, asynchronous)
+
+    assert result["seen"] == inputs
+    assert result["messages"] is replies
+    assert list(replies) == outputs
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert list(message["parts"]) == [{"type": "text", "content": "hello"}]
+    else:
+        assert state["messages"] is messages
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_chain_error_captures_only_consumed_messages(
+    asynchronous: bool,
+    content_capture: ContentCapturingMode,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def fail(state: dict[str, Iterator[HumanMessage]]) -> None:
+        next(state["messages"])
+        raise ValueError("chain failed")
+
+    unread = HumanMessage(content="unread")
+    messages = iter([HumanMessage(content="first"), unread])
+    with pytest.raises(ValueError, match="chain failed"):
+        await invoke(
+            RunnableLambda(fail), {"messages": messages}, asynchronous
+        )
+
+    assert list(messages) == [unread]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert list(message["parts"]) == [{"type": "text", "content": "first"}]
+    else:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_chain_does_not_read_message_file(
+    asynchronous: bool,
+    nested: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    source = StringIO("unread")
+    reply = StringIO("reply")
+    messages = [{"role": "user", "content": source}] if nested else source
+    output = [("assistant", reply)] if nested else reply
+    chain = RunnableLambda(
+        lambda state: {"source": state["messages"], "messages": output}
+    )
+    result = await invoke(chain, {"messages": messages}, asynchronous)
+
+    assert result["source"] is messages
+    assert result["messages"] is output
+    assert source.tell() == reply.tell() == 0
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_chain_records_resolved_final_answer_after_lazy_history(
+    asynchronous: bool,
+    content_capture: ContentCapturingMode,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    unread = (text for text in ["earlier"])
+    history = [
+        {"role": "user", "content": unread},
+        {"role": "assistant", "content": "done"},
+    ]
+    chain = RunnableLambda(lambda state: {"messages": history})
+    result = await invoke(chain, {"messages": []}, asynchronous)
+
+    assert result["messages"][0]["content"] is unread
+    assert list(unread) == ["earlier"]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        (answer,) = span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
+        assert list(answer["parts"]) == [{"type": "text", "content": "done"}]
+    else:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+async def test_chain_preserves_nested_generators(
+    asynchronous: bool,
+    streaming: bool,
+    content_capture: ContentCapturingMode,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    prompt = (part for part in ["first", "unread"])
+    reply = (part for part in ["reply"])
+    state = {"messages": [{"role": "user", "content": prompt}]}
+    chain = RunnableLambda(
+        lambda state: {
+            "seen": next(state["messages"][0]["content"]),
+            "messages": [{"role": "assistant", "content": reply}],
+        }
+    )
+
+    if streaming:
+        (result,) = (
+            [chunk async for chunk in chain.astream(state)]
+            if asynchronous
+            else list(chain.stream(state))
+        )
+    else:
+        result = await invoke(chain, state, asynchronous)
+
+    assert result["seen"] == "first"
+    assert list(prompt) == ["unread"]
+    assert list(result["messages"][0]["content"]) == ["reply"]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    if content_capture == ContentCapturingMode.NO_CONTENT:
+        assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
+    elif not streaming:
+        # Streaming callbacks receive a placeholder instead of the state.
+        (message,) = span.attributes[GenAI.GEN_AI_INPUT_MESSAGES]
+        assert list(message["parts"]) == [{"type": "text", "content": "first"}]
+    assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.skipif(
@@ -2653,6 +2817,37 @@ class TestMakeLastOutputMessage:
 
         assert len(result) == 1
         assert result[0].parts[0].content == "final answer"
+
+    @pytest.mark.parametrize(
+        "role, expected",
+        [
+            ("user", "done"),
+            ("human", "done"),
+            ("tool", "done"),
+            ("system", "done"),
+            ("developer", "done"),
+            ("function", "done"),
+            ("assistant", None),
+            ("ai", None),
+        ],
+    )
+    @pytest.mark.parametrize("shape", ["pair", "role", "type"])
+    def test_trailing_lazy_content(self, role, expected, shape):
+        unread = (text for text in ["unread"])
+        trailing = (
+            (role, unread)
+            if shape == "pair"
+            else {shape: role, "content": unread}
+        )
+        result = make_last_output_message(
+            {"messages": [("assistant", "done"), trailing]}
+        )
+        assert list(unread) == ["unread"]
+        if expected is None:
+            assert result == []
+        else:
+            (answer,) = result
+            assert answer.parts[0].content == expected
 
     def test_accepts_generator_messages(self):
         msgs = (AIMessage(content=text) for text in ("intermediate", "final"))
