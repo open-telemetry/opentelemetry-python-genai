@@ -17,6 +17,7 @@ from opentelemetry.instrumentation.genai.qwen_agent import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -56,6 +57,8 @@ class InvokeAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 2, "execute_tool": 2}
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
+        "gen_ai.invoke_agent.inference_calls",
+        "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
     )
 
@@ -92,3 +95,24 @@ class InvokeAgentScenario(Scenario):
                         ]
                     )
                 )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        metrics = {
+            entry["metric"]["name"]: entry["metric"]
+            for entry in report["samples"]
+            if "metric" in entry
+        }
+        for name, expected_sum in (
+            ("gen_ai.invoke_agent.inference_calls", 3),
+            ("gen_ai.invoke_agent.tool_calls", 2),
+        ):
+            metric = metrics[name]
+            assert metric["instrument"] == "histogram"
+            (point,) = metric["data_points"]
+            attrs = {
+                attr["name"]: attr["value"] for attr in point["attributes"]
+            }
+            assert attrs["gen_ai.agent.name"] == "WeatherAgent"
+            assert point["count"] == 1
+            assert point["sum"] == expected_sum
