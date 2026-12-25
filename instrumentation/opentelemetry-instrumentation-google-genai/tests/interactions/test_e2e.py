@@ -1124,6 +1124,31 @@ def test_sync_interactions_get_streaming(
     ] == [streamed]
 
 
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.asyncio
+async def test_async_interactions_get_streaming(
+    client: Client, otel_mocker: OTelMocker
+) -> None:
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    [interaction] = [
+        event.interaction
+        async for event in stream
+        if event.event_type == "interaction.completed"
+    ]
+
+    assert interaction.usage is not None
+    span = _fetch_span(otel_mocker, interaction.usage)
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes["gen_ai.response.id"] == created.id
+    assert span.attributes["gen_ai.response.status"] == interaction.status
+
+
 def _assert_fetch_closed_early_span(
     otel_mocker: OTelMocker, content_mode: str, received_text: str
 ) -> None:

@@ -26,6 +26,7 @@ from opentelemetry.test_util_genai.conformance import (
 _INTERACTION_ID = (
     "v1_ChQ0Qzd5YW9ZSjhZbkswd19GZ2Q5URIUNEM3eWFvWUo4WW5LMHdfRmdkOVE"
 )
+_CACHED_INTERACTION_ID = "v1_example_cached_interaction"
 _STREAM_BACKGROUND_MODEL = "gemini-3.8-flash"
 _STREAM_CASSETTE = str(
     Path(__file__).resolve().parent.parent
@@ -38,6 +39,8 @@ _STREAM_CASSETTE = str(
 class FetchResponseScenario(Scenario):
     expected_spans = {"fetch_response": 1}
     expected_metrics = ("gen_ai.client.operation.duration",)
+    interaction_id = _INTERACTION_ID
+    cassette = "interactions_fetch_response_conformance.yaml"
 
     def run(
         self,
@@ -56,16 +59,31 @@ class FetchResponseScenario(Scenario):
             meter_provider=meter_provider,
             content_capture="SPAN_ONLY",
         ):
-            with vcr.use_cassette(
-                "interactions_fetch_response_conformance.yaml"
-            ):
+            with vcr.use_cassette(self.cassette):
                 client = Client(
                     api_key=os.getenv(
                         "GOOGLE_API_KEY", "test_google_genai_api_key"
                     ),
                     vertexai=False,
                 )
-                client.interactions.get(_INTERACTION_ID)
+                client.interactions.get(self.interaction_id)
+
+
+class FetchResponseCachedTokensScenario(FetchResponseScenario):
+    """Fetch an interaction whose prompt was partly served from cache."""
+
+    interaction_id = _CACHED_INTERACTION_ID
+    cassette = "interactions_fetch_response_cached_tokens_conformance.yaml"
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        # Weaver does not require this optional attribute on its own.
+        assert any(
+            attribute["name"] == "gen_ai.usage.cache_read.input_tokens"
+            for entry in report["samples"]
+            if "span" in entry
+            for attribute in entry["span"]["attributes"]
+        )
 
 
 class FetchResponseStreamingScenario(Scenario):
