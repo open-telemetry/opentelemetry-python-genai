@@ -558,12 +558,19 @@ def _extract_embedder_input_tokens(usage: Mapping[str, Any]) -> int | None:
 def _start_embedding(
     handler: TelemetryHandler,
     instance: Embedder,
+    *,
+    is_async: bool = False,
 ) -> EmbeddingInvocation:
     provider = resolve_embedder_provider(instance)
     request_model = extract_model_id(instance)
+    server_address, server_port = _resolve_embedder_endpoint(
+        instance, is_async=is_async
+    )
     invocation = handler.embedding(
         provider=provider,
         request_model=request_model,
+        server_address=server_address,
+        server_port=server_port,
         _attach_to_context=False,
     )
     if encoding_format := getattr(instance, "encoding_format", None):
@@ -642,7 +649,7 @@ def _embedder_async_get_embedding(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Sequence[float] | str:
-        with _start_embedding(handler, instance) as invocation:
+        with _start_embedding(handler, instance, is_async=True) as invocation:
             token = _in_async_embedding.set(True)
             try:
                 result = await wrapped(*args, **kwargs)
@@ -665,7 +672,7 @@ def _embedder_async_get_embedding_and_usage(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> tuple[Sequence[float] | str, dict[str, Any] | None]:
-        with _start_embedding(handler, instance) as invocation:
+        with _start_embedding(handler, instance, is_async=True) as invocation:
             token = _in_async_embedding.set(True)
             try:
                 result = await wrapped(*args, **kwargs)
@@ -1988,14 +1995,52 @@ def _resolve_model_endpoint(
     else:
         effective_client = _get_property_value(instance, "client")
 
-    if effective_client is not None:
-        addr, port = _parse_endpoint_url(
-            _extract_client_base_url(effective_client)
+    return _resolve_endpoint(instance, effective_client)
+
+
+def _resolve_embedder_endpoint(
+    instance: Embedder,
+    *,
+    is_async: bool = False,
+) -> tuple[str | None, int | None]:
+    # Embedders expose `client` and `aclient` as properties that build the SDK
+    # client on access, so read the fields that hold an existing client.
+    # GeminiEmbedder uses one client for sync and async calls.
+    fields = (
+        ("async_client", "async_remote_client", "gemini_client")
+        if is_async
+        else (
+            "openai_client",
+            "ollama_client",
+            "remote_client",
+            "gemini_client",
         )
+    )
+    for field in fields:
+        client = _get_property_value(instance, field)
+        if client is not None:
+            break
+    else:
+        client = None
+    if client is not None and _extract_client_base_url(client) is None:
+        # Ollama clients keep the endpoint on the httpx client they wrap.
+        client = getattr(client, "_client", None)
+    return _resolve_endpoint(instance, client)
+
+
+def _resolve_endpoint(
+    instance: Model | Embedder,
+    client: Any,
+) -> tuple[str | None, int | None]:
+    if client is not None:
+        addr, port = _parse_endpoint_url(_extract_client_base_url(client))
         if addr is not None:
             return addr, port
 
     client_params = _get_property_value(instance, "client_params")
+    if client_params is None:
+        # OllamaEmbedder names the same overrides `client_kwargs`.
+        client_params = _get_property_value(instance, "client_kwargs")
     typed_client_params = (
         cast(Mapping[str, Any], client_params)
         if isinstance(client_params, Mapping)

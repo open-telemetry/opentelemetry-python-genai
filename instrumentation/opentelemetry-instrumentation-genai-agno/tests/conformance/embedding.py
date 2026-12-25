@@ -30,10 +30,6 @@ class EmbeddingScenario(Scenario):
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
             message_substring="gen_ai.response.model",
         ),
     )
@@ -53,7 +49,7 @@ class EmbeddingScenario(Scenario):
             "total_tokens": 8,
         }
         mock_resp = MagicMock(data=[mock_entry], usage=mock_usage)
-        mock_client = MagicMock()
+        mock_client = MagicMock(base_url="https://localhost:8443/v1/")
         mock_client.embeddings.create.return_value = mock_resp
 
         with instrument(

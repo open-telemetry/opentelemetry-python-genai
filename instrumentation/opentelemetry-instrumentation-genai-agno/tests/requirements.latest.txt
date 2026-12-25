@@ -41,6 +41,7 @@ agno~=3.3.5
 wrapt>=2.5.2
 fastapi
 google-genai
+ollama
 openai
 -e instrumentation/opentelemetry-instrumentation-genai-openai
 # test with the latest version of opentelemetry-api, sdk, semantic conventions, and instrumentation
