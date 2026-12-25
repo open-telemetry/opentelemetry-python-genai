@@ -21,6 +21,7 @@ from opentelemetry.test_util_genai.conformance import (
 from .conformance.agent import CrewAgentScenario, KickoffScenario
 from .conformance.messages import KickoffMessagesScenario
 from .conformance.tool import ToolScenario
+from .conformance.workflow import FlowScenario
 
 
 @pytest.mark.parametrize(
@@ -30,6 +31,7 @@ from .conformance.tool import ToolScenario
         pytest.param(KickoffScenario()),
         pytest.param(KickoffMessagesScenario()),
         pytest.param(ToolScenario()),
+        pytest.param(FlowScenario()),
     ],
     ids=lambda s: type(s).__name__,
 )
