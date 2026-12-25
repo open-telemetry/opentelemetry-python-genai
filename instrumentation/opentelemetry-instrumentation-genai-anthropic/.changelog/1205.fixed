@@ -1,1 +1,1 @@
-Record `gen_ai.request.temperature` and `gen_ai.request.top_p` passed as named arguments as doubles, as the semantic conventions define, also when the value is a whole number such as `0`.
+Record whole-number `temperature` and `top_p` named arguments as doubles.
