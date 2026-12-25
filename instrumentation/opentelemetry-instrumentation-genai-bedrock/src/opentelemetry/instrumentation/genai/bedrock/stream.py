@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from logging import getLogger
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
@@ -746,6 +746,23 @@ class AsyncBedrockStreamingBodyWrapper(_ObjectProxy):
             pass
 
 
+class _AgentTokenUsage(TypedDict, total=False):
+    inputTokens: int
+    outputTokens: int
+
+
+class _AgentMetadata(TypedDict, total=False):
+    usage: _AgentTokenUsage
+
+
+class _AgentModelOutput(TypedDict, total=False):
+    metadata: _AgentMetadata
+
+
+class _AgentTraceStep(TypedDict, total=False):
+    modelInvocationOutput: _AgentModelOutput
+
+
 class _BedrockAgentEventStreamMixin:
     _self_invocation: RemoteAgentInvocation
     _self_capture_content: bool
@@ -762,7 +779,18 @@ class _BedrockAgentEventStreamMixin:
         self._self_accumulated_text = []
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
-        if not self._self_capture_content or not _is_dict(chunk):
+        if not _is_dict(chunk):
+            return
+        part = chunk.get("trace")
+        if _is_dict(part):
+            trace = part.get("trace")
+            if _is_dict(trace):
+                # A trace is a union. Only count usage on model outputs.
+                for step in trace.values():
+                    if _is_dict(step):
+                        self._record_model_usage(cast(_AgentTraceStep, step))
+            return
+        if not self._self_capture_content:
             return
         chunk_obj = chunk.get("chunk")
         if _is_dict(chunk_obj):
@@ -773,6 +801,33 @@ class _BedrockAgentEventStreamMixin:
                 )
             elif isinstance(raw_bytes, str):
                 self._self_accumulated_text.append(raw_bytes)
+
+    def _record_model_usage(self, step: _AgentTraceStep) -> None:
+        output = step.get("modelInvocationOutput")
+        if not isinstance(output, dict):
+            return
+        metadata = output.get("metadata")
+        if not isinstance(metadata, dict):
+            return
+        usage = metadata.get("usage")
+        if not isinstance(usage, dict):
+            return
+
+        invocation = self._self_invocation
+        inputs = usage.get("inputTokens")
+        if type(inputs) is int and inputs >= 0:
+            invocation.input_tokens = (
+                inputs
+                if invocation.input_tokens is None
+                else invocation.input_tokens + inputs
+            )
+        outputs = usage.get("outputTokens")
+        if type(outputs) is int and outputs >= 0:
+            invocation.output_tokens = (
+                outputs
+                if invocation.output_tokens is None
+                else invocation.output_tokens + outputs
+            )
 
     def _on_stream_end(self) -> None:
         if self._self_capture_content and self._self_accumulated_text:
