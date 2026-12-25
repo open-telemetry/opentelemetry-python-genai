@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +19,7 @@ from opentelemetry.instrumentation.genai.bedrock.patch import (
     _handle_invoke_model,
 )
 from opentelemetry.instrumentation.genai.bedrock.stream import (
+    AsyncBedrockInvokeModelStreamWrapper,
     BedrockInvokeModelStreamWrapper,
 )
 from opentelemetry.semconv._incubating.attributes import (
@@ -823,3 +825,406 @@ def test_invoke_model_with_response_stream_end_to_end_stubber(
     output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["parts"][0]["content"] == "Hello world!"
+
+
+def _anthropic_response_id_events(response_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {"id": response_id, "role": "assistant"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "Hi"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps({"type": "message_stop"}).encode("utf-8")
+            }
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
+def test_invoke_model_with_response_stream_response_id_capture_modes(
+    request,
+    bedrock_client,
+    span_exporter,
+    instrument_fixture: str,
+) -> None:
+    request.getfixturevalue(instrument_fixture)
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+
+    request_body = {
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 50,
+        "messages": [{"role": "user", "content": "Hello!"}],
+    }
+    events = _anthropic_response_id_events("msg_public_sync")
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={
+            "contentType": "application/json",
+            "body": events,
+        },
+        expected_params={
+            "modelId": "anthropic.claude-3-haiku-20240307-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId="anthropic.claude-3-haiku-20240307-v1:0",
+            body=json.dumps(request_body),
+        )
+        assert isinstance(response["body"], BedrockInvokeModelStreamWrapper)
+        assert list(response["body"]) == events
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_public_sync"
+    )
+    if instrument_fixture == "instrument_with_content":
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES in spans[0].attributes
+    else:
+        assert (
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in spans[0].attributes
+        )
+
+
+class _ClosableSyncEventStream:
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        self._events = events
+        self.closed = False
+
+    def __iter__(self):
+        return iter(self._events)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
+def test_invoke_model_with_response_stream_response_id_early_close(
+    request,
+    bedrock_client,
+    span_exporter,
+    instrument_fixture: str,
+) -> None:
+    request.getfixturevalue(instrument_fixture)
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+
+    events = _anthropic_response_id_events("msg_sync_close")
+    closable_stream = _ClosableSyncEventStream(events)
+    request_body = {"messages": [{"role": "user", "content": "Hi"}]}
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={
+            "contentType": "application/json",
+            "body": closable_stream,
+        },
+        expected_params={
+            "modelId": "anthropic.claude-3-haiku-20240307-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId="anthropic.claude-3-haiku-20240307-v1:0",
+            body=json.dumps(request_body),
+        )
+        with response["body"] as stream:
+            first = next(iter(stream))
+            assert first == events[0]
+
+    assert closable_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_sync_close"
+    )
+
+
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
+def test_invoke_model_with_response_stream_response_id_midstream_error(
+    request,
+    bedrock_client,
+    span_exporter,
+    instrument_fixture: str,
+) -> None:
+    request.getfixturevalue(instrument_fixture)
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+
+    first_event = _anthropic_response_id_events("msg_sync_err")[0]
+
+    def _failing_iter():
+        yield first_event
+        raise RuntimeError("mid-stream failure")
+
+    request_body = {"messages": [{"role": "user", "content": "Hi"}]}
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={
+            "contentType": "application/json",
+            "body": _failing_iter(),
+        },
+        expected_params={
+            "modelId": "anthropic.claude-3-haiku-20240307-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            modelId="anthropic.claude-3-haiku-20240307-v1:0",
+            body=json.dumps(request_body),
+        )
+        with pytest.raises(RuntimeError, match="mid-stream failure"):
+            list(response["body"])
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_sync_err"
+    )
+
+
+@pytest.mark.parametrize("capture_content", [True, False])
+def test_stream_wrapper_anthropic_response_id(
+    tracer_provider,
+    span_exporter,
+    capture_content: bool,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="anthropic.claude-3-haiku-20240307-v1:0",
+        operation_name="chat",
+    )
+    events = [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {"id": "msg_demo", "role": "assistant"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps({"type": "message_stop"}).encode("utf-8")
+            }
+        },
+    ]
+
+    wrapper = BedrockInvokeModelStreamWrapper(
+        stream=events,  # type: ignore[arg-type]
+        invocation=invocation,
+        capture_content=capture_content,
+    )
+    assert list(wrapper) == events
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_demo"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_fields",
+    [{}, {"id": None}, {"id": ""}, {"id": 123}],
+)
+def test_stream_wrapper_anthropic_ignores_missing_or_invalid_response_id(
+    tracer_provider,
+    span_exporter,
+    extra_fields: dict[str, object],
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="anthropic.claude-3-haiku-20240307-v1:0",
+        operation_name="chat",
+    )
+    message: dict[str, object] = {"role": "assistant", **extra_fields}
+    events = [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {"type": "message_start", "message": message}
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+    ]
+
+    wrapper = BedrockInvokeModelStreamWrapper(
+        stream=events,  # type: ignore[arg-type]
+        invocation=invocation,
+        capture_content=False,
+    )
+    assert list(wrapper) == events
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert GenAIAttributes.GEN_AI_RESPONSE_ID not in spans[0].attributes
+
+
+def test_stream_wrapper_anthropic_response_id_preserved_on_error(
+    tracer_provider,
+    span_exporter,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="anthropic.claude-3-haiku-20240307-v1:0",
+        operation_name="chat",
+    )
+
+    def _failing_stream():
+        yield {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {"id": "msg_err_1", "role": "assistant"},
+                    }
+                ).encode("utf-8")
+            }
+        }
+        raise RuntimeError("mid-stream failure")
+
+    wrapper = BedrockInvokeModelStreamWrapper(
+        stream=_failing_stream(),  # type: ignore[arg-type]
+        invocation=invocation,
+        capture_content=False,
+    )
+    with pytest.raises(RuntimeError, match="mid-stream failure"):
+        list(wrapper)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_err_1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_stream_wrapper_anthropic_response_id(
+    tracer_provider,
+    span_exporter,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = handler.inference(
+        provider="aws.bedrock",
+        request_model="anthropic.claude-3-haiku-20240307-v1:0",
+        operation_name="chat",
+    )
+    events = [
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_async_demo",
+                            "role": "assistant",
+                        },
+                    }
+                ).encode("utf-8")
+            }
+        },
+        {
+            "chunk": {
+                "bytes": json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                    }
+                ).encode("utf-8")
+            }
+        },
+    ]
+
+    async def _async_events():
+        for event in events:
+            yield event
+
+    wrapper = AsyncBedrockInvokeModelStreamWrapper(
+        stream=_async_events(),
+        invocation=invocation,
+        capture_content=False,
+    )
+    received = [event async for event in wrapper]
+    assert received == events
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_demo"
+    )

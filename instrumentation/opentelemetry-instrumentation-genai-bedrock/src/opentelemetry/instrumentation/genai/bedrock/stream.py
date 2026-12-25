@@ -263,6 +263,7 @@ class _BedrockInvokeModelStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
     _self_role: str
+    _self_response_id: str | None
     _self_stop_reason: str | None
     _self_input_tokens: int | None
     _self_output_tokens: int | None
@@ -283,6 +284,7 @@ class _BedrockInvokeModelStreamMixin:
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_role = "assistant"
+        self._self_response_id = None
         self._self_stop_reason = None
         self._self_input_tokens = None
         self._self_output_tokens = None
@@ -322,6 +324,9 @@ class _BedrockInvokeModelStreamMixin:
         if msg_type == "message_start":
             message = chunk_data.get("message", {})
             if _is_dict(message):
+                msg_id = message.get("id")
+                if isinstance(msg_id, str) and msg_id:
+                    self._self_response_id = msg_id
                 if "role" in message:
                     self._self_role = message["role"]
                 usage = message.get("usage", {})
@@ -462,7 +467,13 @@ class _BedrockInvokeModelStreamMixin:
             if chunk_data.get("is_finished"):
                 self._self_stop_reason = "COMPLETE"
 
+    def _apply_response_id(self) -> None:
+        if self._self_response_id is not None:
+            self._self_invocation.response_id = self._self_response_id
+
     def _on_stream_end(self) -> None:
+        self._apply_response_id()
+
         finish_reason = map_finish_reason(self._self_stop_reason)
         if finish_reason:
             self._self_invocation.finish_reasons = [finish_reason]
@@ -509,6 +520,7 @@ class _BedrockInvokeModelStreamMixin:
         self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._apply_response_id()
         self._self_invocation.fail(error)
 
 
