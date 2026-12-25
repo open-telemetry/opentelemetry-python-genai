@@ -589,6 +589,25 @@ class TestCase(CommonTestCaseBase):
             }
         )
 
+    def _assert_zero_totals_on_span_only(self) -> None:
+        # Zero totals are reported; zero cache and reasoning counts are not.
+        self._assert_usage_on_span_only(
+            {
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 0,
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 0,
+            }
+        )
+
+    def test_zero_token_totals_recorded(self) -> None:
+        self.configure_valid_fetch(input_tokens=0, output_tokens=0)
+        self.run_fetch("abc-123")
+        self._assert_zero_totals_on_span_only()
+
+    def test_zero_token_totals_recorded_when_streaming(self) -> None:
+        self.configure_valid_fetch(input_tokens=0, output_tokens=0)
+        self.run_streaming_fetch("abc-123", stream=True)
+        self._assert_zero_totals_on_span_only()
+
     def test_pending_interaction_without_usage(self) -> None:
         self.configure_valid_fetch(status="in_progress")
         self._interaction.usage = None
