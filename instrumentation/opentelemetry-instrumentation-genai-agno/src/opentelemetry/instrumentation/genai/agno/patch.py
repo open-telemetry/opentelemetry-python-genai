@@ -83,12 +83,16 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     record_model_token_usage,
     resolve_embedder_provider,
     resolve_model_provider,
+    resolve_openai_api_type,
     safe_float,
     safe_int,
 )
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
     ErrorTypeValues,
+)
+from opentelemetry.semconv._incubating.attributes.openai_attributes import (
+    OPENAI_API_TYPE,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
@@ -2086,6 +2090,8 @@ def _start_model_inference(
         conversation_id=str(session_id) if session_id is not None else None,
         _attach_to_context=False,
     )
+    if api_type := resolve_openai_api_type(instance, provider):
+        invocation.attributes[OPENAI_API_TYPE] = api_type
 
     _apply_request_settings(
         invocation, functools.partial(_get_request_setting, instance)

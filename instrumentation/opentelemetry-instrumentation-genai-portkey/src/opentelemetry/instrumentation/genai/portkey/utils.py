@@ -15,6 +15,9 @@ from urllib.parse import urlparse
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.types import (
@@ -444,6 +447,10 @@ def create_inference_invocation(
             invocation.attributes[GenAIAttributes.GEN_AI_PROMPT_NAME] = str(
                 prompt_id
             )
+    elif provider == GenAIAttributes.GenAiProviderNameValues.OPENAI.value:
+        invocation.attributes[OpenAIAttributes.OPENAI_API_TYPE] = (
+            OpenAIAttributes.OpenaiApiTypeValues.CHAT_COMPLETIONS.value
+        )
 
     _apply_request_parameters(invocation, kwargs)
     return invocation

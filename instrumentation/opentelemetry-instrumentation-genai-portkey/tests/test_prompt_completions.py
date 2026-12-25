@@ -23,6 +23,9 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
 from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
@@ -96,6 +99,7 @@ def test_sync_prompt_completions_basic(
             span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
             == "openai"
         )
+        assert OpenAIAttributes.OPENAI_API_TYPE not in span.attributes
         assert (
             span.attributes.get(server_attributes.SERVER_ADDRESS)
             == "api.portkey.ai"

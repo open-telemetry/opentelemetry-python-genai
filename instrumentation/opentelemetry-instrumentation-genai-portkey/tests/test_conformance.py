@@ -24,6 +24,10 @@ from opentelemetry.test_util_genai.conformance import (
 )
 
 from .conformance.inference import InferenceScenario
+from .conformance.inference_openai import (
+    OpenAIInferenceScenario,
+    OpenAIInferenceStreamingScenario,
+)
 from .conformance.inference_streaming import InferenceStreamingScenario
 from .conformance.tool_calling import ToolCallingScenario
 
@@ -33,6 +37,8 @@ from .conformance.tool_calling import ToolCallingScenario
     [
         InferenceScenario(),
         InferenceStreamingScenario(),
+        OpenAIInferenceScenario(),
+        OpenAIInferenceStreamingScenario(),
         ToolCallingScenario(),
     ],
     ids=lambda s: type(s).__name__,

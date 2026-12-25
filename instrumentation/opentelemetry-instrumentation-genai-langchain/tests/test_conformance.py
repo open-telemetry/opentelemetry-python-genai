@@ -22,7 +22,10 @@ from opentelemetry.test_util_genai.conformance import (
 
 from .conformance.agent import AgentScenario, NamedAgentScenario
 from .conformance.inference import InferenceScenario
-from .conformance.inference_streaming import InferenceStreamingScenario
+from .conformance.inference_streaming import (
+    InferenceStreamingScenario,
+    ResponsesStreamingScenario,
+)
 from .conformance.multimodal import (
     AnthropicFileRefMultimodalScenario,
     AnthropicMultimodalScenario,
@@ -47,6 +50,7 @@ from .conformance.workflow import WorkflowScenario
     [
         InferenceScenario(),
         InferenceStreamingScenario(),
+        ResponsesStreamingScenario(),
         TextCompletionScenario(),
         TextCompletionStreamingScenario(),
         OpenAIMultimodalScenario(),

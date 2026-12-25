@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GenAiProviderNameValues,
 )
+from opentelemetry.semconv._incubating.attributes.openai_attributes import (
+    OpenaiApiTypeValues,
+)
 from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -809,6 +812,22 @@ def resolve_model_provider(model: Model) -> str:
         google_classes=("Gemini", "Google", "GeminiInteractions"),
         stop_classes=("OpenAILike", "OpenResponses", "Model"),
     )
+
+
+_MODEL_CLASS_NAME_TO_OPENAI_API_TYPE: dict[str, str] = {
+    "OpenAIChat": OpenaiApiTypeValues.CHAT_COMPLETIONS.value,
+    "OpenAIResponses": OpenaiApiTypeValues.RESPONSES.value,
+}
+
+
+def resolve_openai_api_type(model: Model, provider: str) -> str | None:
+    """Resolve the ``openai.api.type`` value for an Agno model instance."""
+    if provider != GenAiProviderNameValues.OPENAI.value:
+        return None
+    for cls in type(model).__mro__:
+        if api_type := _MODEL_CLASS_NAME_TO_OPENAI_API_TYPE.get(cls.__name__):
+            return api_type
+    return None
 
 
 def extract_model_finish_reasons(

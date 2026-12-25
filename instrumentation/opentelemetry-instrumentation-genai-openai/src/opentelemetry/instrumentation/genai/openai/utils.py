@@ -220,6 +220,9 @@ def create_chat_invocation(
         client_instance,
         GenAIAttributes.GenAiOperationNameValues.CHAT.value,
     )
+    invocation.attributes[OpenAIAttributes.OPENAI_API_TYPE] = (
+        OpenAIAttributes.OpenaiApiTypeValues.CHAT_COMPLETIONS.value
+    )
 
     if (
         response_format := get_value(kwargs.get("response_format"))
