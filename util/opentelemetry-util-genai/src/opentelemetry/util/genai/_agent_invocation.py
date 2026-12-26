@@ -7,14 +7,9 @@ import timeit
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Final
 
 from opentelemetry.context import Context
 from opentelemetry.logs import Logger
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._agent_context import with_agent_name
 from opentelemetry.util.genai._agent_invocation_context import (
@@ -28,6 +23,10 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
     get_content_attributes,
 )
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     InputMessage,
@@ -38,13 +37,6 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import ContentCapturingMode
 from opentelemetry.util.types import AttributeValue
-
-_GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: Final = (
-    "gen_ai.usage.cache_write.input_tokens"
-)
-_GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID: Final = (
-    "gen_ai.request.previous_response.id"
-)
 
 
 @dataclass
@@ -740,7 +732,7 @@ class RemoteAgentInvocation(AgentInvocation):
         )
         attrs.update({k: v for k, v in optional_attrs if v is not None})
         if self._data.request_previous_response_id is not None:
-            attrs[_GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID] = (
+            attrs[GenAI.GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID] = (
                 self._data.request_previous_response_id
             )
         return attrs
@@ -748,7 +740,7 @@ class RemoteAgentInvocation(AgentInvocation):
     def _get_usage_attributes(self) -> dict[str, AttributeValue]:
         attrs = super()._get_usage_attributes()
         if self._data.usage_cache_write_input_tokens:
-            attrs[_GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] = (
+            attrs[GenAI.GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] = (
                 self._data.usage_cache_write_input_tokens
             )
         if self._data.usage_cache_read_input_tokens:

@@ -54,9 +54,6 @@ from opentelemetry.logs import (
     get_logger,
 )
 from opentelemetry.metrics import Meter, MeterProvider, get_meter
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
 from opentelemetry.trace import (
     TracerProvider,
     get_tracer,
@@ -78,6 +75,8 @@ from opentelemetry.util.genai._realtime_invocation import (
 from opentelemetry.util.genai._retrieval_invocation import (
     SuppressedRetrievalInvocation,
 )
+from opentelemetry.util.genai._semconv import SCHEMA_URL as _SCHEMA_URL
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
@@ -110,8 +109,6 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
-
-_SCHEMA_URL = "https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev"
 
 
 class TelemetryHandler:

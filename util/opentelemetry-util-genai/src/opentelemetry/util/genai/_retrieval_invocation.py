@@ -10,10 +10,6 @@ from typing import Final
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
 from opentelemetry.metrics import Histogram
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
@@ -21,6 +17,10 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
+)
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
 )
 from opentelemetry.util.genai.completion_hook import (
     _NoOpCompletionHook,
@@ -35,7 +35,6 @@ from opentelemetry.util.types import AttributeValue
 CLIENT_RETRIEVAL_CONTEXT_KEY: Final[str] = (
     "opentelemetry.genai.client.retrieval.context"
 )
-_GEN_AI_RETRIEVAL_TOP_K: Final = "gen_ai.retrieval.top_k"
 
 
 @dataclass
@@ -240,7 +239,7 @@ class RetrievalInvocation(GenAIInvocation):
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
             (
-                _GEN_AI_RETRIEVAL_TOP_K,
+                GenAI.GEN_AI_RETRIEVAL_TOP_K,
                 int(self._data.retrieval_top_k)
                 if self._data.retrieval_top_k is not None
                 else None,

@@ -21,10 +21,6 @@ from opentelemetry.context import (
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.metrics import Histogram
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import (
     Span,
     SpanKind,
@@ -38,6 +34,10 @@ from opentelemetry.util.genai._conversation_context import (
     with_conversation_id,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._semconv.error import (
+    attributes as error_attributes,
+)
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
 from opentelemetry.util.genai.completion_hook import (
     CompletionHook,
     _NoOpCompletionHook,
@@ -60,9 +60,7 @@ from opentelemetry.util.genai.utils import (
 )
 from opentelemetry.util.types import AttributeValue
 
-_GEN_AI_PROMPT_VARIABLES: Final = "gen_ai.prompt.variables"
 _GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
-
 
 ContextToken: TypeAlias = Token[Context]
 
@@ -645,7 +643,7 @@ def get_content_attributes(
             tool_definitions or None,
         ),
         (
-            _GEN_AI_PROMPT_VARIABLES,
+            GenAI.GEN_AI_PROMPT_VARIABLES,
             (object_to_any_value(prompt_variables) or None)
             if prompt_variables
             else None,

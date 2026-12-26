@@ -1,0 +1,21 @@
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true
+  keep_trailing_newline: true
+
+jq_modules:
+  - jq/genai.jq
+
+templates:
+  - template: __init__.py.j2
+    filter: "{schema_url: .schema_url}"
+    application_mode: single
+    file_name: "__init__.py"
+  - template: attributes.py.j2
+    filter: genai_grouped_attributes
+    application_mode: each
+    file_name: "{{ ctx.root_namespace }}/attributes.py"
+  - template: namespace_init.py.j2
+    filter: genai_grouped_attributes
+    application_mode: each
+    file_name: "{{ ctx.root_namespace }}/__init__.py"
