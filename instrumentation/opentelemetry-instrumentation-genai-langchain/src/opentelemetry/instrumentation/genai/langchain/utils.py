@@ -578,7 +578,7 @@ def _first_string(*values: Any) -> str | None:
 
 
 _LANGCHAIN_RUN_ID_RE = re.compile(
-    r"^(?:lc_run--|run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$)",
+    r"^(?:lc_run--|run--?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-\d+)?$)",
     re.IGNORECASE,
 )
 

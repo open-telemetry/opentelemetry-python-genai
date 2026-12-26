@@ -1503,6 +1503,22 @@ async def test_streamed_chat_token_usage_fallback(
             "gpt-4o",
             None,
         ),
+        (
+            "run--00000000-0000-0000-0000-000000000000",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            None,
+        ),
+        (
+            "run--00000000-0000-0000-0000-000000000000-0",
+            {"model_name": "gpt-4o"},
+            {},
+            None,
+            "gpt-4o",
+            None,
+        ),
     ],
 )
 async def test_chat_response_model_and_id_resolution(
@@ -1621,6 +1637,13 @@ async def test_chat_response_id_checks_all_choices_for_primary_id(
         ),
         (
             "run-00000000-0000-0000-0000-000000000000",
+            {"model_name": "message-model"},
+            {},
+            "message-model",
+            None,
+        ),
+        (
+            "run--00000000-0000-0000-0000-000000000000",
             {"model_name": "message-model"},
             {},
             "message-model",
