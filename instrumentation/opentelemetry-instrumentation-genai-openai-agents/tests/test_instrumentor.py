@@ -1582,8 +1582,10 @@ def test_custom_trace_provider_without_inspection_falls_back_cleanly(
     [agents.AgentHooks(), object()],
     ids=["agent_hooks", "arbitrary_object"],
 )
+@pytest.mark.parametrize("runner", ["run", "run_sync", "run_streamed"])
 def test_invalid_run_hooks_fail_as_they_do_uninstrumented(
     hooks: Any,
+    runner: str,
     tracer_provider: TracerProvider,
     logger_provider: Any,
     meter_provider: Any,
@@ -1592,8 +1594,22 @@ def test_invalid_run_hooks_fail_as_they_do_uninstrumented(
         agent = agents.Agent(
             name="test_agent", model=_mock_model([_FINAL_MESSAGE])
         )
+
+        async def run_async() -> None:
+            if runner == "run":
+                await agents.Runner.run(agent, "hello", hooks=hooks)
+            else:
+                result = agents.Runner.run_streamed(
+                    agent, "hello", hooks=hooks
+                )
+                async for _ in result.stream_events():
+                    pass
+
         with pytest.raises(Exception) as error:
-            agents.Runner.run_sync(agent, "hello", hooks=hooks)
+            if runner == "run_sync":
+                agents.Runner.run_sync(agent, "hello", hooks=hooks)
+            else:
+                asyncio.run(run_async())
         return error.value
 
     expected = run()
