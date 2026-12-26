@@ -1575,3 +1575,35 @@ def test_custom_trace_provider_without_inspection_falls_back_cleanly(
     processor.on_span_end(after_span)
     processor.on_trace_end(after_trace)
     assert span_exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize(
+    "hooks",
+    [agents.AgentHooks(), object()],
+    ids=["agent_hooks", "arbitrary_object"],
+)
+def test_invalid_run_hooks_fail_as_they_do_uninstrumented(
+    hooks: Any,
+    tracer_provider: TracerProvider,
+    logger_provider: Any,
+    meter_provider: Any,
+) -> None:
+    def run() -> Exception:
+        agent = agents.Agent(
+            name="test_agent", model=_mock_model([_FINAL_MESSAGE])
+        )
+        with pytest.raises(Exception) as error:
+            agents.Runner.run_sync(agent, "hello", hooks=hooks)
+        return error.value
+
+    expected = run()
+    with instrument(
+        OpenAIAgentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        actual = run()
+
+    assert type(actual) is type(expected)
+    assert str(actual) == str(expected)

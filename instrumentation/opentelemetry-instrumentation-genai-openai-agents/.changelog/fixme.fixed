@@ -1,0 +1,1 @@
+Fix invalid ``hooks`` passed to ``Runner`` being wrapped, which replaced the SDK's ``TypeError`` with a later ``AttributeError``.
