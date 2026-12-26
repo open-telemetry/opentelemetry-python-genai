@@ -182,7 +182,6 @@ exclude = [
   "instrumentation/opentelemetry-instrumentation-genai-langchain/examples/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-llama-index/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-llama-index/examples/**/*.py",
-  "instrumentation/opentelemetry-instrumentation-genai-ollama/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-ollama/examples/**",
   "instrumentation/opentelemetry-instrumentation-genai-openai-agents/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-openai-agents/examples/**",
