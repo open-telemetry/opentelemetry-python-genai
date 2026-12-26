@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..conftest import CHAT_MODEL, HOST
+from ..conftest import CHAT_MODEL, HOST, client_chat
 from .inference import NO_RESPONSE_ID
 
 
@@ -48,7 +48,8 @@ class InferenceStreamingScenario(Scenario):
             content_capture=self.content_capture,
         ):
             with vcr.use_cassette("inference_streaming_conformance.yaml"):
-                for _ in ollama.Client(host=HOST).chat(
+                for _ in client_chat(
+                    ollama.Client(host=HOST),
                     model=CHAT_MODEL,
                     messages=[
                         {"role": "user", "content": "Say this is a test"}
