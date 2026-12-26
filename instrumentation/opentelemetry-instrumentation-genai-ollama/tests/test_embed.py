@@ -27,7 +27,7 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import StatusCode
 
-from .conftest import EMBEDDING_MODEL, HOST, RequestSpanCapture
+from .conftest import EMBEDDING_MODEL, HOST, RequestSpanCapture, VcrFixture
 
 INPUT = ["OpenTelemetry", "Ollama embeddings"]
 
@@ -51,7 +51,7 @@ def _assert_embeddings_span(
 def test_embed_records_an_embeddings_span(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_records_an_embeddings_span.yaml"):
         response = ollama.Client(host=HOST).embed(
@@ -66,7 +66,7 @@ def test_embed_records_an_embeddings_span(
 async def test_async_embed_records_an_embeddings_span(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_async_embed_records_an_embeddings_span.yaml"):
         response = await ollama.AsyncClient(host=HOST).embed(
@@ -80,7 +80,7 @@ async def test_async_embed_records_an_embeddings_span(
 def test_module_level_embed_is_instrumented(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_module_level_embed_is_instrumented.yaml"):
         ollama.embed(model=EMBEDDING_MODEL, input="OpenTelemetry")
@@ -97,7 +97,7 @@ def test_module_level_embed_is_instrumented(
 def test_embed_records_requested_dimensions(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_records_requested_dimensions.yaml"):
         response = ollama.Client(host=HOST).embed(
@@ -113,7 +113,7 @@ def test_embed_records_requested_dimensions(
 def test_embed_error_is_recorded_and_reraised(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):
@@ -134,7 +134,7 @@ def test_embed_error_is_recorded_and_reraised(
 async def test_async_embed_error_is_recorded_and_reraised(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):
@@ -162,7 +162,7 @@ async def test_async_embed_error_is_recorded_and_reraised(
 def test_embed_without_input_records_no_span(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
     value: str | list[str],
     cassette: str,
 ) -> None:
@@ -200,7 +200,7 @@ def _raises(model: str) -> Any:
 def test_embed_span_is_current_only_during_the_request(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
     request_span_capture: RequestSpanCapture,
     model: str,
     cassette: str,
@@ -225,7 +225,7 @@ def test_embed_span_is_current_only_during_the_request(
 async def test_async_embed_span_is_current_only_during_the_request(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
     request_span_capture: RequestSpanCapture,
     model: str,
     cassette: str,

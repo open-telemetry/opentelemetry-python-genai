@@ -20,7 +20,13 @@ from opentelemetry.semconv.attributes import (
     server_attributes,
 )
 
-from .conftest import CHAT_MODEL, EMBEDDING_MODEL, HOST, client_chat
+from .conftest import (
+    CHAT_MODEL,
+    EMBEDDING_MODEL,
+    HOST,
+    VcrFixture,
+    client_chat,
+)
 
 MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 
@@ -54,7 +60,7 @@ def _token_usage(
 def test_chat_records_duration_and_token_usage(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
         response = client_chat(
@@ -81,7 +87,7 @@ def test_chat_records_duration_and_token_usage(
 def test_chat_stream_records_token_usage_from_the_final_chunk(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
@@ -106,7 +112,7 @@ def test_chat_stream_records_token_usage_from_the_final_chunk(
 def test_chat_stream_chunk_timings_share_one_series(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
@@ -135,7 +141,7 @@ def test_chat_stream_chunk_timings_share_one_series(
 def test_chat_error_records_duration_with_error_type(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_chat_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):
@@ -165,7 +171,7 @@ def test_chat_error_records_duration_with_error_type(
 def test_embed_records_duration_and_input_token_usage(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_records_an_embeddings_span.yaml"):
         response = ollama.Client(host=HOST).embed(
@@ -185,7 +191,7 @@ def test_embed_records_duration_and_input_token_usage(
 def test_embed_error_records_duration_with_error_type(
     instrument_no_content: OllamaInstrumentor,
     metric_reader: InMemoryMetricReader,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_embed_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):

@@ -11,8 +11,17 @@ the test with ``--vcr-record=once``.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from typing import Any, Literal, Protocol, cast, overload
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractContextManager
+from typing import Any, Literal, Protocol, TypedDict, cast, overload
 
 import ollama
 import pytest
@@ -40,85 +49,269 @@ RequestSpanCapture = tuple[
     Callable[[Any], Awaitable[None]],
 ]
 
+ChatMessage = Mapping[str, Any] | ollama.Message
+ChatTool = Mapping[str, Any] | ollama.Tool | Callable[..., Any]
+ChatFormat = Literal["", "json"] | Mapping[str, Any]
+ChatOptions = Mapping[str, Any] | ollama.Options
+ChatThink = bool | Literal["low", "medium", "high"]
 
-class CloseableChatStream(Iterator[ollama.ChatResponse], Protocol):
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
+class VcrResponseBody(TypedDict):
+    string: str | bytes
+
+
+class VcrResponse(TypedDict):
+    body: VcrResponseBody
+
+
+class VcrCassette(Protocol):
+    """Minimal typed surface of a VCR cassette context value."""
+
+    @property
+    def responses(self) -> Sequence[VcrResponse]: ...
+
+
+class VcrFixture(Protocol):
+    """Minimal typed surface of the ``pytest-vcr`` fixture."""
+
+    def use_cassette(
+        self, path: str | None = None, **kwargs: object
+    ) -> AbstractContextManager[VcrCassette]: ...
+
+
+class CloseableChatStream(Protocol):
     """Instrumented sync chat stream exposing ``close()``."""
 
+    def __iter__(self) -> Iterator[ollama.ChatResponse]: ...
+    def __next__(self) -> ollama.ChatResponse: ...
     def close(self) -> None: ...
 
 
-class AsyncCloseableChatStream(AsyncIterator[ollama.ChatResponse], Protocol):
+class AsyncCloseableChatStream(Protocol):
     """Instrumented async chat stream exposing ``aclose()``."""
 
+    def __aiter__(self) -> AsyncIterator[ollama.ChatResponse]: ...
+    def __anext__(self) -> Awaitable[ollama.ChatResponse]: ...
     async def aclose(self) -> None: ...
+
+
+class _SyncChatCallable(Protocol):
+    def __call__(
+        self,
+        model: str = ...,
+        messages: Iterable[ChatMessage] | None = ...,
+        *,
+        tools: Iterable[ChatTool] | None = ...,
+        stream: bool = ...,
+        think: ChatThink | None = ...,
+        format: ChatFormat | None = ...,
+        options: ChatOptions | None = ...,
+        keep_alive: float | str | None = ...,
+    ) -> ollama.ChatResponse | CloseableChatStream: ...
+
+
+class _AsyncChatCallable(Protocol):
+    def __call__(
+        self,
+        model: str = ...,
+        messages: Iterable[ChatMessage] | None = ...,
+        *,
+        tools: Iterable[ChatTool] | None = ...,
+        stream: bool = ...,
+        think: ChatThink | None = ...,
+        format: ChatFormat | None = ...,
+        options: ChatOptions | None = ...,
+        keep_alive: float | str | None = ...,
+    ) -> Awaitable[ollama.ChatResponse | AsyncCloseableChatStream]: ...
+
+
+class HasChatMethod(Protocol):
+    """Typed boundary for ``ollama`` objects whose ``chat`` stub uses bare ``Callable``."""
+
+    chat: object
+
+
+class _HasSyncChat(Protocol):
+    chat: _SyncChatCallable
+
+
+class _HasAsyncChat(Protocol):
+    chat: _AsyncChatCallable
+
+
+def _build_chat_kwargs(
+    *,
+    tools: Iterable[ChatTool] | None,
+    stream: bool,
+    think: ChatThink | None | _UnsetType,
+    format: ChatFormat | None,
+    options: ChatOptions | None,
+    keep_alive: float | str | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"stream": stream}
+    if tools is not None:
+        kwargs["tools"] = tools
+    if not isinstance(think, _UnsetType):
+        kwargs["think"] = think
+    if format is not None:
+        kwargs["format"] = format
+    if options is not None:
+        kwargs["options"] = options
+    if keep_alive is not None:
+        kwargs["keep_alive"] = keep_alive
+    return kwargs
 
 
 @overload
 def client_chat(
     client: ollama.Client,
-    *args: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
     stream: Literal[True],
-    **kwargs: Any,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> CloseableChatStream: ...
 
 
 @overload
 def client_chat(
     client: ollama.Client,
-    *args: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
     stream: Literal[False] = False,
-    **kwargs: Any,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> ollama.ChatResponse: ...
 
 
 def client_chat(
     client: ollama.Client,
-    *args: Any,
-    **kwargs: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
+    stream: bool = False,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> ollama.ChatResponse | CloseableChatStream:
-    """Invoke ``client.chat`` without inheriting ollama's untyped ``Callable`` tool stub."""
-    chat_fn = cast(Callable[..., Any], getattr(client, "chat"))
-    return cast(
-        "ollama.ChatResponse | CloseableChatStream",
-        chat_fn(*args, **kwargs),
+    """Invoke ``client.chat`` with SDK-shaped types at the call boundary."""
+    chat_fn = cast(_HasSyncChat, client).chat
+    kwargs = _build_chat_kwargs(
+        tools=tools,
+        stream=stream,
+        think=think,
+        format=format,
+        options=options,
+        keep_alive=keep_alive,
     )
+    return chat_fn(model=model, messages=messages, **kwargs)
+
+
+def client_chat_positional(
+    client: ollama.Client,
+    model: str,
+    messages: Iterable[ChatMessage],
+) -> ollama.ChatResponse:
+    """Invoke ``client.chat`` with positional ``model`` and ``messages``."""
+    chat_fn = cast(_HasSyncChat, client).chat
+    return cast(ollama.ChatResponse, chat_fn(model, messages))
 
 
 @overload
 async def async_client_chat(
     client: ollama.AsyncClient,
-    *args: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
     stream: Literal[True],
-    **kwargs: Any,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> AsyncCloseableChatStream: ...
 
 
 @overload
 async def async_client_chat(
     client: ollama.AsyncClient,
-    *args: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
     stream: Literal[False] = False,
-    **kwargs: Any,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> ollama.ChatResponse: ...
 
 
 async def async_client_chat(
     client: ollama.AsyncClient,
-    *args: Any,
-    **kwargs: Any,
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
+    stream: bool = False,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
 ) -> ollama.ChatResponse | AsyncCloseableChatStream:
-    """Invoke ``client.chat`` on an async client with strict return types."""
-    chat_fn = cast(Callable[..., Awaitable[Any]], getattr(client, "chat"))
-    return cast(
-        "ollama.ChatResponse | AsyncCloseableChatStream",
-        await chat_fn(*args, **kwargs),
+    """Invoke ``AsyncClient.chat`` with SDK-shaped types at the call boundary."""
+    chat_fn = cast(_HasAsyncChat, client).chat
+    kwargs = _build_chat_kwargs(
+        tools=tools,
+        stream=stream,
+        think=think,
+        format=format,
+        options=options,
+        keep_alive=keep_alive,
     )
+    return await chat_fn(model=model, messages=messages, **kwargs)
 
 
-def module_chat(*args: Any, **kwargs: Any) -> ollama.ChatResponse:
-    """Invoke module-level ``ollama.chat`` without untyped tool stub errors."""
-    chat_fn = cast(Callable[..., ollama.ChatResponse], getattr(ollama, "chat"))
-    return chat_fn(*args, **kwargs)
+def module_chat(
+    model: str = "",
+    messages: Iterable[ChatMessage] | None = None,
+    *,
+    tools: Iterable[ChatTool] | None = None,
+    think: ChatThink | None | _UnsetType = _UNSET,
+    format: ChatFormat | None = None,
+    options: ChatOptions | None = None,
+    keep_alive: float | str | None = None,
+) -> ollama.ChatResponse:
+    """Invoke module-level ``ollama.chat`` with SDK-shaped types at the boundary."""
+    chat_fn = cast(_HasSyncChat, ollama).chat
+    kwargs = _build_chat_kwargs(
+        tools=tools,
+        stream=False,
+        think=think,
+        format=format,
+        options=options,
+        keep_alive=keep_alive,
+    )
+    return cast(
+        ollama.ChatResponse, chat_fn(model=model, messages=messages, **kwargs)
+    )
 
 
 @pytest.fixture(scope="module")

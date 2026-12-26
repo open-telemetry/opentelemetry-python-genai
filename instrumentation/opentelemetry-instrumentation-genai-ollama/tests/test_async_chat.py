@@ -26,7 +26,13 @@ from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.trace import StatusCode
 
-from .conftest import CHAT_MODEL, HOST, async_client_chat
+from .conftest import (
+    CHAT_MODEL,
+    HOST,
+    HasChatMethod,
+    VcrFixture,
+    async_client_chat,
+)
 
 MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 
@@ -35,7 +41,7 @@ MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 async def test_async_chat_records_a_chat_span(
     instrument_with_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_async_chat_records_a_chat_span.yaml"):
         response = await async_client_chat(
@@ -58,7 +64,7 @@ async def test_async_chat_records_a_chat_span(
 async def test_async_chat_stream_records_the_drained_response(
     instrument_with_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_async_chat_stream_records_the_drained_response.yaml"
@@ -91,7 +97,7 @@ async def test_async_chat_stream_records_the_drained_response(
 async def test_concurrent_async_chats_record_their_own_usage(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     prompts = ["Say one.", "Say two words now.", "Count to three please."]
     with vcr.use_cassette(
@@ -111,25 +117,28 @@ async def test_concurrent_async_chats_record_their_own_usage(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 3
-    assert sorted(
-        cast(int, s.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS])
-        for s in spans
-        if s.attributes is not None
-    ) == sorted(
-        response.eval_count
-        for response in responses
-        if response.eval_count is not None
-    )
-    assert (
-        len({s.context.trace_id for s in spans if s.context is not None}) == 3
-    )
+    span_output_tokens: list[int] = []
+    trace_ids: set[int] = set()
+    for span in spans:
+        assert span.attributes is not None
+        assert span.context is not None
+        span_output_tokens.append(
+            cast(int, span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS])
+        )
+        trace_ids.add(span.context.trace_id)
+    response_output_tokens: list[int] = []
+    for response in responses:
+        assert response.eval_count is not None
+        response_output_tokens.append(response.eval_count)
+    assert sorted(span_output_tokens) == sorted(response_output_tokens)
+    assert len(trace_ids) == 3
 
 
 @pytest.mark.asyncio
 async def test_async_chat_error_is_recorded_and_reraised(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_chat_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):
@@ -163,7 +172,9 @@ async def test_async_chat_closed_mid_request_is_recorded(
     client = ollama.AsyncClient(host=HOST, event_hooks={"request": [_suspend]})
     coroutine = cast(
         Coroutine[Any, Any, Any],
-        getattr(client, "chat")(model=CHAT_MODEL, messages=MESSAGES),
+        cast(Any, cast(HasChatMethod, client).chat)(
+            model=CHAT_MODEL, messages=MESSAGES
+        ),
     )
     coroutine.send(None)
     coroutine.close()
@@ -179,7 +190,7 @@ async def test_async_chat_closed_mid_request_is_recorded(
 async def test_async_chat_stream_error_is_recorded(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette("test_chat_stream_error_is_recorded.yaml"):
         stream = await async_client_chat(
@@ -204,7 +215,7 @@ async def test_async_chat_stream_error_is_recorded(
 async def test_async_chat_stream_closed_after_caller_error_ends_span(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_async_chat_stream_records_the_drained_response.yaml"
@@ -231,7 +242,7 @@ async def test_async_chat_stream_closed_after_caller_error_ends_span(
 async def test_async_chat_stream_caller_error_in_aclosing_ends_span(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_async_chat_stream_records_the_drained_response.yaml"
@@ -259,7 +270,7 @@ async def test_async_chat_stream_dropped_mid_iteration_ends_span(
     caller_error: bool,
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     with vcr.use_cassette(
         "test_async_chat_stream_records_the_drained_response.yaml"
@@ -293,7 +304,7 @@ async def test_async_chat_stream_dropped_mid_iteration_ends_span(
 async def test_async_chat_stream_span_is_not_current_between_reads(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     seen: list[int] = []
 
@@ -328,7 +339,7 @@ async def test_async_chat_stream_span_is_not_current_between_reads(
 async def test_async_chat_span_is_current_only_during_the_request(
     instrument_no_content: OllamaInstrumentor,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     seen: list[int] = []
 

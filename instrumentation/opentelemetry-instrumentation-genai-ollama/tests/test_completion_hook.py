@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import ollama
@@ -19,7 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from .conftest import CHAT_MODEL, HOST, client_chat
+from .conftest import CHAT_MODEL, HOST, VcrFixture, client_chat
 
 MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 
@@ -29,7 +28,7 @@ def test_completion_hook_passed_to_instrument_is_called(
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     hook = MagicMock()
     with instrument(
@@ -60,7 +59,7 @@ def test_completion_hook_defaults_to_load_completion_hook(
     tracer_provider: TracerProvider,
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
-    vcr: Any,
+    vcr: VcrFixture,
 ) -> None:
     # load_completion_hook resolves OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK.
     default_hook = MagicMock()
