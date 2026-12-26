@@ -18,6 +18,15 @@ streaming | provider error | stream closed early | content capture on | content 
   the behavior under test.
 - Flag tests that call `_private` helpers or hand-built SDK mocks instead of the instrumented
   client public API.
+- Flag changes that drop coverage of a previously tested code path (deleted cassettes, removed
+  branches, fixtures forced onto a different API mode).
+- Flag tests that use `with` / `async with` on a stream the SDK doesn't make a context manager
+  (generators, botocore event streams), and stream fakes with protocols the real SDK stream lacks.
+
+**Stream parity.** Flag stream wrappers whose behavior differs from the uninstrumented stream:
+protocols or methods the SDK stream lacks (e.g. `__enter__` on a generator wrapper), closing the
+stream on paths where the application didn't close it, or changed iteration, `close()`, or
+exception behavior. See [streaming responses](../../instrumentation/AGENTS.md#streaming-responses).
 
 **Types and speculative code.**
 - Flag `Any`/`object` in signatures and `getattr`/`hasattr` on known SDK types. Flag reads of
@@ -79,7 +88,8 @@ operation (distinct nested operations like agent tool calls or nested workflows 
 spans), and code that disables or alters the library's own telemetry by default.
 
 **Util helpers.** Flag package-local copies of provider-agnostic helpers (base64/data URLs,
-provider-name maps) that exist in, or belong in, the util.
+provider-name maps) that exist in, or belong in, the util, and use or mimicry of private
+(`_`-prefixed) util APIs.
 
 **Conformance.** Every semconv operation the package emits needs a scenario. Flag new attributes,
 modes, or streaming variants not exercised by a scenario, and `expected_metrics` not updated when
@@ -142,7 +152,7 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   [`OpenAIInstrumentor`](../../instrumentation/opentelemetry-instrumentation-genai-openai/src/opentelemetry/instrumentation/genai/openai/__init__.py)):
   `_instrument` resolves `kwargs.get("completion_hook") or load_completion_hook()` and passes it to
   the `TelemetryHandler` (an explicit `instrument(completion_hook=…)` takes precedence over the
-  `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` env var). Flag instrumentations that define their own
+  `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` env var). Flag instrumentations that define their own
   hook interface, call `on_completion` directly, wrap the hook in `try/except`, drop the
   `load_completion_hook()` fallback, or fail to thread `completion_hook` through `instrument()`.
 - Message content, prompts, and tool call arguments must only be set through the util's content
@@ -157,13 +167,25 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
   in `pyproject.toml`). Flag hand-rolled stream wrappers, and
   invocation-backed wrappers that do not pass the invocation to `super().__init__(stream, invocation)`
   or do not `invocation.suspend()` before the stream is returned. Flag an `_execution_context()`
-  override on an invocation-backed wrapper: the base wrapper already activates a suspended
-  invocation during reads, and an override bypasses that guard.
+  override that doesn't enter `super()._execution_context()` on a wrapper with an invocation:
+  the base wrapper activates the invocation during reads, and skipping it bypasses that guard.
+- Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
+  stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
+  Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
+  `_finalize_on_close`, `_finalize_on_aclose`, `_execution_context` (overrides that enter
+  `super()`), `_self_*` attributes, `_attach_to_context`
+  ([#1105](https://github.com/open-telemetry/opentelemetry-python-genai/issues/1105)). See
+  [private APIs](../../instrumentation/AGENTS.md#private-apis).
 - Instrumentation should not change what a call returns or when its work happens. Flag: work the SDK
   didn't do (materializing a result early to build telemetry — stay lazy); a changed return type
   (`isinstance`/`__class__` should still resolve to the original; `wrapt.ObjectProxy` is the usual
-  way); and replacement functions missing `@functools.wraps(original)`. Full transparency isn't
-  always reachable — prefer the least intrusive option that works.
+  way); replacement functions missing `@functools.wraps(original)`; and public (non-`_`) members
+  added to a proxy returned to the user, which show up on the user's object and can shadow SDK
+  attributes. Full transparency isn't always reachable — prefer the least intrusive option that
+  works.
+- Agent and workflow invocations start when the wrapped call starts, not later (e.g. on the first
+  stream read or after the library normalizes its input). Starting the span at call time is not SDK
+  work done early. Flag deferred starts.
 - If a capability is missing in `opentelemetry-util-genai`, land it in the util first.
 
 ## 3. Operation scope
@@ -172,10 +194,8 @@ Investigate the library's real API and apply the litmus tests in
 [`instrumentation/AGENTS.md`](../../instrumentation/AGENTS.md).
 Flag, with a link to the rule:
 
-- An operation the library delegates to another instrumentable library (e.g. a framework calling
-  `openai`/`anthropic`/`google-genai` under the hood) — it belongs to that library, not here.
-- An operation the library has no concept of: inference/embeddings unless the library is itself the
-  model-call boundary; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
+- An operation the library has no concept of: inference/embeddings unless the library exposes a
+  model-call API; `invoke_agent` unless it models agents; `invoke_workflow` unless it models
   workflows/graphs/complex agents.
 
 ## 4. Semantic conventions
@@ -213,7 +233,9 @@ Flag, with a link to the rule:
 - Flag missing iterator tests for nested values, partial reads, errors, or file-backed content.
 - Cover happy path and error scenarios. For error scenarios, at minimum include: provider error /
   endpoint unavailable, stream interrupted by network, stream closed early by the caller, and a
-  caller-side exception raised inside the `with …stream(…) as stream:` block before the stream is drained.
+  caller-side exception raised before the stream is drained - inside `with …stream(…) as stream:`
+  when the SDK stream supports `with`, otherwise both with the caller closing the stream and
+  dropping it.
 - Use recorded VCR cassettes for provider calls. No live-key-only tests; skipping on missing key
   is not acceptable.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
@@ -236,7 +258,11 @@ Flag, with a link to the rule:
   `opentelemetry.test_util_genai.conformance.Scenario` that sets
   `expected_spans`, `expected_metrics`, and implements `run(...)`) and a
   `tests/test_conformance.py` that runs them via
-  `opentelemetry.test_util_genai.conformance.run_conformance`.
+  `opentelemetry.test_util_genai.conformance.run_conformance`. Flag
+  `Scenario.validate()` overrides that duplicate unit tests: exact attribute
+  values, message payloads, metric sums, attribute types, or span counts
+  already in `expected_spans`. Keep `validate()` for checking that optional
+  semconv attributes or message part types appeared so Weaver validates them.
 
 ## 7. Examples
 
@@ -268,7 +294,8 @@ New instrumentations must ship a minimal example under the package's `examples/`
 
 - Reject dependency changes in `pyproject.toml` that unnecessarily pin versions to exact patch ranges (like `== x.y.z` or `~= x.y.z`).
 - Prefer ranges that allow minor updates (e.g., `~= x.y` or `>= x.y.z, < (x+1)`).
-- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`, `opentelemetry-util-genai`), enforce the use of `>=` specifiers while pinning the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) instead of `~=`.
+- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`), enforce the use of `>=` specifiers while pinning the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) instead of `~=`.
+- `opentelemetry-util-genai` is the exception: instrumentations pin it to the current util minor (e.g., `>= 1.4b0.dev, <1.5`).
 
 
 See also [AGENTS.md](../../AGENTS.md) for general repo rules.

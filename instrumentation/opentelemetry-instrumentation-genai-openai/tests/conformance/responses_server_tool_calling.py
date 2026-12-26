@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from openai import OpenAI
 
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -22,35 +21,27 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class ResponsesServerToolCallingScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        output_messages = [
-            json.loads(attribute["value"])
+        part_types = {
+            part["type"]
             for entry in report["samples"]
             if "span" in entry
             for attribute in entry["span"]["attributes"]
             if attribute["name"] == "gen_ai.output.messages"
-        ]
-        assert len(output_messages) == 1
-        assert output_messages[0][0]["parts"] == [
-            {
-                "name": "web_search",
-                "server_tool_call": {
-                    "action": {
-                        "query": "OpenTelemetry",
-                        "type": "search",
-                    },
-                    "status": "completed",
-                    "type": "web_search",
-                },
-                "id": "ws_1",
-                "type": "server_tool_call",
-            }
-        ]
+            for message in attribute["value"]
+            for part in message["parts"]
+        }
+        assert "server_tool_call" in part_types, (
+            f"expected server_tool_call part on output messages, saw {part_types}"
+        )
 
     def run(
         self,

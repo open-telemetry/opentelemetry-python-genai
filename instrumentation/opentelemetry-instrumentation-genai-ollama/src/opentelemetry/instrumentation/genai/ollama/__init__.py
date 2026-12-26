@@ -28,7 +28,7 @@ Configuration
 -------------
 
 Message content capture can be configured by setting the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT``. Supported values are
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``. Supported values are
 ``no_content``, ``span_only``, ``event_only``, and ``span_and_event``.
 
 API
@@ -73,6 +73,7 @@ class OllamaInstrumentor(BaseInstrumentor):
             or load_completion_hook(),
             instrumentation_scope_name=__package__,
             instrumentation_scope_version=__version__,
+            content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
         patch_ollama(handler)
 

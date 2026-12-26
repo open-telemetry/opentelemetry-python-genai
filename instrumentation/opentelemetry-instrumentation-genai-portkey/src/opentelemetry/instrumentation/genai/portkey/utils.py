@@ -53,9 +53,11 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     "google": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
     "gemini": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
     "google-generativeai": GenAIAttributes.GenAiProviderNameValues.GCP_GEMINI.value,
-    "mistral": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
-    "mistral-ai": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
-    "mistralai": GenAIAttributes.GenAiProviderNameValues.MISTRAL_AI.value,
+    # Renamed from mistral_ai to mistral in semantic-conventions-genai#506.
+    "mistral": "mistral",
+    "mistral-ai": "mistral",
+    "mistral_ai": "mistral",
+    "mistralai": "mistral",
     "perplexity": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,
     "perplexity-ai": GenAIAttributes.GenAiProviderNameValues.PERPLEXITY.value,
     "x-ai": GenAIAttributes.GenAiProviderNameValues.X_AI.value,
@@ -386,6 +388,8 @@ def _apply_request_parameters(
     if (choice_count := get_value(kwargs.get("n"))) is not None:
         if isinstance(choice_count, int) and choice_count != 1:
             invocation.request_choice_count = choice_count
+    if isinstance(service_tier := kwargs.get("service_tier"), str):
+        invocation.request_service_tier = service_tier
 
     if (
         response_format := get_value(kwargs.get("response_format"))
@@ -433,6 +437,7 @@ def create_inference_invocation(
         request_model=str(model) if model is not None else None,
         server_address=address,
         server_port=port,
+        _attach_to_context=False,
     )
     if is_prompt:
         if prompt_id := get_value(kwargs.get("prompt_id")):
@@ -442,6 +447,22 @@ def create_inference_invocation(
 
     _apply_request_parameters(invocation, kwargs)
     return invocation
+
+
+_SERVICE_TIER_HEADER = "x-gemini-service-tier"
+
+
+def extract_header_service_tier(headers: object) -> str | None:
+    if not isinstance(headers, Mapping):
+        return None
+    headers_map = cast(Mapping[object, object], headers)
+    value = headers_map.get(_SERVICE_TIER_HEADER)
+    if value is None:
+        for key, header_value in headers_map.items():
+            if isinstance(key, str) and key.lower() == _SERVICE_TIER_HEADER:
+                value = header_value
+                break
+    return value if isinstance(value, str) and value else None
 
 
 def set_response_properties(
@@ -458,6 +479,17 @@ def set_response_properties(
 
     if (model := get_property_value(result, "model")) is not None:
         invocation.response_model_name = str(model)
+
+    if service_tier := get_property_value(result, "service_tier"):
+        invocation.response_service_tier = str(service_tier)
+    else:
+        # Portkey's get_headers() strips non-x-portkey-* headers, so fall back
+        # to the private _headers attribute for provider response headers.
+        header_tier = extract_header_service_tier(
+            getattr(result, "_headers", None)
+        )
+        if header_tier is not None:
+            invocation.response_service_tier = header_tier
 
     choices = get_property_value(result, "choices")
     if choices is not None and isinstance(choices, Iterable):

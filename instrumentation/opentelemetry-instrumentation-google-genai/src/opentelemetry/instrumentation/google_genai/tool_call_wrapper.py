@@ -1,9 +1,12 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import functools
 import inspect
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 from google.genai.types import (
@@ -19,11 +22,14 @@ from opentelemetry.util.genai.utils import (
 )
 
 ToolFunction = Callable[..., Any]
+ToolStartHook = Callable[[], AbstractContextManager[None]]
 
 
 def _wrap_tool_function(
     tool_function: ToolFunction,
     telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
 ) -> ToolFunction:
     if inspect.iscoroutinefunction(tool_function):
 
@@ -31,10 +37,16 @@ def _wrap_tool_function(
         async def async_wrapped_function(
             *args: object, **kwargs: object
         ) -> Any:
-            with telemetry_handler.tool(
-                tool_function.__name__,
-                tool_type="function",
-            ) as tool_invocation:
+            with (
+                on_tool_start()
+                if on_tool_start is not None
+                else nullcontext(),
+                telemetry_handler.tool(
+                    tool_function.__name__,
+                    tool_type="function",
+                    _attach_to_context=False,
+                ) as tool_invocation,
+            ):
                 tool_invocation.tool_description = tool_function.__doc__
                 # Snapshot before the call: the tool may mutate its inputs.
                 if tool_invocation.should_capture_content:
@@ -51,10 +63,16 @@ def _wrap_tool_function(
 
         @functools.wraps(tool_function)
         def wrapped_function(*args: object, **kwargs: object) -> Any:
-            with telemetry_handler.tool(
-                tool_function.__name__,
-                tool_type="function",
-            ) as tool_invocation:
+            with (
+                on_tool_start()
+                if on_tool_start is not None
+                else nullcontext(),
+                telemetry_handler.tool(
+                    tool_function.__name__,
+                    tool_type="function",
+                    _attach_to_context=False,
+                ) as tool_invocation,
+            ):
                 tool_invocation.tool_description = tool_function.__doc__
                 # Snapshot before the call: the tool may mutate its inputs.
                 if tool_invocation.should_capture_content:
@@ -76,18 +94,25 @@ def wrapped_tool(
     | ToolListUnionDict
     | None,
     telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
 ):
     if tool_or_tools is None:
         return None
     if isinstance(tool_or_tools, list):
         return [
-            wrapped_tool(tool, telemetry_handler) for tool in tool_or_tools
+            wrapped_tool(tool, telemetry_handler, on_tool_start=on_tool_start)
+            for tool in tool_or_tools
         ]
     if isinstance(tool_or_tools, dict):
         return {
-            key: wrapped_tool(tool, telemetry_handler)
+            key: wrapped_tool(
+                tool, telemetry_handler, on_tool_start=on_tool_start
+            )
             for (key, tool) in tool_or_tools.items()
         }
     if callable(tool_or_tools):
-        return _wrap_tool_function(tool_or_tools, telemetry_handler)
+        return _wrap_tool_function(
+            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
+        )
     return tool_or_tools

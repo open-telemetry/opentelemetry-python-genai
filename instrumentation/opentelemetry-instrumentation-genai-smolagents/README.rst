@@ -41,8 +41,8 @@ A streamed call gets a ``chat`` span that stays open until the caller drains the
 deltas. This covers both ``stream_outputs=True`` on an agent and a direct
 ``generate_stream`` call. The span carries ``gen_ai.request.stream``, and the
 call also records the
-``gen_ai.client.operation.time_to_first_chunk`` and
-``gen_ai.client.operation.time_per_output_chunk`` metrics.
+``gen_ai.client.inference.time_to_first_chunk`` and
+``gen_ai.client.inference.time_per_output_chunk`` metrics.
 
 Known gaps:
 
@@ -90,12 +90,25 @@ Capture Message Content
 
 By default, prompts and completions are not captured. To capture message
 content, set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of ``NO_CONTENT``,
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of ``NO_CONTENT``,
 ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_AND_EVENT
+
+Alternatively, content capture can be configured programmatically by passing a
+``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
+The supplied mode takes precedence over the environment variable. Omit it or
+pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
+
+.. code-block:: python
+
+    from opentelemetry.util.genai.types import ContentCapturingMode
+
+    SmolagentsInstrumentor().instrument(
+        content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
+    )
 
 Uploading Content to External Storage
 *************************************
@@ -106,7 +119,7 @@ through a completion hook instead of being recorded inline. Select the built-in
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload
+    export OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload
     export OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH=/path/to/prompts  # or gs://my_bucket
 
 The ``upload`` hook is provided by ``opentelemetry-util-genai`` and requires its

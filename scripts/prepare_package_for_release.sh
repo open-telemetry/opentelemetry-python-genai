@@ -7,7 +7,7 @@ set -euo pipefail
 
 package="${1:?usage: prepare_package_for_release.sh PACKAGE}"
 
-path="./$(./scripts/eachdist.py find-package --package "$package")"
+path="./$(./scripts/version_utils.py find-package --package "$package")"
 changelog="${path}/CHANGELOG.md"
 
 if [[ ! -f "$changelog" ]]; then
@@ -15,7 +15,7 @@ if [[ ! -f "$changelog" ]]; then
   exit 1
 fi
 
-version_dev="$(./scripts/eachdist.py version --package "$package")"
+version_dev="$(./scripts/version_utils.py version --package "$package")"
 
 if [[ ! "$version_dev" =~ ^([0-9]+)\.([0-9]+)[\.|b]{1}([0-9]+).*\.dev$ ]]; then
   echo "unexpected version: ${version_dev}"
@@ -24,9 +24,8 @@ fi
 
 version="${version_dev%.dev}"
 
-python3 ./scripts/version_utils.py bump --package "$package" --release
+uv run --locked --only-group packaging ./scripts/version_utils.py bump --package "$package" --release
 
-python3 ./scripts/generate_instrumentation_readme.py
-uv run --no-project --exclude-newer 3d --with towncrier towncrier build --yes --version "$version" --dir "$(dirname "$changelog")"
+uv run --locked --only-group towncrier towncrier build --yes --version "$version" --dir "$(dirname "$changelog")"
 
 echo "Prepared ${package} for release v${version}"

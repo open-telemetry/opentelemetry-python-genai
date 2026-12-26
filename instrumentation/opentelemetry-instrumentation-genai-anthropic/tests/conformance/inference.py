@@ -12,21 +12,31 @@ from unittest import mock
 from anthropic import Anthropic
 
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from ._service_tier import assert_service_tier
+
 
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        assert_service_tier(report, request="auto", response="standard")
 
     def run(
         self,
@@ -51,7 +61,7 @@ class InferenceScenario(Scenario):
             ):
                 with vcr.use_cassette("inference_conformance.yaml"):
                     Anthropic().messages.create(
-                        model="claude-sonnet-4-20250514",
+                        model="claude-sonnet-5-5",
                         max_tokens=100,
                         messages=[
                             {
@@ -59,4 +69,5 @@ class InferenceScenario(Scenario):
                                 "content": "Say hello in one word.",
                             }
                         ],
+                        service_tier="auto",
                     )

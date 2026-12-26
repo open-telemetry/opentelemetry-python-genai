@@ -27,14 +27,21 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.semconv.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.types import ContentCapturingMode
+
+from .bedrock_bodies import (
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_REQUEST,
+    LLAMA_MODEL_ID,
+    LLAMA_REQUEST,
+    TITAN_MODEL_ID,
+    TITAN_REQUEST,
+)
 
 
 def test_invoke_model_anthropic_messages(
@@ -120,7 +127,7 @@ def test_invoke_model_anthropic_messages(
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
-    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 18
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     assert span.attributes["gen_ai.usage.cache_write.input_tokens"] == 2
     assert (
@@ -133,21 +140,17 @@ def test_invoke_model_anthropic_messages(
     )
 
     # Verify captured content
-    input_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    input_msgs = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(input_msgs) == 1
     assert input_msgs[0]["role"] == "user"
     assert input_msgs[0]["parts"][0]["content"] == "Hello!"
 
-    sys_instruction = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS]
-    )
+    sys_instruction = span.attributes[
+        GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS
+    ]
     assert sys_instruction[0]["content"] == "You are a helpful assistant."
 
-    output_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
-    )
+    output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["role"] == "assistant"
     assert output_msgs[0]["parts"][0]["content"] == "Hi there!"
@@ -272,6 +275,77 @@ def test_invoke_model_titan_text(
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
+
+
+@pytest.mark.parametrize(
+    "top_p,top_k,max_tokens", [(0.0, 0, 0), (0.9, 40, 100)]
+)
+def test_invoke_model_nova_request_settings(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    top_p: float,
+    top_k: int,
+    max_tokens: int,
+) -> None:
+    request_body = {
+        "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+        "inferenceConfig": {
+            "topP": top_p,
+            "topK": top_k,
+            "maxTokens": max_tokens,
+            "stopSequences": ["END", "STOP"],
+        },
+    }
+    response_body = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"text": "Hello!"}],
+            }
+        },
+        "stopReason": "end_turn",
+    }
+    raw_response_bytes = json.dumps(response_body).encode("utf-8")
+    stubber = Stubber(bedrock_client)
+    stubber.add_response(
+        "invoke_model",
+        service_response={
+            "contentType": "application/json",
+            "body": StreamingBody(
+                io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+            ),
+        },
+        expected_params={
+            "modelId": "amazon.nova-micro-v1:0",
+            "body": json.dumps(request_body),
+        },
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model(
+            modelId="amazon.nova-micro-v1:0",
+            body=json.dumps(request_body),
+        )
+        assert response["body"].read() == raw_response_bytes
+
+    (span,) = span_exporter.get_finished_spans()
+    actual_top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert actual_top_p == top_p
+    assert isinstance(actual_top_p, float)
+    actual_top_k = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K]
+    assert actual_top_k == top_k
+    assert isinstance(actual_top_k, int)
+    actual_max_tokens = span.attributes[
+        GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS
+    ]
+    assert actual_max_tokens == max_tokens
+    assert isinstance(actual_max_tokens, int)
+    stop_sequences = span.attributes[
+        GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES
+    ]
+    assert stop_sequences == ("END", "STOP")
+    assert all(isinstance(sequence, str) for sequence in stop_sequences)
 
 
 def test_invoke_model_llama(
@@ -431,6 +505,37 @@ def test_extract_invoke_model_response_headers(tracer_provider) -> None:
         assert invocation.output_tokens == 22
 
 
+def test_extract_invoke_model_response_headers_with_cache(
+    tracer_provider,
+) -> None:
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_response(
+            {
+                "ResponseMetadata": {
+                    "HTTPHeaders": {
+                        "x-amzn-bedrock-input-token-count": "10",
+                        "x-amzn-bedrock-output-token-count": "5",
+                    }
+                }
+            },
+            json.dumps(
+                {
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "cache_read_input_tokens": 4,
+                        "cache_creation_input_tokens": 2,
+                    }
+                }
+            ).encode(),
+            invocation,
+        )
+        assert invocation.input_tokens == 16
+        assert invocation.cache_read_input_tokens == 4
+        assert invocation.cache_write_input_tokens == 2
+
+
 def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
     handler = TelemetryHandler(tracer_provider=tracer_provider)
     with handler.inference(provider="aws.bedrock") as invocation:
@@ -454,6 +559,211 @@ def test_extract_invoke_model_request_zero_values(tracer_provider) -> None:
         assert isinstance(invocation.top_k, int)
         assert invocation.max_tokens == 0
         assert invocation.seed == 0
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
+def test_file_like_body_attributes_are_recorded(
+    content_capture,
+    bedrock_client,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    """Request attributes come from the file-like body the SDK read."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    if content_capture is ContentCapturingMode.NO_CONTENT:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert (
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        )
+    else:
+        input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert input_messages[0]["parts"][0]["content"] == "hello"
+        assert span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
+            {"content": "You are a helpful assistant.", "type": "text"},
+        )
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+def test_file_like_body_attributes_are_recorded_stream(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The streaming API records the request attributes the body held."""
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID,
+        body=io.BytesIO(LLAMA_REQUEST),
+    )
+    # The recorded response is an event stream; draining it ends the span the
+    # way a caller's loop would.
+    for _ in response["body"]:
+        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
+
+
+@pytest.mark.vcr
+def test_embedding_request_body_is_recorded(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Embeddings read their request body the same way, and record it.
+
+    An embeddings span carries no content-bearing attribute, so there is no
+    second content-capture mode to assert here.
+    """
+    response = bedrock_client.invoke_model(
+        modelId=TITAN_MODEL_ID,
+        body=io.BytesIO(TITAN_REQUEST),
+    )
+    response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 512
+    )
+
+
+@pytest.mark.vcr
+def test_a_failed_call_keeps_the_provider_error_and_the_body(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A failed call keeps the provider's error and still extracts.
+
+    Extraction runs after the SDK call, while the provider's exception is in
+    flight, so the body the SDK read has to cost the attributes nothing.
+    """
+    with pytest.raises(ClientError) as raised:
+        bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+
+
+@pytest.mark.vcr
+def test_a_retry_rereads_the_body_and_keeps_what_was_captured(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A 500 the SDK retries rereads the body; the capture survives it."""
+    response = bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    response["body"].read()
+
+    # Two recorded interactions, so the SDK really did make a second call.
+    assert response["ResponseMetadata"]["RetryAttempts"] == 1
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+#: A JSON number too large for a float parses to ``inf``, and ``int(inf)``
+#: raises ``OverflowError``.
+TOO_LARGE_FOR_INT = float("inf")
+
+#: A JSON integer this long is too large for a float; ``float()`` raises
+#: ``OverflowError``.
+TOO_LARGE_FOR_FLOAT = int("1" * 401)
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_int(
+    tracer_provider,
+) -> None:
+    """A max_tokens the extractor cannot convert is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": TOO_LARGE_FOR_INT,
+                        "temperature": 0.3,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.max_tokens is None
+        assert invocation.temperature == 0.3
+
+
+def test_extract_invoke_model_request_drops_a_number_too_large_for_float(
+    tracer_provider,
+) -> None:
+    """A temperature too large for a float is dropped, not raised."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "temperature": TOO_LARGE_FOR_FLOAT,
+                        "top_p": 0.9,
+                    }
+                )
+            },
+            invocation,
+        )
+        assert invocation.temperature is None
+        assert invocation.top_p == 0.9
+
+
+def test_extract_invoke_model_request_ignores_an_unsupported_system(
+    tracer_provider,
+) -> None:
+    """A ``system`` that is not a sequence records nothing instead of raising."""
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    with handler.inference(provider="aws.bedrock") as invocation:
+        extract_invoke_model_request(
+            {
+                "body": json.dumps(
+                    {
+                        "max_tokens": 50,
+                        "system": 1,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }
+                )
+            },
+            invocation,
+            capture_content=True,
+        )
+        assert not invocation.system_instruction
+        assert invocation.input_messages
 
 
 def test_invoke_model_anthropic_tool_call_and_result(
@@ -540,18 +850,14 @@ def test_invoke_model_anthropic_tool_call_and_result(
         "tool_call",
     )
 
-    input_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    )
+    input_msgs = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
     assert len(input_msgs) == 1
     assert input_msgs[0]["role"] == "user"
     assert input_msgs[0]["parts"][0]["type"] == "tool_call_response"
     assert input_msgs[0]["parts"][0]["id"] == "toolu_prev"
     assert input_msgs[0]["parts"][0]["response"] == "72 degrees and sunny"
 
-    output_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
-    )
+    output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert len(output_msgs) == 1
     assert output_msgs[0]["role"] == "assistant"
     assert output_msgs[0]["finish_reason"] == "tool_call"
@@ -629,6 +935,8 @@ def test_invoke_model_mistral(
         "max_tokens": 100,
         "temperature": 0.7,
         "top_p": 0.9,
+        "top_k": 40,
+        "stop": ["END", "STOP"],
     }
     response_body = {
         "outputs": [
@@ -672,14 +980,21 @@ def test_invoke_model_mistral(
     span = spans[0]
 
     assert span.name == "chat mistral.mistral-7b-instruct-v0:2"
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
+    assert isinstance(
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K], int
+    )
+    stop_sequences = span.attributes[
+        GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES
+    ]
+    assert stop_sequences == ("END", "STOP")
+    assert all(isinstance(sequence, str) for sequence in stop_sequences)
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "stop",
     )
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 15
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
-    output_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
-    )
+    output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert (
         output_msgs[0]["parts"][0]["content"]
         == "The capital of France is Paris."
@@ -749,12 +1064,103 @@ def test_invoke_model_cohere(
     )
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 5
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
-    output_msgs = json.loads(
-        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
-    )
+    output_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert (
         output_msgs[0]["parts"][0]["content"] == "Spring brings blossoms pink"
     )
+
+
+def test_invoke_model_openai(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    model_id = "openai.gpt-oss-20b-1:0"
+    request_body = {
+        "messages": [{"role": "user", "content": "Write a haiku"}],
+        "max_completion_tokens": 50,
+        "temperature": 0.3,
+        "top_p": 0.75,
+        "stop": "--",
+    }
+    response_body = {
+        "id": "chatcmpl-123",
+        "object": "chat.completion",
+        "created": 1754352000,
+        "model": model_id,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "<reasoning>Write about spring.</reasoning>"
+                        "Rain taps on new leaves\n"
+                        "A sparrow shakes off the dark\n"
+                        "Morning fills the sky"
+                    ),
+                    "refusal": None,
+                },
+                "logprobs": None,
+                "finish_reason": "stop",
+            }
+        ],
+        "service_tier": "default",
+        "usage": {
+            "prompt_tokens": 25,
+            "completion_tokens": 29,
+            "total_tokens": 54,
+        },
+    }
+    raw_response_bytes = json.dumps(response_body).encode("utf-8")
+    invoke_params = {
+        "modelId": model_id,
+        "contentType": "application/json",
+        "body": json.dumps(request_body),
+    }
+
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response(
+            "invoke_model",
+            service_response={
+                "contentType": "application/json",
+                "body": StreamingBody(
+                    io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+                ),
+            },
+            expected_params=invoke_params,
+        )
+        response = bedrock_client.invoke_model(**invoke_params)
+        assert response["body"].read() == raw_response_bytes
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.name == f"chat {model_id}"
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model_id
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_PROVIDER_NAME]
+        == GenAIAttributes.GenAiProviderNameValues.AWS_BEDROCK.value
+    )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.75
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
+        "--",
+    )
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "chatcmpl-123"
+    )
+
+    if content_capture.name == "SPAN_ONLY":
+        (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert message["role"] == "user"
+        assert message["parts"] == (
+            {"type": "text", "content": "Write a haiku"},
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
 def test_is_embedding_model() -> None:
@@ -853,7 +1259,7 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_OPERATION_DURATION
+            if m.name == "gen_ai.client.embeddings.duration"
         ),
         None,
     )
@@ -862,17 +1268,14 @@ def test_invoke_model_titan_embeddings(
         (
             m
             for m in metric_data
-            if m.name == GenAIMetrics.GEN_AI_CLIENT_TOKEN_USAGE
+            if m.name == "gen_ai.client.embeddings.operation.input_tokens"
         ),
         None,
     )
     assert token_metric is not None
-    assert any(
-        p.attributes.get(GenAIAttributes.GEN_AI_TOKEN_TYPE)
-        == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        and p.sum == 7
-        for p in token_metric.data.data_points
-    )
+    (token_point,) = token_metric.data.data_points
+    assert token_point.count == 1
+    assert token_point.sum == 7
 
 
 def test_invoke_model_titan_v2_embeddings_with_dimensions(

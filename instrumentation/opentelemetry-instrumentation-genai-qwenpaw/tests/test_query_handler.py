@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
-import json
 from collections.abc import AsyncIterator
 from types import AsyncGeneratorType
 
@@ -131,30 +131,34 @@ async def test_query_handler_without_request_omits_conversation_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocks", [False, True])
 async def test_query_handler_captures_messages_in_span_only_mode(
     instrument_with_content,
     runner_module,
     span_exporter,
+    blocks,
 ):
     runner = runner_module.AgentRunner(agent_id="entry-agent")
     with patched_command_path(
         runner_module, fake_run_command_path("hello-output")
     ):
         await _drain(
-            runner.query_handler(user_command_msgs("/stop"), make_request())
+            runner.query_handler(
+                user_command_msgs("/stop", blocks=blocks), make_request()
+            )
         )
 
     (span,) = span_exporter.get_finished_spans()
     attributes = dict(span.attributes or {})
 
-    assert isinstance(attributes[GenAI.GEN_AI_INPUT_MESSAGES], str)
-    input_messages = json.loads(attributes[GenAI.GEN_AI_INPUT_MESSAGES])
+    assert isinstance(attributes[GenAI.GEN_AI_INPUT_MESSAGES], tuple)
+    input_messages = attributes[GenAI.GEN_AI_INPUT_MESSAGES]
     assert input_messages[0]["role"] == "user"
     assert input_messages[0]["parts"][0]["type"] == "text"
     assert input_messages[0]["parts"][0]["content"] == "/stop"
 
-    assert isinstance(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES], str)
-    output_messages = json.loads(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES])
+    assert isinstance(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES], tuple)
+    output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["role"] == "assistant"
     assert output_messages[0].get("finish_reason") is None
     assert output_messages[0]["parts"][0]["type"] == "text"
@@ -211,14 +215,14 @@ async def test_stream_side_error_reraises_and_fails_span(
     assert attributes[error_attributes.ERROR_TYPE] == error_type
     assert isinstance(attributes[error_attributes.ERROR_TYPE], str)
     # Output captured before the failure must survive on the error span.
-    output_messages = json.loads(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES])
+    output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "partial"
     assert output_messages[0].get("finish_reason") is None
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
 
 
 @pytest.mark.asyncio
-async def test_caller_side_error_reraises_and_fails_span(
+async def test_caller_side_error_in_aclosing_reraises_and_ends_span(
     instrument_with_content,
     runner_module,
     span_exporter,
@@ -229,19 +233,19 @@ async def test_caller_side_error_reraises_and_fails_span(
         runner_module, fake_run_command_path("partial", last=False)
     ):
         with pytest.raises(ValueError, match="caller bug") as raised:
-            async with runner.query_handler(
-                user_command_msgs(), make_request()
+            async with contextlib.aclosing(
+                runner.query_handler(user_command_msgs(), make_request())
             ) as stream:
                 await anext(stream)
                 raise error
     assert raised.value is error
 
     (span,) = span_exporter.get_finished_spans()
-    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.status_code == StatusCode.UNSET
     attributes = dict(span.attributes or {})
-    assert attributes[error_attributes.ERROR_TYPE] == "ValueError"
+    assert error_attributes.ERROR_TYPE not in attributes
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
-    output_messages = json.loads(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES])
+    output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "partial"
     assert output_messages[0].get("finish_reason") is None
 
@@ -252,7 +256,7 @@ async def test_caller_side_error_closes_the_underlying_generator(
     runner_module,
     span_exporter,
 ):
-    """Leaving the ``async with`` block early must not leave the turn running."""
+    """Leaving ``aclosing`` early must not leave the turn running."""
     del span_exporter
     runner = runner_module.AgentRunner(agent_id="entry-agent")
     with patched_command_path(
@@ -260,7 +264,7 @@ async def test_caller_side_error_closes_the_underlying_generator(
     ):
         stream = runner.query_handler(user_command_msgs(), make_request())
         with pytest.raises(ValueError, match="caller bug"):
-            async with stream:
+            async with contextlib.aclosing(stream):
                 await anext(stream)
                 raise ValueError("caller bug")
 
@@ -286,7 +290,7 @@ async def test_early_close_finalizes_span_with_partial_output(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
     attributes = dict(span.attributes or {})
-    output_messages = json.loads(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES])
+    output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "early-output"
     assert output_messages[0].get("finish_reason") is None
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
@@ -333,6 +337,33 @@ async def test_partial_or_non_assistant_output_omits_finish_reason(
 
     (span,) = span_exporter.get_finished_spans()
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_agent_span_is_current_only_while_the_stream_runs(
+    instrument_no_content, runner_module, span_exporter
+) -> None:
+    seen = []
+
+    async def multi_chunk(
+        request: object, msgs: object, runner: object
+    ) -> AsyncIterator[tuple[object, bool]]:
+        del request, msgs, runner
+        for i in range(2):
+            seen.append(get_current_span().get_span_context())
+            yield assistant_reply(f"chunk-{i}"), i == 1
+
+    runner = runner_module.AgentRunner(agent_id="entry-agent")
+    with patched_command_path(runner_module, multi_chunk):
+        stream = runner.query_handler(user_command_msgs(), make_request())
+        assert not get_current_span().get_span_context().is_valid
+        await asyncio.create_task(anext(stream))
+        assert not get_current_span().get_span_context().is_valid
+        async for _ in stream:
+            assert not get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context, span.context]
 
 
 @pytest.mark.asyncio
@@ -400,7 +431,7 @@ async def test_abandoned_stream_finalizes_span_with_partial_output(
     attributes = dict(span.attributes or {})
     assert attributes[error_attributes.ERROR_TYPE] == "_OTHER"
     assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attributes
-    output_messages = json.loads(attributes[GenAI.GEN_AI_OUTPUT_MESSAGES])
+    output_messages = attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
     assert output_messages[0]["parts"][0]["content"] == "partial"
     assert output_messages[0].get("finish_reason") is None
 
@@ -439,7 +470,7 @@ async def test_operation_duration_metric_recorded(
     point = data_points[0]
     assert point.count == 1
     assert point.sum >= 0
-    assert GenAI.GEN_AI_OPERATION_NAME not in point.attributes
+    assert point.attributes[GenAI.GEN_AI_OPERATION_NAME] == "invoke_agent"
 
 
 @pytest.mark.asyncio

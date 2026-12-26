@@ -3,6 +3,9 @@
 
 # pylint: disable=too-many-locals,too-many-lines
 
+import json
+
+import openai._base_client as base_client
 import pytest
 from openai import (
     APIConnectionError,
@@ -13,14 +16,12 @@ from openai import (
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
+from opentelemetry.instrumentation.genai.openai import patch
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
-)
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
@@ -31,6 +32,8 @@ from .test_utils import (
     CACHEABLE_MESSAGES,
     DEFAULT_MODEL,
     EXPECTED_TOOL_DEFINITIONS,
+    GEN_AI_REQUEST_SERVICE_TIER,
+    GEN_AI_RESPONSE_SERVICE_TIER,
     MULTIMODAL_EXPECTED_INPUT_MESSAGES,
     MULTIMODAL_PROMPT,
     REASONING_MODEL,
@@ -48,6 +51,9 @@ from .test_utils import (
     format_simple_expected_output_message,
     get_current_weather_tool_definition,
 )
+
+# Newer openai releases vendor httpx as httpx2.
+httpx = getattr(base_client, "httpx2", None) or base_client.httpx
 
 
 @pytest.mark.asyncio()
@@ -356,12 +362,7 @@ async def test_async_chat_completion_extra_params(
         spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.5
     )
     assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
-    request_service_tier_attr_key = (
-        OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER
-        if latest_experimental_enabled
-        else GenAIAttributes.GEN_AI_OPENAI_REQUEST_SERVICE_TIER
-    )
-    assert spans[0].attributes[request_service_tier_attr_key] == "default"
+    assert spans[0].attributes[GEN_AI_REQUEST_SERVICE_TIER] == "default"
 
     output_type_attr_key = (
         GenAIAttributes.GEN_AI_OUTPUT_TYPE
@@ -369,6 +370,23 @@ async def test_async_chat_completion_extra_params(
         else GenAIAttributes.GEN_AI_OPENAI_REQUEST_RESPONSE_FORMAT
     )
     assert spans[0].attributes[output_type_attr_key] == "text"
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_records_auto_service_tier(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_async_chat_completion_auto_service_tier.yaml"):
+        await async_openai_client.chat.completions.create(
+            messages=USER_ONLY_PROMPT,
+            model=DEFAULT_MODEL,
+            stream=False,
+            extra_body={"service_tier": "auto"},
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GEN_AI_REQUEST_SERVICE_TIER] == "auto"
+    assert span.attributes[GEN_AI_RESPONSE_SERVICE_TIER] == "default"
 
 
 @pytest.mark.asyncio()
@@ -410,7 +428,6 @@ async def test_async_chat_completion_multiple_choices(
                     }
                 ],
                 "finish_reason": "stop",
-                "name": None,
             },
             {
                 "role": "assistant",
@@ -421,7 +438,6 @@ async def test_async_chat_completion_multiple_choices(
                     }
                 ],
                 "finish_reason": "stop",
-                "name": None,
             },
         ]
 
@@ -931,7 +947,6 @@ async def chat_completion_tool_call(
                         },
                     ],
                     "finish_reason": "tool_call",
-                    "name": None,
                 }
             ]
             assert_messages_attribute(
@@ -961,7 +976,6 @@ async def chat_completion_tool_call(
                             "response": tool_call_result_0["content"],
                         }
                     ],
-                    "name": None,
                 },
                 {
                     "role": "tool",
@@ -974,7 +988,6 @@ async def chat_completion_tool_call(
                             "response": tool_call_result_1["content"],
                         }
                     ],
-                    "name": None,
                 },
             ]
 
@@ -996,7 +1009,6 @@ async def chat_completion_tool_call(
                             },
                         ],
                         "finish_reason": "stop",
-                        "name": None,
                     }
                 ],
             )
@@ -1381,6 +1393,153 @@ async def test_async_chat_completion_streaming_not_complete(
 
 
 @pytest.mark.asyncio()
+async def test_async_chat_completion_stream_helper(
+    span_exporter,
+    log_exporter,
+    async_openai_client,
+    instrument_with_content,
+    vcr,
+):
+    if not hasattr(async_openai_client.chat.completions, "stream"):
+        pytest.skip("chat.completions.stream() not available")
+
+    latest_experimental_enabled = is_experimental_mode()
+    llm_model_value = "gpt-4"
+    with vcr.use_cassette("test_async_chat_completion_streaming.yaml"):
+        async with async_openai_client.chat.completions.stream(
+            model=llm_model_value,
+            messages=USER_ONLY_PROMPT,
+            stream_options={"include_usage": True},
+        ) as stream:
+            completion = await stream.get_final_completion()
+
+    response_stream_result = completion.choices[0].message.content
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_all_attributes(
+        spans[0],
+        llm_model_value,
+        latest_experimental_enabled,
+        completion.id,
+        completion.model,
+        completion.usage.prompt_tokens,
+        completion.usage.completion_tokens,
+    )
+
+    logs = log_exporter.get_finished_logs()
+    if latest_experimental_enabled:
+        assert_messages_attribute(
+            spans[0].attributes["gen_ai.input.messages"],
+            USER_ONLY_EXPECTED_INPUT_MESSAGES,
+        )
+        assert_messages_attribute(
+            spans[0].attributes["gen_ai.output.messages"],
+            format_simple_expected_output_message(response_stream_result),
+        )
+    else:
+        assert len(logs) == 2
+        choice_event = {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": response_stream_result,
+            },
+        }
+        assert_message_in_logs(
+            logs[1], "gen_ai.choice", choice_event, spans[0]
+        )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_stream_helper_not_complete(
+    span_exporter, async_openai_client, instrument_with_content, vcr
+):
+    if not hasattr(async_openai_client.chat.completions, "stream"):
+        pytest.skip("chat.completions.stream() not available")
+
+    with vcr.use_cassette(
+        "test_async_chat_completion_streaming_not_complete.yaml"
+    ):
+        async with async_openai_client.chat.completions.stream(
+            model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT
+        ) as stream:
+            async for _ in stream:
+                break
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_stream_helper_user_exception(
+    span_exporter, async_openai_client, instrument_with_content, vcr
+):
+    if not hasattr(async_openai_client.chat.completions, "stream"):
+        pytest.skip("chat.completions.stream() not available")
+
+    with vcr.use_cassette(
+        "test_async_chat_completion_streaming_not_complete.yaml"
+    ):
+        with pytest.raises(RuntimeError, match="user failure"):
+            async with async_openai_client.chat.completions.stream(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT
+            ):
+                raise RuntimeError("user failure")
+
+        spans = span_exporter.get_finished_spans()
+        assert len(spans) == 1
+        assert (
+            spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+        )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_stream_helper_user_exception_reentrant_hook(
+    span_exporter, async_openai_client, instrument_with_content, vcr
+):
+    if not hasattr(async_openai_client.chat.completions, "stream"):
+        pytest.skip("chat.completions.stream() not available")
+
+    nested = []
+
+    # See the sync test: the hook opens another streaming request before
+    # the outer stream wrapper exists.
+    async def open_nested_stream(response: httpx.Response) -> None:
+        if nested:
+            return
+        nested.append(
+            await async_openai_client.chat.completions.create(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT, stream=True
+            )
+        )
+        await nested[0].close()
+
+    client = AsyncOpenAI(
+        http_client=httpx.AsyncClient(
+            event_hooks={"response": [open_nested_stream]}
+        )
+    )
+    with vcr.use_cassette(
+        "test_async_chat_completion_streaming_not_complete.yaml",
+        allow_playback_repeats=True,
+    ):
+        with pytest.raises(RuntimeError, match="user failure"):
+            async with client.chat.completions.stream(
+                model=DEFAULT_MODEL, messages=USER_ONLY_PROMPT
+            ):
+                raise RuntimeError("user failure")
+
+        # The caller's exception belongs to the outer stream's span.
+        error_types = [
+            span.attributes.get(ErrorAttributes.ERROR_TYPE)
+            for span in span_exporter.get_finished_spans()
+        ]
+        assert error_types.count("RuntimeError") == 1
+
+
+@pytest.mark.asyncio()
 async def test_async_chat_completion_multiple_choices_streaming(
     span_exporter,
     log_exporter,
@@ -1449,7 +1608,6 @@ async def test_async_chat_completion_multiple_choices_streaming(
                     }
                 ],
                 "finish_reason": "stop",
-                "name": None,
             },
             {
                 "role": "assistant",
@@ -1460,7 +1618,6 @@ async def test_async_chat_completion_multiple_choices_streaming(
                     }
                 ],
                 "finish_reason": "stop",
-                "name": None,
             },
         ]
         assert_messages_attribute(
@@ -1699,7 +1856,6 @@ async def async_chat_completion_multiple_tools_streaming(
                         },
                     ],
                     "finish_reason": "tool_call",
-                    "name": None,
                 }
             ]
             assert_messages_attribute(
@@ -1768,3 +1924,369 @@ async def async_chat_completion_multiple_tools_streaming(
         assert_message_in_logs(
             logs[2], "gen_ai.choice", choice_event, spans[0]
         )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_messages_generator_reaches_sdk(
+    span_exporter, instrument_with_content
+):
+    """Async: a one-shot ``messages`` iterator must still reach the SDK."""
+    seen = {}
+    test_messages = [
+        {"role": "user", "content": "Hello from async generator"},
+    ]
+
+    async def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=(msg for msg in test_messages),
+    )
+
+    assert seen["body"]["messages"] == test_messages
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert "gen_ai.input.messages" in spans[0].attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_streaming_messages_generator(
+    span_exporter, instrument_with_content
+):
+    """Async: a ``messages`` generator with ``stream=True`` reaches the SDK and is recorded."""
+    seen = {}
+
+    async def respond(request):
+        seen["body"] = json.loads(request.content)
+        body = (
+            'data: {"id":"chatcmpl-1","object":"chat.completion.chunk",'
+            '"created":1,"model":"gpt-4o-mini","choices":[{"index":0,'
+            '"delta":{"role":"assistant","content":"Hi!"},'
+            '"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    test_messages = [{"role": "user", "content": "hello"}]
+    stream = await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=(msg for msg in test_messages),
+        stream=True,
+    )
+    async for _ in stream:
+        pass
+
+    assert seen["body"]["messages"] == test_messages
+    (span,) = span_exporter.get_finished_spans()
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [{"role": "user", "parts": [{"type": "text", "content": "hello"}]}],
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_tools_generator_reaches_sdk(
+    span_exporter, instrument_with_content
+):
+    """Async: a one-shot ``tools`` iterator must still reach the SDK."""
+    seen = {}
+    test_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    async def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Weather?"}],
+        tools=(tool for tool in [test_tool]),
+    )
+
+    assert seen["body"]["tools"] == [test_tool]
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_messages_attribute(
+        spans[0].attributes["gen_ai.tool.definitions"],
+        [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Get the weather",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_generator_no_content_transparency(
+    span_exporter, instrument_no_content, monkeypatch
+):
+    """Async: when content capture is disabled, generator inputs must reach the SDK
+    unmaterialized by instrumentation and recorded spans must not contain content attributes."""
+    extracted = []
+    monkeypatch.setattr(
+        patch, "_prepare_input_messages", lambda m: extracted.append(m) or []
+    )
+    monkeypatch.setattr(
+        patch, "_prepare_tool_definitions", lambda t: extracted.append(t)
+    )
+    seen = {}
+    test_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    def messages():
+        message = {"role": "user", "content": ""}
+        for text in ("first", "second"):
+            message["content"] = text
+            yield message
+
+    async def respond(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=messages(),
+        tools=(tool for tool in [test_tool]),
+    )
+
+    assert seen["body"]["messages"] == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
+    assert seen["body"]["tools"] == [test_tool]
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert "gen_ai.input.messages" not in spans[0].attributes
+    assert "gen_ai.tool.definitions" not in spans[0].attributes
+    assert extracted == []
+
+
+_ASYNC_GENERATOR_TEST_COMPLETION = {
+    "id": "chatcmpl-async-generator-test",
+    "object": "chat.completion",
+    "created": 1234567890,
+    "model": "gpt-4o-mini",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "Hi!"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_async_chat_completion_messages_generator_reusing_mutable_dict(
+    span_exporter, instrument_with_content
+):
+    """Async: same mutated dict yielded twice records both values."""
+
+    seen = {}
+
+    async def respond(request):
+        seen["messages"] = json.loads(request.content)["messages"]
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    def messages():
+        message = {"role": "user", "content": ""}
+        for text in ("first", "second"):
+            message["content"] = text
+            yield message
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    await client.chat.completions.create(
+        model="gpt-4o-mini", messages=messages()
+    )
+
+    assert seen["messages"] == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {"role": "user", "parts": [{"type": "text", "content": text}]}
+            for text in ("first", "second")
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_chat_completion_nested_content_iterator_captured(
+    span_exporter, instrument_with_content
+):
+    """Async: an iterator nested in message content is captured per value."""
+    seen = {}
+
+    async def respond(request):
+        seen.setdefault("bodies", []).append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    await client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {
+                "role": "user",
+                "content": ({"type": "text", "text": t} for t in ("a", "b")),
+            },
+        ],
+    )
+
+    (body,) = seen["bodies"]
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "b"},
+    ]
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": text} for text in ("a", "b")
+                ],
+            }
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_chat_completion_generator_sdk_error_records_captured(
+    span_exporter, instrument_with_content
+):
+    """Async: values the SDK consumed before the failure are recorded."""
+
+    async def respond(request):
+        return httpx.Response(
+            200,
+            json=_ASYNC_GENERATOR_TEST_COMPLETION,
+        )
+
+    def messages():
+        yield {"role": "user", "content": "before the failure"}
+        raise RuntimeError("generator exploded")
+
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(RuntimeError, match="generator exploded"):
+        await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages(),
+        )
+
+    spans = span_exporter.get_finished_spans()
+    (span,) = spans
+    assert_messages_attribute(
+        span.attributes["gen_ai.input.messages"],
+        [
+            {
+                "role": "user",
+                "parts": [{"type": "text", "content": "before the failure"}],
+            }
+        ],
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_chat_completion_response_processing_error_ends_span(
+    span_exporter, instrument_with_content, monkeypatch
+):
+    async def respond(request):
+        return httpx.Response(200, json=_ASYNC_GENERATOR_TEST_COMPLETION)
+
+    def raise_on_response(*args, **kwargs):
+        raise RuntimeError("response processing failed")
+
+    monkeypatch.setattr(
+        "opentelemetry.instrumentation.genai.openai.patch._set_response_properties",
+        raise_on_response,
+    )
+    client = AsyncOpenAI(
+        api_key="test_openai_api_key",
+        base_url="http://openai.test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(RuntimeError, match="response processing failed"):
+        await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"

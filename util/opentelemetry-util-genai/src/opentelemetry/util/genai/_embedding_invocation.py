@@ -5,10 +5,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context, get_value
+from opentelemetry.logs import Logger
+from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -16,12 +17,13 @@ from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
+    _GEN_AI_RESPONSE_CACHED,
+    ContextData,
     Error,
     GenAIInvocation,
-    _ContextData,
+    _strip_cached_usage_attributes,
 )
 from opentelemetry.util.genai.completion_hook import (
-    CompletionHook,
     _NoOpCompletionHook,
 )
 from opentelemetry.util.genai.utils import ContentCapturingMode
@@ -33,7 +35,7 @@ CLIENT_EMBEDDING_CONTEXT_KEY: Final[str] = (
 
 
 @dataclass
-class EmbeddingData(_ContextData):
+class EmbeddingData(ContextData):
     """Typed data passed from inner embedding invocations to the outer invocation."""
 
     provider_name: str | None = None
@@ -44,6 +46,7 @@ class EmbeddingData(_ContextData):
     embeddings_dimension_count: int | None = None
     request_encoding_formats: list[str] | None = None
     usage_input_tokens: int | None = None
+    response_cached: Literal[True] | None = None
 
 
 class EmbeddingInvocation(GenAIInvocation):
@@ -59,7 +62,6 @@ class EmbeddingInvocation(GenAIInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         provider: str,
         *,
         request_model: str | None = None,
@@ -92,7 +94,7 @@ class EmbeddingInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            completion_hook,
+            _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {request_model}"
             if request_model
@@ -140,6 +142,25 @@ class EmbeddingInvocation(GenAIInvocation):
         self._data.response_model = value
 
     @property
+    def response_cached(self) -> bool:
+        """Whether the entire response was served from a response cache.
+
+        Set to ``True`` only for full-response cache hits, not partial batch
+        hits. When ``True``, records ``gen_ai.response.cached`` as ``True`` on
+        the span, duration, and input-token histograms, records ``0`` on the
+        input-token histogram, and omits ``gen_ai.usage.input_tokens`` from the
+        span. ``False`` and ``None`` are not emitted and do not override a
+        nested invocation's ``True``.
+        """
+        return bool(self._data.response_cached)
+
+    @response_cached.setter
+    def response_cached(self, value: bool | None) -> None:
+        # Store None for False so ContextData.merge never lets an outer or
+        # middle cache miss overwrite an inner cache hit.
+        self._data.response_cached = True if value else None
+
+    @property
     def dimension_count(self) -> int | None:
         return self._data.embeddings_dimension_count
 
@@ -165,18 +186,25 @@ class EmbeddingInvocation(GenAIInvocation):
     def input_tokens(self, value: int | None) -> None:
         self._data.usage_input_tokens = value
 
-    def enrich_from_context(self, data: EmbeddingData) -> None:
+    def _enrich_from_context(self, data: EmbeddingData) -> None:
         """Enrich invocation attributes from context data published by inner invocations.
 
         Outer (root) attributes take precedence over inner values.
         """
-        self._data.merge(data, overwrite=False)
+        self._merge_context_data(self._data, data)
+
+    def _get_duration_histogram(self) -> Histogram:
+        return self._instruments.embeddings_duration
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
             (GenAI.GEN_AI_REQUEST_MODEL, self._data.request_model),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self._data.response_cached else None,
+            ),
             (server_attributes.SERVER_ADDRESS, self._data.server_address),
             (server_attributes.SERVER_PORT, self._data.server_port),
         )
@@ -187,25 +215,18 @@ class EmbeddingInvocation(GenAIInvocation):
         attrs.update(self.metric_attributes)
         return attrs
 
-    def _get_metric_token_counts(self) -> dict[str, int]:
-        if self._data.usage_input_tokens is not None:
-            return {
-                GenAI.GenAiTokenTypeValues.INPUT.value: (
-                    self._data.usage_input_tokens
-                )
-            }
-        return {}
-
-    def _apply_finish(self, error: Error | None = None) -> None:
-        if error is not None:
-            self._apply_error_attributes(error)
-        ctx_data = get_value(
-            CLIENT_EMBEDDING_CONTEXT_KEY, context=self._span_context
+    def _record_token_metrics(
+        self, attributes: dict[str, AttributeValue]
+    ) -> None:
+        self._instruments.embeddings_input_tokens.record(
+            0
+            if self._data.response_cached or self.input_tokens is None
+            else self.input_tokens,
+            attributes=attributes,
+            context=self._span_context,
         )
-        if isinstance(ctx_data, EmbeddingData):
-            self.enrich_from_context(ctx_data)
-        self._data.attributes = self.attributes
-        self._data.metric_attributes = self.metric_attributes
+
+    def _get_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs = (
             (
                 GenAI.GEN_AI_PROVIDER_NAME,
@@ -226,12 +247,35 @@ class EmbeddingInvocation(GenAIInvocation):
                 self._data.request_encoding_formats,
             ),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
-            (GenAI.GEN_AI_USAGE_INPUT_TOKENS, self._data.usage_input_tokens),
+            (
+                _GEN_AI_RESPONSE_CACHED,
+                True if self._data.response_cached else None,
+            ),
+            (
+                GenAI.GEN_AI_USAGE_INPUT_TOKENS,
+                None
+                if self._data.response_cached
+                else self._data.usage_input_tokens,
+            ),
         )
-        attributes: dict[str, AttributeValue] = {
+        return {
             key: value for key, value in optional_attrs if value is not None
         }
+
+    def _apply_finish(self, error: Error | None = None) -> None:
+        if error is not None:
+            self._apply_error_attributes(error)
+        ctx_data = get_value(
+            CLIENT_EMBEDDING_CONTEXT_KEY, context=self._span_context
+        )
+        if isinstance(ctx_data, EmbeddingData):
+            self._enrich_from_context(ctx_data)
+        self._data.attributes = self.attributes
+        self._data.metric_attributes = self.metric_attributes
+        attributes = self._get_attributes()
         attributes.update(self.attributes)
+        if self._data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
         self.span.set_attributes(attributes)
         self._record_client_metrics()
 
@@ -248,7 +292,6 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         provider: str,
         *,
         request_model: str | None = None,
@@ -262,7 +305,6 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
             tracer,
             instruments,
             logger,
-            _NoOpCompletionHook(),
             provider,
             request_model=request_model,
             server_address=server_address,

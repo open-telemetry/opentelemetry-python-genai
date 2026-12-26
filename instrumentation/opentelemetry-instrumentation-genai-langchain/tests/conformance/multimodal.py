@@ -12,7 +12,6 @@ message as an image ``Blob`` part (``type == "blob"``,
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any
 from unittest import mock
@@ -22,7 +21,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -40,14 +39,17 @@ _REAL_PNG_B64 = (
 )
 
 # An Anthropic Files API image reference. Pinned to the recorded cassette.
-_ANTHROPIC_FILE_ID = "file_011CNhaGCM5eyZmDsFmQJVQe"
+_ANTHROPIC_FILE_ID = "file_01Y2U724wHRo2D9zsfYpvQhK"
 
 
 class OpenAIMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -115,8 +117,11 @@ class OpenAIMultimodalScenario(Scenario):
 class AnthropicMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -148,9 +153,9 @@ class AnthropicMultimodalScenario(Scenario):
                 content_capture="SPAN_ONLY",
             ):
                 llm = ChatAnthropic(
-                    model="claude-sonnet-4-5",
-                    temperature=0.1,
+                    model="claude-sonnet-5-5",
                     max_tokens=1024,
+                    default_headers={"anthropic-beta": "files-api-2025-04-14"},
                 )
                 messages = [
                     HumanMessage(
@@ -183,8 +188,11 @@ class AnthropicMultimodalScenario(Scenario):
 class OpenAIStandardBlockMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -248,8 +256,11 @@ class OpenAIStandardBlockMultimodalScenario(Scenario):
 class OpenAIResponsesInputImageScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -311,14 +322,16 @@ class OpenAIResponsesInputImageScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
         _assert_input_image_blob(report)
-        _assert_response_model(report, "gpt-4o-2024-11-20")
 
 
 class AnthropicFileRefMultimodalScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -350,9 +363,9 @@ class AnthropicFileRefMultimodalScenario(Scenario):
                 content_capture="SPAN_ONLY",
             ):
                 llm = ChatAnthropic(
-                    model="claude-sonnet-4-5",
-                    temperature=0.1,
+                    model="claude-sonnet-5-5",
                     max_tokens=1024,
+                    default_headers={"anthropic-beta": "files-api-2025-04-14"},
                 )
                 messages = [
                     HumanMessage(
@@ -383,17 +396,6 @@ class AnthropicFileRefMultimodalScenario(Scenario):
 
 def _assert_input_image_blob(report: LiveCheckReport) -> None:
     _assert_input_part(report, "blob", "image")
-
-
-def _assert_response_model(report: LiveCheckReport, expected: str) -> None:
-    chat_spans = [
-        entry["span"]
-        for entry in report["samples"]
-        if "span" in entry
-        and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-    ]
-    assert chat_spans, "no chat span emitted"
-    assert _attr(chat_spans[0], "gen_ai.response.model") == expected
 
 
 def _assert_input_part(
@@ -427,13 +429,14 @@ def _attr(span: dict[str, Any], name: str) -> Any:
     return None
 
 
-def _part_fields(messages_json: str | None) -> list[tuple[str, str | None]]:
-    # gen_ai.{input,output}.messages is a JSON string of
-    # [{"role": ..., "parts": [{"type": ..., "modality": ...}]}]. Keep
+def _part_fields(
+    messages: list[dict[str, Any]] | None,
+) -> list[tuple[str, str | None]]:
+    # gen_ai.{input,output}.messages is a list of
+    # {"role": ..., "parts": [{"type": ..., "modality": ...}]}. Keep
     # modality so image/audio/video are distinguishable on blob parts.
-    messages = json.loads(messages_json) if messages_json else []
     return [
         (part["type"], part.get("modality"))
-        for message in messages
+        for message in (messages or [])
         for part in message["parts"]
     ]

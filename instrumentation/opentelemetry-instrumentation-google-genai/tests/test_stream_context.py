@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections.abc import AsyncIterator, Iterator
-from contextlib import nullcontext
+from contextlib import aclosing, closing, nullcontext
 from functools import wraps
 
 import pytest
@@ -17,12 +18,17 @@ from opentelemetry import context, trace
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
+from opentelemetry.instrumentation.google_genai.generate_content import (
+    _ASYNC_STREAM_INNER_IS_COROUTINE,
+    _ASYNC_STREAM_MODEL_CALL_METHOD,
+    _SYNC_STREAM_MODEL_CALL_METHOD,
+)
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
     AsyncInteractionsResource,
     InteractionsResource,
 )
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -47,7 +53,7 @@ pytestmark = [
                 "generate_content", id="models.generate_content_stream"
             ),
             pytest.param(
-                "interactions.create",
+                "chat",
                 id="interactions.create-model",
                 marks=REQUIRES_INTERACTIONS,
             ),
@@ -69,12 +75,51 @@ pytestmark = [
 ]
 
 
+class _SdkStream:
+    """Like the SDK's interactions ``Stream``, which closes on exit."""
+
+    def __init__(self, source: Iterator[object]) -> None:
+        self._source = source
+
+    def __iter__(self) -> Iterator[object]:
+        return self._source
+
+    def close(self) -> None:
+        self._source.close()
+
+    def __enter__(self) -> _SdkStream:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class _AsyncSdkStream:
+    """Like the SDK's interactions ``AsyncStream``, which closes on exit."""
+
+    def __init__(self, source: AsyncIterator[object]) -> None:
+        self._source = source
+
+    def __aiter__(self) -> AsyncIterator[object]:
+        return self._source
+
+    async def close(self) -> None:
+        await self._source.aclose()
+
+    async def __aenter__(self) -> _AsyncSdkStream:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+
 def _assert_finished_spans(
     span_exporter: InMemorySpanExporter,
     sdk_span: Span,
     caller: Span,
     expected_operation: str,
     ending: str,
+    abandoned: bool = False,
 ) -> None:
     invocation_span, caller_span = span_exporter.get_finished_spans()
     assert invocation_span.context == sdk_span.get_span_context()
@@ -85,7 +130,15 @@ def _assert_finished_spans(
         invocation_span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME]
         == expected_operation
     )
-    failed = ending in ("caller_error", "stream_error")
+    if abandoned:
+        assert invocation_span.status.status_code == StatusCode.ERROR
+        assert invocation_span.attributes[ERROR_TYPE] == "_OTHER"
+        return
+    # ``generate_content_stream`` returns a plain generator: a caller error
+    # only reaches it as ``close()``, which ends the span successfully.
+    failed = ending == "stream_error" or (
+        ending == "caller_error" and expected_operation != "generate_content"
+    )
     assert invocation_span.status.status_code == (
         StatusCode.ERROR if failed else StatusCode.UNSET
     )
@@ -109,7 +162,7 @@ def test_sync_stream_context(
     cleanup_spans: list[Span] = []
     error = ConnectionError("stream failed")
     chunk = (
-        GenerateContentResponse(response_id="response-id", candidates=[])
+        GenerateContentResponse(response_id="response-id")
         if expected_operation == "generate_content"
         else {"event_type": "content"}
     )
@@ -130,14 +183,18 @@ def test_sync_stream_context(
         else InteractionsResource
     )
     method_name = (
-        "generate_content_stream"
+        _SYNC_STREAM_MODEL_CALL_METHOD
         if expected_operation == "generate_content"
         else "get"
         if expected_operation == "fetch_response"
         else "create"
     )
     original = getattr(resource_type, method_name)
-    source = produce()
+    source = (
+        produce()
+        if expected_operation == "generate_content"
+        else _SdkStream(produce())
+    )
 
     @wraps(original)
     def call(*args: object, **kwargs: object) -> Iterator[object]:
@@ -172,8 +229,9 @@ def test_sync_stream_context(
             stream = client.interactions.create(
                 model="gemini-2.5-flash", input="Hello", stream=True
             )
-        assert sdk_span is not None
-        assert sdk_span.is_recording()
+        if expected_operation != "generate_content":
+            assert sdk_span is not None
+            assert sdk_span.is_recording()
         assert context.get_current() is before
         received: list[object] = []
 
@@ -182,8 +240,13 @@ def test_sync_stream_context(
             if ending in ("caller_error", "stream_error")
             else nullcontext()
         ) as raised:
-            with stream:
+            with (
+                closing(stream)
+                if expected_operation == "generate_content"
+                else stream
+            ):
                 for item in stream:
+                    assert sdk_span is not None
                     assert item is chunk
                     assert context.get_current() is before
                     assert sdk_span.is_recording()
@@ -193,6 +256,7 @@ def test_sync_stream_context(
                     if ending == "close":
                         break
 
+        assert sdk_span is not None
         if raised is not None:
             assert raised.value is error
         assert len(received) == (2 if ending == "drain" else 1)
@@ -206,6 +270,9 @@ def test_sync_stream_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "managed", [True, False], ids=["managed", "unmanaged"]
+)
 async def test_async_stream_context(
     monkeypatch: pytest.MonkeyPatch,
     tracer_provider: TracerProvider,
@@ -214,13 +281,14 @@ async def test_async_stream_context(
     span_exporter: InMemorySpanExporter,
     expected_operation: str,
     ending: str,
+    managed: bool,
 ) -> None:
     tracer = tracer_provider.get_tracer(__name__)
     sdk_span: Span | None = None
     cleanup_spans: list[Span] = []
     error = ConnectionError("stream failed")
     chunk = (
-        GenerateContentResponse(response_id="response-id", candidates=[])
+        GenerateContentResponse(response_id="response-id")
         if expected_operation == "generate_content"
         else {"event_type": "content"}
     )
@@ -241,22 +309,42 @@ async def test_async_stream_context(
         else AsyncInteractionsResource
     )
     method_name = (
-        "generate_content_stream"
+        _ASYNC_STREAM_MODEL_CALL_METHOD
         if expected_operation == "generate_content"
         else "get"
         if expected_operation == "fetch_response"
         else "create"
     )
     original = getattr(resource_type, method_name)
-    source = produce()
+    source = (
+        produce()
+        if expected_operation == "generate_content"
+        else _AsyncSdkStream(produce())
+    )
 
-    @wraps(original)
-    async def call(*args: object, **kwargs: object) -> AsyncIterator[object]:
-        nonlocal sdk_span
-        sdk_span = trace.get_current_span()
-        return source
+    if (
+        expected_operation == "generate_content"
+        and not _ASYNC_STREAM_INNER_IS_COROUTINE
+    ):
 
-    monkeypatch.setattr(resource_type, method_name, call)
+        @wraps(original)
+        def call_gen(*args: object, **kwargs: object) -> AsyncIterator[object]:
+            nonlocal sdk_span
+            sdk_span = trace.get_current_span()
+            return source
+
+        monkeypatch.setattr(resource_type, method_name, call_gen)
+    else:
+
+        @wraps(original)
+        async def call(
+            *args: object, **kwargs: object
+        ) -> AsyncIterator[object]:
+            nonlocal sdk_span
+            sdk_span = trace.get_current_span()
+            return source
+
+        monkeypatch.setattr(resource_type, method_name, call)
     with (
         instrument(
             GoogleGenAiSdkInstrumentor(),
@@ -285,15 +373,23 @@ async def test_async_stream_context(
             stream = await client.aio.interactions.create(
                 model="gemini-2.5-flash", input="Hello", stream=True
             )
-        assert sdk_span is not None
-        assert sdk_span.is_recording()
+        if expected_operation != "generate_content":
+            assert sdk_span is not None
+            assert sdk_span.is_recording()
         assert context.get_current() is before
         received: list[object] = []
 
         async def consume() -> None:
             try:
-                async with stream:
+                async with (
+                    nullcontext()
+                    if not managed
+                    else aclosing(stream)
+                    if expected_operation == "generate_content"
+                    else stream
+                ):
                     async for item in stream:
+                        assert sdk_span is not None
                         assert item is chunk
                         assert context.get_current() is before
                         assert sdk_span.is_recording()
@@ -312,13 +408,28 @@ async def test_async_stream_context(
         ) as raised:
             await asyncio.create_task(consume())
 
+        assert sdk_span is not None
         if raised is not None:
             assert raised.value is error
         assert len(received) == (2 if ending == "drain" else 1)
-        assert cleanup_spans == [sdk_span]
+        left_open = not managed and ending in ("close", "caller_error")
+        if left_open:
+            # Nothing closes a stream the caller leaves open, so the span ends
+            # only when the stream is dropped.
+            assert sdk_span.is_recording()
+            del stream
+            gc.collect()
+            assert not cleanup_spans
+        else:
+            assert cleanup_spans == [sdk_span]
         assert context.get_current() is before
         assert not sdk_span.is_recording()
 
     _assert_finished_spans(
-        span_exporter, sdk_span, caller, expected_operation, ending
+        span_exporter,
+        sdk_span,
+        caller,
+        expected_operation,
+        ending,
+        abandoned=left_open,
     )

@@ -7,12 +7,16 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from google.genai import errors as genai_errors
 from google.genai.types import (
+    CodeExecutionResult,
+    ExecutableCode,
     FunctionDeclarationDict,
     GenerateContentConfig,
     GenerateContentResponseUsageMetadata,
     GoogleMaps,
+    Language,
     MediaModality,
     ModalityTokenCount,
+    Outcome,
     Part,
     ToolDict,
 )
@@ -113,13 +117,11 @@ class NonStreamingTestCase(TestCase):
             {
                 "name": "_mock_callable_tool",
                 "description": "Description of some tool.",
-                "parameters": None,
                 "type": "function",
             },
             {
                 "name": "mock_tool",
                 "description": "Description of mock tool.",
-                "parameters": None,
                 "type": "function",
             },
             {
@@ -181,7 +183,9 @@ class NonStreamingTestCase(TestCase):
     def _assert_contents_do_not_fail_the_call(self, contents):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
-            model="gemini-2.0-flash", contents=contents
+            model="gemini-2.0-flash",
+            contents=contents,
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         self.otel.assert_has_span_named("generate_content gemini-2.0-flash")
@@ -206,34 +210,41 @@ class NonStreamingTestCase(TestCase):
         # instrumented wrapper must forward the caller's dict unchanged
         # instead of substituting an empty config. Running from the shared
         # base covers all four instrumented call sites.
+        import pydantic
+
+        from opentelemetry.trace import StatusCode
+
         self.configure_valid_response(text="Yep, it works!")
         config = {"not_a_real_field": 1}
-        self.generate_content(
-            model="gemini-2.0-flash",
-            contents="Some input prompt",
-            config=config,
-        )
-        calls = [
-            engine.call_args
-            for engine in (
-                self.mock_generate_content,
-                self.mock_generate_content_stream,
+        with self.assertRaises(pydantic.ValidationError):
+            self.generate_content(
+                model="gemini-2.0-flash",
+                contents="Some input prompt",
+                config=config,
             )
-            if engine.call_args is not None
-        ]
-        self.assertEqual(len(calls), 1, calls)
-        self.assertEqual(calls[0].kwargs["config"], config)
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertEqual(span.status.status_code, StatusCode.ERROR)
 
     def test_tuple_contents(self):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
-            model="gemini-2.0-flash", contents=("Hello", "world")
+            model="gemini-2.0-flash",
+            contents=("Hello", "world"),
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hello","type":"text"},{"content":"world","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"content": "Hello", "type": "text"},
+                        {"content": "world", "type": "text"},
+                    ),
+                },
+            ),
         )
 
     def test_empty_tuple_contents_mimics_sdk_error(self):
@@ -252,7 +263,7 @@ class NonStreamingTestCase(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS],
-            '[{"content":"Be polite","type":"text"}]',
+            ({"content": "Be polite", "type": "text"},),
         )
 
     def test_mixed_tuple_contents(self):
@@ -262,12 +273,21 @@ class NonStreamingTestCase(TestCase):
         response = self.generate_content(
             model="gemini-2.0-flash",
             contents=("Hello", Part.from_text(text="world")),
+            config={"automatic_function_calling": {"disable": True}},
         )
         self.assertEqual(response.text, "Yep, it works!")
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hello","type":"text"},{"content":"world","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"content": "Hello", "type": "text"},
+                        {"content": "world", "type": "text"},
+                    ),
+                },
+            ),
         )
 
     def test_generates_span(self):
@@ -594,7 +614,6 @@ class NonStreamingTestCase(TestCase):
                 {
                     "role": "user",
                     "parts": ({"content": "Some input", "type": "text"},),
-                    "name": None,
                 },
             ),
         )
@@ -607,7 +626,6 @@ class NonStreamingTestCase(TestCase):
                         {"content": "Some response content", "type": "text"},
                     ),
                     "finish_reason": "",
-                    "name": None,
                 },
             ),
         )
@@ -709,28 +727,41 @@ class NonStreamingTestCase(TestCase):
         )
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Some input","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": ({"content": "Some input", "type": "text"},),
+                },
+            ),
         )
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
-            '[{"role":"assistant","parts":[{"content":"Some response content","type":"text"}],"finish_reason":"","name":null}]',
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {"content": "Some response content", "type": "text"},
+                    ),
+                    "finish_reason": "",
+                },
+            ),
         )
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS],
-            '[{"content":"System instruction","type":"text"}]',
+            ({"content": "System instruction", "type": "text"},),
         )
         if _is_mcp_imported:
             self.assertIn(
                 span.attributes[GEN_AI_TOOL_DEFINITIONS],
                 [
-                    '[{"name":"_mock_callable_tool","description":"Description of some tool.","parameters":null,"type":"function"},{"name":"mock_tool","description":"Description of mock tool.","parameters":null,"type":"function"},{"name":"google_maps","type":"google_maps"},{"name":"mcp_tool","description":"Tool from session","parameters":{"type":"object","properties":{"id":{"type":"integer"}}},"type":"function"},{"name":"mcp_tool","description":"A standalone mcp tool","parameters":{"type":"object","properties":{"id":{"type":"integer"}}},"type":"function"}]',
-                    '[{"name":"_mock_callable_tool","description":"Description of some tool.","parameters":null,"type":"function"},{"name":"mock_tool","description":"Description of mock tool.","parameters":null,"type":"function"},{"name":"google_maps","type":"google_maps"},{"name":"mcp_tool","description":"A standalone mcp tool","parameters":{"type":"object","properties":{"id":{"type":"integer"}}},"type":"function"}]',
+                    self.base_tools_definition + mcp_var
+                    for mcp_var in self.mcp_tools_with_content
                 ],
             )
         else:
             self.assertEqual(
                 span.attributes[GEN_AI_TOOL_DEFINITIONS],
-                '[{"name":"_mock_callable_tool","description":"Description of some tool.","parameters":null,"type":"function"},{"name":"mock_tool","description":"Description of mock tool.","parameters":null,"type":"function"},{"name":"google_maps","type":"google_maps"}]',
+                self.base_tools_definition,
             )
 
     @patch.dict(
@@ -748,7 +779,70 @@ class NonStreamingTestCase(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
-            '[{"role":"assistant","parts":[{"content":"Let me think.","type":"reasoning"},{"content":"It is sunny.","type":"text"}],"finish_reason":"","name":null}]',
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {"content": "Let me think.", "type": "reasoning"},
+                        {"content": "It is sunny.", "type": "text"},
+                    ),
+                    "finish_reason": "",
+                },
+            ),
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_ONLY"},
+    )
+    def test_reports_code_execution_as_server_tool_parts(self):
+        self.configure_valid_response(
+            parts=[
+                Part(
+                    executable_code=ExecutableCode(
+                        code='print("one")\n', language=Language.PYTHON
+                    )
+                ),
+                Part(
+                    code_execution_result=CodeExecutionResult(
+                        outcome=Outcome.OUTCOME_OK, output="one\n"
+                    )
+                ),
+                Part(text="Printed one."),
+            ]
+        )
+        self.generate_content(
+            model="gemini-2.0-flash", contents="Run Python to print one."
+        )
+        span = self.otel.get_span_named("generate_content gemini-2.0-flash")
+        self.assertEqual(
+            span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {
+                            "name": "code_execution",
+                            "server_tool_call": {
+                                "code": 'print("one")\n',
+                                "language": "PYTHON",
+                                "type": "code_execution",
+                            },
+                            "type": "server_tool_call",
+                        },
+                        {
+                            "server_tool_call_response": {
+                                "outcome": "OUTCOME_OK",
+                                "output": "one\n",
+                                "type": "code_execution",
+                            },
+                            "type": "server_tool_call_response",
+                        },
+                        {"content": "Printed one.", "type": "text"},
+                    ),
+                    "finish_reason": "",
+                },
+            ),
         )
 
     def test_log_has_extra_genai_attributes(self):
@@ -780,9 +874,14 @@ class NonStreamingTestCase(TestCase):
     def test_records_metrics_data(self):
         self.configure_valid_response()
         self.generate_content(model="gemini-2.0-flash", contents="Some input")
-        self.otel.assert_has_metrics_data_named("gen_ai.client.token.usage")
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.duration"
+            "gen_ai.client.inference.operation.input_tokens"
+        )
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.operation.output_tokens"
+        )
+        self.otel.assert_has_metrics_data_named(
+            "gen_ai.client.inference.duration"
         )
 
     def test_output_token_metric_includes_reasoning_tokens(self):
@@ -801,12 +900,8 @@ class NonStreamingTestCase(TestCase):
         )
 
         (token_metric,) = self.otel.get_metrics_data_named(
-            "gen_ai.client.token.usage"
+            "gen_ai.client.inference.operation.output_tokens"
         )
-        output_points = [
-            point
-            for point in token_metric.data.data_points
-            if point.attributes["gen_ai.token.type"] == "output"
-        ]
+        output_points = token_metric.data.data_points
         self.assertEqual(len(output_points), 1)
         self.assertEqual(output_points[0].sum, 456 + 17)

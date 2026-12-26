@@ -86,7 +86,10 @@ def _safe_int(val: Any) -> int | None:
         return None
     try:
         return int(val)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # A JSON body can carry a number too large for a float (``1e1000``
+        # parses to ``inf``); extraction runs while the provider's own
+        # exception may be in flight, so it must not raise.
         return None
 
 
@@ -95,8 +98,10 @@ def _total_input_tokens(
     cache_read_input_tokens: int | None,
     cache_creation_input_tokens: int | None,
 ) -> int | None:
-    """Converse ``inputTokens`` excludes cached tokens; the semantic
-    conventions want ``gen_ai.usage.input_tokens`` to include them."""
+    """Bedrock input token counts (Converse ``inputTokens`` and InvokeModel's
+    ``x-amzn-bedrock-input-token-count`` / ``inputTokenCount``) exclude cached
+    tokens; the semantic conventions want ``gen_ai.usage.input_tokens`` to
+    include them."""
     if (
         input_tokens is None
         and cache_read_input_tokens is None
@@ -116,7 +121,10 @@ def _safe_float(val: Any) -> float | None:
         return None
     try:
         return float(val)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # An integer too large for a float (a 401-digit number in a JSON body)
+        # raises ``OverflowError``; extraction runs while the provider's own
+        # exception may be in flight, so it must not raise.
         return None
 
 
@@ -280,6 +288,11 @@ def _extract_system_parts(
         return []
     if isinstance(content, str):
         return [TextPart(content=content)] if content else []
+    if not _is_list(content):
+        # A provider that sends a number or an object here is not a shape the
+        # extraction models, and iterating it would raise out of a call that
+        # already has the provider's error in flight.
+        return []
     parts: list[SystemInstructionPart] = []
     for item in content:
         if isinstance(item, str):
@@ -313,8 +326,8 @@ def extract_converse_request(
     """Populate request attributes from converse kwargs onto the invocation."""
     inf_config = kwargs.get("inferenceConfig")
     if _is_dict(inf_config):
-        invocation.temperature = inf_config.get("temperature")
-        invocation.top_p = inf_config.get("topP")
+        invocation.temperature = _safe_float(inf_config.get("temperature"))
+        invocation.top_p = _safe_float(inf_config.get("topP"))
         invocation.max_tokens = inf_config.get("maxTokens")
         invocation.stop_sequences = inf_config.get("stopSequences")
         invocation.top_k = _safe_int(
@@ -348,14 +361,16 @@ def extract_converse_request(
             if text_format_str in ("json", "text"):
                 invocation.output_type = text_format_str
 
-    # Prompt variables (opt-in under content capture)
     prompt_variables = kwargs.get("promptVariables")
-    if capture_content and _is_dict(prompt_variables):
-        for var_name, var_val in prompt_variables.items():
-            if _is_dict(var_val) and "text" in var_val:
-                invocation.attributes[f"gen_ai.prompt.variable.{var_name}"] = (
-                    str(var_val["text"])
-                )
+    if capture_content and _is_dict(prompt_variables) and prompt_variables:
+        invocation.prompt_variables = {
+            var_name: (
+                str(var_val["text"])
+                if _is_dict(var_val) and "text" in var_val
+                else var_val
+            )
+            for var_name, var_val in prompt_variables.items()
+        }
 
     # system instruction
     raw_system = kwargs.get("system")
@@ -443,13 +458,13 @@ def extract_converse_response(
         invocation.cache_read_input_tokens = _safe_int(
             usage.get("cacheReadInputTokens")
         )
-        invocation.cache_creation_input_tokens = _safe_int(
+        invocation.cache_write_input_tokens = _safe_int(
             usage.get("cacheWriteInputTokens")
         )
         invocation.input_tokens = _total_input_tokens(
             _safe_int(usage.get("inputTokens")),
             invocation.cache_read_input_tokens,
-            invocation.cache_creation_input_tokens,
+            invocation.cache_write_input_tokens,
         )
 
 
@@ -508,6 +523,7 @@ def extract_invoke_model_request(
             body.get("p"),
             text_gen_config.get("topP") if text_gen_config else None,
             inf_config.get("top_p") if inf_config else None,
+            inf_config.get("topP") if inf_config else None,
         )
     )
 
@@ -518,6 +534,7 @@ def extract_invoke_model_request(
             body.get("topK"),
             body.get("k"),
             inf_config.get("top_k") if inf_config else None,
+            inf_config.get("topK") if inf_config else None,
         )
     )
 
@@ -530,6 +547,7 @@ def extract_invoke_model_request(
             body.get("maxTokens"),
             text_gen_config.get("maxTokenCount") if text_gen_config else None,
             inf_config.get("max_new_tokens") if inf_config else None,
+            inf_config.get("maxTokens") if inf_config else None,
         )
     )
 
@@ -537,8 +555,12 @@ def extract_invoke_model_request(
     stop_seqs = _first_not_none(
         body.get("stop_sequences"),
         body.get("stopSequences"),
+        body.get("stop"),
         text_gen_config.get("stopSequences") if text_gen_config else None,
+        inf_config.get("stopSequences") if inf_config else None,
     )
+    if isinstance(stop_seqs, str):
+        stop_seqs = [stop_seqs]
     if _is_list(stop_seqs):
         invocation.stop_sequences = [str(s) for s in stop_seqs]
 
@@ -662,11 +684,17 @@ def extract_invoke_model_response(
                 usage.get("cacheReadInputTokens"),
             )
         )
-        invocation.cache_creation_input_tokens = _safe_int(
+        invocation.cache_write_input_tokens = _safe_int(
             _first_not_none(
                 usage.get("cache_creation_input_tokens"),
                 usage.get("cacheWriteInputTokens"),
             )
+        )
+
+        invocation.input_tokens = _total_input_tokens(
+            invocation.input_tokens,
+            invocation.cache_read_input_tokens,
+            invocation.cache_write_input_tokens,
         )
 
     if invocation.input_tokens is None and "inputTextTokenCount" in body:

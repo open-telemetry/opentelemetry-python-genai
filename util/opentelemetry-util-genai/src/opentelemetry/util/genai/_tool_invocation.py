@@ -6,20 +6,23 @@ from __future__ import annotations
 import timeit
 from dataclasses import dataclass, field
 
-from opentelemetry._logs import Logger
 from opentelemetry.context import Context
+from opentelemetry.logs import Logger
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.trace import SpanKind, Tracer
+from opentelemetry.util.genai._agent_context import get_ambient_agent_name
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
-    _json_dumps_unless_str,
 )
-from opentelemetry.util.genai.completion_hook import CompletionHook
-from opentelemetry.util.genai.utils import ContentCapturingMode
+from opentelemetry.util.genai.completion_hook import _NoOpCompletionHook
+from opentelemetry.util.genai.utils import (
+    ContentCapturingMode,
+    object_to_any_value,
+)
 from opentelemetry.util.types import AnyValue, AttributeValue
 
 
@@ -49,19 +52,23 @@ class ToolInvocation(GenAIInvocation):
 
     Use handler.tool(name) rather than constructing this directly.
 
-    Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-spans.md#execute-tool-span
+    Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md#span-gen_aiexecute_tool
 
     Semantic convention attributes for execute_tool spans:
     - gen_ai.operation.name: "execute_tool" (Required)
     - gen_ai.tool.name: Name of the tool (Recommended)
     - gen_ai.agent.name: Human-readable name of the agent executing the tool
-      (Conditionally Required "When applicable")
+      (Conditionally Required "When applicable"; set at span start from
+      ``agent_name`` or inherited from the enclosing ``invoke_agent`` or
+      ``invoke_workflow`` context)
+    - gen_ai.conversation.id: Unique identifier for a conversation (Conditionally
+      Required "If available"; span only, not set on metrics)
     - gen_ai.tool.call.id: Tool call identifier (Recommended if available)
     - gen_ai.tool.type: Type classification - "function", "extension", or "datastore" (Recommended if available)
     - gen_ai.tool.description: Tool description (Recommended if available)
     - gen_ai.tool.call.arguments: Parameters passed to tool (Opt-In, may contain sensitive data)
-    - gen_ai.tool.call.result: Result returned by tool (Opt-In, may contain sensitive data)
-    - error.type: Error type if operation failed (Conditionally Required)
+    - gen_ai.tool.call.result: Result returned by the tool call, including error results (Opt-In, may contain sensitive data)
+    - error.type: Error type if the tool call failed or its result indicates an error (Conditionally Required)
     """
 
     _exception_event_name = "gen_ai.execute_tool.exception"
@@ -71,7 +78,6 @@ class ToolInvocation(GenAIInvocation):
         tracer: Tracer,
         instruments: _Instruments,
         logger: Logger,
-        completion_hook: CompletionHook,
         name: str,
         *,
         tool_type: str | None = None,
@@ -81,6 +87,7 @@ class ToolInvocation(GenAIInvocation):
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
+        conversation_id: str | None = None,
     ) -> None:
         """Use handler.tool(name) instead of calling this directly.
 
@@ -90,18 +97,24 @@ class ToolInvocation(GenAIInvocation):
             ``invocation.tool_description`` on the returned invocation instead.
         """
         _operation_name = GenAI.GenAiOperationNameValues.EXECUTE_TOOL.value
+        resolved_agent_name = (
+            (agent_name or None)
+            if agent_name is not None
+            else get_ambient_agent_name(context)
+        )
         start_attributes: dict[str, AttributeValue] = {
             k: v
             for k, v in (
                 (GenAI.GEN_AI_TOOL_NAME, name),
                 (GenAI.GEN_AI_TOOL_TYPE, tool_type),
+                (GenAI.GEN_AI_AGENT_NAME, resolved_agent_name),
             )
             if v is not None
         }
         self._data: ToolData = ToolData(
             tool_name=name,
             tool_type=tool_type,
-            agent_name=agent_name,
+            agent_name=resolved_agent_name,
             tool_call_id=tool_call_id,
             tool_description=tool_description,
         )
@@ -109,20 +122,21 @@ class ToolInvocation(GenAIInvocation):
             tracer,
             instruments,
             logger,
-            completion_hook,
+            _NoOpCompletionHook(),
             operation_name=_operation_name,
             span_name=f"{_operation_name} {name}" if name else _operation_name,
             span_kind=SpanKind.INTERNAL,
             start_attributes=start_attributes,
             context=context,
             _attach_to_context=_attach_to_context,
+            conversation_id=conversation_id,
             content_capturing_mode=content_capturing_mode,
             attributes=self._data.attributes,
             metric_attributes=self._data.metric_attributes,
         )
         self._name: str = name
         self._tool_type: str | None = tool_type
-        self._agent_name: str | None = agent_name
+        self._agent_name: str | None = resolved_agent_name
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
 
@@ -191,16 +205,16 @@ class ToolInvocation(GenAIInvocation):
             (GenAI.GEN_AI_TOOL_TYPE, self._data.tool_type),
             (GenAI.GEN_AI_TOOL_CALL_ID, self._data.tool_call_id),
             (GenAI.GEN_AI_TOOL_DESCRIPTION, self._data.tool_description),
-            (GenAI.GEN_AI_AGENT_NAME, self._data.agent_name),
+            (GenAI.GEN_AI_CONVERSATION_ID, self.conversation_id or None),
             (
                 GenAI.GEN_AI_TOOL_CALL_ARGUMENTS,
-                _json_dumps_unless_str(self.arguments)
+                object_to_any_value(self.arguments)
                 if capture_content_on_span
                 else None,
             ),
             (
                 GenAI.GEN_AI_TOOL_CALL_RESULT,
-                _json_dumps_unless_str(self.tool_result)
+                object_to_any_value(self.tool_result)
                 if capture_content_on_span
                 else None,
             ),

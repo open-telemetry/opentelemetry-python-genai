@@ -21,6 +21,11 @@ from opentelemetry.util.genai._agent_invocation import (
     AgentInvocation,
     LocalAgentInvocation,
     RemoteAgentInvocation,
+    WorkflowInvocation,
+)
+from opentelemetry.util.genai._agent_invocation_context import (
+    has_active_agent_invocation,
+    with_active_agent_invocation,
 )
 from opentelemetry.util.genai._embedding_invocation import (
     CLIENT_EMBEDDING_CONTEXT_KEY,
@@ -38,9 +43,14 @@ from opentelemetry.util.genai._inference_invocation import (
     InferenceInvocation,
 )
 from opentelemetry.util.genai._invocation import (
+    ContextData,
     ContextToken,
     Error,
     GenAIInvocation,
+)
+from opentelemetry.util.genai._realtime_invocation import (
+    RealtimeInferenceInvocation,
+    UserSpeechInvocation,
 )
 from opentelemetry.util.genai._retrieval_invocation import (
     CLIENT_RETRIEVAL_CONTEXT_KEY,
@@ -50,9 +60,6 @@ from opentelemetry.util.genai._retrieval_invocation import (
 from opentelemetry.util.genai._tool_invocation import (
     ToolInvocation,
 )
-from opentelemetry.util.genai._workflow_invocation import (
-    WorkflowInvocation,
-)
 
 __all__ = [
     "CLIENT_EMBEDDING_CONTEXT_KEY",
@@ -60,6 +67,7 @@ __all__ = [
     "CLIENT_INFERENCE_CONTEXT_KEY",
     "CLIENT_RETRIEVAL_CONTEXT_KEY",
     "AgentInvocation",
+    "ContextData",
     "ContextToken",
     "EmbeddingData",
     "EmbeddingInvocation",
@@ -70,9 +78,13 @@ __all__ = [
     "InferenceData",
     "InferenceInvocation",
     "LocalAgentInvocation",
+    "RealtimeInferenceInvocation",
     "RemoteAgentInvocation",
     "RetrievalData",
     "RetrievalInvocation",
     "ToolInvocation",
+    "UserSpeechInvocation",
     "WorkflowInvocation",
+    "has_active_agent_invocation",
+    "with_active_agent_invocation",
 ]

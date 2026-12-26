@@ -11,7 +11,7 @@ from typing import Any
 import boto3
 
 from opentelemetry.instrumentation.genai.bedrock import BedrockInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -24,8 +24,11 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class InvokeModelScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     expected_violations = (
         ExpectedViolation(
@@ -53,21 +56,18 @@ class InvokeModelScenario(Scenario):
             meter_provider=meter_provider,
             content_capture="SPAN_ONLY",
         ):
-            with vcr.use_cassette("test_invoke_model_titan_conformance.yaml"):
+            with vcr.use_cassette("test_invoke_model_llama_conformance.yaml"):
                 client = boto3.client(
                     "bedrock-runtime", region_name="us-east-1"
                 )
                 response = client.invoke_model(
-                    modelId="amazon.titan-text-express-v1",
+                    modelId="meta.llama3-8b-instruct-v1:0",
                     body=json.dumps(
                         {
-                            "inputText": "Say this is a test",
-                            "textGenerationConfig": {
-                                "maxTokenCount": 10,
-                                "temperature": 0.8,
-                                "topP": 1.0,
-                                "stopSequences": ["|"],
-                            },
+                            "prompt": "Say this is a test",
+                            "max_gen_len": 10,
+                            "temperature": 0.8,
+                            "top_p": 0.9,
                         }
                     ),
                 )

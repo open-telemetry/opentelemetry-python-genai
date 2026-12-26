@@ -1,6 +1,6 @@
 ---
 name: write-conformance-tests
-description: Author GenAI conformance-test scenarios for an OpenTelemetry instrumentation package — Scenario subclasses under tests/conformance/, the test_conformance.py runner, declared gaps, lib-specific assertions, and weaver live-check policies. Use when adding or updating conformance tests for any instrumentation, whether greenfield or ported.
+description: Author GenAI conformance-test scenarios for an OpenTelemetry instrumentation package - Scenario subclasses under tests/conformance/, the test_conformance.py runner, declared gaps, validate overrides, and weaver live-check policies. Use when adding or updating conformance tests for any instrumentation, whether greenfield or ported.
 ---
 
 # Write GenAI conformance tests
@@ -36,7 +36,7 @@ client has no `embeddings` scenario).
 | Inference | `inference.py` | A `chat` operation. |
 | Tool calling | `tool_calling.py` | A `chat` turn where the model returns tool calls and a follow-up turn feeds tool results back. Asserts tool calls and tool results are present on input/output **messages**. weaver will validate the format. Do **not** expect `execute_tool` spans unless the client library itself instruments tool execution — most don't; tool execution is the caller's code. |
 | Multimodal content | `multimodal.py` | A `chat` turn carrying the **non-text parts** the client accepts (inline image/audio bytes, media URLs, file refs, …), asserting each round-trips onto the messages. Cover only the part types the library emits — see [Message-part coverage](#message-part-coverage). |
-| Reasoning | `reasoning.py` | A `chat` turn against a reasoning model where the response carries reasoning/thinking content, asserting a `reasoning` part lands on an output message (and `gen_ai.usage.output_tokens` / reasoning-token attributes if the library records them). Only when the client surfaces reasoning content — see [Message-part coverage](#message-part-coverage). |
+| Reasoning | `reasoning.py` | A `chat` turn against a reasoning model where the response carries reasoning/thinking content, asserting a `reasoning` part lands on an output message. Only when the client surfaces reasoning content — see [Message-part coverage](#message-part-coverage). |
 | Embeddings | `embedding.py` | An `embeddings` operation. |
 
 **Agent / orchestration instrumentations:**
@@ -73,7 +73,7 @@ those on output messages, not input). `type` alone gives `blob` / `uri` /
 `file`; to tell image from
 audio from video, read the part's `modality` with a `_part_fields` helper
 returning `(type, modality)` tuples (defined alongside `_part_types` in
-[Lib-specific assertions](#lib-specific-assertions)):
+[Overriding `validate`](#overriding-validate)):
 
 ```python
 def validate(self, report: LiveCheckReport) -> None:
@@ -122,7 +122,7 @@ already-configured `vcr`, so a cassette-based scenario just calls
 from typing import Any
 
 from opentelemetry.instrumentation.genai.<lib> import <Lib>Instrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
@@ -132,7 +132,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
+        "gen_ai.client.inference.duration",
         "gen_ai.client.token.usage",
     )
 
@@ -197,30 +197,26 @@ and gets revisited when the bug is fixed. **Never** drop the scenario file
 itself — a skipped scenario still records that the operation exists; a
 deleted one hides it.
 
-## Lib-specific assertions
+## Overriding `validate`
 
-**Lib-specific assertions** go in a `validate(self, report)` override on the
-scenario (call `super().validate(report)` first) — there is no
-`_local_assertions.py` / `LocalAssertions` hook. Common lib-specific shapes:
+Most scenarios need no `validate()` override. Weaver checks attribute names,
+value types, span names, metric instruments, and content schemas. Base
+`Scenario.validate()` checks `expected_spans` counts and `expected_metrics`.
 
-- **Vendor server-tool payloads** (`code_interpreter`, `web_search`, …).
-- **Vendor-specific finish reasons** outside semconv's enum (`stop`,
-  `length`, `content_filter`, `tool_call`, `error`).
-- **Provider-specific `error.type`** — exception class names from the
-  underlying SDK.
+Leave exact attribute values, message payloads, metric counts or sums, type
+checks, and negative assertions to unit tests. Override `validate()` only to
+confirm that an optional semconv attribute or part type appeared so Weaver
+validates it, such as non-text `(type, modality)` parts, `tool_call` or
+`server_tool_call` parts, `reasoning` parts, or `gen_ai.tool.definitions`.
 
-`validate` receives the weaver `LiveCheckReport`. Read span samples from
-`report["samples"]` (each `entry["span"]["attributes"]` is a list of
-`{"name", "value"}`) and seen metrics from
-`report["statistics"]["seen_registry_metrics"]`. Always call
-`super().validate(report)` first so the `expected_spans` / `expected_metrics`
-checks still run:
+Call `super().validate(report)` first when overriding `validate()`. Read span
+samples from `report["samples"]`, where each `entry["span"]["attributes"]` is
+a list of `{"name", "value"}`:
 
 ```python
 # tests/conformance/tool_calling.py
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from opentelemetry.test.weaver_live_check import LiveCheckReport
@@ -229,7 +225,7 @@ from opentelemetry.test_util_genai.conformance import Scenario
 
 class ToolCallingScenario(Scenario):
     expected_spans = {"chat": 2}  # initial turn + follow-up with tool results
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.client.inference.duration",)
 
     def run(
         self, *, tracer_provider, meter_provider, logger_provider, vcr
@@ -238,10 +234,8 @@ class ToolCallingScenario(Scenario):
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)  # keep the expected_spans / _metrics checks
 
-        # Lib-specific: weaver validates the *shape* of each message part, but
-        # not that a tool call actually round-tripped. Assert the model's
-        # tool_call landed on an output message and the tool result was fed
-        # back on an input message (across the two chat turns).
+        # Confirm tool_call and tool_call_response parts appeared so weaver
+        # validates their shapes.
         chat_spans = [
             entry["span"]
             for entry in report["samples"]
@@ -275,20 +269,24 @@ def _attr(span: dict[str, Any], name: str) -> Any:
     return None
 
 
-def _part_types(messages_json: str | None) -> list[str]:
-    # gen_ai.{input,output}.messages is a JSON string of
+def _part_types(messages: list[dict[str, Any]] | None) -> list[str]:
+    # gen_ai.{input,output}.messages is a structured array of
     # [{"role": ..., "parts": [{"type": ..., ...}]}].
-    messages = json.loads(messages_json) if messages_json else []
-    return [part["type"] for message in messages for part in message["parts"]]
+    return [
+        part["type"]
+        for message in (messages or [])
+        for part in message["parts"]
+    ]
 
 
-def _part_fields(messages_json: str | None) -> list[tuple[str, str | None]]:
+def _part_fields(
+    messages: list[dict[str, Any]] | None,
+) -> list[tuple[str, str | None]]:
     # Like _part_types, but keeps modality so image/audio/video are
     # distinguishable on blob/uri/file parts (None for parts without one).
-    messages = json.loads(messages_json) if messages_json else []
     return [
         (part["type"], part.get("modality"))
-        for message in messages
+        for message in (messages or [])
         for part in message["parts"]
     ]
 ```

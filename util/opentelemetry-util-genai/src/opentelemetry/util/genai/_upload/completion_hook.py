@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import logging
@@ -17,7 +16,7 @@ from concurrent.futures import (
     ThreadPoolExecutor,
 )
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import partial
 from time import time
 from typing import Any, Final, Literal
@@ -25,7 +24,7 @@ from uuid import uuid4
 
 import fsspec
 
-from opentelemetry._logs import LogRecord
+from opentelemetry.logs import LogRecord
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.trace import Span
 from opentelemetry.util.genai.completion_hook import CompletionHook
@@ -36,7 +35,10 @@ from opentelemetry.util.genai.types import (
     TextPart,
     ToolDefinition,
 )
-from opentelemetry.util.genai.utils import gen_ai_json_dump
+from opentelemetry.util.genai.utils import (
+    gen_ai_json_dump,
+    object_to_any_value,
+)
 
 GEN_AI_INPUT_MESSAGES_REF: Final = (
     gen_ai_attributes.GEN_AI_INPUT_MESSAGES + "_ref"
@@ -99,9 +101,12 @@ def hash_tool_definitions(
     if not tool_definitions:
         return None
     try:
+        # Hash the same representation that gets uploaded, so two definitions
+        # share a file name only if they produce the same file contents.
         tool_dicts = [
-            {k: v for k, v in dataclasses.asdict(t).items() if v is not None}
+            converted
             for t in tool_definitions
+            if isinstance(converted := object_to_any_value(t), dict)
         ]
 
         encoded_tools = json.dumps(
@@ -123,7 +128,7 @@ class UploadCompletionHook(CompletionHook):
 
     This function can be used as the
     :func:`~opentelemetry.util.genai.completion_hook.load_completion_hook` implementation by
-    setting :envvar:`OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` to ``upload``.
+    setting :envvar:`OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` to ``upload``.
     :envvar:`OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH` must be configured to specify the
     base path for uploads.
 
@@ -146,6 +151,7 @@ class UploadCompletionHook(CompletionHook):
         self._base_path = self._fs.unstrip_protocol(base_path)
         self.lru_dict: OrderedDict[str, bool] = OrderedDict()
         self.lru_cache_max_size = lru_cache_max_size
+        self._lru_lock = threading.Lock()
 
         if upload_format not in _FORMATS:
             raise ValueError(
@@ -184,6 +190,20 @@ class UploadCompletionHook(CompletionHook):
         )
         self._semaphore = threading.BoundedSemaphore(self._max_queue_size)
 
+    def _lru_contains(self, path: str) -> bool:
+        with self._lru_lock:
+            if path in self.lru_dict:
+                self.lru_dict.move_to_end(path)
+                return True
+            return False
+
+    def _lru_add(self, path: str) -> None:
+        with self._lru_lock:
+            self.lru_dict[path] = True
+            self.lru_dict.move_to_end(path)
+            while len(self.lru_dict) > self.lru_cache_max_size:
+                self.lru_dict.popitem(last=False)
+
     def _submit_all(self, upload_data: UploadData) -> None:
         def done(future: Future[None]) -> None:
             try:
@@ -197,8 +217,7 @@ class UploadCompletionHook(CompletionHook):
             path,
             contents_hashed_to_filename,
         ), json_encodeable in upload_data.items():
-            if contents_hashed_to_filename and path in self.lru_dict:
-                self.lru_dict.move_to_end(path)
+            if contents_hashed_to_filename and self._lru_contains(path):
                 continue
             # could not acquire, drop data
             if not self._semaphore.acquire(blocking=False):  # pylint: disable=consider-using-with
@@ -262,17 +281,14 @@ class UploadCompletionHook(CompletionHook):
         )
 
     def _file_exists(self, path: str) -> bool:
-        if path in self.lru_dict:
-            self.lru_dict.move_to_end(path)
+        if self._lru_contains(path):
             return True
         # https://filesystem-spec.readthedocs.io/en/latest/api.html#fsspec.spec.AbstractFileSystem.exists
         file_exists = self._fs.exists(path)
         # don't cache this because soon the file will exist..
         if not file_exists:
             return False
-        self.lru_dict[path] = True
-        if len(self.lru_dict) > self.lru_cache_max_size:
-            self.lru_dict.popitem(last=False)
+        self._lru_add(path)
         return True
 
     def _do_upload(
@@ -299,9 +315,7 @@ class UploadCompletionHook(CompletionHook):
                 file.write("\n")
 
         if contents_hashed_to_filename:
-            self.lru_dict[path] = True
-            if len(self.lru_dict) > self.lru_cache_max_size:
-                self.lru_dict.popitem(last=False)
+            self._lru_add(path)
 
     def on_completion(
         self,
@@ -334,7 +348,11 @@ class UploadCompletionHook(CompletionHook):
             | list[MessagePart]
             | list[ToolDefinition],
         ) -> JsonEncodeable:
-            return [asdict(dc) for dc in dataclass_list]
+            return [
+                converted
+                for dc in dataclass_list
+                if isinstance(converted := object_to_any_value(dc), dict)
+            ]
 
         references = [
             (ref_name, ref, ref_attr, contents_hashed_to_filename)

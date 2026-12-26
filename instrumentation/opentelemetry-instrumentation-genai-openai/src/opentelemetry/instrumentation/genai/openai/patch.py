@@ -1,37 +1,78 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
 
 import array
 import base64
+import inspect
+import json
 import logging
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, cast
 
-from openai.types import CreateEmbeddingResponse
+from openai import AsyncStream, Stream
+from openai.types import Completion, CreateEmbeddingResponse
 from openai.types.chat import ChatCompletion
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
-)
-from opentelemetry.semconv._incubating.attributes import (
-    openai_attributes as OpenAIAttributes,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
     InferenceInvocation,
 )
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-from ._raw_response import ParsableResponse, wrap_stream_result
-from .chat_wrappers import AsyncChatStreamWrapper, ChatStreamWrapper
+from ._raw_response import (
+    ParsableResponse,
+    RawResponseLike,
+    wrap_stream_result,
+)
+from .chat_wrappers import (
+    AsyncChatStreamManagerWrapper,
+    AsyncChatStreamWrapper,
+    ChatStreamManagerWrapper,
+    ChatStreamWrapper,
+)
+from .completion_wrappers import (
+    AsyncCompletionStreamWrapper,
+    CompletionStreamWrapper,
+)
+from .response_extractors import is_streamed_raw_response
 from .utils import (
+    _prepare_input_messages,
     _prepare_output_messages,
+    _prepare_tool_definitions,
     create_chat_invocation,
+    create_completion_invocation,
     get_server_address_and_port,
     get_value,
     is_streaming,
     map_finish_reason,
     set_chat_usage,
+    set_completion_response,
+    set_system_fingerprint,
 )
+
+if TYPE_CHECKING:
+    from openai.lib.streaming.chat import (  # pylint: disable=no-name-in-module
+        AsyncChatCompletionStreamManager,
+        ChatCompletionStreamManager,
+    )
+    from openai.resources.chat.completions import (
+        AsyncCompletions,
+        Completions,
+    )
+    from openai.resources.completions import (
+        AsyncCompletions as AsyncLegacyCompletions,
+    )
+    from openai.resources.completions import (
+        Completions as LegacyCompletions,
+    )
+    from openai.types.chat import CompletionCreateParams
 
 _logger = logging.getLogger(__name__)
 
@@ -47,6 +88,7 @@ def _create_embedding_invocation(
         request_model=get_value(kwargs.get("model")),
         server_address=address if address else None,
         server_port=port if port else None,
+        _attach_to_context=False,
     )
 
     if (dimensions := get_value(kwargs.get("dimensions"))) is not None:
@@ -60,6 +102,34 @@ def _create_embedding_invocation(
     return invocation
 
 
+@contextmanager
+def _capture_chat_request(
+    kwargs: CompletionCreateParams,
+    invocation: InferenceInvocation,
+    capture_content: bool,
+) -> Iterator[None]:
+    """Record ``messages`` and ``tools`` on ``invocation`` as the SDK reads them."""
+    if not capture_content:
+        yield
+        return
+
+    # IteratorCapture rewrites the request properties in place; TypedDict keys
+    # are not visible to a MutableMapping[str, object] parameter.
+    properties = cast("MutableMapping[str, object]", kwargs)
+    messages_capture = IteratorCapture.from_property(properties, "messages")
+    tools_capture = IteratorCapture.from_property(properties, "tools")
+    try:
+        yield
+    finally:
+        # The SDK consumes request iterators even when it raises.
+        invocation.input_messages = (
+            messages_capture.extract(_prepare_input_messages) or []
+        )
+        invocation.tool_definitions = tools_capture.extract(
+            _prepare_tool_definitions
+        )
+
+
 def chat_completions_create_v_new(
     handler: TelemetryHandler,
 ):
@@ -67,12 +137,14 @@ def chat_completions_create_v_new(
     capture_content = handler.should_capture_content()
 
     def traced_method(wrapped, instance, args, kwargs):
-        chat_invocation = create_chat_invocation(
-            handler, kwargs, instance, capture_content=capture_content
-        )
+        chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
-        try:
-            result = wrapped(*args, **kwargs)
+        with chat_invocation.activate():
+            with _capture_chat_request(
+                kwargs, chat_invocation, capture_content
+            ):
+                result = wrapped(*args, **kwargs)
+
             if is_streaming(kwargs):
                 return wrap_stream_result(
                     ChatStreamWrapper,
@@ -84,9 +156,6 @@ def chat_completions_create_v_new(
             _set_response_properties(chat_invocation, result, capture_content)
             chat_invocation.stop()
             return result
-        except BaseException as error:
-            chat_invocation.fail(error)
-            raise
 
     return traced_method
 
@@ -98,12 +167,14 @@ def async_chat_completions_create_v_new(
     capture_content = handler.should_capture_content()
 
     async def traced_method(wrapped, instance, args, kwargs):
-        chat_invocation = create_chat_invocation(
-            handler, kwargs, instance, capture_content=capture_content
-        )
+        chat_invocation = create_chat_invocation(handler, kwargs, instance)
 
-        try:
-            result = await wrapped(*args, **kwargs)
+        with chat_invocation.activate():
+            with _capture_chat_request(
+                kwargs, chat_invocation, capture_content
+            ):
+                result = await wrapped(*args, **kwargs)
+
             if is_streaming(kwargs):
                 return wrap_stream_result(
                     AsyncChatStreamWrapper,
@@ -116,9 +187,86 @@ def async_chat_completions_create_v_new(
             chat_invocation.stop()
             return result
 
-        except BaseException as error:
-            chat_invocation.fail(error)
-            raise
+    return traced_method
+
+
+def chat_completions_stream(
+    wrapped: Callable[..., ChatCompletionStreamManager[Any]],
+    instance: Completions,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ChatStreamManagerWrapper[Any]:
+    """Wrap the manager returned by `Completions.stream`."""
+    return ChatStreamManagerWrapper(wrapped(*args, **kwargs))
+
+
+def async_chat_completions_stream(
+    wrapped: Callable[..., AsyncChatCompletionStreamManager[Any]],
+    instance: AsyncCompletions,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> AsyncChatStreamManagerWrapper[Any]:
+    """Wrap the manager returned by `AsyncCompletions.stream`."""
+    return AsyncChatStreamManagerWrapper(wrapped(*args, **kwargs))
+
+
+def completions_create(
+    handler: TelemetryHandler,
+) -> Callable[..., Completion | Stream[Completion] | CompletionStreamWrapper]:
+    """Wrap the legacy ``Completions.create`` to trace it as text_completion."""
+
+    def traced_method(
+        wrapped: Callable[..., Completion | Stream[Completion]],
+        instance: LegacyCompletions,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Completion | Stream[Completion] | CompletionStreamWrapper:
+        invocation = create_completion_invocation(handler, kwargs, instance)
+        with invocation.activate():
+            result = wrapped(*args, **kwargs)
+            if is_streaming(kwargs):
+                return wrap_stream_result(
+                    CompletionStreamWrapper,
+                    result,
+                    invocation,
+                    invocation.should_capture_content,
+                )
+            _stop_completion(invocation, result)
+            return result
+
+    return traced_method
+
+
+def async_completions_create(
+    handler: TelemetryHandler,
+) -> Callable[
+    ...,
+    Awaitable[
+        Completion | AsyncStream[Completion] | AsyncCompletionStreamWrapper
+    ],
+]:
+    """Wrap the legacy ``AsyncCompletions.create`` to trace it as text_completion."""
+
+    async def traced_method(
+        wrapped: Callable[
+            ..., Awaitable[Completion | AsyncStream[Completion]]
+        ],
+        instance: AsyncLegacyCompletions,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Completion | AsyncStream[Completion] | AsyncCompletionStreamWrapper:
+        invocation = create_completion_invocation(handler, kwargs, instance)
+        with invocation.activate():
+            result = await wrapped(*args, **kwargs)
+            if is_streaming(kwargs):
+                return wrap_stream_result(
+                    AsyncCompletionStreamWrapper,
+                    result,
+                    invocation,
+                    invocation.should_capture_content,
+                )
+            _stop_completion(invocation, result)
+            return result
 
     return traced_method
 
@@ -127,16 +275,13 @@ def embeddings_create(handler: TelemetryHandler):
     """Wrap the `create` method of the `Embeddings` class to trace it."""
 
     def traced_method(wrapped, instance, args, kwargs):
-        invocation = _create_embedding_invocation(handler, kwargs, instance)
-
-        try:
+        with _create_embedding_invocation(
+            handler, kwargs, instance
+        ) as invocation:
             result = wrapped(*args, **kwargs)
-        except BaseException as error:
-            invocation.fail(error)
-            raise
-
-        _safe_set_embeddings_response_properties(invocation, result)
-        invocation.stop()
+            _safe_set_embeddings_response_properties(
+                invocation, result, is_streamed_raw_response(kwargs)
+            )
         return result
 
     return traced_method
@@ -146,16 +291,13 @@ def async_embeddings_create(handler: TelemetryHandler):
     """Wrap the `create` method of the `AsyncEmbeddings` class to trace it."""
 
     async def traced_method(wrapped, instance, args, kwargs):
-        invocation = _create_embedding_invocation(handler, kwargs, instance)
-
-        try:
+        with _create_embedding_invocation(
+            handler, kwargs, instance
+        ) as invocation:
             result = await wrapped(*args, **kwargs)
-        except BaseException as error:
-            invocation.fail(error)
-            raise
-
-        _safe_set_embeddings_response_properties(invocation, result)
-        invocation.stop()
+            _safe_set_embeddings_response_properties(
+                invocation, result, is_streamed_raw_response(kwargs)
+            )
         return result
 
     return traced_method
@@ -190,33 +332,43 @@ def _set_response_properties(
         chat_invocation.response_id = result.id
 
     if getattr(result, "service_tier", None):
-        chat_invocation.attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: result.service_tier
-            },
-        )
-        chat_invocation.metric_attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SERVICE_TIER: result.service_tier
-            },
-        )
+        chat_invocation.response_service_tier = result.service_tier
 
     if getattr(result, "usage", None):
         set_chat_usage(invocation=chat_invocation, usage=result.usage)
 
     if getattr(result, "system_fingerprint", None):
-        chat_invocation.attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SYSTEM_FINGERPRINT: result.system_fingerprint
-            },
-        )
-        chat_invocation.metric_attributes.update(
-            {
-                OpenAIAttributes.OPENAI_RESPONSE_SYSTEM_FINGERPRINT: result.system_fingerprint
-            },
-        )
+        set_system_fingerprint(chat_invocation, result.system_fingerprint)
 
     return chat_invocation
+
+
+def _stop_completion(
+    invocation: InferenceInvocation,
+    result: Completion | ParsableResponse,
+) -> None:
+    if isinstance(result, ParsableResponse):
+        if inspect.iscoroutinefunction(result.parse):
+            # Async with_streaming_response: the caller awaits parse(), which
+            # reads the body, so there is nothing to record yet.
+            invocation.stop()
+            return
+        # with_raw_response: parse() memoizes its result, so the caller's own
+        # parse() returns the same object.
+        result = result.parse()
+    if isinstance(result, Completion):
+        invocation.response_model_name = result.model
+        set_completion_response(
+            invocation,
+            response_id=result.id,
+            system_fingerprint=result.system_fingerprint,
+            usage=result.usage,
+            finish_reasons=[choice.finish_reason for choice in result.choices],
+            texts=[choice.text for choice in result.choices]
+            if invocation.should_capture_content
+            else None,
+        )
+    invocation.stop()
 
 
 def _set_embeddings_response_properties(
@@ -251,7 +403,8 @@ def _set_embeddings_response_properties(
 
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
-    result: CreateEmbeddingResponse,
+    result: CreateEmbeddingResponse | ParsableResponse,
+    streamed_raw_response: bool,
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 
@@ -260,7 +413,15 @@ def _safe_set_embeddings_response_properties(
     rather than propagated.
     """
     try:
-        _set_embeddings_response_properties(invocation, result)
+        # with_raw_response: build only what telemetry reads (model, usage and
+        # the first vector) from the buffered body, without calling parse().
+        if isinstance(result, RawResponseLike) and not streamed_raw_response:
+            payload = json.loads(result.http_response.content)
+            payload["data"] = (payload.get("data") or [])[:1]
+            result = CreateEmbeddingResponse.model_construct(**payload)
+        _set_embeddings_response_properties(
+            invocation, cast(CreateEmbeddingResponse, result)
+        )
     except Exception:  # pylint: disable=broad-except
         _logger.debug(
             "Failed to extract embeddings response properties",

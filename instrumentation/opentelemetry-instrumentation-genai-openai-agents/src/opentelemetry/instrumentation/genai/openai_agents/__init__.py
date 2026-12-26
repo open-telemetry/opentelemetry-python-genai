@@ -20,6 +20,10 @@ individual retry attempts. ``opentelemetry-util-genai`` records these as histogr
 metrics, not span attributes. Counters remain unset for SDK spans that end
 before any agent-start or call-start hook is observed.
 
+The same hooks sum the token usage of each agent's own model calls into
+``gen_ai.usage.input_tokens`` and ``gen_ai.usage.output_tokens`` on its
+``invoke_agent`` span. Both stay unset once a model call reports no usage.
+
 Usage
 -----
 
@@ -40,16 +44,29 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 from collections.abc import Callable, Collection
 from typing import Any
 
 from agents import Runner
 from agents.tracing import (
+    TracingProcessor,
     add_trace_processor,
     get_trace_provider,
     set_trace_processors,
 )
 from wrapt import wrap_function_wrapper
+
+try:
+    from agents.tracing import (
+        get_trace_processors as _get_sdk_trace_processors,
+    )
+    from agents.tracing import (
+        remove_trace_processor as _remove_sdk_trace_processor,
+    )
+except ImportError:  # openai-agents < 0.28.0
+    _get_sdk_trace_processors = None
+    _remove_sdk_trace_processor = None
 
 from opentelemetry.instrumentation.genai.openai_agents.version import (
     __version__,
@@ -61,12 +78,69 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
 
+from .environment_variables import (
+    OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT,
+)
 from .package import _instruments
 from .processor import GenAIRunHooks, GenAITracingProcessor
 
 __all__ = ["OpenAIAgentsInstrumentor"]
 
 logger = logging.getLogger(__name__)
+
+
+def _fallback_get_trace_processors() -> tuple[TracingProcessor, ...] | None:
+    trace_provider = get_trace_provider()
+    current = getattr(
+        getattr(trace_provider, "_multi_processor", None), "_processors", None
+    )
+    if current is None:
+        return None
+    return tuple(current)
+
+
+def _get_trace_processors() -> tuple[TracingProcessor, ...] | None:
+    if _get_sdk_trace_processors is not None:
+        try:
+            return _get_sdk_trace_processors()
+        except NotImplementedError:
+            pass
+    return _fallback_get_trace_processors()
+
+
+def _remove_trace_processor(processor: TracingProcessor) -> None:
+    if _remove_sdk_trace_processor is not None:
+        try:
+            _remove_sdk_trace_processor(processor)
+            return
+        except NotImplementedError:
+            pass
+    current = _get_trace_processors()
+    if current is None:
+        logger.debug(
+            "Skipping trace processor reset on uninstrument because the "
+            "active trace provider does not expose registered processors."
+        )
+        return
+    set_trace_processors([p for p in current if p is not processor])
+
+
+def _get_openai_agents_disable_trace_export() -> bool:
+    """Gets whether OpenAI Agents native trace export is disabled from the associated envvar. Defaulting to ``False``."""
+    envvar = (
+        os.environ.get(OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT, "")
+        .strip()
+        .lower()
+    )
+    if envvar == "true":
+        return True
+    if envvar and envvar != "false":
+        logger.warning(
+            "%s is not a valid option for `%s` environment variable. Must be one of true, false. Defaulting to `false`.",
+            envvar,
+            OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT,
+        )
+    return False
 
 
 class OpenAIAgentsInstrumentor(BaseInstrumentor):
@@ -84,12 +158,15 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         ``agents.tracing.set_trace_processors`` so traces flow only through
         OpenTelemetry while this instrumentor is active. Previously registered
         processors are restored on ``uninstrument()``.
+
+        When omitted, this option follows
+        ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT``.
     """
 
     # BaseInstrumentor is a singleton: __init__ re-runs on the existing
     # instance, so state needed for uninstrumentation lives on the class.
     _processor: GenAITracingProcessor | None = None
-    _previous_processors: tuple[Any, ...] | None = None
+    _previous_processors: tuple[TracingProcessor, ...] | None = None
     _original_runner_methods: dict[str, Any] = {}
 
     def __init__(self) -> None:
@@ -112,21 +189,32 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
             completion_hook=completion_hook,
             instrumentation_scope_name=__package__,
             instrumentation_scope_version=__version__,
+            content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
         provider = GenAI.GenAiProviderNameValues.OPENAI.value
-        self._processor = GenAITracingProcessor(handler, provider)
+        processor = GenAITracingProcessor(handler, provider)
 
-        if kwargs.get("disable_openai_trace_export"):
-            trace_provider = get_trace_provider()
-            current = getattr(
-                getattr(trace_provider, "_multi_processor", None),
-                "_processors",
-                (),
+        disable_openai_trace_export = kwargs.get("disable_openai_trace_export")
+        if disable_openai_trace_export is None:
+            disable_openai_trace_export = (
+                _get_openai_agents_disable_trace_export()
             )
-            self._previous_processors = tuple(current)
-            set_trace_processors([self._processor])
+
+        previous_processors: tuple[TracingProcessor, ...] | None = None
+        if disable_openai_trace_export:
+            previous_processors = _get_trace_processors()
+            if previous_processors is None:
+                logger.debug(
+                    "Active trace provider does not expose registered "
+                    "processors; previous processors cannot be restored on "
+                    "uninstrument."
+                )
+            set_trace_processors([processor])
         else:
-            add_trace_processor(self._processor)
+            add_trace_processor(processor)
+
+        self._processor = processor
+        self._previous_processors = previous_processors
 
         self._original_runner_methods = {
             name: Runner.__dict__[name]
@@ -152,22 +240,22 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         return wrapped(*bound.args, **bound.kwargs)
 
     def _uninstrument(self, **kwargs: Any) -> None:
-        if self._processor is None:
+        processor = self._processor
+        if processor is None:
             return
 
-        if self._previous_processors is not None:
-            set_trace_processors(list(self._previous_processors))
-        else:
-            provider = get_trace_provider()
-            current = getattr(
-                getattr(provider, "_multi_processor", None), "_processors", ()
-            )
-            filtered = [p for p in current if p is not self._processor]
-            set_trace_processors(filtered)
+        previous_processors = self._previous_processors
+        original_runner_methods = self._original_runner_methods
         try:
-            for name, method in self._original_runner_methods.items():
-                setattr(Runner, name, method)
-            self._processor.shutdown()
+            try:
+                if previous_processors is not None:
+                    set_trace_processors(list(previous_processors))
+                else:
+                    _remove_trace_processor(processor)
+            finally:
+                for name, method in original_runner_methods.items():
+                    setattr(Runner, name, method)
+                processor.shutdown()
         finally:
             self._processor = None
             self._previous_processors = None

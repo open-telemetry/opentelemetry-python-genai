@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import gc
 import inspect
-import json
 from collections.abc import Generator
 from typing import Any
 
@@ -40,7 +39,6 @@ from opentelemetry.instrumentation.genai.smolagents.provider import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import (
     error_attributes,
     server_attributes,
@@ -107,7 +105,7 @@ def test_transformers_generate_records_the_response(
     assert outputs[0]["finish_reason"] == ""
 
     metrics = metrics_by_name(metric_reader)
-    duration = metrics[gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION]
+    duration = metrics["gen_ai.client.inference.duration"]
     assert duration.unit == "s"
     assert data_point_attributes(duration) == [
         {
@@ -116,10 +114,13 @@ def test_transformers_generate_records_the_response(
             GenAI.GEN_AI_REQUEST_MODEL: "HuggingFaceTB/SmolLM2-135M-Instruct",
         }
     ]
-    token_usage = metrics[gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE]
     assert {
-        point.attributes[GenAI.GEN_AI_TOKEN_TYPE]: point.sum
-        for point in token_usage.data.data_points
+        direction: metrics[
+            f"gen_ai.client.inference.operation.{direction}_tokens"
+        ]
+        .data.data_points[0]
+        .sum
+        for direction in ("input", "output")
     } == {"input": 3, "output": 2}
 
 
@@ -289,7 +290,7 @@ def test_tool_definitions_recorded(
     )
 
     (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
-    assert json.loads(attr(span, GenAI.GEN_AI_TOOL_DEFINITIONS)) == [
+    assert parse_messages(span, GenAI.GEN_AI_TOOL_DEFINITIONS) == [
         {
             "type": "function",
             "name": "get_weather",
@@ -329,7 +330,7 @@ def test_user_subclass_keeps_its_provider(
     (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
     assert attr(span, GenAI.GEN_AI_PROVIDER_NAME) == "mlx"
     duration = metrics_by_name(metric_reader)[
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+        "gen_ai.client.inference.duration"
     ]
     assert data_point_attributes(duration)[0][GenAI.GEN_AI_PROVIDER_NAME] == (
         "mlx"
@@ -770,14 +771,11 @@ def test_generate_stream_records_chunk_metrics(
     _drain_stream(model)
 
     metrics = metrics_by_name(metric_reader)
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metrics
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE in metrics
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK in metrics
-    )
-    assert (
-        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK in metrics
-    )
+    assert "gen_ai.client.inference.duration" in metrics
+    assert "gen_ai.client.inference.usage.input_tokens" in metrics
+    assert "gen_ai.client.inference.usage.output_tokens" in metrics
+    assert "gen_ai.client.inference.time_to_first_chunk" in metrics
+    assert "gen_ai.client.inference.time_per_output_chunk" in metrics
 
 
 def test_generate_stream_no_content(instrument_no_content, span_exporter):

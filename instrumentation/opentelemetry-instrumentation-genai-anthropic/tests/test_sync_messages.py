@@ -7,7 +7,6 @@
 import inspect
 import json
 import os
-from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +16,13 @@ try:
     import httpx
 except ImportError:
     import httpx2 as httpx
-from anthropic import Anthropic, APIConnectionError, NotFoundError
+from anthropic import (
+    NOT_GIVEN,
+    Anthropic,
+    APIConnectionError,
+    DefaultHttpxClient,
+    NotFoundError,
+)
 from anthropic._response import APIResponse, ResponseContextManager
 
 try:
@@ -34,6 +39,7 @@ from anthropic.types import (
 )
 
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.instrumentation.genai.anthropic import (
     AnthropicInstrumentor,
     _raw_response,
@@ -44,6 +50,9 @@ from opentelemetry.instrumentation.genai.anthropic._raw_response import (
 from opentelemetry.instrumentation.genai.anthropic.messages_extractors import (
     get_server_address_and_port,
 )
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
 )
@@ -53,13 +62,18 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.trace import StatusCode
-from opentelemetry.util.genai.types import OutputMessage, TextPart
 
 from .conftest import (
+    UNSET_SENTINELS,
     assert_multimodal_input,
+    assert_unset_sampling_attributes_omitted,
+    incomplete_text_stream_sse_body,
+    incomplete_thinking_text_stream_sse_body,
+    local_anthropic_sse_server,
     multimodal_input_message,
+    partial_tool_use_stream_sse_body,
+    unset_sampling_kwargs,
 )
 
 # Detect whether the installed anthropic SDK supports tools / thinking params.
@@ -168,12 +182,9 @@ def assert_span_attributes(  # pylint: disable=too-many-arguments
 
 
 def _load_span_messages(span, attribute):
-    value = span.attributes.get(attribute)
-    assert value is not None
-    assert isinstance(value, str)
-    parsed = json.loads(value)
-    assert isinstance(parsed, list)
-    return parsed
+    from opentelemetry.test_util_genai.content import get_content_attribute
+
+    return get_content_attribute(span.attributes, attribute)
 
 
 _WEATHER_TOOL = {
@@ -198,7 +209,7 @@ _STREAM_SSE_BODY = b"".join(
                     "id": "msg_generator",
                     "type": "message",
                     "role": "assistant",
-                    "model": "claude-sonnet-4-20250514",
+                    "model": "claude-sonnet-5-5",
                     "content": [],
                     "stop_reason": None,
                     "stop_sequence": None,
@@ -266,7 +277,7 @@ def test_sync_messages_create_basic(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test basic sync message creation produces correct span."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     response = anthropic_client.messages.create(
@@ -301,7 +312,7 @@ def test_sync_messages_create_with_raw_response(
     ``AttributeError`` into the caller *after* the API call had already
     succeeded. The raw response must be returned to the caller untouched.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     raw_response = anthropic_client.messages.with_raw_response.create(
@@ -334,7 +345,7 @@ def test_sync_messages_raw_response_is_transparent(
 ):
     """The proxy must be indistinguishable from the SDK's raw response."""
     raw_response = anthropic_client.messages.with_raw_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     )
@@ -350,7 +361,7 @@ def test_sync_messages_streaming_response_is_transparent(
 ):
     """The streaming proxy must also keep the SDK's type and its parsed stream."""
     context_manager = anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         stream=True,
@@ -375,7 +386,7 @@ def test_sync_messages_with_raw_response_never_parsed(
     span_exporter, anthropic_client, instrument_no_content
 ):
     raw_response = anthropic_client.messages.with_raw_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     )
@@ -406,6 +417,8 @@ class _FakeInvocation:
 
     def stop(self):
         self._stops.append(True)
+
+    context = Context()
 
 
 def _build_message():
@@ -486,7 +499,7 @@ def test_sync_messages_create_captures_content(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """Test content capture on non-streaming create."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     anthropic_client.messages.create(
@@ -522,7 +535,7 @@ def test_sync_messages_create_captures_multimodal_content(
         "test_sync_messages_create_captures_multimodal_content.yaml"
     ):
         anthropic_client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[multimodal_input_message()],
         )
@@ -530,6 +543,47 @@ def test_sync_messages_create_captures_multimodal_content(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert_multimodal_input(spans[0])
+
+
+def test_sync_messages_create_captures_file_content(
+    span_exporter,
+    anthropic_client,
+    instrument_with_content,
+    vcr,
+):
+    with vcr.use_cassette(
+        "test_chat_anthropic_multimodal_image_llm_call.yaml"
+    ):
+        anthropic_client.messages.create(
+            model="claude-sonnet-5-5",
+            max_tokens=100,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "file", "file_id": "file_img"},
+                        },
+                        {
+                            "type": "document",
+                            "source": {"type": "file", "file_id": "file_pdf"},
+                        },
+                    ],
+                }
+            ],
+            extra_headers={"anthropic-beta": "files-api-2025-04-14"},
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    input_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    )
+    assert input_messages[0]["parts"] == [
+        {"type": "file", "modality": "image", "file_id": "file_img"},
+        {"type": "file", "modality": "document", "file_id": "file_pdf"},
+    ]
 
 
 def test_sync_messages_create_preserves_generator_document_content(
@@ -550,7 +604,7 @@ def test_sync_messages_create_preserves_generator_document_content(
                 "id": "msg_generator_content",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-4-20250514",
+                "model": "claude-sonnet-5-5",
                 "content": [{"type": "text", "text": "Received."}],
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
@@ -566,7 +620,7 @@ def test_sync_messages_create_preserves_generator_document_content(
     with httpx.Client(transport=transport) as http_client:
         client = Anthropic(http_client=http_client)
         client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[
                 {
@@ -590,8 +644,8 @@ def test_sync_messages_create_preserves_generator_document_content(
     ]
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    messages = json.loads(
-        spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_INPUT_MESSAGES
     )
     assert messages[0]["parts"] == [
         {"type": "text", "content": "First"},
@@ -604,7 +658,7 @@ def test_sync_messages_create_with_all_params(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test message creation with all optional parameters."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-haiku-4-5"
     messages = [{"role": "user", "content": "Say hello."}]
 
     kwargs = {
@@ -613,7 +667,7 @@ def test_sync_messages_create_with_all_params(
         "messages": messages,
         "stop_sequences": ["STOP"],
     }
-    sampling_params = {"temperature": 0.7, "top_p": 0.9, "top_k": 40}
+    sampling_params = {"temperature": 0.7, "top_k": 40}
     if "temperature" in _create_params:
         kwargs.update(sampling_params)
     else:
@@ -626,7 +680,6 @@ def test_sync_messages_create_with_all_params(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.7
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_K] == 40
     # OpenTelemetry converts lists to tuples when storing as attributes
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
@@ -639,7 +692,7 @@ def test_sync_messages_create_token_usage(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that token usage is captured correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Count to 5."}]
 
     response = anthropic_client.messages.create(
@@ -668,7 +721,7 @@ def test_sync_messages_create_stop_reason(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that stop reason is captured as finish_reasons array."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hi."}]
 
     response = anthropic_client.messages.create(
@@ -691,7 +744,7 @@ def test_sync_messages_create_connection_error(
     span_exporter, instrument_no_content
 ):
     """Test that connection errors are handled correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Hello"}]
 
     # Create client with invalid endpoint
@@ -731,7 +784,7 @@ def test_sync_messages_create_malformed_request_reaches_the_client(
     # sees them; these shapes made that extraction raise.
     with pytest.raises(APIConnectionError):
         client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             timeout=0.1,
             **kwargs,
@@ -796,7 +849,7 @@ def test_sync_streaming_response_type_survives_instrumentation_round_trip(
 
     def create_context_manager():
         return client.messages.with_streaming_response.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[{"role": "user", "content": "Hello"}],
             stream=True,
@@ -857,7 +910,7 @@ def test_sync_messages_create_streaming(  # pylint: disable=too-many-locals
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test streaming message creation produces correct span."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     # Collect response data from stream
@@ -910,6 +963,7 @@ def test_sync_messages_create_streaming(  # pylint: disable=too-many-locals
         if stop_reason
         else None,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.vcr()
@@ -917,7 +971,7 @@ def test_sync_messages_create_streaming_captures_content(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """Test content capture on create(stream=True)."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.messages.create(
@@ -961,7 +1015,7 @@ def test_sync_messages_stream_records_tool_definitions(
     come from the request, so the recorded response does not matter.
     """
     with anthropic_client.messages.stream(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         tools=[_WEATHER_TOOL],
@@ -984,7 +1038,7 @@ def test_sync_messages_create_streaming_captures_multimodal_content(
         "test_sync_messages_create_streaming_captures_multimodal_content.yaml"
     ):
         with anthropic_client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[multimodal_input_message()],
             stream=True,
@@ -1003,7 +1057,7 @@ def test_sync_messages_stream(  # pylint: disable=too-many-locals
 ):
     """Test Messages.stream produces correct span."""
     _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     response_id = None
@@ -1048,6 +1102,7 @@ def test_sync_messages_stream(  # pylint: disable=too-many-locals
         if stop_reason
         else None,
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.vcr()
@@ -1056,7 +1111,7 @@ def test_sync_messages_stream_captures_content(
 ):
     """Test content capture on Messages.stream."""
     _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.messages.stream(
@@ -1093,7 +1148,7 @@ def test_sync_messages_stream_delegates_response_attribute(
     _skip_if_cassette_missing_and_no_real_key(request)
 
     with anthropic_client.messages.stream(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hi."}],
     ) as stream:
@@ -1106,7 +1161,7 @@ def test_sync_messages_stream_connection_error(
     span_exporter, instrument_no_content
 ):
     """Test that connection errors from Messages.stream are handled correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Hello"}]
 
     client = Anthropic(base_url="http://localhost:9999")
@@ -1158,7 +1213,7 @@ def test_sync_messages_stream_api_error(
 @pytest.mark.vcr()
 @pytest.mark.cassette("test_sync_messages_stream_interrupted_mid_iteration")
 @pytest.mark.parametrize("capture_content", [True, False])
-@pytest.mark.parametrize("fail_after", [0, 1, 3])
+@pytest.mark.parametrize("fail_after", [0, 1, 3, 4])
 def test_sync_messages_stream_interrupted_mid_iteration(
     request,
     span_exporter,
@@ -1173,9 +1228,11 @@ def test_sync_messages_stream_interrupted_mid_iteration(
         if capture_content
         else "instrument_no_content"
     )
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
     error = ConnectionError("connection reset during stream")
+    snapshot = None
+    before_error = None
 
     class ErrorInjectingStreamDelegate:
         def __init__(self, inner):
@@ -1211,64 +1268,114 @@ def test_sync_messages_stream_interrupted_mid_iteration(
                 ErrorInjectingStreamDelegate(stream.stream),
             )
             for _ in stream:
-                pass
+                if not capture_content:
+                    assert not stream._self_block_states
+                snapshot = stream.current_message_snapshot
+                before_error = snapshot.model_dump()
+                assert snapshot.stop_reason is None
+                assert span_exporter.get_finished_spans() == ()
 
     assert raised.value is error
+    if snapshot is not None:
+        assert snapshot.model_dump() == before_error
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
-    )
     if fail_after:
-        assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 13
+        # A snapshot was adopted before the error, so the response counts as
+        # an incomplete early exit, the same as a caller-closed stream.
+        assert span.attributes[
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] == ("error",)
+    else:
+        assert (
+            GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+            not in span.attributes
+        )
+    if fail_after:
+        assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 16
         assert isinstance(
             span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
         )
     else:
         assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
-    has_output = capture_content and fail_after == 3
+    has_output = capture_content and fail_after >= 3
     if has_output:
         assert _load_span_messages(
             span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         ) == [
-            asdict(
-                OutputMessage(
-                    role="assistant",
-                    parts=[TextPart(content="Hello!")],
-                    finish_reason=None,
-                )
-            )
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello!"}],
+                "finish_reason": "error",
+            }
         ]
     else:
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.vcr()
+@pytest.mark.cassette("test_sync_messages_stream_closed_early_by_caller")
+@pytest.mark.parametrize(
+    "capture_fixture", ["instrument_no_content", "instrument_with_content"]
+)
+@pytest.mark.parametrize("stop_at", ["message_start", "text", "message_delta"])
 def test_sync_messages_stream_closed_early_by_caller(
-    request, span_exporter, anthropic_client, instrument_no_content
+    request, span_exporter, anthropic_client, capture_fixture, stop_at
 ):
-    """Caller-closing Messages.stream early finalizes the span without error."""
-    _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
+    """Closing preserves SDK data and records the latest reported usage."""
+    request.getfixturevalue(capture_fixture)
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
+    output_tokens = 6
+    finish_reason = "stop" if stop_at == "message_delta" else "error"
 
     with anthropic_client.messages.stream(
         model=model,
         max_tokens=100,
         messages=messages,
     ) as stream:
-        next(stream)
+        for event in stream:
+            if capture_fixture == "instrument_no_content":
+                assert not stream._self_block_states
+            if event.type == stop_at:
+                break
+        snapshot = stream.current_message_snapshot
+        before_close = snapshot.model_dump()
+        assert snapshot.usage.output_tokens == output_tokens
+        assert span_exporter.get_finished_spans() == ()
         stream.close()
 
+    assert snapshot.model_dump() == before_close
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
+    assert_span_attributes(
+        span,
+        request_model=model,
+        input_tokens=16,
+        output_tokens=output_tokens,
+        finish_reasons=[finish_reason],
+    )
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+    if (
+        capture_fixture == "instrument_with_content"
+        and stop_at != "message_start"
+    ):
+        assert _load_span_messages(
+            span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ) == [
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello!"}],
+                "finish_reason": finish_reason,
+            }
+        ]
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 @pytest.mark.vcr()
@@ -1276,7 +1383,7 @@ def test_sync_messages_create_streaming_iteration(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test streaming with direct iteration (without context manager)."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hi."}]
 
     stream = anthropic_client.messages.create(
@@ -1301,6 +1408,36 @@ def test_sync_messages_create_streaming_iteration(
 
 
 @pytest.mark.vcr()
+@pytest.mark.cassette("test_sync_messages_create_streaming")
+@pytest.mark.parametrize("consume_start", [False, True])
+def test_sync_messages_create_streaming_early_exit_preserves_usage(
+    span_exporter, anthropic_client, instrument_no_content, consume_start
+):
+    with anthropic_client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Say hello in one word."}],
+        stream=True,
+    ) as stream:
+        if consume_start:
+            event = next(stream)
+            assert event.type == "message_start"
+            assert event.message.usage.output_tokens == 6
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    attrs = spans[0].attributes
+    if consume_start:
+        assert attrs[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
+        assert attrs[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+            "error",
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS not in attrs
+        assert GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+
+
+@pytest.mark.vcr()
 def test_sync_messages_create_streaming_delegates_response_attribute(
     request, anthropic_client, instrument_no_content
 ):
@@ -1308,7 +1445,7 @@ def test_sync_messages_create_streaming_delegates_response_attribute(
     _skip_if_cassette_missing_and_no_real_key(request)
 
     stream = anthropic_client.messages.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hi."}],
         stream=True,
@@ -1325,7 +1462,7 @@ def test_sync_messages_create_streaming_connection_error(
     span_exporter, instrument_no_content
 ):
     """Test that connection errors during streaming are handled correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Hello"}]
 
     # Create client with invalid endpoint
@@ -1359,7 +1496,7 @@ def test_sync_messages_create_captures_tool_use_content(
 ):
     """Test that tool_use blocks are captured as tool_call parts."""
     _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "What is the weather in SF?"}]
 
     anthropic_client.messages.create(
@@ -1367,7 +1504,6 @@ def test_sync_messages_create_captures_tool_use_content(
         max_tokens=256,
         messages=messages,
         tools=[_WEATHER_TOOL],
-        tool_choice={"type": "tool", "name": "get_weather"},
     )
 
     spans = span_exporter.get_finished_spans()
@@ -1377,11 +1513,14 @@ def test_sync_messages_create_captures_tool_use_content(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
 
-    assert any(
-        part.get("type") == "tool_call"
-        for message in output_messages
-        for part in message.get("parts", [])
-    )
+    assert output_messages[0]["parts"] == [
+        {
+            "type": "tool_call",
+            "id": "toolu_01WGV3utH3RoDies15romx23",
+            "name": "get_weather",
+            "arguments": {"city": "San Francisco"},
+        }
+    ]
     _assert_weather_tool_definitions(span)
 
 
@@ -1403,7 +1542,7 @@ def test_sync_messages_create_tools_generator_reaches_the_sdk(
                 "id": "msg_generator",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-4-20250514",
+                "model": "claude-sonnet-5-5",
                 "content": [{"type": "text", "text": "ok"}],
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
@@ -1417,7 +1556,7 @@ def test_sync_messages_create_tools_generator_reaches_the_sdk(
         http_client=httpx.Client(transport=httpx.MockTransport(respond)),
     )
     client.messages.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=256,
         messages=[{"role": "user", "content": "What is the weather in SF?"}],
         tools=(tool for tool in [_WEATHER_TOOL]),
@@ -1448,7 +1587,7 @@ def test_sync_messages_stream_tools_generator_reaches_the_sdk(
         http_client=httpx.Client(transport=httpx.MockTransport(respond)),
     )
     with client.messages.stream(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=256,
         messages=[{"role": "user", "content": "What is the weather in SF?"}],
         tools=(tool for tool in [_WEATHER_TOOL]),
@@ -1459,6 +1598,761 @@ def test_sync_messages_stream_tools_generator_reaches_the_sdk(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     _assert_weather_tool_definitions(spans[0])
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+def test_sync_messages_stream_early_exit_marks_incomplete_tool_use(
+    span_exporter, instrument_with_content
+):
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=partial_tool_use_stream_sse_body(),
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    received = ""
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+        tools=[_WEATHER_TOOL],
+    ) as stream:
+        for event in stream:
+            if getattr(event, "type", None) != "input_json":
+                continue
+            received += event.partial_json
+            if len(received) >= 15:
+                break
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert received == '{"city": "Chica'
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "arguments": '{"city": "Chica',
+                    "name": "get_weather",
+                    "id": "toolu_A",
+                    "type": "tool_call",
+                }
+            ],
+            "finish_reason": "error",
+        }
+    ]
+
+
+def _completed_tool_use_then_truncated_text_sse_body() -> bytes:
+    """A completed tool call followed by a text block whose stream cuts off
+    before any text_delta, the body never reaching message_stop."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    return b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_completed_tool_use",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_A",
+                        "name": "get_weather",
+                        "input": {},
+                    },
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"city": "Chicago"}',
+                    },
+                },
+            ),
+            _event(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+        ]
+    )
+
+
+def _completed_web_search_then_truncated_text_sse_body() -> bytes:
+    """A completed server tool call (web search) and its result, both
+    finished before a later text block starts, the body cutting off right
+    after the text block's first delta with no content_block_stop."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    return b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_completed_web_search",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_A",
+                        "name": "web_search",
+                        "input": {},
+                    },
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"query": "weather in SF"}',
+                    },
+                },
+            ),
+            _event(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_A",
+                        "content": [
+                            {
+                                "type": "web_search_result",
+                                "title": "SF weather",
+                                "url": "https://example.com/sf-weather",
+                                "encrypted_content": "abc123",
+                            }
+                        ],
+                    },
+                },
+            ),
+            _event(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 1},
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {"type": "text_delta", "text": "It's"},
+                },
+            ),
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+def test_sync_messages_stream_text_stream_preserves_web_search_result(
+    span_exporter, instrument_with_content
+):
+    """A completed web search call and its result both stay on the span
+    when the caller stops after the first text_stream chunk, rather than
+    the search collapsing into a plain tool call with its result dropped."""
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_completed_web_search_then_truncated_text_sse_body(),
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+        tools=[_WEATHER_TOOL],
+    ) as stream:
+        for _ in stream.text_stream:
+            break
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    parts = _load_span_messages(span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES)[
+        0
+    ]["parts"]
+    assert parts[0]["type"] == "server_tool_call"
+    assert parts[0]["name"] == "web_search"
+    assert parts[0]["id"] == "srvtoolu_A"
+    assert parts[1]["type"] == "server_tool_call_response"
+    assert parts[1]["id"] == "srvtoolu_A"
+    assert parts[1]["server_tool_call_response"]["content"] == [
+        {
+            "type": "web_search_result",
+            "title": "SF weather",
+            "url": "https://example.com/sf-weather",
+            "encrypted_content": "abc123",
+        }
+    ]
+
+
+def test_sync_messages_stream_truncated_server_tool_use_preserves_type(
+    span_exporter, instrument_with_content
+):
+    """A stream truncated mid-server_tool_use records a server_tool_call
+    part rather than collapsing it into a client tool_call."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    sse_body = b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_truncated_server_tool",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_A",
+                        "name": "web_search",
+                        "input": {},
+                    },
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"query": "weather',
+                    },
+                },
+            ),
+        ]
+    )
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_body,
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+    ) as stream:
+        for _ in stream:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "server_tool_call",
+                    "id": "srvtoolu_A",
+                    "name": "web_search",
+                    "server_tool_call": {
+                        "type": "web_search",
+                        "input": '{"query": "weather',
+                    },
+                }
+            ],
+            "finish_reason": "error",
+        }
+    ]
+
+
+def _completed_tool_use_only_block_truncated_sse_body() -> bytes:
+    """A single tool call whose content_block_stop fires, then the body
+    ends with no further block and no message_stop. The completed tool
+    call is the last (and only) block in the snapshot, not a case where a
+    later block's own start proves it finished."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    return b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_completed_tool_use_only",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_A",
+                        "name": "get_weather",
+                        "input": {},
+                    },
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"city": "Chicago"}',
+                    },
+                },
+            ),
+            _event(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            ),
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+def test_sync_messages_stream_text_stream_drops_sole_unconfirmed_tool_use(
+    span_exporter, instrument_with_content
+):
+    """A tool call that is both the first and the last block is not trusted
+    from the snapshot alone. .text_stream bypasses our own per-chunk
+    tracking, so there is no way to tell this case (content_block_stop
+    genuinely fired, then the body ends) apart from a connection that died
+    mid-delta, which would otherwise leak a wrong partial parse as if it
+    were a finished call."""
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_completed_tool_use_only_block_truncated_sse_body(),
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+        tools=[_WEATHER_TOOL],
+    ) as stream:
+        for _ in stream.text_stream:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+def _redacted_thinking_only_block_truncated_sse_body() -> bytes:
+    """A redacted thinking block, complete and the only block, then the
+    body ends with no message_delta or message_stop."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    return b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_redacted_thinking_only",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "redacted_thinking",
+                        "data": "opaque-encrypted-blob",
+                    },
+                },
+            ),
+            _event(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            ),
+        ]
+    )
+
+
+def test_sync_messages_stream_direct_iteration_preserves_redacted_thinking(
+    span_exporter, instrument_with_content
+):
+    """Direct iteration tracks a redacted thinking block the same way it
+    tracks a tool call, via create_stream_block_state, which keeps no data
+    for this type; the fallback must not leave its real, already-received
+    data behind just because per-chunk tracking saw the block."""
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_redacted_thinking_only_block_truncated_sse_body(),
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        thinking={"type": "enabled", "budget_tokens": 16},
+        messages=[{"role": "user", "content": "Calculate 2 + 2."}],
+    ) as stream:
+        for _ in stream:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "reasoning", "content": "opaque-encrypted-blob"}
+            ],
+            "finish_reason": "error",
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+def test_sync_messages_stream_text_stream_drops_tool_use_truncated_mid_delta(
+    span_exporter, instrument_with_content
+):
+    """A tool call whose JSON is cut off mid-delta, with no
+    content_block_stop at all, is dropped rather than reported with the
+    SDK's best-effort partial parse, which can look like a plausible but
+    wrong finished value."""
+
+    def _event(name: str, payload: dict[str, object]) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+    body = b"".join(
+        [
+            _event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_mid_delta_cut",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-20250514",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 3, "output_tokens": 0},
+                    },
+                },
+            ),
+            _event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_A",
+                        "name": "get_weather",
+                        "input": {},
+                    },
+                },
+            ),
+            _event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"city": "Chi',
+                    },
+                },
+            ),
+            # No content_block_stop: the connection dies mid-JSON.
+        ]
+    )
+
+    def respond(_request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+        tools=[_WEATHER_TOOL],
+    ) as stream:
+        for _ in stream.text_stream:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+def test_sync_messages_stream_text_stream_preserves_completed_tool_use(
+    span_exporter, instrument_with_content
+):
+    """A tool call completed before the body ends early stays on the span
+    even when the caller only reads ``text_stream``, which bypasses our own
+    per-chunk tracking and leaves the SDK snapshot as the only source."""
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_completed_tool_use_then_truncated_text_sse_body(),
+        )
+
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+
+    with client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in SF?"}],
+        tools=[_WEATHER_TOOL],
+    ) as stream:
+        for _ in stream.text_stream:
+            pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "arguments": {"city": "Chicago"},
+                    "name": "get_weather",
+                    "id": "toolu_A",
+                    "type": "tool_call",
+                },
+                {"type": "text", "content": ""},
+            ],
+            "finish_reason": "error",
+        }
+    ]
+
+
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_sync_messages_stream")
+def test_sync_messages_stream_without_content_does_not_buffer_blocks(
+    span_exporter, anthropic_client, instrument_no_content
+):
+    with anthropic_client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Say hello in one word."}],
+    ) as stream:
+        for _ in stream:
+            assert not stream._self_block_states
+        assert stream.current_message_snapshot.content[0].text == "Hello!"
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
+    assert spans[0].attributes[
+        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+    ] == ("stop",)
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in spans[0].attributes
 
 
 @pytest.mark.vcr()
@@ -1472,11 +2366,10 @@ def test_sync_messages_create_omits_tool_definitions_without_content(
 ):
     """Tool definitions are content: they stay off when capture is off."""
     anthropic_client.messages.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=256,
         messages=[{"role": "user", "content": "What is the weather in SF?"}],
         tools=[_WEATHER_TOOL],
-        tool_choice={"type": "tool", "name": "get_weather"},
     )
 
     spans = span_exporter.get_finished_spans()
@@ -1497,14 +2390,19 @@ def test_sync_messages_create_captures_thinking_content(
 ):
     """Test that thinking blocks are captured as reasoning parts."""
     _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
-    messages = [{"role": "user", "content": "What is 17*19? Think first."}]
+    model = "claude-sonnet-5-5"
+    messages = [
+        {
+            "role": "user",
+            "content": "Solve 347 * 892 + 519 * 743 step by step. Think carefully first.",
+        }
+    ]
 
     response = anthropic_client.messages.create(
         model=model,
         max_tokens=16000,
         messages=messages,
-        thinking={"type": "enabled", "budget_tokens": 10000},
+        thinking={"type": "adaptive"},
     )
 
     spans = span_exporter.get_finished_spans()
@@ -1538,7 +2436,7 @@ def test_stream_wrapper_finalize_idempotent(  # pylint: disable=too-many-locals
     instrument_no_content,
 ):
     """Fully consumed stream plus explicit close should still yield one span."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     stream = anthropic_client.messages.create(
@@ -1595,7 +2493,7 @@ def test_sync_messages_create_aggregates_cache_tokens(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Non-streaming response with non-zero cache tokens aggregates correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     response = anthropic_client.messages.create(
@@ -1644,7 +2542,7 @@ def test_sync_messages_create_streaming_aggregates_cache_tokens(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Streaming response with non-zero cache tokens aggregates correctly."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     input_tokens = None
@@ -1717,7 +2615,7 @@ def test_sync_messages_create_stream_propagation_error(
         if capture_content
         else "instrument_no_content"
     )
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
     error = ConnectionError("connection reset during stream")
 
@@ -1768,24 +2666,24 @@ def test_sync_messages_create_stream_propagation_error(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 13
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 16
     assert isinstance(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    # A snapshot was adopted before the error, so the response counts as an
+    # incomplete early exit, the same as a caller-closed stream.
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
     )
     if capture_content:
         assert _load_span_messages(
             span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         ) == [
-            asdict(
-                OutputMessage(
-                    role="assistant",
-                    parts=[TextPart(content="Hello!")],
-                    finish_reason=None,
-                )
-            )
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello!"}],
+                "finish_reason": "error",
+            }
         ]
     else:
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -1796,7 +2694,7 @@ def test_sync_messages_create_streaming_user_exception(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that user raised exceptions are propagated."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with pytest.raises(ValueError, match="User raised exception"):
@@ -1822,7 +2720,7 @@ def test_sync_messages_stream_user_exception(
 ):
     """Test that user raised exceptions from Messages.stream are propagated."""
     _skip_if_cassette_missing_and_no_real_key(request)
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with pytest.raises(ValueError, match="User raised exception"):
@@ -1852,7 +2750,7 @@ def test_sync_messages_create_event_only_no_content_in_span(
 ):
     """Test that EVENT_ONLY mode does not capture content in span attributes
     but does emit a log event with the content."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     anthropic_client.messages.create(
@@ -1896,7 +2794,7 @@ def test_sync_messages_create_streaming_with_raw_response(
     drained and then populate the span with the response model, usage, and
     finish reason.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     raw_response = anthropic_client.messages.with_raw_response.create(
@@ -1920,7 +2818,7 @@ def test_sync_messages_create_streaming_with_raw_response(
             delta = getattr(chunk, "delta", None)
             if delta and hasattr(delta, "text"):
                 response_text += delta.text
-    assert response_text == "Hello."
+    assert response_text == "Hello!"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1930,8 +2828,8 @@ def test_sync_messages_create_streaming_with_raw_response(
         spans[0],
         request_model=model,
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
 
@@ -1947,7 +2845,7 @@ def test_sync_messages_create_streaming_with_raw_response_never_parsed(
     must still be finalized (so it does not leak) exactly once when the
     underlying body is closed, since ``stop()`` is not idempotent.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     raw_response = anthropic_client.messages.with_raw_response.create(
@@ -1982,7 +2880,7 @@ def test_sync_messages_raw_response_read_without_close(
     later close leaked the span. Reading is the last point at which the body is
     available, so it has to finalize there.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     raw_response = anthropic_client.messages.with_raw_response.create(
         model=model,
         max_tokens=100,
@@ -2005,7 +2903,7 @@ def test_sync_messages_raw_response_read_without_parse(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Reading a non-SSE body without parsing still records response attributes."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     with anthropic_client.messages.with_streaming_response.create(
         model=model,
         max_tokens=100,
@@ -2036,7 +2934,7 @@ def test_sync_messages_with_streaming_response_nonstreaming(
     returns instead extracts the message and records the response model, usage,
     and finish reason.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.messages.with_streaming_response.create(
@@ -2072,7 +2970,8 @@ def test_sync_messages_with_streaming_response_nonstreaming(
         for scope in rm.scope_metrics
         for metric in scope.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE in metrics
+    assert "gen_ai.client.inference.usage.input_tokens" in metrics
+    assert "gen_ai.client.inference.usage.output_tokens" in metrics
 
 
 @pytest.mark.cassette("test_sync_messages_create_streaming_with_raw_response")
@@ -2085,7 +2984,7 @@ def test_sync_messages_with_streaming_response_streaming(
     ``parse()`` yields a ``Stream``; draining it finalizes the span with the
     response model, token usage, and finish reason accumulated from the stream.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.messages.with_streaming_response.create(
@@ -2105,7 +3004,7 @@ def test_sync_messages_with_streaming_response_streaming(
                 delta = getattr(chunk, "delta", None)
                 if delta and hasattr(delta, "text"):
                     response_text += delta.text
-    assert response_text == "Hello."
+    assert response_text == "Hello!"
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -2113,8 +3012,8 @@ def test_sync_messages_with_streaming_response_streaming(
         spans[0],
         request_model=model,
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
 
@@ -2132,7 +3031,7 @@ def test_sync_messages_streaming_raw_response_abandoned(
     so closing the body has to drive the wrapper's own finalization instead.
     """
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         stream=True,
@@ -2155,7 +3054,7 @@ def test_sync_messages_raw_response_parse_stream_twice(
     the caller draining the same body uninstrumented.
     """
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         stream=True,
@@ -2180,7 +3079,7 @@ def test_sync_messages_raw_response_parse_to_honors_cast_target(
     instead of the requested cast target.
     """
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     ) as raw_response:
@@ -2202,7 +3101,7 @@ def test_sync_messages_raw_response_read_before_parse(
     ``parse()`` then wrote into an already-stopped invocation and its response
     telemetry was lost.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     with anthropic_client.messages.with_streaming_response.create(
         model=model,
         max_tokens=100,
@@ -2244,7 +3143,7 @@ def test_sync_messages_with_raw_response_does_not_parse_early(
 
     monkeypatch.setattr(LegacyAPIResponse, "parse", counting_parse)
 
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     raw_response = anthropic_client.messages.with_raw_response.create(
         model=model,
         max_tokens=100,
@@ -2275,7 +3174,7 @@ def test_sync_messages_raw_response_stream_wrap_failure_not_raised(
     monkeypatch.setattr(_raw_response, "_wrap_parsed_stream", boom)
 
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         stream=True,
@@ -2299,7 +3198,7 @@ def test_sync_messages_with_streaming_response_user_exception(
     raised by the caller before the stream is drained must propagate unchanged
     and finalize the span with the matching ``error.type``.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with pytest.raises(ValueError, match="User raised exception"):
         with anthropic_client.messages.with_streaming_response.create(
@@ -2326,7 +3225,7 @@ def test_sync_messages_with_streaming_response_user_exception_before_parse(
     """A caller error before parsing still fails the raw-response span once."""
     with pytest.raises(ValueError, match="User raised exception"):
         with anthropic_client.messages.with_streaming_response.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[{"role": "user", "content": "Say hello in one word."}],
             stream=True,
@@ -2346,7 +3245,7 @@ def test_sync_messages_with_streaming_response_user_exception_after_drain(
     """A caller error after draining does not finalize the span twice."""
     with pytest.raises(ValueError, match="User raised exception"):
         with anthropic_client.messages.with_streaming_response.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=100,
             messages=[{"role": "user", "content": "Say hello in one word."}],
             stream=True,
@@ -2365,7 +3264,7 @@ def test_sync_messages_with_streaming_response_nonstreaming_user_exception(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """A caller error in a non-streaming response context fails the span."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with pytest.raises(ValueError, match="User raised exception"):
         with anthropic_client.messages.with_streaming_response.create(
@@ -2387,7 +3286,7 @@ def test_sync_messages_with_raw_response_caller_exception(
 ):
     """A caller error while handling a raw response is separate from the call."""
     raw_response = anthropic_client.messages.with_raw_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     )
@@ -2430,7 +3329,7 @@ def test_sync_messages_with_raw_response_captures_content(
 ):
     """Content capture must work through the raw-response path too."""
     raw_response = anthropic_client.messages.with_raw_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     )
@@ -2454,7 +3353,7 @@ def test_sync_messages_with_streaming_response_captures_content(
 ):
     """Content capture must work through the streamed raw-response path too."""
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
         stream=True,
@@ -2470,7 +3369,7 @@ def test_sync_messages_with_streaming_response_captures_content(
         span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert input_messages[0]["parts"][0]["content"] == "Say hello in one word."
-    assert output_messages[0]["parts"][0]["content"] == "Hello."
+    assert output_messages[0]["parts"][0]["content"] == "Hello!"
 
 
 @pytest.mark.vcr()
@@ -2480,7 +3379,7 @@ def test_sync_messages_with_streaming_response_parse_twice(
 ):
     """Repeated ``parse()`` calls share one span and one parsed message."""
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     ) as raw_response:
@@ -2502,7 +3401,7 @@ def test_sync_messages_raw_response_parse_to_captures_content(
     message = None
 
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     ) as raw_response:
@@ -2541,7 +3440,7 @@ def test_sync_messages_raw_response_parse_after_read_is_the_sdk_parse(
     monkeypatch.setattr(APIResponse, "parse", counting_parse)
 
     with anthropic_client.messages.with_streaming_response.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_tokens=100,
         messages=[{"role": "user", "content": "Say hello in one word."}],
     ) as raw_response:
@@ -2565,7 +3464,7 @@ def test_sync_messages_raw_response_stream_propagation_error(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """A mid-iteration stream error re-raises unchanged and fails the span."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with pytest.raises(
         ConnectionError, match="connection reset during stream"
@@ -2607,7 +3506,7 @@ def test_raw_response_body_with_unknown_fields_still_extracted():
                 "id": "msg_1",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-4-20250514",
+                "model": "claude-sonnet-5-5",
                 "content": [{"type": "brand_new_block", "foo": 1}],
                 "stop_reason": "brand_new_reason",
                 "stop_sequence": None,
@@ -2622,7 +3521,7 @@ def test_raw_response_body_with_unknown_fields_still_extracted():
 
     assert message is not None
     assert message.id == "msg_1"
-    assert message.model == "claude-sonnet-4-20250514"
+    assert message.model == "claude-sonnet-5-5"
     assert message.usage.input_tokens == 13
     assert message.usage.output_tokens == 5
 
@@ -2674,7 +3573,7 @@ def test_raw_response_deserializes_beta_message_body():
                 "id": "msg_beta_1",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-4-20250514",
+                "model": "claude-sonnet-5-5",
                 "content": [{"type": "text", "text": "hello"}],
                 "usage": {
                     "input_tokens": 10,
@@ -2686,7 +3585,7 @@ def test_raw_response_deserializes_beta_message_body():
 
     assert message is not None
     assert message.id == "msg_beta_1"
-    assert message.model == "claude-sonnet-4-20250514"
+    assert message.model == "claude-sonnet-5-5"
     assert message.usage.input_tokens == 10
     assert message.usage.output_tokens == 5
     if _beta_supported and BetaMessage is not None:
@@ -2731,7 +3630,7 @@ def test_sync_messages_raw_response_only_parse_to_records_telemetry(
     nothing of its own, so the span was finalized on close with request
     attributes only, even though the body it read was a ``Message``.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.with_streaming_response.create(
         model=model,
@@ -2765,7 +3664,7 @@ def test_sync_messages_raw_response_parse_to_on_a_stream_defers(
     without reading, so settling telemetry there would end the span early with
     nothing to record.
     """
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.with_streaming_response.create(
         model=model,
@@ -2788,7 +3687,7 @@ def test_sync_messages_raw_response_parse_after_exit(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """A parse after the block still works, and the span is already complete."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.with_streaming_response.create(
         model=model,
@@ -2806,11 +3705,109 @@ def test_sync_messages_raw_response_parse_after_exit(
 
 @pytest.mark.vcr()
 @pytest.mark.cassette("test_sync_messages_stream")
+@pytest.mark.parametrize("read_events_first", [False, True])
+def test_sync_messages_text_stream_early_exit_captures_partial_text(
+    span_exporter, anthropic_client, instrument_with_content, read_events_first
+):
+    with anthropic_client.messages.stream(
+        model="claude-sonnet-4-20250514",
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Say hello in one word."}],
+    ) as stream:
+        if read_events_first:
+            for event in stream:
+                if event.type == "content_block_start":
+                    break
+        for text in stream.text_stream:
+            break
+        assert text == "Hello!"
+        snapshot = stream.current_message_snapshot
+        before_close = snapshot.model_dump()
+        assert snapshot.stop_reason is None
+        assert snapshot.usage.output_tokens == 6
+
+    assert snapshot.model_dump() == before_close
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 6
+    assert _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "text", "content": "Hello!"}],
+            "finish_reason": "error",
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _has_thinking_param,
+    reason="anthropic SDK too old to support 'thinking' parameter",
+)
+@pytest.mark.parametrize("use_beta", [False, True])
+def test_sync_messages_text_stream_early_exit_preserves_thinking(
+    span_exporter: InMemorySpanExporter,
+    instrument_with_content: AnthropicInstrumentor,
+    use_beta: bool,
+) -> None:
+    if use_beta and not _beta_supported:
+        pytest.skip("anthropic SDK does not support beta.messages")
+    thinking = "Reasoning before the answer."
+    text = "The answer."
+    body = incomplete_thinking_text_stream_sse_body(
+        thinking=thinking, text=text
+    )
+    with local_anthropic_sse_server(body) as base_url:
+        client = Anthropic(api_key="test_anthropic_api_key", base_url=base_url)
+        try:
+            messages = client.beta.messages if use_beta else client.messages
+            with messages.stream(
+                model="claude-sonnet-4-20250514",
+                max_tokens=100,
+                thinking={"type": "enabled", "budget_tokens": 16},
+                messages=[{"role": "user", "content": "Calculate 2 + 2."}],
+            ) as stream:
+                received_text = next(stream.text_stream)
+                snapshot: Message = stream.current_message_snapshot
+                before_close = snapshot.model_dump()
+                assert snapshot.stop_reason is None
+                assert snapshot.usage.output_tokens == 0
+                assert [
+                    block.thinking
+                    for block in snapshot.content
+                    if block.type == "thinking"
+                ] == [thinking]
+                assert received_text == text
+        finally:
+            client.close()
+
+    assert snapshot.model_dump() == before_close
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "reasoning", "content": thinking},
+                {"type": "text", "content": text},
+            ],
+            "finish_reason": "error",
+        }
+    ]
+
+
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_sync_messages_stream")
 def test_sync_messages_stream_text_stream_records_response(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """``stream.text_stream`` records the response the same as event iteration."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -2827,10 +3824,10 @@ def test_sync_messages_stream_text_stream_records_response(
     assert_span_attributes(
         span,
         request_model=model,
-        response_id="msg_01FpWuSsvRgJp3eYbdHBinNp",
+        response_id="msg_011CgwjfMs7kzbGi4KwkwpwR",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
     assert isinstance(span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID], str)
@@ -2849,13 +3846,122 @@ def test_sync_messages_stream_text_stream_records_response(
     ]
 
 
+def test_sync_messages_text_stream_early_exit_preserves_snapshot_and_content(
+    span_exporter, instrument_with_content
+):
+    text = "partial response"
+    with local_anthropic_sse_server(
+        incomplete_text_stream_sse_body(text)
+    ) as base_url:
+        client = Anthropic(
+            api_key="test_anthropic_api_key",
+            base_url=base_url,
+        )
+        with client.messages.stream(
+            model="claude-sonnet-4-20250514",
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Continue."}],
+        ) as stream:
+            received = next(stream.text_stream)
+            snapshot = stream.current_message_snapshot
+            output_tokens = snapshot.usage.output_tokens
+        client.close()
+
+    assert received == text
+    assert snapshot.usage.output_tokens == output_tokens == 0
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "text", "content": text}],
+            "finish_reason": "error",
+        }
+    ]
+
+
+def test_sync_messages_stream_accessor_transition_preserves_text(
+    span_exporter, instrument_with_content
+):
+    text = "partial response"
+    with local_anthropic_sse_server(
+        incomplete_text_stream_sse_body(text)
+    ) as base_url:
+        client = Anthropic(
+            api_key="test_anthropic_api_key",
+            base_url=base_url,
+        )
+        with client.messages.stream(
+            model="claude-sonnet-4-20250514",
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Continue."}],
+        ) as stream:
+            next(stream)
+            next(stream)
+            received = next(stream.text_stream)
+            snapshot = stream.current_message_snapshot
+            output_tokens = snapshot.usage.output_tokens
+        client.close()
+
+    assert received == text
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert _load_span_messages(
+        span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    ) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "text", "content": text}],
+            "finish_reason": "error",
+        }
+    ]
+    assert snapshot.usage.output_tokens == output_tokens == 0
+
+
+def test_sync_messages_stream_without_content_capture_does_not_accumulate_text(
+    span_exporter, instrument_no_content
+):
+    text = "x" * 100_000
+    with local_anthropic_sse_server(
+        incomplete_text_stream_sse_body(text)
+    ) as base_url:
+        client = Anthropic(
+            api_key="test_anthropic_api_key",
+            base_url=base_url,
+        )
+        with client.messages.stream(
+            model="claude-sonnet-4-20250514",
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Continue."}],
+        ) as stream:
+            next(stream)
+            next(stream)
+            next(stream)
+            assert stream._self_block_states == {}
+        client.close()
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in spans[0].attributes
+
+
 @pytest.mark.vcr()
 @pytest.mark.cassette("test_sync_messages_stream")
 def test_sync_messages_stream_get_final_message_records_response(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """``get_final_message()`` drains the SDK's iterator and still records."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -2883,7 +3989,7 @@ def test_sync_messages_stream_get_final_text_records_response(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """``get_final_text()`` drains the SDK's iterator and still records."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -2899,10 +4005,10 @@ def test_sync_messages_stream_get_final_text_records_response(
     assert_span_attributes(
         spans[0],
         request_model=model,
-        response_id="msg_01FpWuSsvRgJp3eYbdHBinNp",
+        response_id="msg_011CgwjfMs7kzbGi4KwkwpwR",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
 
@@ -2913,7 +4019,7 @@ def test_sync_messages_stream_until_done_records_response(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """``until_done()`` drains the SDK's iterator and still records."""
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
 
     with anthropic_client.messages.stream(
         model=model,
@@ -2927,10 +4033,10 @@ def test_sync_messages_stream_until_done_records_response(
     assert_span_attributes(
         spans[0],
         request_model=model,
-        response_id="msg_01FpWuSsvRgJp3eYbdHBinNp",
+        response_id="msg_011CgwjfMs7kzbGi4KwkwpwR",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
 
@@ -2947,7 +4053,7 @@ def test_sync_messages_stream_text_stream_user_exception(
         if capture_content
         else "instrument_no_content"
     )
-    model = "claude-sonnet-4-20250514"
+    model = "claude-sonnet-5-5"
     error = ValueError("caller failed")
 
     with pytest.raises(ValueError, match="caller failed") as raised:
@@ -2966,24 +4072,24 @@ def test_sync_messages_stream_text_stream_user_exception(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 13
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 16
     assert isinstance(
         span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], int
     )
-    assert (
-        GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS not in span.attributes
+    # A snapshot was adopted before the error, so the response counts as an
+    # incomplete early exit, the same as a caller-closed stream.
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
     )
     if capture_content:
         assert _load_span_messages(
             span, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         ) == [
-            asdict(
-                OutputMessage(
-                    role="assistant",
-                    parts=[TextPart(content="Hello!")],
-                    finish_reason=None,
-                )
-            )
+            {
+                "role": "assistant",
+                "parts": [{"type": "text", "content": "Hello!"}],
+                "finish_reason": "error",
+            }
         ]
     else:
         assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
@@ -2998,7 +4104,7 @@ def test_sync_beta_messages_create_basic(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test basic sync beta message creation produces correct span."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     response = anthropic_client.beta.messages.create(
@@ -3030,7 +4136,7 @@ def test_sync_beta_messages_create_with_content(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """Test sync beta message creation captures input and output content."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     prompt = "Say hello in one word."
     messages = [{"role": "user", "content": prompt}]
 
@@ -3108,7 +4214,7 @@ def test_sync_beta_messages_create_streaming(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test streaming beta message creation produces correct span."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.create(
@@ -3127,12 +4233,13 @@ def test_sync_beta_messages_create_streaming(
     assert_span_attributes(
         span,
         request_model=model,
-        response_id="msg_01VY8H3oPFs4WWVnJXFDxNhU",
+        response_id="msg_011CgwhbVknX1RjKefjL29oq",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.skipif(
@@ -3144,7 +4251,7 @@ def test_sync_beta_messages_stream(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test beta message stream produces correct span."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.stream(
@@ -3162,12 +4269,135 @@ def test_sync_beta_messages_stream(
     assert_span_attributes(
         span,
         request_model=model,
-        response_id="msg_01VY8H3oPFs4WWVnJXFDxNhU",
+        response_id="msg_011CgwhbbZ39HNS9DZmGZYRx",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+
+
+@pytest.mark.skipif(
+    not _beta_supported or not _has_tools_param,
+    reason="anthropic SDK does not support beta.messages or tools",
+)
+def test_sync_beta_messages_create_captures_tool_use_content(
+    span_exporter, anthropic_client, instrument_with_content, vcr
+):
+    with vcr.use_cassette("tool_calling_beta_conformance.yaml"):
+        anthropic_client.beta.messages.create(
+            model="claude-sonnet-5-5",
+            max_tokens=256,
+            messages=[
+                {"role": "user", "content": "What is the weather in SF?"}
+            ],
+            tools=[_WEATHER_TOOL],
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    output_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert output_messages[0]["parts"] == [
+        {
+            "type": "tool_call",
+            "id": "toolu_01KxCn7TWECDPTFAuwN3uJ2S",
+            "name": "get_weather",
+            "arguments": {"city": "San Francisco"},
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not _has_tools_param,
+    reason="anthropic SDK too old to support 'tools' parameter",
+)
+@pytest.mark.parametrize(
+    ("beta", "cassette", "tool_call_id"),
+    [
+        pytest.param(
+            False,
+            "server_tool_calling_conformance.yaml",
+            "srvtoolu_012xr2gm6choezHECLKxENA3",
+            id="messages",
+        ),
+        pytest.param(
+            True,
+            "inference_beta_server_tool_calling_conformance.yaml",
+            "srvtoolu_01PKGW51KPFgUP7K4kSeMtPw",
+            id="beta",
+            marks=pytest.mark.skipif(
+                not _beta_supported,
+                reason="anthropic SDK does not support beta.messages",
+            ),
+        ),
+    ],
+)
+def test_sync_messages_create_captures_server_tool_content(
+    span_exporter,
+    anthropic_client,
+    instrument_with_content,
+    vcr,
+    beta,
+    cassette,
+    tool_call_id,
+):
+    messages_api = (
+        anthropic_client.beta.messages if beta else anthropic_client.messages
+    )
+    with vcr.use_cassette(cassette):
+        messages_api.create(
+            model="claude-sonnet-5-5",
+            max_tokens=256,
+            messages=[
+                {"role": "user", "content": "Search for OpenTelemetry."}
+            ],
+            tools=[
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 1,
+                }
+            ],
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    output_messages = _load_span_messages(
+        spans[0], GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert len(output_messages) == 1
+    parts = output_messages[0]["parts"]
+    calls = [p for p in parts if p["type"] == "server_tool_call"]
+    assert calls == [
+        {
+            "type": "server_tool_call",
+            "id": tool_call_id,
+            "name": "web_search",
+            "server_tool_call": {
+                "type": "web_search",
+                "input": {"query": "OpenTelemetry"},
+            },
+        }
+    ]
+    responses = [p for p in parts if p["type"] == "server_tool_call_response"]
+    assert len(responses) == 1
+    assert responses[0]["id"] == tool_call_id
+    response = responses[0]["server_tool_call_response"]
+    assert response["type"] == "web_search"
+    results = response["content"]
+    assert len(results) == 10
+    assert all(r["type"] == "web_search_result" for r in results)
+    assert results[0]["title"] == "What is OpenTelemetry?"
+    assert (
+        results[0]["url"]
+        == "https://cloud.google.com/learn/what-is-opentelemetry"
+    )
+    assert results[0]["page_age"] == "2166 days ago"
+    assert isinstance(results[0]["encrypted_content"], str)
+    assert results[0]["encrypted_content"]
 
 
 @pytest.mark.skipif(
@@ -3179,7 +4409,7 @@ def test_sync_beta_messages_with_raw_response(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that with_raw_response.create on beta messages produces correct span."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     raw_response = anthropic_client.beta.messages.with_raw_response.create(
@@ -3213,7 +4443,7 @@ def test_sync_beta_messages_with_streaming_response(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test sync beta message creation with streaming response produces correct span."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.with_streaming_response.create(
@@ -3231,12 +4461,13 @@ def test_sync_beta_messages_with_streaming_response(
     assert_span_attributes(
         spans[0],
         request_model=model,
-        response_id="msg_01VY8H3oPFs4WWVnJXFDxNhU",
+        response_id="msg_011CgwhbVknX1RjKefjL29oq",
         response_model=model,
-        input_tokens=13,
-        output_tokens=5,
+        input_tokens=16,
+        output_tokens=6,
         finish_reasons=["stop"],
     )
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
 
 
 @pytest.mark.skipif(
@@ -3249,7 +4480,7 @@ def test_sync_beta_messages_stream_interrupted_mid_iteration(
     monkeypatch, span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that mid-stream network failures in beta stream propagate and record error.type."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     class ErrorInjectingStreamDelegate:
@@ -3305,7 +4536,7 @@ def test_sync_beta_messages_stream_user_exception(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that user raised exceptions from beta.messages.stream are propagated."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with pytest.raises(ValueError, match="User raised exception"):
@@ -3334,7 +4565,7 @@ def test_sync_beta_messages_create_streaming_with_content(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """Test content capture on beta create(stream=True)."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.create(
@@ -3359,7 +4590,7 @@ def test_sync_beta_messages_create_streaming_with_content(
     assert input_messages[0]["role"] == "user"
     assert output_messages[0]["role"] == "assistant"
     assert output_messages[0]["parts"] == [
-        {"type": "text", "content": "Hello"}
+        {"type": "text", "content": "Hello!"}
     ]
 
 
@@ -3373,7 +4604,7 @@ def test_sync_beta_messages_stream_with_content(
     span_exporter, anthropic_client, instrument_with_content
 ):
     """Test content capture on beta.messages.stream()."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.stream(
@@ -3397,7 +4628,7 @@ def test_sync_beta_messages_stream_with_content(
     assert input_messages[0]["role"] == "user"
     assert output_messages[0]["role"] == "assistant"
     assert output_messages[0]["parts"] == [
-        {"type": "text", "content": "Hello"}
+        {"type": "text", "content": "Hello!"}
     ]
 
 
@@ -3411,7 +4642,7 @@ def test_sync_beta_messages_create_streaming_interrupted_mid_iteration(
     monkeypatch, span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that mid-stream network failures in beta create(stream=True) propagate and record error.type."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     class ErrorInjectingStreamDelegate:
@@ -3468,7 +4699,7 @@ def test_sync_beta_messages_create_streaming_user_exception(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Test that user raised exceptions in beta create(stream=True) are propagated."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with pytest.raises(ValueError, match="User raised exception"):
@@ -3498,7 +4729,7 @@ def test_sync_beta_messages_stream_closed_early_by_caller(
     span_exporter, anthropic_client, instrument_no_content
 ):
     """Caller-closing beta.messages.stream early finalizes the span without error."""
-    model = "claude-sonnet-4-6"
+    model = "claude-sonnet-5-5"
     messages = [{"role": "user", "content": "Say hello in one word."}]
 
     with anthropic_client.beta.messages.stream(
@@ -3514,3 +4745,205 @@ def test_sync_beta_messages_stream_closed_early_by_caller(
     span = spans[0]
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == model
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+_stream_params = set(inspect.signature(_Messages.stream).parameters)
+
+_UNSET_BASE_KWARGS = {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 100,
+    "messages": [{"role": "user", "content": "Say hello in one word."}],
+}
+
+
+@pytest.mark.parametrize("unset", UNSET_SENTINELS)
+def test_sync_messages_create_omits_unset_sentinel_params(
+    span_exporter, anthropic_client, instrument_no_content, vcr, caplog, unset
+):
+    with vcr.use_cassette("test_sync_messages_create_basic.yaml"):
+        anthropic_client.messages.create(
+            **_UNSET_BASE_KWARGS,
+            **unset_sampling_kwargs(unset, _create_params),
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_unset_sampling_attributes_omitted(spans[0], caplog)
+
+
+@pytest.mark.parametrize("unset", UNSET_SENTINELS)
+def test_sync_messages_create_streaming_omits_unset_sentinel_params(
+    span_exporter, anthropic_client, instrument_no_content, vcr, caplog, unset
+):
+    with vcr.use_cassette("test_sync_messages_create_streaming.yaml"):
+        with anthropic_client.messages.create(
+            **_UNSET_BASE_KWARGS,
+            stream=True,
+            **unset_sampling_kwargs(unset, _create_params),
+        ) as stream:
+            for _ in stream:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_unset_sampling_attributes_omitted(spans[0], caplog)
+
+
+@pytest.mark.parametrize("unset", UNSET_SENTINELS)
+def test_sync_messages_stream_omits_unset_sentinel_params(
+    span_exporter, anthropic_client, instrument_no_content, vcr, caplog, unset
+):
+    with vcr.use_cassette("test_sync_messages_stream.yaml"):
+        with anthropic_client.messages.stream(
+            **_UNSET_BASE_KWARGS,
+            **unset_sampling_kwargs(unset, _stream_params),
+        ) as stream:
+            for _ in stream:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_unset_sampling_attributes_omitted(spans[0], caplog)
+
+
+@pytest.mark.skipif(
+    "temperature" not in _create_params,
+    reason="installed anthropic has no `temperature` parameter",
+)
+def test_sync_messages_create_unset_sentinel_keeps_extra_body_fallback(
+    span_exporter, anthropic_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_sync_messages_create_basic.yaml"):
+        anthropic_client.messages.create(
+            **_UNSET_BASE_KWARGS,
+            temperature=NOT_GIVEN,
+            extra_body={"temperature": 0.5},
+        )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.5
+    )
+
+
+@pytest.mark.skipif(
+    "temperature" not in _create_params,
+    reason="installed anthropic has no `temperature` parameter",
+)
+def test_sync_messages_create_records_whole_number_sampling_params_as_doubles(
+    span_exporter, anthropic_client, instrument_no_content, vcr
+):
+    with vcr.use_cassette("test_sync_messages_create_basic.yaml"):
+        anthropic_client.messages.create(
+            **_UNSET_BASE_KWARGS, temperature=0, top_p=1
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    temperature = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE]
+    top_p = span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P]
+    assert temperature == 0.0
+    assert isinstance(temperature, float)
+    assert top_p == 1.0
+    assert isinstance(top_p, float)
+
+
+def _client_recording_current_span() -> tuple[Anthropic, list[int]]:
+    seen: list[int] = []
+
+    def hook(_request: object) -> None:
+        seen.append(trace.get_current_span().get_span_context().span_id)
+
+    client = Anthropic(
+        http_client=DefaultHttpxClient(event_hooks={"request": [hook]})
+    )
+    return client, seen
+
+
+def test_sync_messages_create_span_is_current_only_during_the_request(
+    span_exporter, instrument_no_content, vcr
+):
+    client, seen = _client_recording_current_span()
+    with vcr.use_cassette("test_sync_messages_create_basic.yaml"):
+        client.messages.create(**_UNSET_BASE_KWARGS)
+        assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
+
+
+def test_sync_messages_create_streaming_span_is_not_current_between_reads(
+    span_exporter, instrument_no_content, vcr
+):
+    client, seen = _client_recording_current_span()
+    with vcr.use_cassette("test_sync_messages_create_streaming.yaml"):
+        stream = client.messages.create(**_UNSET_BASE_KWARGS, stream=True)
+        assert not trace.get_current_span().get_span_context().is_valid
+        with stream:
+            for _ in stream:
+                assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
+
+
+def test_sync_messages_stream_span_is_not_current_between_reads(
+    span_exporter, instrument_no_content, vcr
+):
+    client, seen = _client_recording_current_span()
+    with vcr.use_cassette("test_sync_messages_stream.yaml"):
+        with client.messages.stream(**_UNSET_BASE_KWARGS) as stream:
+            assert not trace.get_current_span().get_span_context().is_valid
+            for _ in stream:
+                assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
+
+
+_RAW_MESSAGE = {
+    "id": "msg_raw",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-4-20250514",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+def test_sync_raw_response_close_after_parse_runs_in_caller_context(
+    span_exporter, instrument_no_content, monkeypatch
+):
+    closes: list[int] = []
+    close = httpx.Response.close
+
+    def recording_close(self: httpx.Response) -> None:
+        closes.append(trace.get_current_span().get_span_context().span_id)
+        close(self)
+
+    monkeypatch.setattr(httpx.Response, "close", recording_close)
+    body = json.dumps(_RAW_MESSAGE).encode()
+    client = Anthropic(
+        api_key="test_anthropic_api_key",
+        base_url="http://anthropic.test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=iter([body]),
+                )
+            )
+        ),
+    )
+    with client.messages.with_streaming_response.create(
+        **_UNSET_BASE_KWARGS
+    ) as response:
+        response.parse()
+        assert len(span_exporter.get_finished_spans()) == 1
+        closes.clear()
+
+    assert closes
+    assert set(closes) == {trace.INVALID_SPAN_ID}

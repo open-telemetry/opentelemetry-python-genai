@@ -1,5 +1,5 @@
 ---
-applyTo: "tox.ini,tox-uv.toml,pytest.ini,**/pyproject.toml,**/tests/requirements.*.txt,uv.lock,eachdist.ini,versions.env,pyrightconfig*.json,.codespellrc,.pre-commit-config.yaml,scripts/**,.github/workflows/**,.github/actions/**"
+applyTo: "tox.ini,tox-uv.toml,pytest.ini,**/pyproject.toml,**/tests/requirements.*.txt,uv.lock,versions.env,pyrightconfig*.json,.codespellrc,.pre-commit-config.yaml,scripts/**,.github/workflows/**,.github/actions/**"
 ---
 
 Review rules for PRs touching build, test-matrix, and CI configuration. Flag violations with a
@@ -29,8 +29,9 @@ The uv workspace picks up new packages via the `instrumentation/*` glob in root 
 so no edit is needed there.
 
 A new package must also be wired into releases, and start at the repo's current version series
-(compare `version.py` with an existing package). Flag a package missing from `eachdist.ini` or
-from the package lists in `.github/workflows/prepare-release.yml`, `release-package.yml`, or
+(compare `version.py` with an existing package). Flag a package missing from
+`[tool.opentelemetry.release]` in root `pyproject.toml` or
+from the package lists in `.github/workflows/release-package.yml` or
 `prepare-backport-patch.yml`.
 
 ## 2. Lower bounds

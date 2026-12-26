@@ -87,7 +87,6 @@ def _fake_invocation(**overrides):
         "stop": _noop_stop,
         "fail": _noop_fail,
         "_on_stream_chunk": _noop_on_stream_chunk,
-        "suspend": _noop_stop,
         "activate": nullcontext,
     }
     fields.update(overrides)
@@ -191,6 +190,13 @@ class _FakeAsyncStream:
 
     async def close(self):
         self.close_calls += 1
+
+    # Like the SDK's ``AsyncStream``, closes on exit.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def get_final_response(self):
         self.get_final_response_calls += 1

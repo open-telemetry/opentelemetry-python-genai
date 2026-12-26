@@ -13,7 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import (
@@ -26,8 +26,11 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 class InferenceScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
     # langchain can't populate server.address on chat spans.
     expected_violations = (
@@ -67,6 +70,7 @@ class InferenceScenario(Scenario):
                     presence_penalty=0.5,
                     stop_sequences=["\n", "Human:", "AI:"],
                     seed=100,
+                    service_tier="auto",
                 )
                 with vcr.use_cassette("inference_conformance.yaml"):
                     llm.invoke(

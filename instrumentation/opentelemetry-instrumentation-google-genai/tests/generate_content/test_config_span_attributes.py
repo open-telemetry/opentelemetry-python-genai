@@ -82,6 +82,7 @@ class ConfigSpanAttributesTestCase(TestCase):
             config=GenerateContentConfig(top_k=20)
         )
         self.assertEqual(span.attributes["gen_ai.request.top_k"], 20)
+        self.assertIsInstance(span.attributes["gen_ai.request.top_k"], int)
 
     def test_option_reflected_to_span_attribute_top_p(self):
         span = self.generate_and_get_span(config={"top_p": 10})
@@ -155,10 +156,15 @@ class ConfigSpanAttributesTestCase(TestCase):
         )
 
     def test_invalid_config_dict_logs_debug(self):
-        with self.assertLogs(
-            "opentelemetry.instrumentation.google_genai.generate_content",
-            level="DEBUG",
-        ) as captured:
+        import pydantic
+
+        with (
+            self.assertLogs(
+                "opentelemetry.instrumentation.google_genai.generate_content",
+                level="DEBUG",
+            ) as captured,
+            self.assertRaises(pydantic.ValidationError),
+        ):
             self.client.models.generate_content(
                 model="gemini-2.0-flash",
                 contents="Some input prompt",
@@ -174,9 +180,14 @@ class ConfigSpanAttributesTestCase(TestCase):
     def test_invalid_config_dict_does_not_warn(self):
         # The SDK raises loudly for a genuinely invalid config, so repeating a
         # warning on every call would only be noise; this path stays at debug.
-        with self.assertNoLogs(
-            "opentelemetry.instrumentation.google_genai.generate_content",
-            level="WARNING",
+        import pydantic
+
+        with (
+            self.assertNoLogs(
+                "opentelemetry.instrumentation.google_genai.generate_content",
+                level="WARNING",
+            ),
+            self.assertRaises(pydantic.ValidationError),
         ):
             self.client.models.generate_content(
                 model="gemini-2.0-flash",

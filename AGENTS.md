@@ -60,7 +60,9 @@ own `pyproject.toml` and `tests/`. The util package follows the equivalent layou
 - Use compatible release specifiers (e.g., `~= x.y` or `>= x.y.z, < (x+1)`) that pin the major version and allow minor/patch updates.
 - Avoid pinning versions to exact patch ranges (like `== x.y.z` or `~= x.y.z`) in `pyproject.toml` unless strictly necessary.
 - Keep version requirements for shared OpenTelemetry packages (e.g., `opentelemetry-api`, `opentelemetry-instrumentation`, and `opentelemetry-semantic-conventions`) consistent across all packages.
-- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`, `opentelemetry-util-genai`), use `>=` specifiers and pin the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) rather than using `~=`.
+- For OpenTelemetry-owned beta/pre-release packages (e.g., `opentelemetry-instrumentation`, `opentelemetry-semantic-conventions`), use `>=` specifiers and pin the upper boundary to the next major version (e.g., `>= 0.64b0, <1` for `0.x` packages, or `>= 1.0b0, <2` for `1.x` packages) rather than using `~=`.
+- Instrumentations pin `opentelemetry-util-genai` to the current util minor (e.g., `>= 1.4b0.dev, <1.5`).
+  Release and post-release version bumps move the pin; `scripts/check_deps.py` enforces it.
 - To use an API newer than the declared floor, import it conditionally and no-op on older
   versions. Don't keep shims for versions below the floor.
 
@@ -112,15 +114,19 @@ Copy the shape from an existing package — paths in `tox.ini` are repo-root-rel
   untyped; `src/**` is never excluded.
 - **Version**: start at the repo's current version series - copy `version.py` from an existing
   package.
-- **Release wiring**: add the package to `eachdist.ini` and to the package lists in
-  `.github/workflows/prepare-release.yml`, `release-package.yml`, and
+- **Release wiring**: add the package to `[tool.opentelemetry.release]` in the
+  root `pyproject.toml` and to the package lists in
+  `.github/workflows/release-package.yml` and
   `prepare-backport-patch.yml`.
 
 ## Commands
 
 ```sh
-# Install all packages and dev tools
+# Install all workspace packages, dev tools, and non-conflicting target libraries
 uv sync --frozen --all-packages
+# Or sync the workspace venv to a single package whose instruments extra conflicts
+# (crewai, openai-agents, or qwenpaw)
+uv sync --frozen --package opentelemetry-instrumentation-genai-openai-agents --extra instruments
 
 # All pre-commit hooks (ruff, ruff-format, uv-lock, rstcheck) — the CI lint gate
 uv run tox -e precommit
@@ -144,8 +150,8 @@ Before opening a PR, run `uv run tox -e precommit`, `uv run tox -e typecheck`, a
 test envs (`-oldest` and `-latest`, plus `-conformance` if it ships scenarios) — these mirror
 the CI gates.
 
-If you change `util/opentelemetry-util-genai`, also run `uv run tox -e check-util-api`. Released
-instrumentations accept any util version below 2, so removing or changing a public object can
+If you change `util/opentelemetry-util-genai`, also run `uv run tox -e check-util-api`. Instrumentations
+released before the util minor pin accept any util version below 2, so removing or changing a public object can
 break them on import. If the break is intended, say in the PR which released instrumentations you
 checked. A maintainer then adds the `Approve Public API check` label to skip the CI job.
 

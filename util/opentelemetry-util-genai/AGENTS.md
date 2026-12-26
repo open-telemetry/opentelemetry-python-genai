@@ -76,8 +76,11 @@ is usually hardcoded in specific invocation and does not need to be passed.
 A streamed response only finishes once the caller has drained the stream, so the invocation must
 stay open until then. Do **not** call `invocation.stop()` when the SDK returns the stream — the
 span would close before any chunks arrive. The invocation's span must also not stay current in
-the caller's context while the stream is unconsumed: call `invocation.suspend()` before returning
-the stream, and re-activate the invocation only while a chunk is being read.
+the caller's context while the stream is unconsumed: create the invocation with
+`_attach_to_context=False`, run the SDK call inside `with invocation.activate():`, and let the
+stream wrapper make it current while a chunk is being read. `activate()` lets `StopIteration` and
+`StopAsyncIteration` through without finishing the invocation; code that raises them inside the
+block must stop it itself.
 
 Instrument streams by subclassing `SyncStreamWrapper` / `AsyncStreamWrapper` from
 `opentelemetry.util.genai.stream` (the public, supported helpers; requires the `[wrapt]` extra:
@@ -85,10 +88,17 @@ Instrument streams by subclassing `SyncStreamWrapper` / `AsyncStreamWrapper` fro
 underlying SDK stream, drives iteration, and finalizes telemetry exactly once on success, error,
 or `close()`. Subclasses pass the SDK stream and the invocation to
 `super().__init__(stream, invocation)`, which also marks the invocation as a streamed request
-(`gen_ai.request.stream`), call `invocation.suspend()` before returning the stream, and implement
-three hooks. The base `_execution_context()` makes a suspended invocation current again for each
-read and cleanup operation and restores the context before the chunk is returned, so
-invocation-backed wrappers don't override it.
+(`gen_ai.request.stream`), and implement three hooks. The base `_execution_context()` makes an
+unattached invocation current for each read and cleanup operation and restores the context before
+the chunk is returned. Override it only to add scope the stream's own code needs while it runs
+(e.g. a `ContextVar` it reads), and enter `super()._execution_context()` if it has an invocation.
+
+A wrapped stream must behave like the unwrapped one. The wrapper offers `with` / `async with`
+only when the SDK stream does, and never closes a stream the application didn't close. It sees
+the end of a stream only through what the application does anyway: draining it, the stream
+raising, exiting `with`, `close()` / `aclose()`, `throw()` / `athrow()`, or the stream being
+garbage collected.
+Don't add protocols, methods, or side effects in subclasses either.
 
 - `_process_chunk(chunk)` — accumulate per-chunk state (e.g. response model, finish reasons,
   token usage, streamed content) onto the invocation.
@@ -100,7 +110,6 @@ invocation-backed wrappers don't override it.
 class MyStreamWrapper(SyncStreamWrapper[Chunk]):
     def __init__(self, stream, invocation, capture_content):
         super().__init__(stream, invocation)
-        invocation.suspend()
         ...
 
     def _process_chunk(self, chunk): ...  # accumulate state
@@ -113,7 +122,11 @@ class MyStreamWrapper(SyncStreamWrapper[Chunk]):
 
 The hooks are called internally by the wrapper lifecycle.
 Instance state must use the wrapt-proxy `_self_`-prefixed attribute convention (e.g.
-`self._self_invocation`) so it isn't forwarded to the wrapped stream. Don't reimplement iteration,
+`self._self_invocation`) so it isn't forwarded to the wrapped stream. Methods on the wrapper or any
+proxy returned to the user must be `_`-prefixed so they don't show up on the user's object or shadow
+SDK attributes; instrumentations may call them.
+
+Don't reimplement iteration,
 finalization, or error handling in instrumentations — extend the wrapper instead, and if a hook
 isn't enough, add the capability here rather than working around it.
 

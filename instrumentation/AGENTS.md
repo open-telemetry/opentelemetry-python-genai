@@ -4,10 +4,11 @@ Guidelines for building and maintaining packages under `instrumentation/`.
 
 ## Decide what the library supports
 
-An instrumentation emits telemetry only for operations the instrumented library itself performs. If
-library A delegates an operation to another (also instrumentable) library B, do **not** emit that
-operation from A's instrumentation — it belongs to B, and the two correlate through standard context
-propagation.
+An instrumentation emits telemetry for operations the instrumented library exposes. When multiple
+instrumentations are active in the same call stack (for example, a framework delegating a model
+call to an instrumented provider SDK), `opentelemetry-util-genai` suppresses duplicate nested spans
+and metrics for inference, embeddings, retrieval, and `fetch_response` via context propagation and
+enriches the outer invocation from inner context data.
 
 **Fact-check against the library's real API reference.** Do not guess what a library does or doesn't
 support from its name or reputation. Before deciding an operation is in or out of scope, confirm it
@@ -19,16 +20,12 @@ Run each litmus test to decide which operations apply.
 
 ### Model call (inference / embeddings)
 
-Before emitting an inference (`chat`) or `embeddings` span, ask:
+> Does the library expose a model-call API (inference or embeddings)?
 
-> Does this library delegate the actual model call to another instrumentable library
-> (e.g. `openai`, `litellm`, `google-genai`)?
-
-- **Yes** → do **not** emit inference or embeddings. It belongs to the underlying LLM library. Emit
-  only framework-owned operations (`invoke_agent`, `invoke_workflow`, `execute_tool`, `retrieval`).
-- **No** (the library is itself the model-call boundary — it calls the model directly, or owns it
-  across a process boundary no in-process instrumentable library can observe) → emit it, and
-  correlate via standard context propagation.
+- **Yes** → emit inference or `embeddings` via `TelemetryHandler`. When the library delegates to
+  another instrumentable provider SDK underneath, `TelemetryHandler` suppresses duplicate nested
+  invocations and enriches the outer span from context if both instrumentations are active.
+- **No** → do not emit inference or embeddings.
 
 ### Tool execution
 
@@ -111,12 +108,12 @@ as the reference:
 - In `_instrument(**kwargs)`, resolve the hook as
   `kwargs.get("completion_hook") or load_completion_hook()` and pass it to the handler
   (`TelemetryHandler(..., completion_hook=...)`). `load_completion_hook()` returns the hook
-  named by `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` (e.g. `upload`) via its entry point, or a
+  named by `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK` (e.g. `upload`) via its entry point, or a
   no-op. An explicit `instrument(completion_hook=…)` argument takes precedence over the env var.
 - Don't define your own hook interface, call `on_completion` yourself, or wrap it in `try/except` —
   the util calls the hook and swallows hook exceptions internally.
 - Document the capability in the package `README.rst` (both the
-  `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload` env var with
+  `OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload` env var with
   `OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`, and the programmatic
   `instrument(completion_hook=…)` override) and ship a `custom_hook.py` example mirroring the
   OpenAI package.
@@ -164,7 +161,9 @@ Instrumentation observes; it should not change what a call returns or when its w
   different or already-parsed type does not. A method that returned a coroutine must still return
   one.
 - **Keep wrappers transparent.** A wrapper should be indistinguishable from what it wraps —
-  attributes and behavior forward unchanged, only telemetry is added.
+  attributes and behavior forward unchanged, only telemetry is added. Prefix anything a proxy adds
+  with `_` (`_self_` for state), so users inspecting the returned object don't see wrapper members
+  and SDK attributes aren't shadowed.
 - **Decorate replacement functions with `@functools.wraps(original)`.** Whenever a function or bound
   method is swapped for a stand-in (`obj.close = _close`, wrapt patches), so introspection and
   `help()` still see the original. Not needed for proxy-class methods, which shadow rather than
@@ -176,14 +175,21 @@ Full transparency isn't always reachable — prefer the least intrusive option t
 
 Follow [Streaming responses](../util/opentelemetry-util-genai/AGENTS.md#streaming-responses): declare
 `opentelemetry-util-genai[wrapt]` in `pyproject.toml`, subclass
-`SyncStreamWrapper` / `AsyncStreamWrapper`, call `invocation.suspend()` before returning the stream,
+`SyncStreamWrapper` / `AsyncStreamWrapper`, create the invocation with `_attach_to_context=False`,
 and don't call `invocation.stop()` when the SDK returns the stream.
+
+An instrumented stream must behave exactly like the uninstrumented one. Don't add protocols the
+SDK stream lacks (e.g. `with` on a generator), don't close a stream the application didn't close,
+and don't change what iteration, `close()`, or errors do. Detect the end of a stream only through
+what the application does without instrumentation: draining it, a stream error, exiting `with`,
+`close()` / `aclose()`, `throw()` / `athrow()`, or garbage collection.
 
 ### Context propagation
 
 - When the instrumented call returns, its span must not be current in the caller's context, on
-  any path: streams (including tool streams), raw or unparsed responses, early returns. Suspend or
-  detach before returning.
+  any path: streams (including tool streams), raw or unparsed responses, early returns. Create
+  invocations with `_attach_to_context=False` and scope work with `with invocation:` or
+  `invocation.activate()`; don't call the deprecated `invocation.suspend()`.
 - For async APIs, start the invocation inside the awaited coroutine, not when the coroutine is
   created. Otherwise concurrent calls nest under each other.
 - Don't suppress context detach errors. They signal mismatched attach/detach; fix the pairing.
@@ -228,6 +234,11 @@ Instrumentation runs on every call of the instrumented library.
 - Don't use private (`_`-prefixed) modules, functions, or attributes of other packages (util,
   other instrumentations). Keep your own helpers private. For the instrumented library, prefer
   its public API and use internals only when there is no good public way to do it.
+- Exception: protected stream-wrapper hooks and helpers meant for subclasses (`_process_chunk`,
+  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`,
+  `_execution_context` as long as the override enters `super()`), `_self_*` attributes, and
+  `_attach_to_context`. They're internal to end users but part of the contract between util and
+  instrumentations.
 
 ## Exception handling
 
@@ -263,8 +274,9 @@ Instrumentation runs on every call of the instrumented library.
   (`OutputMessage.finish_reason` is deprecated). Map provider values to the util `FinishReason`
   values where one applies (e.g. `tool_calls`/`tool_use` -> `tool_call`). Don't infer them from
   library internals or default to `stop`.
-- Emit one span and one metric point per logical operation. Retries and calls delegated to
-  another instrumented library don't count.
+- Emit one span and one metric point per logical operation. Retries don't count; overlapping
+  instrumentations in the same call stack rely on `opentelemetry-util-genai` nested invocation
+  suppression to avoid duplicates.
 - Record operation-specific metrics with exactly the attribute set semconv lists for them. Keep
   ids and other high-cardinality values off metrics.
 - Pass every sampling-relevant value the library exposes (agent name, conversation id, ...) to
@@ -298,9 +310,14 @@ Instrumentation runs on every call of the instrumented library.
 - For every public API instrumented, cover sync/async variants when both exist.
 - Cover happy path and error scenarios.
 - For streamed responses, cover two exception paths — a stream-side error raised by the SDK
-  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised inside the
-  `with …stream(…) as stream:` block before the stream is drained. Assert both re-raise unchanged
-  and still finalize the span with the matching `error.type`.
+  mid-iteration (e.g. an injected `ConnectionError`) and a caller-side error raised before the
+  stream is drained. Assert both re-raise unchanged.
+  - If the SDK stream supports `with`, raise the caller error inside `with …stream(…) as stream:`
+    and assert the span gets its `error.type`.
+  - If it doesn't (generators, botocore event streams), cover a caller that closes the stream
+    (`closing` / `aclosing` / `close()`) and one that drops it, and assert the span ends in both.
+- Use test fakes that match the real SDK stream's protocols: add `__enter__` / `__exit__` only
+  when the SDK stream has them.
 - Tests must verify exact attribute names **and value types**, checked against the semconv spec.
 - Tests that accompany a fix or behavior change should fail without it. Tests that only add
   coverage are fine. Assert exact values when the value is the contract; use presence, absence,
@@ -315,7 +332,8 @@ Instrumentation runs on every call of the instrumented library.
   (`dependencies` and the `instruments` extra) — the declared and tested versions must not drift.
   `UV_RESOLUTION=lowest-direct` (set on the `oldest` factor) derives them from `pyproject.toml`, so
   it stays the single source of truth; only pin test-only deps with no `pyproject.toml` bound in
-  `tests/requirements.oldest.txt`.
+  `tests/requirements.oldest.txt`. The exception is `opentelemetry-util-genai`: oldest installs it
+  from the workspace (`-e util/opentelemetry-util-genai`), and `deps-check` enforces it.
 - `tests/conftest.py` must consume the shared fixtures from `opentelemetry.test_util_genai`
   by registering them as plugins. Always register the fixtures plugin; register the VCR plugin
   too when the package's tests use VCR cassettes —
@@ -327,7 +345,7 @@ Instrumentation runs on every call of the instrumented library.
 - Drive instrumentation in tests through the shared `instrument` context manager from
   `opentelemetry.test_util_genai.instrumentor` — `instrument(SomeInstrumentor(),
   tracer_provider=…, logger_provider=…, meter_provider=…, semconv=…, content_capture=…)`. It sets
-  the content-capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`) env var *before* instrumenting and
+  the content-capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`) env var *before* instrumenting and
   restores them after, so a package's `instrument_*` fixtures don't manage that env themselves
   (`TelemetryHandler` snapshots content-capture at construction, so the env must be set before it
   is built).
@@ -344,16 +362,14 @@ Instrumentation runs on every call of the instrumented library.
           logger_provider=logger_provider,
           meter_provider=meter_provider,
           content_capture="SPAN_ONLY",
-          extra_env={"OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "upload"},
+          extra_env={"OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK": "upload"},
       ) as instrumentor:
           yield instrumentor
 
 
   # A one-off value read at call time: monkeypatch.
   def test_invalid_capture_mode(monkeypatch):
-      monkeypatch.setenv(
-          "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "bogus"
-      )
+      monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", "bogus")
       assert get_content_capturing_mode() == ContentCapturingMode.NO_CONTENT
   ```
 - When recording VCR cassettes, scrub account-identifying values in the conftest's
@@ -374,6 +390,14 @@ via Weaver live-check. Each scenario module defines a subclass of
 `opentelemetry.test_util_genai.conformance.Scenario` that sets
 `expected_spans`, `expected_metrics`, and implements
 `run(*, tracer_provider, meter_provider, logger_provider, vcr)`.
+
+Do not duplicate unit tests in `Scenario.validate()`. Weaver checks attribute
+names, value types, span names, metric instruments, and content schemas, and
+the base `validate()` checks `expected_spans` counts and `expected_metrics`.
+Leave exact attribute values, message payloads, metric sums, and negative
+assertions to unit tests. Override `validate()` only when Weaver cannot
+require an optional attribute or message part on its own, such as non-text
+part types, tool parts, or `gen_ai.tool.definitions`.
 
 Ship a scenario for **every** semconv operation the library emits, even an
 operation currently blocked by a util-genai or semconv gap. Skipping the

@@ -1,6 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,7 @@ def _make_invocation():
         stop=lambda: None,
         fail=lambda error: None,
         _on_stream_chunk=lambda chunk_at: None,
+        activate=nullcontext,
     )
 
 
@@ -76,6 +78,13 @@ class _FakeSyncStream:
         if self._close_error is not None:
             raise self._close_error
 
+    # Like the SDK's ``Stream``, closes on exit.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
 
 class _FakeAsyncStream:
     def __init__(
@@ -108,6 +117,13 @@ class _FakeAsyncStream:
         self.close_calls += 1
         if self._close_error is not None:
             raise self._close_error
+
+    # Like the SDK's ``AsyncStream``, closes on exit.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def get_final_message(self):
         return self.final_message
@@ -204,11 +220,11 @@ def test_stream_wrapper_finalization_records_thinking_tokens(
     )
     invocation = handler.inference(
         provider="anthropic",
-        request_model="claude-sonnet-4-20250514",
+        request_model="claude-sonnet-5-5",
     )
     snapshot = SimpleNamespace(
         id="msg_stream",
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         stop_reason="end_turn",
         usage=SimpleNamespace(
             input_tokens=10,

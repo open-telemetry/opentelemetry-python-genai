@@ -35,7 +35,7 @@ from __future__ import annotations
 import weakref
 from typing import Any
 
-from agents import RunHooks
+from agents import Agent, ModelResponse, RunContextWrapper, RunHooks, Usage
 from agents.tracing import Span, Trace, TracingProcessor, get_current_span
 from agents.tracing.span_data import (
     AgentSpanData,
@@ -57,10 +57,8 @@ from opentelemetry.util.genai.utils import (
     tool_arguments_to_any_value,
 )
 
-# Non-semconv attribute: surfaces the workflow name on the workflow span
-# so callers can query/filter by it. util-genai's WorkflowInvocation
-# only puts the name in the span name, not as an attribute.
-_WORKFLOW_NAME_ATTR = "gen_ai.workflow.name"
+# ``RunConfig.workflow_name`` default; not a user-provided workflow name.
+_DEFAULT_WORKFLOW_NAME = "Agent workflow"
 
 
 class GenAITracingProcessor(TracingProcessor):
@@ -83,8 +81,11 @@ class GenAITracingProcessor(TracingProcessor):
         self._agent_spans: weakref.WeakValueDictionary[str, Span[Any]] = (
             weakref.WeakValueDictionary()
         )
+        self._shutdown = False
 
     def on_trace_start(self, trace: Trace) -> None:
+        if self._shutdown:
+            return
         # ``trace.name`` comes from ``RunConfig.workflow_name`` (default
         # "Agent workflow"). Callers customize it via the agents library's
         # own ``Runner.run(..., run_config=RunConfig(workflow_name=...))``;
@@ -94,11 +95,9 @@ class GenAITracingProcessor(TracingProcessor):
         # ``Trace`` ABC, hence the getattr.
         group_id: str | None = getattr(trace, "group_id", None)
         invocation = self._handler.workflow(
-            name=trace.name,
+            name=None if trace.name == _DEFAULT_WORKFLOW_NAME else trace.name,
             conversation_id=group_id,
         )
-        if trace.name:
-            invocation.attributes[_WORKFLOW_NAME_ATTR] = trace.name
         self._invocations[trace] = invocation
 
     def on_trace_end(self, trace: Trace) -> None:
@@ -107,6 +106,8 @@ class GenAITracingProcessor(TracingProcessor):
             invocation.stop()
 
     def on_span_start(self, span: Span[Any]) -> None:
+        if self._shutdown:
+            return
         span_data = span.span_data
         if isinstance(span_data, AgentSpanData):
             invocation = self._handler.invoke_local_agent(
@@ -115,14 +116,22 @@ class GenAITracingProcessor(TracingProcessor):
             self._invocations[span] = invocation
             self._agent_spans[span.span_id] = span
             return
+        agent_span: Span[Any] | None = None
         if span.parent_id is not None:
             agent_span = self._agent_spans.get(span.parent_id)
             if agent_span is not None:
                 self._agent_spans[span.span_id] = agent_span
         if isinstance(span_data, FunctionSpanData):
+            agent_name = (
+                agent_span.span_data.name
+                if agent_span is not None
+                and isinstance(agent_span.span_data, AgentSpanData)
+                else None
+            )
             invocation = self._handler.tool(
                 name=span_data.name,
                 tool_type="function",
+                agent_name=agent_name,
             )
             self._invocations[span] = invocation
             return
@@ -130,6 +139,13 @@ class GenAITracingProcessor(TracingProcessor):
         # HandoffSpanData, GuardrailSpanData, Speech/TranscriptionSpanData)
         # are intentionally ignored. LLM-level spans come from the openai
         # instrumentation; the rest have no semconv yet.
+
+    def on_function_tool_call_id(
+        self, span: Span[FunctionSpanData], call_id: str
+    ) -> None:
+        invocation = self._invocations.get(span)
+        if isinstance(invocation, ToolInvocation):
+            invocation.tool_call_id = call_id
 
     def on_span_end(self, span: Span[Any]) -> None:
         self._agent_spans.pop(span.span_id, None)
@@ -175,6 +191,7 @@ class GenAITracingProcessor(TracingProcessor):
         )
 
     def shutdown(self) -> None:
+        self._shutdown = True
         for invocation in list(self._invocations.values()):
             try:
                 invocation.stop()
@@ -187,8 +204,18 @@ class GenAITracingProcessor(TracingProcessor):
         pass
 
 
+def _llm_response(
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    response: ModelResponse,
+    *_args: Any,
+    **_kwargs: Any,
+) -> ModelResponse:
+    return response
+
+
 class GenAIRunHooks(RunHooks[Any]):
-    """Count logical model calls and tools while forwarding lifecycle hooks."""
+    """Record call counts and token usage while forwarding lifecycle hooks."""
 
     def __init__(
         self,
@@ -197,6 +224,9 @@ class GenAIRunHooks(RunHooks[Any]):
     ) -> None:
         self._hooks = hooks if hooks is not None else RunHooks()
         self._processor = processor
+        self._unreported_usage: weakref.WeakSet[LocalAgentInvocation] = (
+            weakref.WeakSet()
+        )
 
     def __getattribute__(self, name: str) -> Any:
         if name.startswith("on_") and name not in GenAIRunHooks.__dict__:
@@ -221,6 +251,34 @@ class GenAIRunHooks(RunHooks[Any]):
         if invocation is not None:
             invocation.inference_calls = (invocation.inference_calls or 0) + 1
         await self._hooks.on_llm_start(*args, **kwargs)
+
+    async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+        invocation = self._processor._get_current_agent()
+        if invocation is not None:
+            self._record_usage(
+                invocation, _llm_response(*args, **kwargs).usage
+            )
+        await self._hooks.on_llm_end(*args, **kwargs)
+
+    def _record_usage(
+        self, invocation: LocalAgentInvocation, usage: Usage
+    ) -> None:
+        if invocation in self._unreported_usage:
+            return
+        # The SDK reports an all-zero Usage when the provider omits it, so
+        # the agent's total is unknown from then on.
+        tokens = (usage.input_tokens, usage.output_tokens, usage.total_tokens)
+        if tokens == (0, 0, 0):
+            self._unreported_usage.add(invocation)
+            invocation.input_tokens = None
+            invocation.output_tokens = None
+            return
+        invocation.input_tokens = (
+            invocation.input_tokens or 0
+        ) + usage.input_tokens
+        invocation.output_tokens = (
+            invocation.output_tokens or 0
+        ) + usage.output_tokens
 
     async def on_tool_start(self, *args: Any, **kwargs: Any) -> None:
         invocation = self._get_invocation()

@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import io
 import json
 import os
 from typing import Any
@@ -13,8 +16,10 @@ import aiobotocore.session
 import pytest
 import pytest_asyncio
 from aiobotocore.response import StreamingBody as AioStreamingBody
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
+from opentelemetry import trace
 from opentelemetry.instrumentation.genai.bedrock.patch import (
     patch_bedrock,
     unpatch_bedrock,
@@ -30,7 +35,17 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from .bedrock_bodies import (
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_REQUEST,
+    LLAMA_MODEL_ID,
+    LLAMA_REQUEST,
+    TITAN_MODEL_ID,
+    TITAN_REQUEST,
+)
 
 MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
 NOVA_MODEL_ID = "amazon.nova-micro-v1:0"
@@ -213,6 +228,96 @@ async def test_async_converse_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture_enabled", [True, False])
+async def test_async_converse_prompt_variables(
+    capture_enabled: bool,
+    async_bedrock_client,
+    span_exporter,
+    request: pytest.FixtureRequest,
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_enabled
+        else "instrument_no_content"
+    )
+    messages = [{"role": "user", "content": [{"text": "Hello"}]}]
+    prompt_variables = {
+        "user_name": {"text": "Alice"},
+        "language": {"text": "French"},
+    }
+    with _stub(
+        async_bedrock_client,
+        "converse",
+        CONVERSE_RESPONSE,
+        modelId=NOVA_MODEL_ID,
+        messages=messages,
+        promptVariables=prompt_variables,
+    ):
+        await async_bedrock_client.converse(
+            modelId=NOVA_MODEL_ID,
+            messages=messages,
+            promptVariables=prompt_variables,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in attrs)
+    if capture_enabled:
+        assert attrs["gen_ai.prompt.variables"] == {
+            "user_name": "Alice",
+            "language": "French",
+        }
+    else:
+        assert "gen_ai.prompt.variables" not in attrs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_enabled", [True, False])
+async def test_async_converse_stream_prompt_variables(
+    capture_enabled: bool,
+    async_bedrock_client,
+    span_exporter,
+    request: pytest.FixtureRequest,
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_enabled
+        else "instrument_no_content"
+    )
+    messages = [{"role": "user", "content": [{"text": "Hello"}]}]
+    prompt_variables = {
+        "user_name": {"text": "Alice"},
+        "language": {"text": "French"},
+    }
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": _MockAsyncEventStream(CONVERSE_STREAM_EVENTS)},
+        modelId=NOVA_MODEL_ID,
+        messages=messages,
+        promptVariables=prompt_variables,
+    ):
+        response = await async_bedrock_client.converse_stream(
+            modelId=NOVA_MODEL_ID,
+            messages=messages,
+            promptVariables=prompt_variables,
+        )
+        chunks = [chunk async for chunk in response["stream"]]
+        assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
+
+    (span,) = span_exporter.get_finished_spans()
+    attrs = span.attributes or {}
+    assert not any(k.startswith("gen_ai.prompt.variable.") for k in attrs)
+    if capture_enabled:
+        assert attrs["gen_ai.prompt.variables"] == {
+            "user_name": "Alice",
+            "language": "French",
+        }
+    else:
+        assert "gen_ai.prompt.variables" not in attrs
+
+
+@pytest.mark.asyncio
 async def test_async_converse_client_error(
     async_bedrock_client,
     instrument_with_content,
@@ -257,6 +362,31 @@ async def test_async_converse_records_cancelled_error(
         spans[0].attributes[ErrorAttributes.ERROR_TYPE]
         == "asyncio.exceptions.CancelledError"
     )
+
+
+class _Pending:
+    def __await__(self):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_async_converse_closed_while_request_is_pending_fails_the_span(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    async def _pending(*_args: Any, **_kwargs: Any) -> Any:
+        await _Pending()
+
+    async_bedrock_client._endpoint.make_request = _pending
+
+    coro = async_bedrock_client.converse(modelId=NOVA_MODEL_ID, messages=[])
+    coro.send(None)
+    coro.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "GeneratorExit"
 
 
 CONVERSE_STREAM_EVENTS = [
@@ -362,7 +492,6 @@ async def test_async_converse_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "converse_stream",
@@ -375,17 +504,59 @@ async def test_async_converse_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["stream"] as stream:
+            with contextlib.closing(response["stream"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert spans[0].status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_converse_stream_async_with_success(
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_converse_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": _MockAsyncEventStream(CONVERSE_STREAM_EVENTS)},
+        modelId=NOVA_MODEL_ID,
+        messages=[],
+    ):
+        stream = (
+            await async_bedrock_client.converse_stream(
+                modelId=NOVA_MODEL_ID, messages=[]
+            )
+        )["stream"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+
+
+@pytest.mark.asyncio
+async def test_async_converse_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -402,7 +573,7 @@ async def test_async_converse_stream_async_with_success(
             modelId=NOVA_MODEL_ID, messages=[]
         )
 
-        async with response["stream"] as stream:
+        with contextlib.closing(response["stream"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(CONVERSE_STREAM_EVENTS)
 
@@ -947,7 +1118,7 @@ async def test_async_invoke_model_stream_success(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 20
+    assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 25
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     assert (
         span.attributes[GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
@@ -997,7 +1168,6 @@ async def test_async_invoke_model_stream_caller_error(
     instrument_with_content,
     span_exporter,
 ) -> None:
-    """A caller-side failure raised inside `async with` before draining."""
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1012,17 +1182,59 @@ async def test_async_invoke_model_stream_caller_error(
         )
 
         with pytest.raises(ValueError, match="caller error"):
-            async with response["body"] as stream:
+            with contextlib.closing(response["body"]) as stream:
                 async for _ in stream:
                     raise ValueError("caller error")
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+    assert spans[0].status.status_code == StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
 
 
 @pytest.mark.asyncio
-async def test_async_invoke_model_stream_async_with_success(
+@pytest.mark.parametrize(
+    "caller_raises", [True, False], ids=["raise", "break"]
+)
+async def test_async_invoke_model_stream_dropped_without_close(
+    caller_raises: bool,
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)},
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        stream = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                modelId=MODEL_ID, body="{}"
+            )
+        )["body"]
+        with (
+            pytest.raises(ValueError, match="caller error")
+            if caller_raises
+            else contextlib.nullcontext()
+        ):
+            async for _ in stream:
+                if caller_raises:
+                    raise ValueError("caller error")
+                break
+        assert span_exporter.get_finished_spans() == ()
+        del stream
+        gc.collect()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_stream_closing_success(
     async_bedrock_client,
     instrument_with_content,
     span_exporter,
@@ -1041,7 +1253,7 @@ async def test_async_invoke_model_stream_async_with_success(
             )
         )
 
-        async with response["body"] as stream:
+        with contextlib.closing(response["body"]) as stream:
             chunks = [chunk async for chunk in stream]
             assert len(chunks) == len(INVOKE_MODEL_STREAM_EVENTS)
 
@@ -1302,3 +1514,192 @@ async def test_async_invoke_model_embedding_abandoned_body(
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description == "abandoned stream"
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+
+
+def _current_span_id() -> int:
+    return trace.get_current_span().get_span_context().span_id
+
+
+def _record_current_span_on_call(client: Any, operation: str) -> list[int]:
+    seen: list[int] = []
+
+    def hook(**_kwargs: Any) -> None:
+        seen.append(_current_span_id())
+
+    # Stubber short-circuits before-call, so hook an earlier per-call event.
+    client.meta.events.register(
+        f"before-parameter-build.bedrock-runtime.{operation}", hook
+    )
+    return seen
+
+
+class _RecordingAsyncEventStream(_MockAsyncEventStream):
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        super().__init__(events)
+        self.seen: list[int] = []
+
+    async def __anext__(self) -> dict[str, Any]:
+        self.seen.append(_current_span_id())
+        return await super().__anext__()
+
+
+@pytest.mark.asyncio
+async def test_async_converse_stream_span_is_not_current_between_reads(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    seen = _record_current_span_on_call(async_bedrock_client, "ConverseStream")
+    stream = _RecordingAsyncEventStream(CONVERSE_STREAM_EVENTS)
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": stream},
+        modelId=NOVA_MODEL_ID,
+        messages=[],
+    ):
+        response = await async_bedrock_client.converse_stream(
+            modelId=NOVA_MODEL_ID, messages=[]
+        )
+        assert not trace.get_current_span().get_span_context().is_valid
+        async for _ in response["stream"]:
+            assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
+    assert set(stream.seen) == {span.context.span_id}
+
+
+class _RecordingHTTPContent(_FakeHTTPContent):
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.seen: list[int] = []
+
+    async def read(self, n: int = -1) -> bytes:
+        self.seen.append(_current_span_id())
+        return await super().read(n)
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_body_read_runs_under_the_span(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    seen = _record_current_span_on_call(async_bedrock_client, "InvokeModel")
+    payload = _anthropic_body()
+    http_response = _FakeHTTPResponse(payload)
+    content = _RecordingHTTPContent(payload)
+    http_response.content = content
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": AioStreamingBody(http_response, len(payload)),
+        },
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = await async_bedrock_client.invoke_model(
+            modelId=MODEL_ID, body="{}"
+        )
+        assert not trace.get_current_span().get_span_context().is_valid
+        assert await response["body"].read() == payload
+        assert not trace.get_current_span().get_span_context().is_valid
+
+    (span,) = span_exporter.get_finished_spans()
+    assert seen == [span.context.span_id]
+    assert content.seen
+    assert set(content.seen) == {span.context.span_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
+async def test_async_invoke_model_records_the_file_like_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """Request attributes come from the body the async client's SDK read."""
+    response = await async_bedrock_client.invoke_model(
+        modelId=ANTHROPIC_MODEL_ID,
+        body=io.BytesIO(ANTHROPIC_REQUEST),
+    )
+    await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_file_like_body_attributes_are_recorded_stream")
+async def test_async_invoke_model_stream_records_the_file_like_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The async streaming API records the request attributes too."""
+    response = await async_bedrock_client.invoke_model_with_response_stream(
+        modelId=LLAMA_MODEL_ID,
+        body=io.BytesIO(LLAMA_REQUEST),
+    )
+    async for _ in response["body"]:
+        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 10
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_embedding_request_body_is_recorded")
+async def test_async_embedding_request_body_is_recorded(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """The async client reads the embedding body the same way."""
+    response = await async_bedrock_client.invoke_model(
+        modelId=TITAN_MODEL_ID,
+        body=io.BytesIO(TITAN_REQUEST),
+    )
+    await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 512
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_a_failed_call_keeps_the_provider_error_and_the_body"
+)
+async def test_async_invoke_model_keeps_the_provider_error_and_the_body(
+    async_bedrock_client,
+    instrument_with_content,
+    span_exporter,
+) -> None:
+    """A failed call keeps the provider's error and still extracts."""
+    with pytest.raises(ClientError) as raised:
+        await async_bedrock_client.invoke_model(
+            modelId=ANTHROPIC_MODEL_ID,
+            body=io.BytesIO(ANTHROPIC_REQUEST),
+        )
+
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is trace.StatusCode.ERROR
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3

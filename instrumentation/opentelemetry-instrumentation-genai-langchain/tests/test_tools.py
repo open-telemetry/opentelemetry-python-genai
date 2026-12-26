@@ -14,7 +14,7 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langchain_core.tools import Tool, tool
+from langchain_core.tools import StructuredTool, Tool, ToolException, tool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from tests._api import FakeChatModel as _ToolChatModel
 from tests._api import invoke as _invoke
@@ -27,7 +27,8 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     prepare_tool_definitions,
 )
 from opentelemetry.instrumentation.genai.langchain.version import __version__
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -411,11 +412,10 @@ async def test_tool_invocation(
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_ID not in attrs
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         arguments = attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_ARGUMENTS]
-        assert isinstance(arguments, str)
-        assert json.loads(arguments) == {"a": 3, "b": 4}
+        assert arguments == {"a": 3, "b": 4}
         captured_result = attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
-        assert captured_result == "12"
-        assert type(captured_result) is str
+        assert captured_result == ("12" if with_call_id else 12)
+        assert type(captured_result) is (str if with_call_id else int)
     else:
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_ARGUMENTS not in attrs
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT not in attrs
@@ -448,9 +448,8 @@ async def test_tool_string_input(
     assert attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_ID] == "call_lookup"
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         arguments = attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_ARGUMENTS]
-        assert isinstance(arguments, str)
         assert arguments == (
-            '{"city":"Berlin"}' if value.startswith("{") else value
+            {"city": "Berlin"} if value.startswith("{") else value
         )
         assert attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT] == "Sunny"
     else:
@@ -521,14 +520,17 @@ async def test_tool_structured_arguments_and_result(
             gen_ai_attributes.GEN_AI_TOOL_CALL_ARGUMENTS
         ]
         captured_result = attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
-        assert isinstance(captured_arguments, str)
-        assert isinstance(captured_result, str)
-        assert json.loads(captured_arguments) == arguments
-        assert json.loads(captured_result) == output
+        assert captured_arguments == arguments
         if with_call_id and isinstance(result.content, str):
             assert captured_result == result.content
+        elif isinstance(output, dict):
+            assert captured_result == {
+                "status": "ok",
+                "items": (1, 2, 3),
+                "meta": {"count": 3},
+            }
         else:
-            assert captured_result == json.dumps(output, separators=(",", ":"))
+            assert list(captured_result) == output
     else:
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_ARGUMENTS not in attrs
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT not in attrs
@@ -537,20 +539,12 @@ async def test_tool_structured_arguments_and_result(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("output", "expected_result"),
-    [
-        ("answer", "answer"),
-        ("", ""),
-        (0, "0"),
-        (1.5, "1.5"),
-        (False, "false"),
-        (None, None),
-    ],
+    "output",
+    ["answer", "", 0, 1.5, False, None],
 )
 async def test_tool_raw_scalar_result(
     asynchronous: bool,
     output: str | float | bool | None,
-    expected_result: str | None,
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
@@ -572,8 +566,8 @@ async def test_tool_raw_scalar_result(
         and output is not None
     ):
         captured_result = attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
-        assert captured_result == expected_result
-        assert type(captured_result) is str
+        assert captured_result == output
+        assert type(captured_result) is type(output)
     else:
         assert gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT not in attrs
 
@@ -603,6 +597,160 @@ async def test_tool_error(
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes is not None
     assert span.attributes[error_attributes.ERROR_TYPE] == error_type.__name__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_handle_tool_error_result_sets_error_status_and_keeps_result(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    log_exporter: InMemoryLogRecordExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    def _get_forecast(location: str) -> str:
+        """Get the weather forecast for a location."""
+        raise ToolException(f"Forecast is not available for {location}")
+
+    get_forecast = StructuredTool.from_function(
+        _get_forecast, name="get_forecast", handle_tool_error=True
+    )
+    tool_call = {
+        "type": "tool_call",
+        "name": "get_forecast",
+        "id": "call_forecast",
+        "args": {"location": "Seattle"},
+    }
+
+    result = await _invoke(get_forecast, tool_call, asynchronous)
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+
+    span = _tool_span(span_exporter, "get_forecast")
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    attrs = span.attributes
+    assert attrs is not None
+    assert (
+        attrs[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert isinstance(attrs[error_attributes.ERROR_TYPE], str)
+    assert attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_ID] == "call_forecast"
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert (
+            attrs[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
+            == "Forecast is not available for Seattle"
+        )
+    else:
+        assert gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT not in attrs
+
+    metrics_data = metric_reader.get_metrics_data()
+    tool_metric = next(
+        metric
+        for rm in metrics_data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "gen_ai.execute_tool.duration"
+    )
+    assert (
+        tool_metric.data.data_points[0].attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    assert [
+        log
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name == "gen_ai.execute_tool.exception"
+    ] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_direct_error_tool_message_and_non_tool_message_status(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    @tool
+    def return_error_message() -> ToolMessage:
+        """Return an error ToolMessage directly."""
+        return ToolMessage(
+            content="quota exceeded",
+            tool_call_id="call_quota",
+            status="error",
+        )
+
+    class _CustomStatusResult:
+        status = "error"
+
+    @tool
+    def return_custom_object() -> object:
+        """Return a non-ToolMessage object that happens to have status='error'."""
+        return _CustomStatusResult()
+
+    await _invoke(return_error_message, {}, asynchronous)
+    await _invoke(return_custom_object, {}, asynchronous)
+
+    error_span = _tool_span(span_exporter, "return_error_message")
+    assert error_span.status.status_code is StatusCode.ERROR
+    assert error_span.attributes is not None
+    assert (
+        error_span.attributes[error_attributes.ERROR_TYPE]
+        == error_attributes.ErrorTypeValues.OTHER.value
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert (
+            error_span.attributes[gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT]
+            == "quota exceeded"
+        )
+    else:
+        assert (
+            gen_ai_attributes.GEN_AI_TOOL_CALL_RESULT
+            not in error_span.attributes
+        )
+
+    custom_span = _tool_span(span_exporter, "return_custom_object")
+    assert custom_span.status.status_code is StatusCode.UNSET
+    assert custom_span.attributes is not None
+    assert error_attributes.ERROR_TYPE not in custom_span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_error_preserves_conversation_id_from_metadata(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    error = ValueError("tool failed")
+
+    @tool
+    def failing_tool(value: str) -> str:
+        """Fail after receiving conversation metadata."""
+        raise error
+
+    with pytest.raises(ValueError) as raised:
+        await _invoke(
+            failing_tool,
+            {"value": "bad input"},
+            asynchronous,
+            config={"metadata": {"thread_id": "conv-tool-error"}},
+        )
+    assert raised.value is error
+
+    span = _tool_span(span_exporter, "failing_tool")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
+    assert span.attributes[error_attributes.ERROR_TYPE] == "ValueError"
+    assert (
+        span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID]
+        == "conv-tool-error"
+    )
+    assert isinstance(
+        span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID], str
+    )
 
 
 @pytest.mark.asyncio
@@ -649,7 +797,12 @@ async def test_tool_parents_to_workflow_instead_of_ambient_span(
     assert tool_span.parent.span_id != ambient_span.context.span_id
     assert tool_span.context.trace_id == workflow_span.context.trace_id
     assert tool_span.attributes is not None
-    assert gen_ai_attributes.GEN_AI_CONVERSATION_ID not in tool_span.attributes
+    assert (
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID] == "t1"
+    )
+    assert isinstance(
+        tool_span.attributes[gen_ai_attributes.GEN_AI_CONVERSATION_ID], str
+    )
 
 
 @pytest.mark.asyncio
@@ -790,6 +943,8 @@ async def test_chat_tool_definitions(
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
 ) -> None:
+    from opentelemetry.test_util_genai.content import get_content_attribute
+
     model = _ToolChatModel(responses=[_model_response()])
     function = convert_to_openai_function(multiply)
     if definitions_key == "tools":
@@ -808,9 +963,9 @@ async def test_chat_tool_definitions(
     attrs = span.attributes
     assert attrs is not None
     if definitions_key and content_capture == ContentCapturingMode.SPAN_ONLY:
-        definitions = attrs[gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS]
-        assert isinstance(definitions, str)
-        assert json.loads(definitions) == [{"type": "function", **function}]
+        assert get_content_attribute(
+            attrs, gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
+        ) == [{"type": "function", **function}]
     else:
         assert gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS not in attrs
 
@@ -855,11 +1010,11 @@ async def test_chat_tool_call_requests(
     assert attrs is not None
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         messages = attrs[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES]
-        assert isinstance(messages, str)
-        (message,) = json.loads(messages)
+        assert isinstance(messages, tuple)
+        (message,) = messages
         assert message["role"] == "assistant"
         assert message["finish_reason"] == finish_reason
-        assert message["parts"] == [
+        assert list(message["parts"]) == [
             {
                 "type": "tool_call",
                 "id": call["id"],

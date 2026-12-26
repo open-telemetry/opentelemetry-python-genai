@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import json
+import base64
+import os
 from importlib.metadata import version as _pkg_version
 from typing import Optional
 
+import botocore.session
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -36,7 +38,6 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -72,6 +73,14 @@ def _langchain_openai_version() -> tuple:
 # cannot hold on those versions.
 _supports_reasoning_token_details = _langchain_openai_version() >= (0, 2, 1)
 _supports_responses_api = _langchain_openai_version() >= (1, 3, 0)
+# Older botocore drops serviceTier from the parsed Converse response.
+_botocore_parses_service_tier = (
+    "serviceTier"
+    in botocore.session.get_session()
+    .get_service_model("bedrock-runtime")
+    .operation_model("Converse")
+    .output_shape.members
+)
 # langchain-openai prefixes token detail keys with the service tier (e.g.
 # ``flex_reasoning``) from 1.0.0 onward.
 _supports_service_tier_token_details = _langchain_openai_version() >= (1, 0, 0)
@@ -81,9 +90,10 @@ _REAL_PNG_B64 = (
     "QQ0AIAwAsSnZG4lInJxJwMRICGlyAvq9yF1PFUBAQEBAQBdAXWskICAgICAg"
     "ICAgICAgIOcKBAQEBPQd6ACUHHNEU5qggAAAAABJRU5ErkJggg=="
 )
+_REAL_PNG_BYTES = base64.b64decode(_REAL_PNG_B64)
 
 # An Anthropic Files API image reference. Pinned to the recorded cassette.
-_ANTHROPIC_FILE_ID = "file_011CNhaGCM5eyZmDsFmQJVQe"
+_ANTHROPIC_FILE_ID = "file_01Y2U724wHRo2D9zsfYpvQhK"
 
 
 @pytest.mark.skipif(
@@ -123,9 +133,11 @@ def test_chat_openai_prompt_template(
         chat_span.attributes[gen_ai_attributes.GEN_AI_PROMPT_NAME]
         == "weather_prompt"
     )
-    assert (
-        chat_span.attributes["gen_ai.prompt.variable.question"]
-        == "What's the weather like in Seattle?"
+    assert chat_span.attributes["gen_ai.prompt.variables"] == {
+        "question": "What's the weather like in Seattle?",
+    }
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in chat_span.attributes
     )
 
 
@@ -168,12 +180,14 @@ async def test_async_prompt_template_propagates_prompt_context(
         == "weather_prompt"
     )
     if capture_content == "SPAN_ONLY":
-        assert (
-            chat_span.attributes["gen_ai.prompt.variable.question"]
-            == "What's the weather like in Seattle?"
-        )
+        assert chat_span.attributes["gen_ai.prompt.variables"] == {
+            "question": "What's the weather like in Seattle?",
+        }
     else:
-        assert "gen_ai.prompt.variable.question" not in chat_span.attributes
+        assert "gen_ai.prompt.variables" not in chat_span.attributes
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in chat_span.attributes
+    )
 
 
 def test_prompt_template_accepts_scalar_input(
@@ -201,7 +215,64 @@ def test_prompt_template_accepts_scalar_input(
         if span.attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
         == "chat"
     )
-    assert chat_span.attributes["gen_ai.prompt.variable.name"] == "Ada"
+    assert chat_span.attributes["gen_ai.prompt.variables"] == {"name": "Ada"}
+
+
+def test_prompt_template_preserves_structured_variables(
+    span_exporter,
+    log_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+):
+    model = FakeMessagesListChatModel(responses=[AIMessage(content="Done.")])
+    prompt = PromptTemplate.from_template(
+        "Count={count}, enabled={enabled}, tags={tags}, meta={meta}"
+    )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture="SPAN_AND_EVENT",
+    ):
+        response = (prompt | model).invoke(
+            {
+                "count": 3,
+                "enabled": True,
+                "tags": ["a", "b"],
+                "meta": {"lang": "en"},
+            },
+            config={"metadata": {"ls_model_name": "test-chat-model"}},
+        )
+
+    assert response.content == "Done."
+    expected = {
+        "count": 3,
+        "enabled": True,
+        "tags": ("a", "b"),
+        "meta": {"lang": "en"},
+    }
+    chat_span = next(
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
+        == "chat"
+    )
+    assert chat_span.attributes["gen_ai.prompt.variables"] == expected
+    assert (
+        type(chat_span.attributes["gen_ai.prompt.variables"]["count"]) is int
+    )
+    assert chat_span.attributes["gen_ai.prompt.variables"]["enabled"] is True
+
+    event = next(
+        log.log_record
+        for log in log_exporter.get_finished_logs()
+        if log.log_record.event_name
+        == "gen_ai.client.inference.operation.details"
+    )
+    assert event.attributes["gen_ai.prompt.variables"] == expected
 
 
 def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
@@ -238,7 +309,10 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         == "chat"
     )
     assert gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES in chat_span.attributes
-    assert "gen_ai.prompt.variable.value" not in chat_span.attributes
+    assert "gen_ai.prompt.variables" not in chat_span.attributes
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in chat_span.attributes
+    )
     assert (
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
         in chat_span.attributes
@@ -252,7 +326,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
         for scope_metrics in resource_metrics.scope_metrics
         for metric in scope_metrics.metrics
     }
-    assert gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION in metric_names
+    assert "gen_ai.client.inference.duration" in metric_names
 
 
 @pytest.mark.skipif(
@@ -298,11 +372,117 @@ def test_chat_openai_chat_prompt_template(
         chat_span.attributes[gen_ai_attributes.GEN_AI_PROMPT_NAME]
         == "weather_chat_prompt"
     )
-    assert (
-        chat_span.attributes["gen_ai.prompt.variable.question"]
-        == "What's the weather like in Seattle?"
+    assert chat_span.attributes["gen_ai.prompt.variables"] == {
+        "question": "What's the weather like in Seattle?",
+        "style": "concise",
+    }
+    assert not any(
+        k.startswith("gen_ai.prompt.variable.") for k in chat_span.attributes
     )
-    assert chat_span.attributes["gen_ai.prompt.variable.style"] == "concise"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+@pytest.mark.parametrize(
+    "token_usage",
+    [
+        pytest.param(None, id="provider-usage"),
+        pytest.param(
+            {"prompt_tokens": 0, "completion_tokens": 0},
+            id="zero",
+        ),
+        pytest.param({"prompt_tokens": 11}, id="input-only"),
+        pytest.param({"completion_tokens": 7}, id="output-only"),
+        pytest.param({}, id="missing"),
+    ],
+)
+async def test_chat_openai_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    token_usage,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_openai_gpt_3_5_turbo_model,
+    vcr,
+    monkeypatch,
+):
+    create_chat_result = ChatOpenAI._create_chat_result
+
+    def without_message_usage(self, response, generation_info=None):
+        result = create_chat_result(self, response, generation_info)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        if token_usage is not None:
+            result.llm_output["token_usage"] = token_usage
+        return result
+
+    monkeypatch.setattr(
+        ChatOpenAI, "_create_chat_result", without_message_usage
+    )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        with vcr.use_cassette(
+            _openai_cassette_name(
+                chat_openai_gpt_3_5_turbo_model,
+                "test_chat_openai_gpt_3_5_turbo_model_llm_call",
+            )
+        ):
+            response = (
+                await chat_openai_gpt_3_5_turbo_model.ainvoke(messages)
+                if asynchronous
+                else chat_openai_gpt_3_5_turbo_model.invoke(messages)
+            )
+    assert response.content == "The capital of France is Paris."
+    assert response.usage_metadata is None
+
+    usage = response.response_metadata["token_usage"]
+    expected = {
+        "input": usage.get("prompt_tokens"),
+        "output": usage.get("completion_tokens"),
+    }
+    (span,) = span_exporter.get_finished_spans()
+    for attribute, count in (
+        (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, expected["input"]),
+        (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, expected["output"]),
+    ):
+        if count is None:
+            assert attribute not in span.attributes
+        else:
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    expected_metrics = {
+        f"gen_ai.client.inference.operation.{direction}_tokens": (
+            1,
+            0 if count is None else count,
+        )
+        for direction, count in expected.items()
+    }
+    points = [
+        (metric.name, (point.count, point.sum))
+        for resource in metrics_data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
+    ]
+    assert sorted(points) == sorted(expected_metrics.items())
 
 
 # span_exporter, metric_reader, log_exporter, start_instrumentation, chat_openai_gpt_3_5_turbo_model are coming from fixtures defined in conftest.py
@@ -362,11 +542,20 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call(
     assert len(resource_metrics) == 1
 
     metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 2
+    assert {metric.name for metric in metrics} == {
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
+    }
     for metric in metrics:
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION:
+        if metric.name == "gen_ai.client.inference.duration":
             assert_duration_metric(metric, spans[0])
-        if metric.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE:
+        if metric.name in (
+            "gen_ai.client.inference.operation.input_tokens",
+            "gen_ai.client.inference.operation.output_tokens",
+        ):
             assert_token_usage_metric(metric, spans[0])
 
     # verify logs
@@ -448,10 +637,26 @@ def test_chat_openai_gpt_3_5_turbo_model_llm_call_with_error(
     assert metrics_data is not None
     resource_metrics = metrics_data.resource_metrics
     assert len(resource_metrics) == 1
-    metrics = resource_metrics[0].scope_metrics[0].metrics
-    assert len(metrics) == 1
-    assert metrics[0].name == gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
-    assert_duration_metric_when_error(metrics[0], spans[0])
+    metrics = {
+        metric.name: metric
+        for metric in resource_metrics[0].scope_metrics[0].metrics
+    }
+    token_histograms = (
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+    )
+    assert set(metrics) == {
+        "gen_ai.client.inference.duration",
+        *token_histograms,
+    }
+    assert_duration_metric_when_error(
+        metrics["gen_ai.client.inference.duration"], spans[0]
+    )
+    for name in token_histograms:
+        (point,) = metrics[name].data.data_points
+        assert point.count == 1
+        assert point.sum == 0
+        assert point.attributes[error_attributes.ERROR_TYPE] == error_type
 
     # verify logs: the operation details event and the exception event
     logs = log_exporter.get_finished_logs()
@@ -532,13 +737,17 @@ def test_chat_openai_multimodal_image_llm_call(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
     )
     assert input_message is not None
-    assert '"role":"user"' in input_message
-    assert '"type":"text"' in input_message
-    assert '"content":"What is in this image?"' in input_message
-    assert '"type":"blob"' in input_message
-    assert '"modality":"image"' in input_message
-    assert '"mime_type":"image/png"' in input_message
-    assert _REAL_PNG_B64 in input_message
+    assert input_message[0]["role"] == "user"
+    assert input_message[0]["parts"][0] == {
+        "type": "text",
+        "content": "What is in this image?",
+    }
+    assert input_message[0]["parts"][1] == {
+        "type": "blob",
+        "modality": "image",
+        "mime_type": "image/png",
+        "content": _REAL_PNG_BYTES,
+    }
 
 
 def test_chat_openai_standard_image_block_llm_call(
@@ -599,32 +808,26 @@ def test_chat_openai_standard_image_block_llm_call(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
     )
     assert input_message is not None
-    assert '"type":"blob"' in input_message
-    assert '"modality":"image"' in input_message
-    assert '"mime_type":"image/png"' in input_message
-    assert _REAL_PNG_B64 in input_message
+    assert input_message[0]["parts"][1] == {
+        "type": "blob",
+        "modality": "image",
+        "mime_type": "image/png",
+        "content": _REAL_PNG_BYTES,
+    }
 
 
 # span_exporter, start_instrumentation, us_amazon_nova_lite_v1_0 are coming from fixtures defined in conftest.py
 def test_us_amazon_nova_lite_v1_0_bedrock_llm_call(
     span_exporter, start_instrumentation, us_amazon_nova_lite_v1_0, vcr
 ):
-    is_old_bedrock = not getattr(
-        us_amazon_nova_lite_v1_0, "beta_use_converse_api", False
-    )
-
-    cassette_name = (
-        "test_us_amazon_nova_lite_v1_0_bedrock_llm_call_old.yaml"
-        if is_old_bedrock
-        else "test_us_amazon_nova_lite_v1_0_bedrock_llm_call.yaml"
-    )
-
     messages = [
         SystemMessage(content="You are a helpful assistant!"),
         HumanMessage(content="What is the capital of France?"),
     ]
 
-    with vcr.use_cassette(cassette_name):
+    with vcr.use_cassette(
+        "test_us_amazon_nova_lite_v1_0_bedrock_llm_call.yaml"
+    ):
         result = us_amazon_nova_lite_v1_0.invoke(messages)
 
     assert result.content.find("The capital of France is Paris") != -1
@@ -636,6 +839,29 @@ def test_us_amazon_nova_lite_v1_0_bedrock_llm_call(
         print(f"span: {span}")
         print(f"span attributes: {span.attributes}")
     assert_bedrock_completion_attributes(spans[0], result)
+    assert spans[0].attributes.get("gen_ai.response.service_tier") == (
+        "default" if _botocore_parses_service_tier else None
+    )
+
+
+@pytest.mark.vcr()
+def test_meta_llama3_8b_instruct_bedrock_llm_call(
+    span_exporter, start_instrumentation, meta_llama3_8b_instruct
+):
+    messages = [
+        SystemMessage(content="You are a helpful assistant!"),
+        HumanMessage(content="What is the capital of France?"),
+    ]
+
+    result = meta_llama3_8b_instruct.invoke(messages)
+
+    assert "Paris" in result.content
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert_bedrock_completion_attributes(
+        spans[0], result, model="meta.llama3-8b-instruct-v1:0"
+    )
 
 
 @pytest.mark.vcr()
@@ -649,7 +875,7 @@ def test_chat_anthropic_claude_sonnet_llm_call(
 
     result = chat_anthropic_claude_sonnet.invoke(messages)
 
-    assert result.content.find("The capital of France is Paris") != -1
+    assert "Paris" in result.content
 
     # verify spans
     spans = span_exporter.get_finished_spans()
@@ -657,13 +883,33 @@ def test_chat_anthropic_claude_sonnet_llm_call(
     span = spans[0]
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MODEL)
-        == "claude-sonnet-4-5"
+        == "claude-sonnet-5-5"
     )
 
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS)
         == 1024
     )
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
+
+
+@pytest.mark.vcr()
+def test_chat_anthropic_model_kwargs_service_tier(
+    span_exporter, start_instrumentation, chat_anthropic_claude_sonnet
+):
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model_kwargs": {"service_tier": "standard_only"}}
+    )
+    llm.invoke(
+        [
+            SystemMessage(content="You are a helpful assistant!"),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "standard_only"
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
 
 
 @pytest.mark.vcr()
@@ -691,7 +937,7 @@ def test_chat_anthropic_claude_sonnet_tool_call(
     span = spans[0]
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MODEL)
-        == "claude-sonnet-4-5"
+        == "claude-sonnet-5-5"
     )
     assert span.attributes.get(
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
@@ -769,20 +1015,21 @@ def test_chat_openai_legacy_function_call(
         gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert '"type":"tool_call"' in output_messages
-    assert '"name":"get_current_weather"' in output_messages
-    assert '"location":"Paris"' in output_messages
+    tool_call_part = output_messages[0]["parts"][0]
+    assert tool_call_part["type"] == "tool_call"
+    assert tool_call_part["name"] == "get_current_weather"
+    assert tool_call_part["arguments"] == {"location": "Paris"}
 
     tool_definitions = span.attributes.get(
         gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
     )
     assert tool_definitions is not None
-    assert '"name":"get_current_weather"' in tool_definitions
+    assert tool_definitions[0]["name"] == "get_current_weather"
     assert (
-        '"description":"Get the current weather in a given location."'
-        in tool_definitions
+        tool_definitions[0]["description"]
+        == "Get the current weather in a given location."
     )
-    assert '"location"' in tool_definitions
+    assert "location" in tool_definitions[0]["parameters"]["properties"]
 
 
 @pytest.mark.vcr()
@@ -825,20 +1072,24 @@ def test_chat_anthropic_multimodal_image_llm_call(
     span = spans[0]
 
     assert span.attributes.get(gen_ai_attributes.GEN_AI_REQUEST_MODEL) == (
-        "claude-sonnet-4-5"
+        "claude-sonnet-5-5"
     )
 
     input_message = span.attributes.get(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
     )
     assert input_message is not None
-    assert '"role":"user"' in input_message
-    assert '"type":"text"' in input_message
-    assert '"content":"What is in this image?"' in input_message
-    assert '"type":"blob"' in input_message
-    assert '"modality":"image"' in input_message
-    assert '"mime_type":"image/png"' in input_message
-    assert _REAL_PNG_B64 in input_message
+    assert input_message[0]["role"] == "user"
+    assert input_message[0]["parts"][0] == {
+        "type": "text",
+        "content": "What is in this image?",
+    }
+    assert input_message[0]["parts"][1] == {
+        "type": "blob",
+        "modality": "image",
+        "mime_type": "image/png",
+        "content": _REAL_PNG_BYTES,
+    }
 
 
 @pytest.mark.vcr()
@@ -882,10 +1133,15 @@ def test_chat_anthropic_file_ref_image_llm_call(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
     )
     assert input_message is not None
-    assert '"content":"What is in this image?"' in input_message
-    assert '"type":"file"' in input_message
-    assert '"modality":"image"' in input_message
-    assert f'"file_id":"{_ANTHROPIC_FILE_ID}"' in input_message
+    assert input_message[0]["parts"][0] == {
+        "type": "text",
+        "content": "What is in this image?",
+    }
+    assert input_message[0]["parts"][1] == {
+        "type": "file",
+        "modality": "image",
+        "file_id": _ANTHROPIC_FILE_ID,
+    }
 
 
 @pytest.mark.skipif(
@@ -928,16 +1184,25 @@ def test_chat_openai_responses_api_input_image_llm_call(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert (
+        spans[0].attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
+        == "gpt-4o-2024-11-20"
+    )
 
     input_message = spans[0].attributes.get(
         gen_ai_attributes.GEN_AI_INPUT_MESSAGES
     )
     assert input_message is not None
-    assert '"content":"What is in this image?"' in input_message
-    assert '"type":"blob"' in input_message
-    assert '"modality":"image"' in input_message
-    assert '"mime_type":"image/png"' in input_message
-    assert _REAL_PNG_B64 in input_message
+    assert input_message[0]["parts"][0] == {
+        "type": "text",
+        "content": "What is in this image?",
+    }
+    assert input_message[0]["parts"][1] == {
+        "type": "blob",
+        "modality": "image",
+        "mime_type": "image/png",
+        "content": _REAL_PNG_BYTES,
+    }
 
 
 def test_chat_openai_legacy_function_call_no_content_omits_tool_definitions(
@@ -996,7 +1261,7 @@ def test_gemini(span_exporter, start_instrumentation, gemini, vcr):
     with vcr.use_cassette(_gemini_cassette_name("test_gemini")):
         result = gemini.invoke(messages)
 
-    assert result.content.find("The capital of France is **Paris**") != -1
+    assert "Paris" in result.content
 
     # verify spans
     spans = span_exporter.get_finished_spans()
@@ -1079,12 +1344,8 @@ def test_chat_model_preserves_input_and_output_message_names(
         model.invoke([HumanMessage(content="Hi!", name="user_alice")])
 
     (span,) = span_exporter.get_finished_spans()
-    input_messages = json.loads(
-        span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES]
-    )
-    output_messages = json.loads(
-        span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES]
-    )
+    input_messages = span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES]
+    output_messages = span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES]
 
     assert len(input_messages) == 1
     assert input_messages[0]["name"] == "user_alice"
@@ -1147,8 +1408,8 @@ def test_chat_anthropic_captures_top_k(
     logger_provider,
 ):
     model = ChatAnthropic(
-        model="claude-sonnet-4-5",
-        api_key="test_key",
+        model="claude-haiku-4-5",
+        api_key=os.getenv("ANTHROPIC_API_KEY", "test_key"),
         max_tokens=32,
         top_k=40,
     )
@@ -1261,17 +1522,26 @@ def assert_openai_completion_attributes(
     if verify_content:
         input_message = attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES]
         assert input_message is not None
-        assert '"role":"system"' in input_message
-        assert '"content":"You are a helpful assistant!"' in input_message
-        assert '"role":"user"' in input_message
-        assert '"content":"What is the capital of France?"' in input_message
+        assert input_message[0]["role"] == "system"
+        assert input_message[0]["parts"][0] == {
+            "type": "text",
+            "content": "You are a helpful assistant!",
+        }
+        assert input_message[1]["role"] == "user"
+        assert input_message[1]["parts"][0] == {
+            "type": "text",
+            "content": "What is the capital of France?",
+        }
 
         # Assert output message
         output_message = attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES]
         assert output_message is not None
-        assert '"role":"assistant"' in output_message
-        assert '"content":"The capital of France is Paris."' in output_message
-        assert '"finish_reason":"stop"' in output_message
+        assert output_message[0]["role"] == "assistant"
+        assert output_message[0]["parts"][0] == {
+            "type": "text",
+            "content": "The capital of France is Paris.",
+        }
+        assert output_message[0]["finish_reason"] == "stop"
     else:
         assert gen_ai_attributes.GEN_AI_INPUT_MESSAGES not in attributes
         assert gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES not in attributes
@@ -1312,10 +1582,16 @@ def assert_openai_completion_attributes_with_error(
     if verify_content:
         input_message = attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES]
         assert input_message is not None
-        assert '"role":"system"' in input_message
-        assert '"content":"You are a helpful assistant!"' in input_message
-        assert '"role":"user"' in input_message
-        assert '"content":"What is the capital of France?"' in input_message
+        assert input_message[0]["role"] == "system"
+        assert input_message[0]["parts"][0] == {
+            "type": "text",
+            "content": "You are a helpful assistant!",
+        }
+        assert input_message[1]["role"] == "user"
+        assert input_message[1]["parts"][0] == {
+            "type": "text",
+            "content": "What is the capital of France?",
+        }
 
         # Assert output message
         assert gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES not in attributes
@@ -1326,14 +1602,13 @@ def assert_openai_completion_attributes_with_error(
 
 
 def assert_bedrock_completion_attributes(
-    span: ReadableSpan, response: Optional
+    span: ReadableSpan,
+    response: Optional,
+    model: str = "us.amazon.nova-lite-v1:0",
 ):
-    assert span.name == "chat us.amazon.nova-lite-v1:0"
+    assert span.name == f"chat {model}"
     assert span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME] == "chat"
-    assert (
-        span.attributes[gen_ai_attributes.GEN_AI_REQUEST_MODEL]
-        == "us.amazon.nova-lite-v1:0"
-    )
+    assert span.attributes[gen_ai_attributes.GEN_AI_REQUEST_MODEL] == model
 
     assert span.attributes["gen_ai.provider.name"] == "aws.bedrock"
     assert span.attributes[gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS] == 100
@@ -1366,11 +1641,11 @@ def assert_gemini_completion_attributes(
     span: ReadableSpan, response: Optional
 ):
     assert span is not None
-    assert span.name == "chat gemini-2.5-pro"
+    assert span.name == "chat gemini-2.5-flash"
     assert span.attributes[gen_ai_attributes.GEN_AI_OPERATION_NAME] == "chat"
     assert (
         span.attributes[gen_ai_attributes.GEN_AI_REQUEST_MODEL]
-        == "gemini-2.5-pro"
+        == "gemini-2.5-flash"
     )
     assert span.attributes["gen_ai.provider.name"] == "gcp.gen_ai"
 
@@ -1413,7 +1688,10 @@ def assert_duration_metric(metric, parent_span):
 
 
 def assert_duration_metric_attributes(attributes, parent_span):
-    assert len(attributes) == 4
+    # Older langchain-openai doesn't surface the response service tier.
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1463,11 +1741,11 @@ def assert_duration_metric_attributes_when_error(attributes, parent_span):
 
 def assert_token_usage_metric(metric, parent_span):
     assert metric is not None
-    assert len(metric.data.data_points) == 2
+    assert len(metric.data.data_points) == 1
 
     assert metric.data.data_points[0].sum > 0
     assert_token_usage_metric_attributes(
-        metric.data.data_points[0].attributes, parent_span, "input"
+        metric.data.data_points[0].attributes, parent_span
     )
     assert_exemplars(
         metric.data.data_points[0].exemplars,
@@ -1475,19 +1753,11 @@ def assert_token_usage_metric(metric, parent_span):
         parent_span,
     )
 
-    assert metric.data.data_points[1].sum > 0
-    assert_token_usage_metric_attributes(
-        metric.data.data_points[1].attributes, parent_span, "output"
-    )
-    assert_exemplars(
-        metric.data.data_points[1].exemplars,
-        metric.data.data_points[1].sum,
-        parent_span,
-    )
 
-
-def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
-    assert len(attributes) == 5
+def assert_token_usage_metric_attributes(attributes, parent_span):
+    service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
+    assert attributes.get("gen_ai.response.service_tier") == service_tier
+    assert len(attributes) == (4 if service_tier is None else 5)
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1501,7 +1771,8 @@ def assert_token_usage_metric_attributes(attributes, parent_span, token_type):
         attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == parent_span.attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
     )
-    assert attributes.get(gen_ai_attributes.GEN_AI_TOKEN_TYPE) == token_type
+    assert "gen_ai.token.type" not in attributes
+    assert "gen_ai.token.modality" not in attributes
 
 
 def assert_exemplars(exemplars, datapoint_sum, parent_span):
@@ -1690,8 +1961,8 @@ def test_chat_anthropic_claude_sonnet_stop_sequences_constructor_fallback(
     span_exporter, start_instrumentation
 ):
     model = ChatAnthropic(
-        model="claude-sonnet-4-5",
-        api_key="test_key",
+        model="claude-sonnet-5-5",
+        api_key=os.getenv("ANTHROPIC_API_KEY", "test_key"),
         max_tokens=1024,
         stop_sequences=["STOP"],
     )
@@ -1756,17 +2027,9 @@ def test_chat_openai_reasoning_token_details(
     )
 
 
-@pytest.mark.skipif(
-    not _supports_service_tier_token_details,
-    reason="langchain-openai does not prefix token details with the service tier",
-)
-@pytest.mark.vcr()
-def test_chat_openai_flex_tier_token_details(
-    span_exporter, start_instrumentation, chat_openai_reasoning
-):
+def _flex_tier_messages():
     # OpenAI only caches prompts of at least 1024 tokens.
-    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
-    messages = [
+    return [
         SystemMessage(
             content="You are a careful mathematical reasoner. " * 200
         ),
@@ -1779,7 +2042,18 @@ def test_chat_openai_flex_tier_token_details(
         ),
     ]
 
-    llm.invoke(messages)
+
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="langchain-openai does not prefix token details with the service tier",
+)
+@pytest.mark.vcr()
+def test_chat_openai_flex_tier_token_details(
+    span_exporter, metric_reader, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(update={"service_tier": "flex"})
+
+    llm.invoke(_flex_tier_messages())
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -1797,6 +2071,48 @@ def test_chat_openai_flex_tier_token_details(
         )
         == 512
     )
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
+
+    metrics = {
+        metric.name: metric
+        for metric in metric_reader.get_metrics_data()
+        .resource_metrics[0]
+        .scope_metrics[0]
+        .metrics
+    }
+    assert "gen_ai.client.inference.duration" in metrics
+    assert "gen_ai.client.inference.operation.input_tokens" in metrics
+    for name, metric in metrics.items():
+        for point in metric.data.data_points:
+            assert (
+                point.attributes["gen_ai.response.service_tier"] == "flex"
+            ), name
+            assert "gen_ai.request.service_tier" not in point.attributes
+
+
+# The OpenAI SDK merges extra_body over the body, so the request sends "flex".
+@pytest.mark.skipif(
+    not _supports_service_tier_token_details,
+    reason="older langchain-openai sends a different request body",
+)
+@pytest.mark.cassette("test_chat_openai_flex_tier_token_details")
+@pytest.mark.vcr()
+def test_chat_openai_extra_body_service_tier_wins(
+    span_exporter, start_instrumentation, chat_openai_reasoning
+):
+    llm = chat_openai_reasoning.model_copy(
+        update={
+            "service_tier": "default",
+            "extra_body": {"service_tier": "flex"},
+        }
+    )
+
+    llm.invoke(_flex_tier_messages())
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.request.service_tier"] == "flex"
+    assert span.attributes["gen_ai.response.service_tier"] == "flex"
 
 
 @pytest.mark.vcr()
@@ -1849,6 +2165,88 @@ def test_chat_anthropic_claude_sonnet_cache_token_details(
             span.attributes.get(gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS)
             == 5017
         )
+
+
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_chat_anthropic_claude_sonnet_cache_token_details")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("capture_content", ["SPAN_ONLY", "NO_CONTENT"])
+async def test_chat_anthropic_token_usage_fallback(
+    asynchronous,
+    capture_content,
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_anthropic_claude_sonnet,
+    monkeypatch,
+):
+    format_output = ChatAnthropic._format_output
+
+    def without_message_usage(self, data, **kwargs):
+        result = format_output(self, data, **kwargs)
+        for generation in result.generations:
+            generation.message.usage_metadata = None
+        return result
+
+    monkeypatch.setattr(ChatAnthropic, "_format_output", without_message_usage)
+
+    llm = chat_anthropic_claude_sonnet.model_copy(
+        update={"model": "claude-sonnet-5-5", "temperature": None}
+    )
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=capture_content,
+    ):
+        messages = [
+            SystemMessage(
+                content=[
+                    {
+                        "type": "text",
+                        "text": "You are a helpful assistant! " * 500,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            ),
+            HumanMessage(content="What is the capital of France?"),
+        ]
+        for _ in range(2):
+            response = (
+                await llm.ainvoke(messages)
+                if asynchronous
+                else llm.invoke(messages)
+            )
+            assert response.usage_metadata is None
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        for attribute, count in (
+            (gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS, 5017),
+            (gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS, 14),
+        ):
+            assert span.attributes[attribute] == count
+            assert type(span.attributes[attribute]) is int
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metrics = metrics_data.resource_metrics[0].scope_metrics[0].metrics
+    expected_metrics = {
+        "gen_ai.client.inference.operation.input_tokens": (2, 10034),
+        "gen_ai.client.inference.operation.output_tokens": (2, 28),
+    }
+    token_points = [
+        (metric.name, (point.count, point.sum))
+        for metric in metrics
+        if metric.name in expected_metrics
+        for point in metric.data.data_points
+    ]
+    assert sorted(token_points) == sorted(expected_metrics.items())
 
 
 def test_chat_openai_streamed_response_model(
@@ -1935,4 +2333,30 @@ def test_chat_openai_astreamed_response_model(
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_RESPONSE_MODEL)
         == "gpt-3.5-turbo-0125"
+    )
+
+
+@pytest.mark.parametrize("ls_provider", ["mistral", "mistralai", "mistral_ai"])
+def test_mistral_provider_name(
+    span_exporter,
+    start_instrumentation,
+    ls_provider,
+):
+    class _FakeMistralChatModel(FakeMessagesListChatModel):
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {
+                "ls_provider": ls_provider,
+                "ls_model_name": "mistral-large-latest",
+                "ls_model_type": "chat",
+            }
+
+    model = _FakeMistralChatModel(responses=[AIMessage(content="Paris")])
+    response = model.invoke([HumanMessage(content="Capital of France?")])
+    assert response.content == "Paris"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "chat mistral-large-latest"
+    assert (
+        span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
+        == "mistral"
     )

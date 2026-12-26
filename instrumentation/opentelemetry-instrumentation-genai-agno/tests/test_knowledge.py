@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -68,12 +67,10 @@ def test_knowledge_search_content_capture(
     )
 
     raw_docs = span.attributes.get(GenAIAttributes.GEN_AI_RETRIEVAL_DOCUMENTS)
-    assert isinstance(raw_docs, str)
-    parsed_docs = json.loads(raw_docs)
-    assert parsed_docs == [
+    assert raw_docs == (
         {"id": "doc_1", "score": 0.95},
         {"id": "doc_2", "score": 0.88},
-    ]
+    )
 
 
 def test_knowledge_search_no_content_capture(
@@ -151,8 +148,7 @@ def test_knowledge_asearch_content_capture(
         == "async query"
     )
     raw_docs = span.attributes.get(GenAIAttributes.GEN_AI_RETRIEVAL_DOCUMENTS)
-    assert isinstance(raw_docs, str)
-    assert json.loads(raw_docs) == [{"id": "adoc_1", "score": 0.9}]
+    assert raw_docs == ({"id": "adoc_1", "score": 0.9},)
 
 
 def test_knowledge_asearch_no_content_capture(
@@ -326,3 +322,32 @@ def test_base_exception_knowledge_search_finishes(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].attributes["error.type"] == "KeyboardInterrupt"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_knowledge_search_max_results_zero(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test Knowledge.search/asearch preserves explicit max_results=0 as top_k=0."""
+    if use_async and not hasattr(Knowledge, "asearch"):
+        pytest.skip(
+            "Knowledge.asearch is not supported in this version of agno"
+        )
+
+    kb = Knowledge(name="zero_kb", max_results=5)
+    kb.vector_db = MagicMock()
+    kb.vector_db.search.return_value = []
+    kb.vector_db.async_search = AsyncMock(return_value=[])
+
+    if use_async:
+        docs = asyncio.run(kb.asearch(query="zero query", max_results=0))
+    else:
+        docs = kb.search(query="zero query", max_results=0)
+
+    assert docs == []
+    (span,) = span_exporter.get_finished_spans()
+    top_k = span.attributes.get(GEN_AI_RETRIEVAL_TOP_K)
+    assert type(top_k) is int
+    assert top_k == 0

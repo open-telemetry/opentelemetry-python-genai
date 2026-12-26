@@ -6,18 +6,27 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import inspect
+from collections.abc import Iterator
 from unittest.mock import patch
 
 import pytest
 from agno.agent import Agent
 from agno.models.response import ModelResponse
 from agno.team import Team
+from agno.tools.function import Function, FunctionCall
 from tests.mock_model import MockModel
 
 from opentelemetry.semconv._incubating.attributes import (
+    error_attributes as ErrorAttributes,
+)
+from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
+from opentelemetry.trace import INVALID_SPAN, get_current_span
 from opentelemetry.trace.status import StatusCode
 
 
@@ -37,6 +46,31 @@ def _patch_agent_astream(side_effect):
         return patch("agno.agent._run.arun_dispatch", side_effect=side_effect)
     except (ImportError, AttributeError):
         return patch.object(Agent, "_arun_stream", side_effect=side_effect)
+
+
+@contextlib.contextmanager
+def _propagates(error: BaseException | None) -> Iterator[None]:
+    if error is None:
+        yield
+        return
+    with pytest.raises(type(error)) as excinfo:
+        yield
+    assert excinfo.value is error
+
+
+def _assert_abandoned(span_exporter, name: str) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == name
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.attributes.get(ErrorAttributes.ERROR_TYPE)
+        == ErrorTypeValues.OTHER.value
+    )
+
+
+_RAISE_OR_BREAK = pytest.mark.parametrize(
+    "caller_error", [True, False], ids=["raise", "break"]
+)
 
 
 def test_agent_run_stream_spans(
@@ -76,7 +110,7 @@ def test_agent_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "chunk 1 chunk 2" in output_messages
+    assert output_messages[0]["parts"][0]["content"] == "chunk 1 chunk 2"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_MODEL)
         == "mock-model"
@@ -165,7 +199,7 @@ def test_agent_run_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that an error raised by caller inside 'with stream:' re-raises and marks span error."""
+    """Test that a caller error inside 'with closing(stream):' re-raises and ends the span without error."""
     agent = Agent(
         name="test-stream-agent-caller-error", model=MockModel(id="mock-model")
     )
@@ -180,7 +214,7 @@ def test_agent_run_stream_caller_error(
         stream = agent.run("hello stream", stream=True)
         with (
             pytest.raises(RuntimeError, match="caller aborted stream"),
-            stream,
+            contextlib.closing(stream),
         ):
             for _ in stream:
                 raise RuntimeError("caller aborted stream")
@@ -189,8 +223,39 @@ def test_agent_run_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_agent test-stream-agent-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_agent_run_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    agent = Agent(name="test-stream-agent-dropped", model=MockModel(id="m"))
+    error = RuntimeError("caller abort") if caller_error else None
+
+    def fake_stream(*args, **kwargs):
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    with patch(
+        "agno.models.base.Model.response_stream", side_effect=fake_stream
+    ):
+        stream = agent.run("hello stream", stream=True)
+        with _propagates(error):
+            for _ in stream:
+                if error is not None:
+                    raise error
+                break
+
+    assert not span_exporter.get_finished_spans()
+    del stream
+    gc.collect()
+
+    _assert_abandoned(span_exporter, "invoke_agent test-stream-agent-dropped")
+    assert get_current_span() is INVALID_SPAN
 
 
 def test_agent_arun_stream_spans(
@@ -237,7 +302,10 @@ def test_agent_arun_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "async chunk 1 async chunk 2" in output_messages
+    assert (
+        output_messages[0]["parts"][0]["content"]
+        == "async chunk 1 async chunk 2"
+    )
 
 
 def test_agent_arun_stream_content_capture_disabled(
@@ -306,7 +374,7 @@ def test_agent_arun_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that an error inside 'async with stream:' re-raises and marks span error."""
+    """Test that a caller error inside 'async with aclosing(stream):' re-raises and ends the span without error."""
     agent = Agent(
         name="test-async-stream-caller-error",
         model=MockModel(id="mock-model"),
@@ -324,7 +392,7 @@ def test_agent_arun_stream_caller_error(
             with (
                 pytest.raises(RuntimeError, match="async caller abort"),
             ):
-                async with stream:
+                async with contextlib.aclosing(stream):
                     async for _ in stream:
                         raise RuntimeError("async caller abort")
 
@@ -334,8 +402,42 @@ def test_agent_arun_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_agent test-async-stream-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_agent_arun_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    agent = Agent(name="test-astream-agent-dropped", model=MockModel(id="m"))
+    error = RuntimeError("caller abort") if caller_error else None
+
+    async def fake_astream(*args, **kwargs):
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    async def _run() -> None:
+        with patch(
+            "agno.models.base.Model.aresponse_stream", side_effect=fake_astream
+        ):
+            stream = agent.arun("hello async stream", stream=True)
+            with _propagates(error):
+                async for _ in stream:
+                    if error is not None:
+                        raise error
+                    break
+
+        assert not span_exporter.get_finished_spans()
+        del stream
+        gc.collect()
+        assert get_current_span() is INVALID_SPAN
+
+    asyncio.run(_run())
+
+    _assert_abandoned(span_exporter, "invoke_agent test-astream-agent-dropped")
 
 
 def test_team_run_stream_spans(
@@ -380,7 +482,10 @@ def test_team_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "team chunk 1 team chunk 2" in output_messages
+    assert (
+        output_messages[0]["parts"][0]["content"]
+        == "team chunk 1 team chunk 2"
+    )
 
 
 def test_team_arun_stream_spans(
@@ -430,7 +535,10 @@ def test_team_arun_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "async team chunk 1 async team chunk 2" in output_messages
+    assert (
+        output_messages[0]["parts"][0]["content"]
+        == "async team chunk 1 async team chunk 2"
+    )
 
 
 def test_workflow_run_stream_spans(
@@ -460,7 +568,7 @@ def test_workflow_run_stream_spans(
         == "invoke_workflow"
     )
     assert (
-        span.attributes.get(GenAIAttributes.GEN_AI_WORKFLOW_NAME)
+        span.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
         == "test-stream-workflow"
     )
     assert span.status.status_code != StatusCode.ERROR
@@ -469,14 +577,14 @@ def test_workflow_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "step1 stream output" in output_messages
+    assert output_messages[0]["parts"][0]["content"] == "step1 stream output"
 
 
 def test_workflow_run_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller error inside 'with stream:' for Workflow re-raises and marks error."""
+    """Test that a Workflow caller error inside 'with closing(stream):' re-raises and ends the span without error."""
     pytest.importorskip("agno.workflow.workflow")
     from agno.workflow.workflow import Workflow
 
@@ -488,7 +596,7 @@ def test_workflow_run_stream_caller_error(
 
     with (
         pytest.raises(RuntimeError, match="wf caller abort"),
-        stream,
+        contextlib.closing(stream),
     ):
         for _ in stream:
             raise RuntimeError("wf caller abort")
@@ -497,8 +605,38 @@ def test_workflow_run_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_workflow test-stream-wf-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_workflow_run_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    pytest.importorskip("agno.workflow.workflow")
+    from agno.workflow.workflow import Workflow
+
+    def step1(step_input):
+        return "step1 output"
+
+    workflow = Workflow(name="test-stream-wf-dropped", steps=[step1])
+    error = RuntimeError("wf caller abort") if caller_error else None
+
+    stream = workflow.run("test input", stream=True)
+    with _propagates(error):
+        for _ in stream:
+            if error is not None:
+                raise error
+            break
+
+    assert not span_exporter.get_finished_spans()
+    del stream
+    gc.collect()
+
+    _assert_abandoned(span_exporter, "invoke_workflow test-stream-wf-dropped")
+    assert get_current_span() is INVALID_SPAN
 
 
 def test_workflow_run_stream_error_mid_iteration(
@@ -563,7 +701,7 @@ def test_workflow_arun_stream_spans(
         == "invoke_workflow"
     )
     assert (
-        span.attributes.get(GenAIAttributes.GEN_AI_WORKFLOW_NAME)
+        span.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
         == "test-async-stream-workflow"
     )
     assert span.status.status_code != StatusCode.ERROR
@@ -572,14 +710,14 @@ def test_workflow_arun_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "async step1 output" in output_messages
+    assert output_messages[0]["parts"][0]["content"] == "async step1 output"
 
 
 def test_workflow_arun_stream_caller_error(
     instrument_agno,
     span_exporter,
 ) -> None:
-    """Test that caller error inside 'async with stream:' for Workflow re-raises and marks error."""
+    """Test that a Workflow caller error inside 'async with aclosing(stream):' re-raises and ends the span without error."""
     pytest.importorskip("agno.workflow.workflow")
     from agno.workflow.workflow import Workflow
 
@@ -595,7 +733,7 @@ def test_workflow_arun_stream_caller_error(
         if inspect.isawaitable(stream):
             stream = await stream
         with pytest.raises(RuntimeError, match="async wf caller abort"):
-            async with stream:
+            async with contextlib.aclosing(stream):
                 async for _ in stream:
                     raise RuntimeError("async wf caller abort")
 
@@ -605,8 +743,43 @@ def test_workflow_arun_stream_caller_error(
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "invoke_workflow test-async-stream-wf-caller-error"
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes.get("error.type") == "RuntimeError"
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+
+
+@_RAISE_OR_BREAK
+def test_workflow_arun_stream_dropped_without_close(
+    instrument_agno,
+    span_exporter,
+    caller_error: bool,
+) -> None:
+    pytest.importorskip("agno.workflow.workflow")
+    from agno.workflow.workflow import Workflow
+
+    def step1(step_input):
+        return "async step1 output"
+
+    workflow = Workflow(name="test-astream-wf-dropped", steps=[step1])
+    error = RuntimeError("async wf caller abort") if caller_error else None
+
+    async def _run() -> None:
+        stream = workflow.arun("test input", stream=True)
+        if inspect.isawaitable(stream):
+            stream = await stream
+        with _propagates(error):
+            async for _ in stream:
+                if error is not None:
+                    raise error
+                break
+
+        assert not span_exporter.get_finished_spans()
+        del stream
+        gc.collect()
+        assert get_current_span() is INVALID_SPAN
+
+    asyncio.run(_run())
+
+    _assert_abandoned(span_exporter, "invoke_workflow test-astream-wf-dropped")
 
 
 def test_workflow_arun_stream_error_mid_iteration(
@@ -688,8 +861,7 @@ def test_agent_run_stream_structured_pydantic_output(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    parsed_messages = json.loads(output_messages)
-    content_str = parsed_messages[0]["parts"][0]["content"]
+    content_str = output_messages[0]["parts"][0]["content"]
     assert json.loads(content_str) == {
         "title": "Inception",
         "year": 2010,
@@ -720,9 +892,13 @@ def test_agent_stream_tool_completed_event_preserves_final_content(
     output_messages = span.attributes.get(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
-    assert output_messages is not None
-    assert "final answer" in output_messages
-    assert "tool output" not in output_messages
+    assert output_messages == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "final answer"},),
+            "finish_reason": "stop",
+        },
+    )
 
 
 def test_agent_stream_no_llm_client_metrics(
@@ -746,8 +922,8 @@ def test_agent_stream_no_llm_client_metrics(
         for sm in rm.scope_metrics
         for m in sm.metrics
     ]
-    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metric_names
 
 
 def test_workflow_stream_step_completed_event_preserves_final_content(
@@ -772,8 +948,13 @@ def test_workflow_stream_step_completed_event_preserves_final_content(
     output_messages = span.attributes.get(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
-    assert output_messages is not None
-    assert "final workflow output" in output_messages
+    assert output_messages == (
+        {
+            "role": "assistant",
+            "parts": ({"type": "text", "content": "final workflow output"},),
+            "finish_reason": "stop",
+        },
+    )
 
 
 def test_agent_continue_run_stream_spans(
@@ -822,7 +1003,7 @@ def test_agent_continue_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "continued stream" in output_messages
+    assert output_messages[0]["parts"][0]["content"] == "continued stream"
 
 
 def test_agent_acontinue_run_stream_spans(
@@ -874,7 +1055,9 @@ def test_agent_acontinue_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "async continued stream" in output_messages
+    assert (
+        output_messages[0]["parts"][0]["content"] == "async continued stream"
+    )
 
 
 def test_team_continue_run_stream_spans(
@@ -925,7 +1108,7 @@ def test_team_continue_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "team cont stream" in output_messages
+    assert output_messages[0]["parts"][0]["content"] == "team cont stream"
 
 
 def test_team_acontinue_run_stream_spans(
@@ -979,7 +1162,9 @@ def test_team_acontinue_run_stream_spans(
         GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
     )
     assert output_messages is not None
-    assert "async team cont stream" in output_messages
+    assert (
+        output_messages[0]["parts"][0]["content"] == "async team cont stream"
+    )
 
 
 def test_workflow_continue_run_stream_spans(
@@ -1162,3 +1347,238 @@ def test_workflow_stream_empty_session_id_not_set() -> None:
     FakeChunk.session_id = "wf-sess-456"
     mixin._process_chunk(FakeChunk())
     assert mixin._self_workflow_invocation.conversation_id == "wf-sess-456"
+
+
+def _tool_call() -> FunctionCall:
+    def sample_tool(x: int) -> int:
+        """Double a number."""
+        return x * 2
+
+    return FunctionCall(
+        function=Function.from_callable(sample_tool), arguments={"x": 1}
+    )
+
+
+def _assert_scoped(
+    span_exporter,
+    seen: list[int],
+    parent_name: str,
+    *,
+    expected_agent_name: str | None = None,
+) -> None:
+    spans = span_exporter.get_finished_spans()
+    (parent,) = [s for s in spans if s.name == parent_name]
+    tools = [s for s in spans if s.name == "execute_tool sample_tool"]
+    assert len(tools) == 2
+    assert seen == [parent.context.span_id] * 2
+    for tool in tools:
+        assert tool.parent.span_id == parent.context.span_id
+        if expected_agent_name is None:
+            assert GenAIAttributes.GEN_AI_AGENT_NAME not in tool.attributes
+        else:
+            assert (
+                tool.attributes.get(GenAIAttributes.GEN_AI_AGENT_NAME)
+                == expected_agent_name
+            )
+            assert isinstance(
+                tool.attributes[GenAIAttributes.GEN_AI_AGENT_NAME], str
+            )
+
+
+def test_agent_run_stream_is_current_only_while_read(
+    instrument_agno, span_exporter
+) -> None:
+    """Tool spans nest under invoke_agent; caller code between chunks doesn't."""
+    agent = Agent(name="scoped-agent", model=MockModel(id="mock-model"))
+    seen: list[int] = []
+
+    def fake_stream(*args, **kwargs):
+        for text in ("chunk 1", "chunk 2"):
+            seen.append(get_current_span().get_span_context().span_id)
+            _tool_call().execute()
+            yield ModelResponse(content=text)
+
+    with patch(
+        "agno.models.base.Model.response_stream", side_effect=fake_stream
+    ):
+        stream = agent.run("hello", stream=True)
+        assert get_current_span() is INVALID_SPAN
+        for _ in stream:
+            assert get_current_span() is INVALID_SPAN
+
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_agent scoped-agent",
+        expected_agent_name="scoped-agent",
+    )
+
+
+def test_agent_arun_stream_is_current_only_while_read(
+    instrument_agno, span_exporter
+) -> None:
+    agent = Agent(name="scoped-async-agent", model=MockModel(id="mock-model"))
+    seen: list[int] = []
+
+    async def fake_astream(*args, **kwargs):
+        for text in ("chunk 1", "chunk 2"):
+            seen.append(get_current_span().get_span_context().span_id)
+            await _tool_call().aexecute()
+            yield ModelResponse(content=text)
+
+    async def _run() -> None:
+        with patch(
+            "agno.models.base.Model.aresponse_stream", side_effect=fake_astream
+        ):
+            stream = agent.arun("hello", stream=True)
+            assert get_current_span() is INVALID_SPAN
+            async for _ in stream:
+                assert get_current_span() is INVALID_SPAN
+
+    asyncio.run(_run())
+
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_agent scoped-async-agent",
+        expected_agent_name="scoped-async-agent",
+    )
+
+
+def test_unnamed_agent_run_stream_omits_tool_agent_name(
+    instrument_agno, span_exporter
+) -> None:
+    """Unnamed Agent omits gen_ai.agent.name on nested execute_tool spans."""
+    agent = Agent(name=None, model=MockModel(id="mock-model"))
+    seen: list[int] = []
+
+    def fake_stream(*args, **kwargs):
+        for text in ("chunk 1", "chunk 2"):
+            seen.append(get_current_span().get_span_context().span_id)
+            _tool_call().execute()
+            yield ModelResponse(content=text)
+
+    with patch(
+        "agno.models.base.Model.response_stream", side_effect=fake_stream
+    ):
+        for _ in agent.run("hello", stream=True):
+            pass
+
+    _assert_scoped(
+        span_exporter, seen, "invoke_agent", expected_agent_name=None
+    )
+
+
+def test_workflow_run_stream_is_current_only_while_read(
+    instrument_agno, span_exporter
+) -> None:
+    pytest.importorskip("agno.workflow.workflow")
+    from agno.workflow.workflow import Workflow
+
+    seen: list[int] = []
+
+    def step(step_input):
+        seen.append(get_current_span().get_span_context().span_id)
+        _tool_call().execute()
+        return "step output"
+
+    workflow = Workflow(name="scoped-workflow", steps=[step, step])
+    stream = workflow.run("hello", stream=True)
+    assert get_current_span() is INVALID_SPAN
+    for _ in stream:
+        assert get_current_span() is INVALID_SPAN
+
+    _assert_scoped(
+        span_exporter,
+        seen,
+        "invoke_workflow scoped-workflow",
+        expected_agent_name="scoped-workflow",
+    )
+
+
+class _Pending:
+    def __await__(self):
+        yield
+
+
+def test_tool_aexecute_closed_while_tool_is_pending_fails_the_span(
+    instrument_agno, span_exporter
+) -> None:
+    async def sample_tool(x: int) -> int:
+        """Double a number."""
+        await _Pending()
+        return x * 2
+
+    call = FunctionCall(
+        function=Function.from_callable(sample_tool), arguments={"x": 1}
+    )
+    coro = call.aexecute()
+    coro.send(None)
+    coro.close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "GeneratorExit"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_team_stream_compaction_events_ignored_for_output(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+) -> None:
+    """Test TeamCompactionStarted/Completed events (Agno 3.3+) do not pollute output."""
+    team_run_mod = pytest.importorskip("agno.run.team")
+    if not hasattr(team_run_mod, "CompactionStartedEvent"):
+        pytest.skip("Team compaction events require Agno >= 3.3.0")
+
+    CompactionStartedEvent = team_run_mod.CompactionStartedEvent
+    CompactionCompletedEvent = team_run_mod.CompactionCompletedEvent
+    RunContentEvent = team_run_mod.RunContentEvent
+
+    events = [
+        CompactionStartedEvent(content="compaction noise"),
+        CompactionCompletedEvent(
+            content="compaction summary noise",
+            messages_compacted=4,
+            tokens_before=1000,
+            tokens_after=250,
+            archived=True,
+        ),
+        RunContentEvent(content="final team answer"),
+    ]
+
+    team = Team(
+        name="compaction-team",
+        members=[Agent(name="member", model=MockModel(id="mock-model"))],
+        model=MockModel(id="mock-model"),
+    )
+
+    if use_async:
+
+        async def _fake_astream(*args, **kwargs):
+            for ev in events:
+                yield ev
+
+        async def _run() -> None:
+            with patch(
+                "agno.team._run.arun_dispatch", side_effect=_fake_astream
+            ):
+                received = [ev async for ev in team.arun("hi", stream=True)]
+                assert len(received) == 3
+
+        asyncio.run(_run())
+    else:
+
+        def _fake_stream(*args, **kwargs):
+            yield from events
+
+        with patch("agno.team._run.run_dispatch", side_effect=_fake_stream):
+            received = list(team.run("hi", stream=True))
+            assert len(received) == 3
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "invoke_agent compaction-team"
+    assert span.status.status_code != StatusCode.ERROR
+    output_messages = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_messages[0]["parts"][0]["content"] == "final team answer"

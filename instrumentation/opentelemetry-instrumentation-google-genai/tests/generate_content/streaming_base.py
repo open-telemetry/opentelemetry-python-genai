@@ -41,14 +41,24 @@ class StreamingTestCase(TestCase):
     def test_tuple_contents(self):
         self.configure_valid_response(text="Yep, it works!")
         response = self.generate_content(
-            model="gemini-2.0-flash", contents=("Hello", "world")
+            model="gemini-2.0-flash",
+            contents=("Hello", "world"),
+            config={"automatic_function_calling": {"disable": True}},
         )
         for _ in response:
             pass
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hello","type":"text"},{"content":"world","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"content": "Hello", "type": "text"},
+                        {"content": "world", "type": "text"},
+                    ),
+                },
+            ),
         )
 
     def test_empty_tuple_contents_mimics_sdk_error(self):
@@ -71,7 +81,7 @@ class StreamingTestCase(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_SYSTEM_INSTRUCTIONS],
-            '[{"content":"Be polite","type":"text"}]',
+            ({"content": "Be polite", "type": "text"},),
         )
 
     def test_mixed_tuple_contents(self):
@@ -81,13 +91,22 @@ class StreamingTestCase(TestCase):
         response = self.generate_content(
             model="gemini-2.0-flash",
             contents=("Hello", Part.from_text(text="world")),
+            config={"automatic_function_calling": {"disable": True}},
         )
         for _ in response:
             pass
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_INPUT_MESSAGES],
-            '[{"role":"user","parts":[{"content":"Hello","type":"text"},{"content":"world","type":"text"}],"name":null}]',
+            (
+                {
+                    "role": "user",
+                    "parts": (
+                        {"content": "Hello", "type": "text"},
+                        {"content": "world", "type": "text"},
+                    ),
+                },
+            ),
         )
 
     def test_instrumentation_does_not_break_core_functionality(self):
@@ -125,7 +144,11 @@ class StreamingTestCase(TestCase):
 
     def _assert_contents_leave_no_open_invocation(self, contents):
         self.configure_valid_response(text="Yep, it works!")
-        self.generate_content(model="gemini-2.0-flash", contents=contents)
+        self.generate_content(
+            model="gemini-2.0-flash",
+            contents=contents,
+            config={"automatic_function_calling": {"disable": True}},
+        )
         self.otel.assert_has_span_named("generate_content gemini-2.0-flash")
         self.assertFalse(trace.get_current_span().get_span_context().is_valid)
 
@@ -161,7 +184,13 @@ class StreamingTestCase(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
-            '[{"role":"assistant","parts":[{"content":"Hello, world","type":"text"}],"finish_reason":"","name":null}]',
+            (
+                {
+                    "role": "assistant",
+                    "parts": ({"content": "Hello, world", "type": "text"},),
+                    "finish_reason": "",
+                },
+            ),
         )
 
     @patch.dict(
@@ -176,7 +205,16 @@ class StreamingTestCase(TestCase):
         span = self.otel.get_span_named("generate_content gemini-2.0-flash")
         self.assertEqual(
             span.attributes[gen_ai_attributes.GEN_AI_OUTPUT_MESSAGES],
-            '[{"role":"assistant","parts":[{"content":"Let me think.","type":"reasoning"},{"content":"It is sunny.","type":"text"}],"finish_reason":"","name":null}]',
+            (
+                {
+                    "role": "assistant",
+                    "parts": (
+                        {"content": "Let me think.", "type": "reasoning"},
+                        {"content": "It is sunny.", "type": "text"},
+                    ),
+                    "finish_reason": "",
+                },
+            ),
         )
 
     def test_includes_token_counts_in_span_not_aggregated_from_responses(self):
@@ -306,10 +344,10 @@ class StreamingTestCase(TestCase):
         )
 
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_to_first_chunk"
+            "gen_ai.client.inference.time_to_first_chunk"
         )
         self.otel.assert_has_metrics_data_named(
-            "gen_ai.client.operation.time_per_output_chunk"
+            "gen_ai.client.inference.time_per_output_chunk"
         )
 
     def test_log_has_extra_genai_attributes(self):

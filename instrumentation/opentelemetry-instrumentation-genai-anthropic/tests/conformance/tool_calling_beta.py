@@ -12,21 +12,31 @@ from unittest import mock
 from anthropic import Anthropic
 
 from opentelemetry.instrumentation.genai.anthropic import AnthropicInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     Scenario,
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+from .tool_calling import validate_tool_calling
+
 
 class ToolCallingBetaScenario(Scenario):
     expected_spans = {"chat": 1}
     expected_metrics = (
-        "gen_ai.client.operation.duration",
-        "gen_ai.client.token.usage",
+        "gen_ai.client.inference.duration",
+        "gen_ai.client.inference.operation.input_tokens",
+        "gen_ai.client.inference.operation.output_tokens",
+        "gen_ai.client.inference.usage.input_tokens",
+        "gen_ai.client.inference.usage.output_tokens",
     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        validate_tool_calling(report)
 
     def run(
         self,
@@ -51,7 +61,7 @@ class ToolCallingBetaScenario(Scenario):
             ):
                 with vcr.use_cassette("tool_calling_beta_conformance.yaml"):
                     Anthropic().beta.messages.create(
-                        model="claude-sonnet-4-6",
+                        model="claude-sonnet-5-5",
                         max_tokens=256,
                         messages=[
                             {
@@ -70,5 +80,4 @@ class ToolCallingBetaScenario(Scenario):
                                 },
                             }
                         ],
-                        tool_choice={"type": "tool", "name": "get_weather"},
                     )

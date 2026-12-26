@@ -50,9 +50,22 @@ Usage
         pass
 
 Message content capture is disabled by default. Set
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT`` to record
 prompts, completions, and tool arguments/results.
+
+Alternatively, content capture can be configured programmatically by passing a
+``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
+The supplied mode takes precedence over the environment variable. Omit it or
+pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
+
+.. code-block:: python
+
+    from opentelemetry.util.genai.types import ContentCapturingMode
+
+    QwenAgentInstrumentor().instrument(
+        content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
+    )
 
 Uploading prompts and completions
 ---------------------------------
@@ -61,7 +74,7 @@ Instead of recording message content inline, prompts and completions can be
 uploaded to external storage via a completion hook. To enable the built-in
 upload hook, set:
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to an ``fsspec``-compatible
   URI/path (e.g. ``/path/to/prompts`` or ``gs://my_bucket``), and install the
   ``upload`` extra (``pip install opentelemetry-util-genai[upload]``).
