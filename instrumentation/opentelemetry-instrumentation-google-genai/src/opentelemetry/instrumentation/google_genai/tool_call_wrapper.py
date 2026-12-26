@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any
-
-from google.genai.types import (
-    ToolListUnion,
-    ToolListUnionDict,
-    ToolOrDict,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ParamSpec,
+    TypeAlias,
+    TypeVar,
+    cast,
+    overload,
 )
 
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -21,8 +23,15 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
 )
 
+if TYPE_CHECKING:
+    from google.genai.types import Tool, ToolDict
+
 ToolFunction = Callable[..., Any]
 ToolStartHook = Callable[[], AbstractContextManager[None]]
+ToolInput: TypeAlias = "None | ToolFunction | Tool | ToolDict | Sequence[ToolInput] | Mapping[str, ToolInput]"
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_ToolInputT = TypeVar("_ToolInputT", bound="ToolInput")
 
 
 def _wrap_tool_function(
@@ -87,18 +96,81 @@ def _wrap_tool_function(
     return wrapped_function
 
 
+@overload
 def wrapped_tool(
-    tool_or_tools: ToolFunction
-    | ToolOrDict
-    | ToolListUnion
-    | ToolListUnionDict
-    | None,
+    tool_or_tools: None,
     telemetry_handler: TelemetryHandler,
     *,
     on_tool_start: ToolStartHook | None = None,
-):
+) -> None: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: Callable[_P, _R],
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> Callable[_P, _R]: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: Tool,
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> Tool: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: ToolDict,
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> ToolDict: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: list[_ToolInputT],
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> list[ToolInput]: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: dict[str, _ToolInputT],
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> dict[str, ToolInput]: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: ToolInput,
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> ToolInput: ...
+
+
+def wrapped_tool(
+    tool_or_tools: ToolInput,
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> ToolInput:
     if tool_or_tools is None:
         return None
+    if callable(tool_or_tools):
+        return _wrap_tool_function(
+            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
+        )
     if isinstance(tool_or_tools, list):
         return [
             wrapped_tool(tool, telemetry_handler, on_tool_start=on_tool_start)
@@ -107,12 +179,10 @@ def wrapped_tool(
     if isinstance(tool_or_tools, dict):
         return {
             key: wrapped_tool(
-                tool, telemetry_handler, on_tool_start=on_tool_start
+                cast(ToolInput, tool),
+                telemetry_handler,
+                on_tool_start=on_tool_start,
             )
             for (key, tool) in tool_or_tools.items()
         }
-    if callable(tool_or_tools):
-        return _wrap_tool_function(
-            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
-        )
     return tool_or_tools
