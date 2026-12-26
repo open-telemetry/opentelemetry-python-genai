@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from agno.knowledge.document.base import Document
     from agno.knowledge.embedder.base import Embedder
     from agno.knowledge.knowledge import Knowledge
+    from agno.media import Audio, File, Image, Video
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
     from agno.models.response import ModelResponse, ToolExecution
@@ -69,6 +70,8 @@ from opentelemetry.instrumentation.genai.agno.stream import (
 )
 from opentelemetry.instrumentation.genai.agno.utils import (
     _get_property_value,
+    as_agno_message,
+    extract_media_parts,
     extract_model_finish_reasons,
     extract_model_id,
     extract_session_id,
@@ -78,6 +81,10 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     format_retrieval_document,
     has_model_output_content,
     has_model_token_usage,
+    is_agno_message,
+    is_agno_team,
+    is_message_sequence,
+    is_workflow_execution_input,
     populate_provider_data,
     prepare_tool_definitions,
     record_model_token_usage,
@@ -106,6 +113,7 @@ from opentelemetry.util.genai.stream import (
 from opentelemetry.util.genai.types import (
     Error,
     InputMessage,
+    MessagePart,
     OutputMessage,
     Role,
     SystemInstructionPart,
@@ -698,17 +706,9 @@ def _extract_input_content(
     if isinstance(input_val, Mapping):
         typed_mapping = cast(Mapping[str, Any], input_val)
         if treat_message_dict:
-            from agno.models.message import Message
-
-            try:
-                # strict=True avoids coercing/consuming iterator-valued list
-                # fields before Agno processes the input.
-                message = Message.model_validate(typed_mapping, strict=True)
-            except Exception:
-                pass
-            else:
-                if message.content is not None:
-                    return format_content(message.content)
+            message = as_agno_message(typed_mapping)
+            if message is not None and message.content is not None:
+                return format_content(message.content)
         return format_content(typed_mapping)
     content = _get_property_value(input_val, "content")
     if content is not None:
@@ -765,28 +765,238 @@ def _set_tool_invocation_output(
         )
 
 
+def _combine_media(msg_media: Any, extra_media: Any) -> list[Any] | None:
+    combined: list[Any] = []
+    for media_val in (msg_media, extra_media):
+        if media_val is None:
+            continue
+        if isinstance(media_val, Sequence) and not isinstance(
+            media_val, (str, bytes, bytearray, Mapping)
+        ):
+            combined.extend(cast("Sequence[object]", media_val))
+        else:
+            combined.append(media_val)
+    return combined or None
+
+
+def _build_single_input_message(
+    msg: object,
+    *,
+    extra_images: Any = None,
+    extra_audio: Any = None,
+    extra_videos: Any = None,
+    extra_files: Any = None,
+) -> InputMessage | None:
+    role = Role.USER.value
+    name: str | None = None
+
+    message = as_agno_message(msg)
+    if message is not None:
+        role = message.role
+        name = message.name
+        text = (
+            format_content(message.content)
+            if message.content is not None
+            else ""
+        )
+        msg_images = message.images
+        msg_audio = message.audio
+        msg_videos = message.videos
+        msg_files = message.files
+    else:
+        text = _extract_input_content(msg) if msg is not None else ""
+        msg_images, msg_audio, msg_videos, msg_files = None, None, None, None
+
+    parts: list[MessagePart] = [TextPart(content=text)] if text else []
+    parts.extend(
+        extract_media_parts(
+            images=_combine_media(msg_images, extra_images),
+            audio=_combine_media(msg_audio, extra_audio),
+            videos=_combine_media(msg_videos, extra_videos),
+            files=_combine_media(msg_files, extra_files),
+        )
+    )
+    if parts:
+        kwargs: dict[str, Any] = {"role": role, "parts": parts}
+        if name is not None:
+            kwargs["name"] = name
+        return InputMessage(**kwargs)
+    return None
+
+
+def _builds_user_message(input_val: object) -> bool:
+    """Whether Agno builds the user message itself, adding the run's media.
+
+    Agno sends a ``Message``, a dict or any other object as given, so the
+    run's ``images``/``audio``/``videos``/``files`` never reach the model.
+    """
+    if input_val is None or isinstance(input_val, str):
+        return True
+    if is_message_sequence(input_val) or isinstance(
+        input_val, (bytes, bytearray)
+    ):
+        return False
+    return isinstance(input_val, Sequence)
+
+
+def _build_user_input_messages(
+    input_val: object,
+    *,
+    attach_to_last_user_message: bool,
+    images: Sequence[Image] | None = None,
+    audio: Sequence[Audio] | None = None,
+    videos: Sequence[Video] | None = None,
+    files: Sequence[File] | None = None,
+) -> list[InputMessage]:
+    if is_message_sequence(input_val):
+        input_seq = cast("Sequence[object]", input_val)
+        messages: list[InputMessage] = []
+        # A Team sends the run's media with the last user message of a list;
+        # an Agent sends the list as given.
+        extra_idx = -1
+        if attach_to_last_user_message:
+            for idx in reversed(range(len(input_seq))):
+                if (
+                    _get_property_value(input_seq[idx], "role")
+                    == Role.USER.value
+                ):
+                    extra_idx = idx
+                    break
+
+        for idx, item in enumerate(input_seq):
+            is_extra_target = idx == extra_idx
+            item_images = images if is_extra_target else None
+            item_audio = audio if is_extra_target else None
+            item_videos = videos if is_extra_target else None
+            item_files = files if is_extra_target else None
+
+            msg = _build_single_input_message(
+                item,
+                extra_images=item_images,
+                extra_audio=item_audio,
+                extra_videos=item_videos,
+                extra_files=item_files,
+            )
+            if msg is not None:
+                messages.append(msg)
+        return messages
+
+    if not _builds_user_message(input_val):
+        images, audio, videos, files = None, None, None, None
+    single_msg = _build_single_input_message(
+        input_val,
+        extra_images=images,
+        extra_audio=audio,
+        extra_videos=videos,
+        extra_files=files,
+    )
+    return [single_msg] if single_msg is not None else []
+
+
 def _set_invocation_input(
-    invocation: LocalAgentInvocation | WorkflowInvocation,
+    invocation: LocalAgentInvocation,
     instance: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     capture_content: bool,
     wrapped: Callable[..., Any],
 ) -> None:
-    if capture_content:
-        input_val = get_argument("input", wrapped, args, kwargs)
-        if input_val is not None:
-            content_str = _extract_input_content(
-                input_val,
-                treat_message_dict=not isinstance(
-                    invocation, WorkflowInvocation
-                ),
-            )
-            invocation.input_messages = [
-                InputMessage(
-                    role=Role.USER.value, parts=[TextPart(content=content_str)]
-                )
-            ]
+    if not capture_content:
+        return
+    bound = bind_arguments(wrapped, args, kwargs)
+    messages = _build_user_input_messages(
+        bound.get("input"),
+        attach_to_last_user_message=is_agno_team(instance),
+        images=cast("Sequence[Image] | None", bound.get("images")),
+        audio=cast("Sequence[Audio] | None", bound.get("audio")),
+        videos=cast("Sequence[Video] | None", bound.get("videos")),
+        files=cast("Sequence[File] | None", bound.get("files")),
+    )
+    if messages:
+        invocation.input_messages = messages
+
+
+def _build_workflow_input_messages(
+    input_val: object,
+    *,
+    images: Sequence[Any] | None = None,
+    audio: Sequence[Any] | None = None,
+    videos: Sequence[Any] | None = None,
+    files: Sequence[Any] | None = None,
+) -> list[InputMessage]:
+    # A workflow treats a dict input as data, not as a message.
+    text = _extract_input_content(input_val, treat_message_dict=False)
+    parts: list[MessagePart] = [TextPart(content=text)] if text else []
+    # The workflow hands a Message input to its steps as given, with its own
+    # media, alongside the run's media.
+    if is_agno_message(input_val):
+        images = _combine_media(
+            _get_property_value(input_val, "images"), images
+        )
+        audio = _combine_media(_get_property_value(input_val, "audio"), audio)
+        videos = _combine_media(
+            _get_property_value(input_val, "videos"), videos
+        )
+        files = _combine_media(_get_property_value(input_val, "files"), files)
+    parts.extend(
+        extract_media_parts(
+            images=images,
+            audio=audio,
+            videos=videos,
+            files=files,
+        )
+    )
+    if parts:
+        return [InputMessage(role=Role.USER.value, parts=parts)]
+    return []
+
+
+def _set_workflow_invocation_input(
+    invocation: WorkflowInvocation,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    capture_content: bool,
+    wrapped: Callable[..., Any],
+) -> None:
+    if not capture_content:
+        return
+    bound = bind_arguments(wrapped, args, kwargs)
+    messages = _build_workflow_input_messages(
+        bound.get("input"),
+        images=cast("Sequence[Any] | None", bound.get("images")),
+        audio=cast("Sequence[Any] | None", bound.get("audio")),
+        videos=cast("Sequence[Any] | None", bound.get("videos")),
+        files=cast("Sequence[Any] | None", bound.get("files")),
+    )
+    if messages:
+        invocation.input_messages = messages
+
+
+def _set_workflow_execution_input_messages(
+    invocation: WorkflowInvocation,
+    input_val: object,
+    exec_input: object,
+) -> None:
+    images: Sequence[Any] | None = None
+    audio: Sequence[Any] | None = None
+    videos: Sequence[Any] | None = None
+    files: Sequence[Any] | None = None
+
+    if is_workflow_execution_input(exec_input):
+        images = exec_input.images
+        audio = exec_input.audio
+        videos = exec_input.videos
+        files = exec_input.files
+
+    messages = _build_workflow_input_messages(
+        input_val,
+        images=images,
+        audio=audio,
+        videos=videos,
+        files=files,
+    )
+    if messages:
+        invocation.input_messages = messages
 
 
 def _to_tool_executions(raw_tools: object) -> list[ToolExecution]:
@@ -1288,8 +1498,8 @@ def _start_workflow_invocation(
             invocation, wrapped, args, kwargs, capture_content
         )
     else:
-        _set_invocation_input(
-            invocation, instance, args, kwargs, capture_content, wrapped
+        _set_workflow_invocation_input(
+            invocation, args, kwargs, capture_content, wrapped
         )
     return invocation
 
@@ -1517,17 +1727,10 @@ def _start_background_workflow_invocation(
         _attach_to_context=False,
     )
 
-    if capture_content and input_val is not None:
-        content_str = _extract_input_content(
-            input_val, treat_message_dict=False
+    if capture_content:
+        _set_workflow_execution_input_messages(
+            invocation, input_val, exec_input
         )
-        if content_str:
-            invocation.input_messages = [
-                InputMessage(
-                    role=Role.USER.value,
-                    parts=[TextPart(content=content_str)],
-                )
-            ]
 
     return invocation
 
@@ -1635,17 +1838,10 @@ def _workflow_aexecute_workflow_agent(
             _attach_to_context=False,
         )
 
-        if capture_content and user_input is not None:
-            content_str = _extract_input_content(
-                user_input, treat_message_dict=False
+        if capture_content:
+            _set_workflow_execution_input_messages(
+                invocation, user_input, bound_args.get("execution_input")
             )
-            if content_str:
-                invocation.input_messages = [
-                    InputMessage(
-                        role=Role.USER.value,
-                        parts=[TextPart(content=content_str)],
-                    )
-                ]
 
         if run_id:
             _ACTIVE_WORKFLOW_RUN_IDS.add(run_id)
