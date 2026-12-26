@@ -14,9 +14,38 @@ from opentelemetry.util.genai.environment_variables import (
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH,
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT,
     OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE,
+    OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE,
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _parse_int_envvar(
+    name: str, default: int, *, minimum: int, constraint: str
+) -> int:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        _logger.warning(
+            "%s is not a valid integer for %s. Defaulting to %s.",
+            raw,
+            name,
+            default,
+        )
+        return default
+    if value < minimum:
+        _logger.warning(
+            "%s is not a %s integer for %s. Defaulting to %s.",
+            value,
+            constraint,
+            name,
+            default,
+        )
+        return default
+    return value
 
 
 def upload_completion_hook() -> CompletionHook:
@@ -34,6 +63,7 @@ def upload_completion_hook() -> CompletionHook:
         from opentelemetry.util.genai._upload.completion_hook import (
             _DEFAULT_FORMAT,
             _DEFAULT_MAX_QUEUE_SIZE,
+            _DEFAULT_MIN_SIZE_BYTES,
             _FORMATS,
             UploadCompletionHook,
         )
@@ -43,30 +73,19 @@ def upload_completion_hook() -> CompletionHook:
         )
         return _NoOpCompletionHook()
 
-    environ_max_queue_size = environ.get(
+    # A queue size below 1 cannot build the executor or the semaphore.
+    environ_max_queue_size = _parse_int_envvar(
         OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE,
         _DEFAULT_MAX_QUEUE_SIZE,
+        minimum=1,
+        constraint="positive",
     )
-    try:
-        environ_max_queue_size = int(environ_max_queue_size)
-    except ValueError:
-        _logger.warning(
-            "%s is not a valid integer for %s. Defaulting to %s.",
-            environ_max_queue_size,
-            OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE,
-            _DEFAULT_MAX_QUEUE_SIZE,
-        )
-        environ_max_queue_size = _DEFAULT_MAX_QUEUE_SIZE
-
-    # A queue size below 1 cannot build the executor or the semaphore.
-    if environ_max_queue_size < 1:
-        _logger.warning(
-            "%s is not a positive integer for %s. Defaulting to %s.",
-            environ_max_queue_size,
-            OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE,
-            _DEFAULT_MAX_QUEUE_SIZE,
-        )
-        environ_max_queue_size = _DEFAULT_MAX_QUEUE_SIZE
+    environ_min_size = _parse_int_envvar(
+        OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE,
+        _DEFAULT_MIN_SIZE_BYTES,
+        minimum=0,
+        constraint="non-negative",
+    )
 
     environ_format = environ.get(
         OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT, _DEFAULT_FORMAT
@@ -86,4 +105,5 @@ def upload_completion_hook() -> CompletionHook:
         base_path=base_path,
         max_queue_size=environ_max_queue_size,
         upload_format=environ_format,
+        min_size_bytes=environ_min_size,
     )
