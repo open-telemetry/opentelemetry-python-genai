@@ -1,0 +1,1 @@
+Don't mark tool and agent spans as errors on LangGraph ``interrupt()`` and ``Command.PARENT`` handoffs.

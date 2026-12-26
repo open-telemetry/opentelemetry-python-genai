@@ -431,6 +431,19 @@ def _apply_token_details(
     return token_details
 
 
+def _control_flow_errors() -> tuple[type[BaseException], ...]:
+    """LangGraph signals that reach the error callbacks but are not failures."""
+    try:
+        from langgraph.errors import GraphBubbleUp
+    except ImportError:  # LangGraph is optional
+        return ()
+    # interrupt() and Command(graph=Command.PARENT) travel as exceptions.
+    return (GraphBubbleUp,)
+
+
+_CONTROL_FLOW_ERRORS = _control_flow_errors()
+
+
 class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     """
     A callback handler for LangChain that uses OpenTelemetry to create spans for LLM calls and chains, tools etc,. in future.
@@ -642,7 +655,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
-        invocation.fail(error)
+        if isinstance(error, _CONTROL_FLOW_ERRORS):
+            invocation.stop()
+        else:
+            invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_chat_model_start(
@@ -1226,7 +1242,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         tool_invocation = self._invocation_manager.get_invocation(run_id)
         if not isinstance(tool_invocation, ToolInvocation):
             return
-        tool_invocation.fail(error)
+        if isinstance(error, _CONTROL_FLOW_ERRORS):
+            tool_invocation.stop()
+        else:
+            tool_invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_retriever_start(
