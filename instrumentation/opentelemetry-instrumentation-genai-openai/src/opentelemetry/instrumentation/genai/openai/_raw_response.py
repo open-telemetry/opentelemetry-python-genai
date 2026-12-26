@@ -66,10 +66,16 @@ class RawResponseLike(ParsableResponse, Protocol):
 
 
 class _CloseableStreamWrapper(Protocol):
-    def close(self) -> Any: ...
+    def close(self) -> None | Awaitable[None]: ...
 
 
-class RawResponseStreamProxy(ObjectProxy[RawResponseLike]):
+if TYPE_CHECKING:
+    _RawResponseProxyBase = ObjectProxy[RawResponseLike]
+else:
+    _RawResponseProxyBase = ObjectProxy
+
+
+class RawResponseStreamProxy(_RawResponseProxyBase):
     """Proxy for a streaming ``with_raw_response`` result.
 
     The OpenAI SDK returns a raw-response object (a ``LegacyAPIResponse``) from

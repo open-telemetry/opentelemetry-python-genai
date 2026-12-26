@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
@@ -111,7 +111,7 @@ def _set_fetch_response_attributes(
 
 
 def _get_stream_response(
-    stream: ResponseStream[Any] | AsyncResponseStream[Any],
+    stream: ResponseStream[TextFormatT] | AsyncResponseStream[TextFormatT],
 ) -> _http_lib.Response | None:
     response = getattr(stream, "_response", None)
     if response is None:
