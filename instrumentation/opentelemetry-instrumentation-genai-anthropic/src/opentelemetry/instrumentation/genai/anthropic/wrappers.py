@@ -21,7 +21,7 @@ try:
 except ImportError:
     import httpx as _http_lib
 
-from anthropic.types import RawMessageStartEvent
+from anthropic.types import RawContentBlockDeltaEvent, RawMessageStartEvent
 from anthropic.types.beta import BetaRawMessageStartEvent
 
 from opentelemetry.util.genai.stream import (
@@ -257,6 +257,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
     _self_capture_content: bool
     _self_message_telemetry_finalized: bool
     _self_json_bufs: dict[int, bytes]
+    _self_malformed_tool_inputs: set[int]
     _self_is_beta: bool
     _self_beta_accumulation_disabled: bool
     _self_block_states: dict[int, StreamBlockState]
@@ -423,6 +424,15 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         if accumulate_event is None or _accumulation_disabled:
             return
 
+        tool_input_index = (
+            chunk.index
+            if isinstance(chunk, RawContentBlockDeltaEvent)
+            and chunk.delta.type == "input_json_delta"
+            else None
+        )
+        if tool_input_index in self._self_malformed_tool_inputs:
+            return
+
         kwargs: dict[str, Any] = {
             "event": cast("RawMessageStreamEvent", chunk),
             "current_snapshot": cast(
@@ -435,6 +445,11 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         try:
             self._self_message = accumulate_event(**kwargs)
         except BaseException as exc:
+            if tool_input_index is not None and isinstance(exc, ValueError):
+                # The model can stream invalid JSON as tool input. Skip the
+                # rest of that input; the SDK version is still supported.
+                self._self_malformed_tool_inputs.add(tool_input_index)
+                return
             _accumulation_disabled = True
             if not isinstance(exc, Exception):
                 raise
@@ -526,6 +541,7 @@ class MessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_malformed_tool_inputs = set()
         self._self_block_states = {}
         self._self_seen_message_stop = False
         self._self_stop_reason = None
@@ -587,6 +603,7 @@ class AsyncMessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_malformed_tool_inputs = set()
         self._self_block_states = {}
         self._self_seen_message_stop = False
         self._self_stop_reason = None
