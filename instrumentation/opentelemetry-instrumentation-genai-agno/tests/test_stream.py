@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import gc
 import inspect
+import json
 from collections.abc import Iterator
 from unittest.mock import patch
 
@@ -826,7 +827,6 @@ def test_agent_run_stream_structured_pydantic_output(
     span_exporter,
 ) -> None:
     """Test that Agent.run with stream=True serializes Pydantic model chunk content as JSON."""
-    import json
     from dataclasses import dataclass
 
     from pydantic import BaseModel
@@ -1182,6 +1182,7 @@ def test_workflow_continue_run_stream_spans(
     from unittest.mock import MagicMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-cont-stream-workflow",
@@ -1194,7 +1195,14 @@ def test_workflow_continue_run_stream_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     def fake_stream(*args, **kwargs):
@@ -1216,6 +1224,11 @@ def test_workflow_continue_run_stream_spans(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    (part,) = message["parts"]
+    assert part["type"] == "text"
+    assert json.loads(part["content"]) == {"confirmed": True}
     assert span.name == "invoke_workflow test-cont-stream-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
@@ -1242,6 +1255,7 @@ def test_workflow_acontinue_run_stream_spans(
     from unittest.mock import AsyncMock, MagicMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-async-cont-stream-workflow",
@@ -1254,7 +1268,14 @@ def test_workflow_acontinue_run_stream_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow async continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     async def fake_astream(*args, **kwargs):
@@ -1288,6 +1309,11 @@ def test_workflow_acontinue_run_stream_spans(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    (part,) = message["parts"]
+    assert part["type"] == "text"
+    assert json.loads(part["content"]) == {"confirmed": True}
     assert span.name == "invoke_workflow test-async-cont-stream-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
