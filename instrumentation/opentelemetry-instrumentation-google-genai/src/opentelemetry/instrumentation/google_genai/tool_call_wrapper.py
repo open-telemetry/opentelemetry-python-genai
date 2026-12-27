@@ -167,22 +167,24 @@ def wrapped_tool(
 ) -> ToolInput:
     if tool_or_tools is None:
         return None
-    if callable(tool_or_tools):
-        return _wrap_tool_function(
-            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
-        )
     if isinstance(tool_or_tools, list):
         return [
             wrapped_tool(tool, telemetry_handler, on_tool_start=on_tool_start)
-            for tool in tool_or_tools
+            for tool in cast("list[ToolInput]", tool_or_tools)
         ]
     if isinstance(tool_or_tools, dict):
         return {
             key: wrapped_tool(
-                cast(ToolInput, tool),
+                tool,
                 telemetry_handler,
                 on_tool_start=on_tool_start,
             )
-            for (key, tool) in tool_or_tools.items()
+            for (key, tool) in cast(
+                "dict[str, ToolInput]", tool_or_tools
+            ).items()
         }
+    if callable(tool_or_tools):
+        return _wrap_tool_function(
+            tool_or_tools, telemetry_handler, on_tool_start=on_tool_start
+        )
     return tool_or_tools
