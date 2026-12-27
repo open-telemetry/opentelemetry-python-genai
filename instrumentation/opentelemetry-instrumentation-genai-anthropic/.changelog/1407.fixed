@@ -1,0 +1,1 @@
+Keep recording Anthropic streams after a model streams invalid JSON as tool input. Previously one such response stopped token usage, model and content from being recorded for every later `messages.create(stream=True)` call in the process.
