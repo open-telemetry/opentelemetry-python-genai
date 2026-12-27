@@ -22,7 +22,10 @@ except ImportError:
     import httpx as _http_lib
 
 from anthropic.types import RawContentBlockDeltaEvent, RawMessageStartEvent
-from anthropic.types.beta import BetaRawMessageStartEvent
+from anthropic.types.beta import (
+    BetaRawContentBlockDeltaEvent,
+    BetaRawMessageStartEvent,
+)
 
 from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
@@ -426,7 +429,10 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
 
         tool_input_index = (
             chunk.index
-            if isinstance(chunk, RawContentBlockDeltaEvent)
+            if isinstance(
+                chunk,
+                (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
+            )
             and chunk.delta.type == "input_json_delta"
             else None
         )

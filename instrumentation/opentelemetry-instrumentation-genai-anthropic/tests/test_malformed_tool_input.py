@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 from tests._sse_transport import (
+    MESSAGE_ID,
     MESSAGE_START,
+    MODEL,
     AsyncObservedSSE,
     ObservedSSE,
     async_observed_client,
@@ -130,6 +132,8 @@ def _assert_recorded(
     arguments: dict[str, dict[str, str]],
 ) -> None:
     assert span.attributes is not None
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_ID] == MESSAGE_ID
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_MODEL] == MODEL
     assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 1
     assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == output_tokens
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
@@ -159,21 +163,31 @@ def _assert_both_recorded(
     _assert_recorded(following, with_content, 5, {"next": {"note": "c"}})
 
 
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
 def test_malformed_tool_input_keeps_recording(
-    span_exporter: InMemorySpanExporter, with_content: bool
+    span_exporter: InMemorySpanExporter, with_content: bool, beta: bool
 ) -> None:
     client = observed_client([])
-    for expected in (len(MALFORMED_RESPONSE), len(NEXT_RESPONSE)):
-        assert len(list(client.messages.create(**REQUEST))) == expected
+    malformed_api = client.beta.messages if beta else client.messages
+    for api, response in (
+        (malformed_api, MALFORMED_RESPONSE),
+        (client.messages, NEXT_RESPONSE),
+    ):
+        assert len(list(api.create(**REQUEST))) == len(response)
     _assert_both_recorded(span_exporter, with_content)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
 async def test_async_malformed_tool_input_keeps_recording(
-    span_exporter: InMemorySpanExporter, with_content: bool
+    span_exporter: InMemorySpanExporter, with_content: bool, beta: bool
 ) -> None:
     client = async_observed_client([])
-    for expected in (len(MALFORMED_RESPONSE), len(NEXT_RESPONSE)):
-        stream = await client.messages.create(**REQUEST)
-        assert len([event async for event in stream]) == expected
+    malformed_api = client.beta.messages if beta else client.messages
+    for api, response in (
+        (malformed_api, MALFORMED_RESPONSE),
+        (client.messages, NEXT_RESPONSE),
+    ):
+        stream = await api.create(**REQUEST)
+        assert len([event async for event in stream]) == len(response)
     _assert_both_recorded(span_exporter, with_content)
