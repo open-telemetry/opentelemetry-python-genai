@@ -12,6 +12,7 @@ import uuid
 from typing import Any
 from unittest import mock
 
+import httpx
 import langchain.agents
 import pytest
 from langchain_core.documents import Document
@@ -45,6 +46,7 @@ from langchain_core.runnables import (
     RunnableLambda,
     RunnableParallel,
 )
+from langchain_openai import ChatOpenAI
 from tests._api import (
     FakeChatModel,
     FakeRetriever,
@@ -1778,6 +1780,36 @@ async def test_chat_request_service_tier(
     await invoke(model.bind(**bound), "Hello", False)
     attrs = finished_chat(span_exporter).attributes
     assert attrs.get("gen_ai.request.service_tier") == expected
+
+
+@pytest.mark.parametrize("stop", ["END", ["END"]], ids=["string", "list"])
+def test_chat_request_stop_sequences(
+    stop: str | list[str],
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stop"] == stop
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "hello"},
+                    }
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        ChatOpenAI(
+            model="test-model", api_key="test", http_client=client, stop=stop
+        ).invoke("Hello")
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_REQUEST_STOP_SEQUENCES] == ("END",)
 
 
 @pytest.mark.asyncio

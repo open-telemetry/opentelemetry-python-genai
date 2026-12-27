@@ -773,6 +773,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     serialized.get("kwargs") or {}
                 )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
+            if isinstance(stop_sequences, str):
+                stop_sequences = [stop_sequences]
             seed = params.get("seed")
             request_service_tier = _request_service_tier(params)
             temperature = params.get("temperature")
