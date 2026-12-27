@@ -3,19 +3,28 @@
 
 """Tests for the ClaudeAgentSDKInstrumentor class."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from opentelemetry.instrumentation.genai.claude_agent_sdk import (
     ClaudeAgentSDKInstrumentor,
 )
 
+if TYPE_CHECKING:
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.trace import TracerProvider
 
-def test_instrumentor_instantiation():
+
+def test_instrumentor_instantiation() -> None:
     """Test that the instrumentor can be instantiated."""
     instrumentor = ClaudeAgentSDKInstrumentor()
     assert instrumentor is not None
     assert isinstance(instrumentor, ClaudeAgentSDKInstrumentor)
 
 
-def test_instrumentation_dependencies():
+def test_instrumentation_dependencies() -> None:
     """Test that instrumentation dependencies are correctly reported."""
     instrumentor = ClaudeAgentSDKInstrumentor()
     dependencies = instrumentor.instrumentation_dependencies()
@@ -26,8 +35,10 @@ def test_instrumentation_dependencies():
 
 
 def test_instrument_uninstrument_cycle(
-    tracer_provider, logger_provider, meter_provider
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> None:
     """Test that instrument() and uninstrument() can be called multiple times."""
     instrumentor = ClaudeAgentSDKInstrumentor()
 
@@ -53,8 +64,10 @@ def test_instrument_uninstrument_cycle(
 
 
 def test_multiple_instrumentation_calls(
-    tracer_provider, logger_provider, meter_provider
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> None:
     """Test that multiple instrument() calls don't cause issues."""
     instrumentor = ClaudeAgentSDKInstrumentor()
 
@@ -76,7 +89,7 @@ def test_multiple_instrumentation_calls(
     instrumentor.uninstrument()
 
 
-def test_uninstrument_without_instrument():
+def test_uninstrument_without_instrument() -> None:
     """Test that uninstrument() can be called without prior instrument()."""
     instrumentor = ClaudeAgentSDKInstrumentor()
 
@@ -84,7 +97,7 @@ def test_uninstrument_without_instrument():
     instrumentor.uninstrument()
 
 
-def test_instrument_with_no_providers():
+def test_instrument_with_no_providers() -> None:
     """Test that instrument() works without explicit providers."""
     instrumentor = ClaudeAgentSDKInstrumentor()
 
@@ -95,7 +108,7 @@ def test_instrument_with_no_providers():
     instrumentor.uninstrument()
 
 
-def test_instrumentor_has_required_attributes():
+def test_instrumentor_has_required_attributes() -> None:
     """Test that the instrumentor has the required methods."""
     instrumentor = ClaudeAgentSDKInstrumentor()
 

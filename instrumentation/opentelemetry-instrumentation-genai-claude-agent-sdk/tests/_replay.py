@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import anyio
@@ -194,8 +195,8 @@ class ReplayTransport(Transport):
                 }
             )
 
-    def read_messages(self):
-        async def gen():
+    def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+        async def gen() -> AsyncIterator[dict[str, Any]]:
             for index, message in enumerate(self.messages):
                 if self.fail_after is not None and index >= self.fail_after:
                     raise RuntimeError("transport broke")

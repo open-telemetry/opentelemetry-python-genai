@@ -3,6 +3,9 @@
 
 """Tests that the completion hook is wired into the telemetry handler."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch, sentinel
 
 from opentelemetry.instrumentation.genai.claude_agent_sdk import (
@@ -10,10 +13,17 @@ from opentelemetry.instrumentation.genai.claude_agent_sdk import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
+if TYPE_CHECKING:
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.trace import TracerProvider
+
 
 def test_completion_hook_forwarded_to_handler(
-    tracer_provider, logger_provider, meter_provider
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> None:
     """A hook passed to instrument() reaches the TelemetryHandler."""
     hook = MagicMock()
     with (
@@ -32,8 +42,10 @@ def test_completion_hook_forwarded_to_handler(
 
 
 def test_completion_hook_defaults_to_load_completion_hook(
-    tracer_provider, logger_provider, meter_provider
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> None:
     """Without an explicit hook, the one from load_completion_hook() is used."""
     with (
         patch(
