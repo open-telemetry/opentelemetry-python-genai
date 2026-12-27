@@ -526,5 +526,11 @@ def test_embeddings_with_streaming_response_does_not_buffer_stream(
             assert stream_response.http_response.is_stream_consumed is True
             assert len(response.data[0].embedding) > 0
 
-    spans = span_exporter.get_finished_spans()
-    assert len(spans) == 1
+    (span,) = span_exporter.get_finished_spans()
+    # Response telemetry is unset for with_streaming_response (see #1329).
+    assert GenAIAttributes.GEN_AI_RESPONSE_MODEL not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT
+        not in span.attributes
+    )
