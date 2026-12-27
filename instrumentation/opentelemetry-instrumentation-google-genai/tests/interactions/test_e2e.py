@@ -933,21 +933,31 @@ async def test_async_interactions_get(client, otel_mocker: OTelMocker):
     assert span.attributes["gen_ai.response.status"] == response.status
 
 
-def _output_transport(content: dict[str, str]) -> httpx.MockTransport:
+def _output_transport(
+    content: dict[str, str], stream: bool
+) -> httpx.MockTransport:
     """Answer every request with a model output made of ``content``."""
-    return httpx.MockTransport(
-        lambda request: httpx.Response(
+    interaction = {
+        "id": "interaction-1",
+        "created": "2026-09-20T19:14:31Z",
+        "updated": "2026-09-20T19:14:31Z",
+        "status": "completed",
+        "model": _STREAM_MODEL,
+        "steps": [{"type": "model_output", "content": [content]}],
+    }
+    if stream:
+        event = {
+            "event_type": "interaction.completed",
+            "interaction": interaction,
+        }
+        response = httpx.Response(
             200,
-            json={
-                "id": "interaction-1",
-                "created": "2026-09-20T19:14:31Z",
-                "updated": "2026-09-20T19:14:31Z",
-                "status": "completed",
-                "model": _STREAM_MODEL,
-                "steps": [{"type": "model_output", "content": [content]}],
-            },
+            headers={"content-type": "text/event-stream"},
+            text=f"event: interaction.completed\ndata: {json.dumps(event)}\n\n",
         )
-    )
+    else:
+        response = httpx.Response(200, json=interaction)
+    return httpx.MockTransport(lambda request: response)
 
 
 def _assert_no_output_messages(otel_mocker: OTelMocker) -> None:
@@ -961,6 +971,7 @@ def _assert_no_output_messages(otel_mocker: OTelMocker) -> None:
 _CONTENT_WITHOUT_TEXT = [{"type": "text"}, {"type": "unknown"}]
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
 @pytest.mark.parametrize("method", ["create", "get"])
 def test_sync_interactions_output_without_text(
@@ -968,9 +979,12 @@ def test_sync_interactions_output_without_text(
     capture_content: None,
     method: str,
     content: dict[str, str],
+    stream: bool,
 ) -> None:
     with (
-        httpx.Client(transport=_output_transport(content)) as transport,
+        httpx.Client(
+            transport=_output_transport(content, stream)
+        ) as transport,
         Client(
             api_key=_FAKE_API_KEY,
             vertexai=False,
@@ -979,15 +993,19 @@ def test_sync_interactions_output_without_text(
     ):
         if method == "create":
             response = client.interactions.create(
-                model=_STREAM_MODEL, input="Hello"
+                model=_STREAM_MODEL, input="Hello", stream=stream
             )
         else:
-            response = client.interactions.get("interaction-1")
+            response = client.interactions.get("interaction-1", stream=stream)
+        if stream:
+            [event] = response
+            response = event.interaction
 
     assert response.id == "interaction-1"
     _assert_no_output_messages(otel_mocker)
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
 @pytest.mark.parametrize("method", ["create", "get"])
 @pytest.mark.asyncio
@@ -996,9 +1014,10 @@ async def test_async_interactions_output_without_text(
     capture_content: None,
     method: str,
     content: dict[str, str],
+    stream: bool,
 ) -> None:
     async with httpx.AsyncClient(
-        transport=_output_transport(content)
+        transport=_output_transport(content, stream)
     ) as transport:
         with Client(
             api_key=_FAKE_API_KEY,
@@ -1007,10 +1026,15 @@ async def test_async_interactions_output_without_text(
         ) as client:
             if method == "create":
                 response = await client.aio.interactions.create(
-                    model=_STREAM_MODEL, input="Hello"
+                    model=_STREAM_MODEL, input="Hello", stream=stream
                 )
             else:
-                response = await client.aio.interactions.get("interaction-1")
+                response = await client.aio.interactions.get(
+                    "interaction-1", stream=stream
+                )
+            if stream:
+                [event] = [event async for event in response]
+                response = event.interaction
 
     assert response.id == "interaction-1"
     _assert_no_output_messages(otel_mocker)
