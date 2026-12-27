@@ -10,9 +10,7 @@ from typing import Any
 
 import pytest
 from tests._sse_transport import (
-    CHUNKS,
     MESSAGE_START,
-    TEXT,
     AsyncObservedSSE,
     ObservedSSE,
     async_observed_client,
@@ -21,9 +19,14 @@ from tests._sse_transport import (
 )
 
 from opentelemetry.instrumentation.genai.anthropic import wrappers
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
+from opentelemetry.test_util_genai.content import get_content_attribute
 
 REQUEST: dict[str, Any] = {
     "model": "claude-sonnet-4-20250514",
@@ -33,56 +36,72 @@ REQUEST: dict[str, Any] = {
 }
 
 
-def _tool_input(partial_json: str) -> bytes:
-    return sse(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "input_json_delta",
-                "partial_json": partial_json,
+def _tool_use(index: int, name: str, *partial_json: str) -> list[bytes]:
+    return [
+        sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": f"toolu_{name}",
+                    "name": name,
+                    "input": {},
+                },
             },
-        },
-    )
+        ),
+        *(
+            sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": part,
+                    },
+                },
+            )
+            for part in partial_json
+        ),
+        sse(
+            "content_block_stop",
+            {"type": "content_block_stop", "index": index},
+        ),
+    ]
 
 
-MALFORMED_CHUNKS = [
-    MESSAGE_START,
-    sse(
-        "content_block_start",
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {
-                "type": "tool_use",
-                "id": "toolu_1",
-                "name": "save_note",
-                "input": {},
+def _response(output_tokens: int, *blocks: list[bytes]) -> list[bytes]:
+    return [
+        MESSAGE_START,
+        *(event for block in blocks for event in block),
+        sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                "usage": {"output_tokens": output_tokens},
             },
-        },
-    ),
-    _tool_input('{"note": '),
-    _tool_input("oops"),
-    _tool_input('"hello"}'),
-    sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
-    sse(
-        "message_delta",
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
-            "usage": {"output_tokens": 7},
-        },
-    ),
-    sse("message_stop", {"type": "message_stop"}),
-]
+        ),
+        sse("message_stop", {"type": "message_stop"}),
+    ]
+
+
+# The last part would complete valid JSON if the invalid one were dropped.
+MALFORMED_RESPONSE = _response(
+    7,
+    _tool_use(0, "malformed", '{"note": "a"', "oops", ', "extra": 1}'),
+    _tool_use(1, "sibling", '{"note": ', '"b"}'),
+)
+NEXT_RESPONSE = _response(5, _tool_use(0, "next", '{"note": ', '"c"}'))
 
 
 @pytest.fixture(name="bodies", autouse=True)
 def fixture_bodies(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
-    """Serve a malformed tool input first, then a normal response."""
+    """Serve a malformed tool input first, then a valid one."""
     monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
-    bodies = [MALFORMED_CHUNKS, CHUNKS]
+    bodies = [MALFORMED_RESPONSE, NEXT_RESPONSE]
 
     def read(self: Any) -> Iterator[bytes]:
         yield from bodies.pop(0)
@@ -104,38 +123,57 @@ def fixture_with_content(request: pytest.FixtureRequest) -> bool:
     return request.param
 
 
-def _assert_both_recorded(span_exporter: Any, with_content: bool) -> None:
-    malformed, normal = span_exporter.get_finished_spans()
-    assert malformed.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 7
-    assert malformed.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
+def _assert_recorded(
+    span: ReadableSpan,
+    with_content: bool,
+    output_tokens: int,
+    arguments: dict[str, dict[str, str]],
+) -> None:
+    assert span.attributes is not None
+    assert span.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 1
+    assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == output_tokens
+    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "tool_call",
     )
-    assert normal.attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 1
-    assert normal.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 1
-    assert normal.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
-    for span, name_or_text in ((malformed, "save_note"), (normal, TEXT)):
-        if with_content:
-            messages = span.attributes[GenAI.GEN_AI_OUTPUT_MESSAGES]
-            assert name_or_text in str(messages)
-        else:
-            assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    if not with_content:
+        assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+        return
+    (message,) = get_content_attribute(
+        span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert {
+        part["name"]: part["arguments"] for part in message["parts"]
+    } == arguments
+
+
+def _assert_both_recorded(
+    span_exporter: InMemorySpanExporter, with_content: bool
+) -> None:
+    malformed, following = span_exporter.get_finished_spans()
+    _assert_recorded(
+        malformed,
+        with_content,
+        7,
+        {"malformed": {"note": "a"}, "sibling": {"note": "b"}},
+    )
+    _assert_recorded(following, with_content, 5, {"next": {"note": "c"}})
 
 
 def test_malformed_tool_input_keeps_recording(
-    span_exporter: Any, with_content: bool
+    span_exporter: InMemorySpanExporter, with_content: bool
 ) -> None:
     client = observed_client([])
-    for expected in (len(MALFORMED_CHUNKS), len(CHUNKS)):
+    for expected in (len(MALFORMED_RESPONSE), len(NEXT_RESPONSE)):
         assert len(list(client.messages.create(**REQUEST))) == expected
     _assert_both_recorded(span_exporter, with_content)
 
 
 @pytest.mark.asyncio
 async def test_async_malformed_tool_input_keeps_recording(
-    span_exporter: Any, with_content: bool
+    span_exporter: InMemorySpanExporter, with_content: bool
 ) -> None:
     client = async_observed_client([])
-    for expected in (len(MALFORMED_CHUNKS), len(CHUNKS)):
+    for expected in (len(MALFORMED_RESPONSE), len(NEXT_RESPONSE)):
         stream = await client.messages.create(**REQUEST)
         assert len([event async for event in stream]) == expected
     _assert_both_recorded(span_exporter, with_content)
