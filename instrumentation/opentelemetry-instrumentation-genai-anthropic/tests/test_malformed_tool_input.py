@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from anthropic.types import beta as beta_types
 from tests._sse_transport import (
     MESSAGE_ID,
     MESSAGE_START,
@@ -38,7 +39,9 @@ REQUEST: dict[str, Any] = {
 }
 
 
-def _tool_use(index: int, name: str, *partial_json: str) -> list[bytes]:
+def _tool_use(
+    index: int, name: str, *partial_json: str, **fields: str
+) -> list[bytes]:
     return [
         sse(
             "content_block_start",
@@ -50,6 +53,7 @@ def _tool_use(index: int, name: str, *partial_json: str) -> list[bytes]:
                     "id": f"toolu_{name}",
                     "name": name,
                     "input": {},
+                    **fields,
                 },
             },
         ),
@@ -96,7 +100,25 @@ MALFORMED_RESPONSE = _response(
     _tool_use(0, "malformed", '{"note": "a"', "oops", ', "extra": 1}'),
     _tool_use(1, "sibling", '{"note": ', '"b"}'),
 )
+MALFORMED_THEN_MCP_RESPONSE = _response(
+    7,
+    _tool_use(0, "malformed", '{"note": "a"', "oops"),
+    _tool_use(
+        1,
+        "mcp",
+        '{"note": ',
+        '"b"}',
+        type="mcp_tool_use",
+        server_name="notes",
+    ),
+)
 NEXT_RESPONSE = _response(5, _tool_use(0, "next", '{"note": ', '"c"}'))
+
+
+requires_mcp_blocks = pytest.mark.skipif(
+    not hasattr(beta_types, "BetaMCPToolUseBlock"),
+    reason="anthropic SDK does not support mcp_tool_use blocks",
+)
 
 
 @pytest.fixture(name="bodies", autouse=True)
@@ -191,3 +213,45 @@ async def test_async_malformed_tool_input_keeps_recording(
         stream = await api.create(**REQUEST)
         assert len([event async for event in stream]) == len(response)
     _assert_both_recorded(span_exporter, with_content)
+
+
+def _assert_mcp_block_recorded(span_exporter: InMemorySpanExporter) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    (message,) = get_content_attribute(
+        span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
+    )
+    malformed, mcp = message["parts"]
+    assert malformed["arguments"] == {"note": "a"}
+    assert mcp["name"] == "mcp"
+    assert mcp["server_tool_call"] == {
+        "type": "mcp_tool_use",
+        "server_name": "notes",
+        "arguments": {"note": "b"},
+    }
+
+
+@requires_mcp_blocks
+def test_malformed_tool_input_keeps_beta_only_blocks(
+    span_exporter: InMemorySpanExporter,
+    instrument_with_content: Any,
+    bodies: list[Any],
+) -> None:
+    bodies[:] = [MALFORMED_THEN_MCP_RESPONSE]
+    list(observed_client([]).beta.messages.create(**REQUEST))
+    _assert_mcp_block_recorded(span_exporter)
+
+
+@requires_mcp_blocks
+@pytest.mark.asyncio
+async def test_async_malformed_tool_input_keeps_beta_only_blocks(
+    span_exporter: InMemorySpanExporter,
+    instrument_with_content: Any,
+    bodies: list[Any],
+) -> None:
+    bodies[:] = [MALFORMED_THEN_MCP_RESPONSE]
+    async for _ in await async_observed_client([]).beta.messages.create(
+        **REQUEST
+    ):
+        pass
+    _assert_mcp_block_recorded(span_exporter)

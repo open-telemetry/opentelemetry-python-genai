@@ -390,6 +390,18 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             )
         if self._adopt_sdk_snapshot():
             return
+        tool_input_index = (
+            chunk.index
+            if isinstance(
+                chunk,
+                (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
+            )
+            and chunk.delta.type == "input_json_delta"
+            else None
+        )
+        if tool_input_index in self._self_malformed_tool_inputs:
+            return
+
         stream = cast(_StreamWrapperWithStream, self).stream
         is_beta = self._self_is_beta or getattr(
             chunk.__class__, "__module__", ""
@@ -417,6 +429,13 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             except BaseException as exc:
                 if not isinstance(exc, Exception):
                     raise
+                if tool_input_index is not None and isinstance(
+                    exc, ValueError
+                ):
+                    # The model can stream invalid JSON as tool input. Skip
+                    # the rest of that input; the SDK version is supported.
+                    self._self_malformed_tool_inputs.add(tool_input_index)
+                    return
                 self._self_beta_accumulation_disabled = True
                 _logger.debug(
                     "Failed to accumulate beta stream event", exc_info=True
@@ -425,18 +444,6 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 return
 
         if accumulate_event is None or _accumulation_disabled:
-            return
-
-        tool_input_index = (
-            chunk.index
-            if isinstance(
-                chunk,
-                (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
-            )
-            and chunk.delta.type == "input_json_delta"
-            else None
-        )
-        if tool_input_index in self._self_malformed_tool_inputs:
             return
 
         kwargs: dict[str, Any] = {
@@ -452,8 +459,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             self._self_message = accumulate_event(**kwargs)
         except BaseException as exc:
             if tool_input_index is not None and isinstance(exc, ValueError):
-                # The model can stream invalid JSON as tool input. Skip the
-                # rest of that input; the SDK version is still supported.
+                # Invalid JSON from the model, as above.
                 self._self_malformed_tool_inputs.add(tool_input_index)
                 return
             _accumulation_disabled = True
