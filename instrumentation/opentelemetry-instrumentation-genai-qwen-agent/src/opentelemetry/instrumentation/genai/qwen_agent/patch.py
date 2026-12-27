@@ -138,10 +138,7 @@ def wrap_llm_chat(
 ) -> Any:
     """Wrapper for ``BaseChatModel._chat()`` / ``raw_chat()`` counting inference calls."""
     ref = get_value(_ACTIVE_AGENT_KEY)
-    if (
-        isinstance(ref, _ActiveAgentRef)
-        and getattr(ref.agent, "llm", None) is instance
-    ):
+    if isinstance(ref, _ActiveAgentRef) and ref.agent.llm is instance:
         with ref.lock:
             ref.inference_calls += 1
     return wrapped(*args, **kwargs)
