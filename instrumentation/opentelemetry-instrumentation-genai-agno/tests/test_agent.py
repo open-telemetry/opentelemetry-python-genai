@@ -22,7 +22,6 @@ from tests.mock_model import MockModel
 from opentelemetry.instrumentation.genai.agno.patch import (
     _fail_tool_invocation,
     _set_tool_invocation_output,
-    _workflow_review_input,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -1219,52 +1218,8 @@ def _assert_workflow_confirmation(span):
     assert json.loads(part["content"]) == {"confirmed": True}
 
 
-def test_workflow_review_answers():
-    from agno.workflow import types
-
-    if not hasattr(types, "StepRequirement"):
-        pytest.skip("Workflow review requires StepRequirement")
-
-    def resume(run_response, *, step_requirements=None):
-        pass
-
-    def review(**kwargs):
-        return _workflow_review_input(resume, (response,), kwargs)
-
-    previous = types.StepRequirement(step_id="old", confirmed=True)
-    response = SimpleNamespace(step_requirements=[previous])
-    assert review(step_requirements=[]) is None
-    assert _workflow_review_input(resume, (), {"run_id": "id"}) is None
-    for fields in [
-        {"confirmed": False, "rejection_feedback": "revise"},
-        {"user_input": {"count": 0, "flag": False, "text": ""}},
-        {"selected_choices": ["b"]},
-        {"confirmed": True, "edited_output": {"text": "new"}},
-    ]:
-        step = types.StepRequirement(
-            step_id="private",
-            confirmation_message="internal",
-            available_choices=["a", "b"],
-            **fields,
-        )
-        assert json.loads(review(step_requirements=[step])) == fields
-
-    for step in [
-        types.StepRequirement(
-            step_id="pending", requires_confirmation=True, user_input={"x": 1}
-        ),
-        types.StepRequirement(
-            step_id="executor", executor_requirements=[{"result": "secret"}]
-        ),
-    ]:
-        assert review(step_requirements=[previous, step]) is None
-
-
-@pytest.mark.parametrize("mode", ["NO_CONTENT", "EVENT_ONLY", "SPAN_ONLY"])
 def test_workflow_continue_run_spans(
-    mode,
-    monkeypatch,
-    request,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
     """Test that Workflow.continue_run emits a workflow span."""
@@ -1278,8 +1233,6 @@ def test_workflow_continue_run_spans(
     from agno.run.workflow import RunStatus, WorkflowRunOutput
     from agno.workflow.types import StepRequirement
 
-    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", mode)
-    request.getfixturevalue("instrument_agno")
     workflow = Workflow(
         name="test-continue-workflow",
         steps=[],
@@ -1315,10 +1268,7 @@ def test_workflow_continue_run_spans(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    if mode == "SPAN_ONLY":
-        _assert_workflow_confirmation(span)
-    else:
-        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+    _assert_workflow_confirmation(span)
     assert span.name == "invoke_workflow test-continue-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
@@ -1583,7 +1533,7 @@ def test_team_acontinue_run_error(
 
 
 def test_workflow_continue_run_error(
-    instrument_agno,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
     """Test that an error in Workflow.continue_run records error telemetry."""
@@ -1595,6 +1545,7 @@ def test_workflow_continue_run_error(
         )
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-err-workflow",
@@ -1607,7 +1558,11 @@ def test_workflow_continue_run_error(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="review", requires_confirmation=True, confirmed=True
+            )
+        ],
     )
     with (
         patch.object(Workflow, "get_session", return_value=MagicMock()),
@@ -1623,12 +1578,13 @@ def test_workflow_continue_run_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
 def test_workflow_acontinue_run_error(
-    instrument_agno,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
     """Test that an error in Workflow.acontinue_run records error telemetry."""
@@ -1642,6 +1598,7 @@ def test_workflow_acontinue_run_error(
     from unittest.mock import AsyncMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-err-async-workflow",
@@ -1654,7 +1611,11 @@ def test_workflow_acontinue_run_error(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow async continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="review", requires_confirmation=True, confirmed=True
+            )
+        ],
     )
 
     async def _run() -> None:
@@ -1680,6 +1641,7 @@ def test_workflow_acontinue_run_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 

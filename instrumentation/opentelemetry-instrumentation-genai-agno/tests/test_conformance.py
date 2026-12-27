@@ -33,7 +33,11 @@ from .conformance.chat import (
 )
 from .conformance.embedding import EmbeddingScenario
 from .conformance.retrieval import RetrievalScenario
-from .conformance.workflow import WorkflowScenario
+from .conformance.workflow import (
+    WorkflowContinueScenario,
+    WorkflowContinueStreamingScenario,
+    WorkflowScenario,
+)
 from .conformance.workflow_background import WorkflowBackgroundScenario
 from .conformance.workflow_streaming import WorkflowStreamingScenario
 
@@ -54,6 +58,8 @@ from .conformance.workflow_streaming import WorkflowStreamingScenario
         pytest.param(EmbeddingScenario()),
         pytest.param(RetrievalScenario()),
         pytest.param(WorkflowScenario()),
+        pytest.param(WorkflowContinueScenario()),
+        pytest.param(WorkflowContinueStreamingScenario()),
         pytest.param(WorkflowStreamingScenario()),
         pytest.param(WorkflowBackgroundScenario()),
     ],
