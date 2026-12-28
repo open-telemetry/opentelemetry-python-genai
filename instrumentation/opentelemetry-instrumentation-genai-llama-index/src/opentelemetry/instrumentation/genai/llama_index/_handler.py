@@ -200,18 +200,15 @@ def _audio_mime_type(format_: str | None) -> str | None:
 def _tool_message_parts(message: ChatMessage) -> list[MessagePart]:
     """Convert a tool result message, keeping the ID of the call it answers."""
     call_id = message.additional_kwargs.get("tool_call_id")
-    response = ToolCallResponsePart(
-        response=message.content,
-        id=call_id if isinstance(call_id, str) else None,
-    )
-    # ``content`` only joins the text blocks, so keep any media next to it.
+    parts = _chat_message_parts(message)
+    response: object = parts or message.content
+    if len(parts) == 1 and isinstance(parts[0], TextPart):
+        response = parts[0].content
     return [
-        response,
-        *(
-            part
-            for part in _chat_message_parts(message)
-            if not isinstance(part, TextPart)
-        ),
+        ToolCallResponsePart(
+            response=response,
+            id=call_id if isinstance(call_id, str) else None,
+        )
     ]
 
 

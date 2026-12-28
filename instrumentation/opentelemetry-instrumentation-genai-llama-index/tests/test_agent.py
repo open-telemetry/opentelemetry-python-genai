@@ -64,7 +64,6 @@ from opentelemetry.util.genai.types import (
     ReasoningPart,
     TextPart,
     ToolCallRequestPart,
-    ToolCallResponsePart,
     UriPart,
 )
 
@@ -181,43 +180,6 @@ def test_input_message_preserves_multimodal_blocks() -> None:
             modality="document",
         ),
         ReasoningPart(content="Consider the available evidence."),
-    ]
-
-
-def test_input_message_converts_tool_result_to_response_part() -> None:
-    message = ChatMessage(
-        role="tool",
-        blocks=[TextBlock(text="22 degrees")],
-        additional_kwargs={"tool_call_id": "weather-call"},
-    )
-
-    converted = _input_message(message)
-
-    assert converted.role == "tool"
-    assert converted.parts == [
-        ToolCallResponsePart(id="weather-call", response="22 degrees")
-    ]
-
-
-def test_input_message_keeps_media_returned_by_tool() -> None:
-    message = ChatMessage(
-        role="tool",
-        blocks=[
-            TextBlock(text="chart attached"),
-            ImageBlock(url="https://example.com/chart.png"),
-        ],
-        additional_kwargs={"tool_call_id": "chart-call"},
-    )
-
-    converted = _input_message(message)
-
-    assert converted.parts == [
-        ToolCallResponsePart(id="chart-call", response="chart attached"),
-        UriPart(
-            uri="https://example.com/chart.png",
-            mime_type="image/png",
-            modality="image",
-        ),
     ]
 
 
@@ -462,6 +424,92 @@ async def test_agent_history_tool_result_keeps_call_id(
                 "type": "tool_call_response",
                 "id": "tool-1",
                 "response": "sunny",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocks, response",
+    [
+        ([TextBlock(text="22 degrees")], "22 degrees"),
+        (
+            [
+                TextBlock(text="before"),
+                ImageBlock(url="https://example.com/chart.png"),
+                TextBlock(text="after"),
+            ],
+            (
+                {"type": "text", "content": "before"},
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/chart.png",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+                {"type": "text", "content": "after"},
+            ),
+        ),
+        (
+            [ImageBlock(url="https://example.com/chart.png")],
+            (
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/chart.png",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+            ),
+        ),
+    ],
+    ids=["text", "mixed", "image-only"],
+)
+@pytest.mark.asyncio
+async def test_agent_chat_history_tool_result(
+    span_exporter, instrument_llama_index_with_content, blocks, response
+) -> None:
+    agent = FunctionAgent(
+        name="history-agent",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda messages, **kwargs: ChatMessage(
+                role="assistant", content="done"
+            ),
+        ),
+        streaming=False,
+    )
+
+    await agent.run(
+        chat_history=[
+            ChatMessage(role="user", content="Draw a chart"),
+            ChatMessage(
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(
+                        tool_call_id="chart-call",
+                        tool_name="chart",
+                        tool_kwargs={},
+                    )
+                ],
+            ),
+            ChatMessage(
+                role="tool",
+                blocks=blocks,
+                additional_kwargs={"tool_call_id": "chart-call"},
+            ),
+        ]
+    )
+
+    span = _spans_named(span_exporter, "invoke_agent history-agent")[0]
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        message["parts"] for message in messages if message["role"] == "tool"
+    ] == [
+        (
+            {
+                "type": "tool_call_response",
+                "id": "chart-call",
+                "response": response,
             },
         )
     ]

@@ -20,6 +20,7 @@ from opentelemetry.instrumentation.genai.llama_index import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
@@ -98,8 +99,48 @@ class WorkflowScenario(Scenario):
             meter_provider=meter_provider,
             content_capture="SPAN_ONLY",
         ):
+            # An earlier turn that called a tool, replayed as history.
+            chat_history = [
+                ChatMessage(role="user", content="What is the weather?"),
+                ChatMessage(
+                    role="assistant",
+                    blocks=[
+                        ToolCallBlock(
+                            tool_call_id="weather-call",
+                            tool_name="weather",
+                            tool_kwargs={"city": "Paris"},
+                        )
+                    ],
+                ),
+                ChatMessage(
+                    role="tool",
+                    content="Sunny in Paris",
+                    additional_kwargs={"tool_call_id": "weather-call"},
+                ),
+            ]
 
             async def run_workflow() -> None:
-                await workflow.run(user_msg="Complete the request")
+                await workflow.run(
+                    user_msg="Complete the request",
+                    chat_history=chat_history,
+                )
 
             asyncio.run(run_workflow())
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        tool_responses = [
+            part
+            for entry in report["samples"]
+            if "span" in entry
+            for attribute in entry["span"]["attributes"]
+            if attribute["name"] == "gen_ai.input.messages"
+            for message in attribute["value"]
+            for part in message["parts"]
+            if part["type"] == "tool_call_response"
+        ]
+        assert {
+            "type": "tool_call_response",
+            "id": "weather-call",
+            "response": "Sunny in Paris",
+        } in tool_responses
