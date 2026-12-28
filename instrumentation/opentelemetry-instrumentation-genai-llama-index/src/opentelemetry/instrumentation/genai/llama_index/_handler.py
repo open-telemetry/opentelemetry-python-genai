@@ -6,11 +6,13 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import weakref
 from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from mimetypes import guess_type
+from types import AsyncGeneratorType, GeneratorType
 from typing import Any, TypeAlias, cast
 
 from llama_index.core.agent.workflow.base_agent import BaseWorkflowAgent
@@ -34,7 +36,6 @@ from llama_index.core.base.llms.types import (
 )
 from llama_index.core.instrumentation.span import BaseSpan
 from llama_index.core.instrumentation.span_handlers import BaseSpanHandler
-from llama_index.core.llms.custom import CustomLLM
 from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
@@ -108,24 +109,24 @@ def _finish_member_agent(
         invocation.fail(error)
 
 
-def _is_delegating_custom_llm_stream(
-    instance: BaseLLM, method_name: str
-) -> bool:
-    """Return whether ``CustomLLM`` lazily delegates this async stream call.
+def _is_generator_stream(value: Any) -> bool:
+    return isinstance(value, (AsyncGeneratorType, GeneratorType))
 
-    ``CustomLLM.astream_chat`` and ``CustomLLM.astream_complete`` return a
-    generator whose body invokes the sync ``stream_*`` method after the async
-    dispatcher span has already exited, so counting both would double-count.
-    """
-    if not isinstance(instance, CustomLLM) or not method_name.startswith(
-        "astream_"
-    ):
-        return False
-    defining_cls = next(
-        (cls for cls in type(instance).__mro__ if method_name in cls.__dict__),
-        None,
-    )
-    return defining_cls is CustomLLM
+
+def _stream_is_alive(stream: Any) -> bool:
+    if isinstance(stream, AsyncGeneratorType):
+        return stream.ag_frame is not None
+    if isinstance(stream, GeneratorType):
+        return stream.gi_frame is not None
+    return False
+
+
+def _stream_is_running(stream: Any) -> bool:
+    if isinstance(stream, AsyncGeneratorType):
+        return stream.ag_running
+    if isinstance(stream, GeneratorType):
+        return stream.gi_running
+    return False
 
 
 def _method_name(span_id: str) -> str:
@@ -582,6 +583,7 @@ class _LlamaIndexInvocation(BaseSpan):
 
     _invocation: _AnyInvocation | None = PrivateAttr()
     _is_llm: bool = PrivateAttr()
+    _llm_owner: LocalAgentInvocation | None = PrivateAttr()
     _tool_attributes_token: (
         Token[dict[str, _ToolExecutionAttributes] | None] | None
     ) = PrivateAttr()
@@ -612,6 +614,7 @@ class _LlamaIndexInvocation(BaseSpan):
         parent_id: str | None,
         invocation: _AnyInvocation | None,
         is_llm: bool = False,
+        llm_owner: LocalAgentInvocation | None = None,
         tool_attributes_token: Token[
             dict[str, _ToolExecutionAttributes] | None
         ]
@@ -628,6 +631,7 @@ class _LlamaIndexInvocation(BaseSpan):
         super().__init__(id_=id_, parent_id=parent_id)
         self._invocation = invocation
         self._is_llm = is_llm
+        self._llm_owner = llm_owner
         self._tool_attributes_token = tool_attributes_token
         self._workflow_tool_token = workflow_tool_token
         self._workflow_run_id = workflow_run_id
@@ -829,11 +833,15 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
     """Map LlamaIndex-owned agent, tool, and retrieval operations to spans."""
 
     _handler: TelemetryHandler = PrivateAttr()
+    _active_llm_streams: weakref.WeakKeyDictionary[
+        LocalAgentInvocation, list[weakref.ReferenceType[Any]]
+    ] = PrivateAttr()
 
     def __init__(self, handler: TelemetryHandler) -> None:
         """Initialize the bridge to ``opentelemetry-util-genai``."""
         super().__init__()
         self._handler = handler
+        self._active_llm_streams = weakref.WeakKeyDictionary()
 
     def _is_open_tool(self, invocation: ToolInvocation) -> bool:
         """Check that a task-local tool still belongs to this handler.
@@ -845,42 +853,81 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             adapters = list(self.open_spans.values())
         return any(adapter._invocation is invocation for adapter in adapters)
 
+    def _has_running_llm_stream(self, owner: LocalAgentInvocation) -> bool:
+        """Return whether ``owner`` is currently executing a deferred LLM stream.
+
+        Must be called while holding ``self.lock``.
+        """
+        refs = self._active_llm_streams.get(owner)
+        if not refs:
+            return False
+        live: list[weakref.ReferenceType[Any]] = []
+        running = False
+        for ref in refs:
+            stream = ref()
+            if stream is not None and _stream_is_alive(stream):
+                live.append(ref)
+                if _stream_is_running(stream):
+                    running = True
+        if live:
+            self._active_llm_streams[owner] = live
+        else:
+            self._active_llm_streams.pop(owner, None)
+        return running
+
+    def _register_llm_stream(
+        self, owner: LocalAgentInvocation, stream: Any
+    ) -> None:
+        """Track a returned LLM generator so deferred delegation is deduplicated."""
+        try:
+            ref = weakref.ref(stream)
+        except TypeError:
+            return
+        with self.lock:
+            refs = [
+                existing
+                for existing in self._active_llm_streams.get(owner, [])
+                if (obj := existing()) is not None and _stream_is_alive(obj)
+            ]
+            refs.append(ref)
+            self._active_llm_streams[owner] = refs
+
     def _record_agent_inference_call(
         self,
         parent_span_id: str | None,
         workflow_run_id: str | None,
-    ) -> None:
+    ) -> LocalAgentInvocation | None:
         """Count a top-level LLM call against its owning agent invocation."""
         with self.lock:
             current_id = parent_span_id
             visited: set[str] = set()
+            owner: LocalAgentInvocation | None = None
             while current_id and current_id not in visited:
                 visited.add(current_id)
                 node = self.open_spans.get(current_id)
                 if node is None:
-                    return
+                    return None
                 if node._invocation is None:
                     if node._is_llm:
-                        return
+                        return None
                     current_id = node.parent_id
                     continue
                 if isinstance(node._invocation, LocalAgentInvocation):
-                    if node._invocation.inference_calls is not None:
-                        node._invocation.inference_calls += 1
-                    return
+                    owner = node._invocation
+                    break
                 if isinstance(node._invocation, WorkflowInvocation):
-                    member = node.workflow_invocation_for_run_id(
+                    owner = node.workflow_invocation_for_run_id(
                         workflow_run_id
                     )
-                    if (
-                        member is not None
-                        and member.inference_calls is not None
-                    ):
-                        member.inference_calls += 1
-                    return
+                    break
                 # Stop at tool or retrieval boundaries so inference calls made
                 # inside a tool or retriever are not attributed to an outer agent.
-                return
+                return None
+            if owner is None or self._has_running_llm_stream(owner):
+                return None
+            if owner.inference_calls is not None:
+                owner.inference_calls += 1
+            return owner
 
     def _has_open_span(self, span_id: str | None) -> bool:
         if not span_id:
@@ -1172,18 +1219,18 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             and method_name in _LLM_INFERENCE_METHODS
         ):
             if self._has_open_span(parent_span_id):
-                if not _is_delegating_custom_llm_stream(instance, method_name):
-                    run_id = (
-                        tags.get("llamaindex.run_id")
-                        if tags is not None
-                        else None
-                    )
-                    self._record_agent_inference_call(parent_span_id, run_id)
+                run_id = (
+                    tags.get("llamaindex.run_id") if tags is not None else None
+                )
+                llm_owner = self._record_agent_inference_call(
+                    parent_span_id, run_id
+                )
                 return _LlamaIndexInvocation(
                     id_=id_,
                     parent_id=parent_span_id,
                     invocation=None,
                     is_llm=True,
+                    llm_owner=llm_owner,
                 )
             return None
         else:
@@ -1287,6 +1334,12 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         if span is None:
             return None
         if span._invocation is None:
+            if (
+                span._is_llm
+                and span._llm_owner is not None
+                and _is_generator_stream(result)
+            ):
+                self._register_llm_stream(span._llm_owner, result)
             return span
         span.deactivate()
         if isinstance(span._invocation, WorkflowInvocation):

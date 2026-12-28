@@ -19,6 +19,8 @@ from llama_index.core.agent.workflow import (
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatResponse,
+    ChatResponseAsyncGen,
+    ChatResponseGen,
     CompletionResponse,
     CompletionResponseGen,
     DocumentBlock,
@@ -30,7 +32,9 @@ from llama_index.core.base.llms.types import (
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
+from llama_index.core.llms.callbacks import llm_chat_callback
 from llama_index.core.llms.custom import CustomLLM
+from llama_index.core.llms.llm import LLM
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -1935,7 +1939,7 @@ async def test_agent_records_inference_and_tool_call_counts(
 
 
 @pytest.mark.asyncio
-async def test_custom_llm_streaming_counts_inference_once(
+async def test_deferred_async_stream_delegation_counts_inference_once(
     instrument_llama_index,
     metric_reader,
 ) -> None:
@@ -1956,16 +1960,89 @@ async def test_custom_llm_streaming_counts_inference_once(
                 text="Thought: ok.\nAnswer: 4", delta="Thought: ok.\nAnswer: 4"
             )
 
-    agent = ReActAgent(
-        name="custom-stream-agent",
-        llm=_StreamingCustomLLM(),
-        streaming=True,
-    )
-    await agent.run(user_msg="2 + 2")
+    class _ForwardingCustomLLM(_StreamingCustomLLM):
+        @llm_chat_callback()
+        async def astream_chat(
+            self, messages, **kwargs: Any
+        ) -> ChatResponseAsyncGen:
+            return await super().astream_chat(messages, **kwargs)
+
+    class _DelegatingBaseLLM(LLM):
+        @property
+        def metadata(self) -> LLMMetadata:
+            return LLMMetadata(model_name="delegating-llm", is_chat_model=True)
+
+        @llm_chat_callback()
+        def chat(self, messages, **kwargs: Any) -> ChatResponse:
+            return ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: 4"
+                )
+            )
+
+        @llm_chat_callback()
+        def stream_chat(self, messages, **kwargs: Any) -> ChatResponseGen:
+            yield ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: 4"
+                ),
+                delta="Thought: ok.\nAnswer: 4",
+            )
+
+        @llm_chat_callback()
+        async def achat(self, messages, **kwargs: Any) -> ChatResponse:
+            return self.chat(messages, **kwargs)
+
+        @llm_chat_callback()
+        async def astream_chat(
+            self, messages, **kwargs: Any
+        ) -> ChatResponseAsyncGen:
+            async def _gen() -> ChatResponseAsyncGen:
+                for chunk in self.stream_chat(messages, **kwargs):
+                    yield chunk
+
+            return _gen()
+
+        def complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        def stream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponseGen:
+            raise NotImplementedError
+
+        async def acomplete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        async def astream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ):
+            raise NotImplementedError
+
+    for name, llm in (
+        ("custom-stream-agent", _StreamingCustomLLM()),
+        ("forwarding-custom-agent", _ForwardingCustomLLM()),
+        ("delegating-llm-agent", _DelegatingBaseLLM()),
+    ):
+        await ReActAgent(name=name, llm=llm, streaming=True).run(
+            user_msg="2 + 2"
+        )
 
     inferences, tools = _agent_call_counts(metric_reader)
-    assert inferences == {"custom-stream-agent": [1]}
-    assert tools == {"custom-stream-agent": [0]}
+    assert inferences == {
+        "custom-stream-agent": [1],
+        "forwarding-custom-agent": [1],
+        "delegating-llm-agent": [1],
+    }
+    assert tools == {
+        "custom-stream-agent": [0],
+        "forwarding-custom-agent": [0],
+        "delegating-llm-agent": [0],
+    }
 
 
 @pytest.mark.asyncio
