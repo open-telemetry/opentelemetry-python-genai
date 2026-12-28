@@ -52,7 +52,6 @@ from opentelemetry.util.genai.types import (
     TextPart,
 )
 
-
 _ACTIVE_AGENT_INVOCATION: ContextVar[LocalAgentInvocation | None] = ContextVar(
     "_ACTIVE_AGENT_INVOCATION", default=None
 )
