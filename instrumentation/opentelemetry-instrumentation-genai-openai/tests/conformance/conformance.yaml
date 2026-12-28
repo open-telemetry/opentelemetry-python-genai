@@ -74,15 +74,6 @@ scenarios:
     run: opentelemetry-instrument python text_completion.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_completion_with_content,test_completion_streaming/v1
-    expected_violations:
-      - &text_completion_api_type
-        id: genai_expected_attribute_missing
-        context:
-          operation: text_completion
-          missing_attribute: openai.api.type
-        reason: >-
-          openai.api.type is only recorded on Responses API spans, not on
-          Chat Completions or legacy Completions spans.
     spans:
       - match:
           attributes:
