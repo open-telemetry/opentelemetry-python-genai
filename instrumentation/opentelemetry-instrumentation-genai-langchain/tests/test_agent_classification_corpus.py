@@ -17,8 +17,8 @@ from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
 from langchain_core.messages import AIMessage
-from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langchain_core.tools import tool
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
+from langchain_core.tools import BaseTool, tool
 
 import opentelemetry.instrumentation.genai.langchain as langchain_instrumentation
 from opentelemetry.instrumentation.genai.langchain import (
@@ -156,7 +156,9 @@ def test_create_agent_root(
     assert (point.count, point.sum) == (1, 1)
 
 
-def _deep_agent(name: str | None, model: FakeModel, tools: list[Any]) -> Any:
+def _deep_agent(
+    name: str | None, model: FakeModel, tools: list[BaseTool]
+) -> Runnable:
     # create_deep_agent returns a create_agent graph rebound with this metadata.
     return create_agent(model, tools, name=name).with_config(
         {
@@ -174,9 +176,10 @@ def test_deepagents_root(span_exporter, start_instrumentation) -> None:
     ).invoke({"messages": [("user", "hi")]})
 
     spans = span_exporter.get_finished_spans()
-    assert [span.name for span in spans] == ["invoke_agent researcher"]
-    assert spans[0].parent is None
-    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+    assert [span.name for span in spans] == ["chat", "invoke_agent researcher"]
+    agent_span = spans[1]
+    assert agent_span.parent is None
+    assert agent_span.attributes["gen_ai.agent.name"] == "researcher"
 
 
 def test_unnamed_deepagents_root(span_exporter, start_instrumentation) -> None:
@@ -185,9 +188,10 @@ def test_unnamed_deepagents_root(span_exporter, start_instrumentation) -> None:
     ).invoke({"messages": [("user", "hi")]})
 
     spans = span_exporter.get_finished_spans()
-    assert [span.name for span in spans] == ["invoke_agent"]
-    assert spans[0].parent is None
-    assert "gen_ai.agent.name" not in spans[0].attributes
+    assert [span.name for span in spans] == ["chat", "invoke_agent"]
+    agent_span = spans[1]
+    assert agent_span.parent is None
+    assert "gen_ai.agent.name" not in agent_span.attributes
 
 
 @pytest.mark.asyncio
@@ -199,9 +203,10 @@ async def test_async_deepagents_root(
     ).ainvoke({"messages": [("user", "hi")]})
 
     spans = span_exporter.get_finished_spans()
-    assert [span.name for span in spans] == ["invoke_agent researcher"]
-    assert spans[0].parent is None
-    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+    assert [span.name for span in spans] == ["chat", "invoke_agent researcher"]
+    agent_span = spans[1]
+    assert agent_span.parent is None
+    assert agent_span.attributes["gen_ai.agent.name"] == "researcher"
 
 
 def test_deepagents_stream_root(span_exporter, start_instrumentation) -> None:
@@ -213,8 +218,8 @@ def test_deepagents_stream_root(span_exporter, start_instrumentation) -> None:
         pass
 
     spans = span_exporter.get_finished_spans()
-    assert [span.name for span in spans] == ["invoke_agent researcher"]
-    assert spans[0].parent is None
+    assert [span.name for span in spans] == ["chat", "invoke_agent researcher"]
+    assert spans[1].parent is None
     assert agent_context._pending.get() == ()
 
 
@@ -230,9 +235,10 @@ async def test_deepagents_astream_root(
         pass
 
     spans = span_exporter.get_finished_spans()
-    assert [span.name for span in spans] == ["invoke_agent researcher"]
-    assert spans[0].parent is None
-    assert spans[0].attributes["gen_ai.agent.name"] == "researcher"
+    assert [span.name for span in spans] == ["chat", "invoke_agent researcher"]
+    agent_span = spans[1]
+    assert agent_span.parent is None
+    assert agent_span.attributes["gen_ai.agent.name"] == "researcher"
     assert agent_context._pending.get() == ()
 
 
