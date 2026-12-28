@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from functools import reduce
+from operator import add
 from typing import Any, cast
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import AIMessageChunk, BaseMessage, ToolMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
@@ -854,21 +856,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
         llm_invocation.record_stream_chunk()
         if isinstance(chunk, ChatGenerationChunk):
-            if self._telemetry_handler.should_capture_content():
-                chunk_to_record = chunk
-            else:
-                msg = chunk.message
-                chunk_to_record = ChatGenerationChunk(
-                    message=AIMessageChunk(
-                        content="",
-                        name=msg.name,
-                        response_metadata=msg.response_metadata,
-                        usage_metadata=getattr(msg, "usage_metadata", None),
-                        id=msg.id,
-                    ),
-                    generation_info=chunk.generation_info,
-                )
-            self._invocation_manager.add_stream_chunk(run_id, chunk_to_record)
+            self._invocation_manager.add_stream_chunk(run_id, chunk)
 
     def on_llm_end(
         self,
@@ -922,20 +910,35 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         for (
             child_run_id,
             llm_invocation,
-            chunk,
+            chunks,
         ) in self._invocation_manager.pending_agent_inferences(agent_run_id):
             if (
-                chunk is not None
+                chunks
                 and llm_invocation.input_tokens is None
                 and llm_invocation.output_tokens is None
             ):
-                usage_metadata = getattr(chunk.message, "usage_metadata", None)
-                if isinstance(usage_metadata, Mapping):
-                    self._apply_chat_message_usage(
-                        llm_invocation,
-                        cast(Mapping[str, Any], usage_metadata),
-                        getattr(chunk, "generation_info", None),
+                usage_chunks = [
+                    c
+                    for c in chunks
+                    if isinstance(
+                        getattr(c.message, "usage_metadata", None), Mapping
                     )
+                ]
+                if usage_chunks:
+                    usage_chunk = (
+                        usage_chunks[0]
+                        if len(usage_chunks) == 1
+                        else reduce(add, usage_chunks)
+                    )
+                    usage_metadata = getattr(
+                        usage_chunk.message, "usage_metadata", None
+                    )
+                    if isinstance(usage_metadata, Mapping):
+                        self._apply_chat_message_usage(
+                            llm_invocation,
+                            cast(Mapping[str, Any], usage_metadata),
+                            getattr(usage_chunk, "generation_info", None),
+                        )
             self._record_agent_inference_usage(
                 llm_invocation, child_run_id, None
             )

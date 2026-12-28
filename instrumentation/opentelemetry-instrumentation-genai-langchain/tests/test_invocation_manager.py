@@ -209,11 +209,11 @@ def test_record_agent_call_counts_each_inference(
     assert agent.inference_calls == 5
 
 
-def test_record_agent_usage_accumulates_and_respects_boundaries(
+def test_record_inference_usage_for_agent_accumulates_deduplicates_and_respects_boundaries(
     invocation_manager: _InvocationManager,
 ) -> None:
-    outer_id, tool_id, inner_id, custom_id, child_id = (
-        uuid.uuid4() for _ in range(5)
+    outer_id, tool_id, inner_id, custom_id, child_id, second_id = (
+        uuid.uuid4() for _ in range(6)
     )
     outer = mock.Mock(
         spec=LocalAgentInvocation,
@@ -242,14 +242,35 @@ def test_record_agent_usage_accumulates_and_respects_boundaries(
     )
     invocation_manager.add_invocation_state(inner_id, tool_id, inner)
     invocation_manager.add_invocation_state(custom_id, outer_id, custom)
-    invocation_manager.add_invocation_state(child_id, outer_id, None)
+    invocation_manager.add_invocation_state(
+        child_id, outer_id, mock.Mock(spec=InferenceInvocation)
+    )
+    invocation_manager.add_invocation_state(
+        second_id, outer_id, mock.Mock(spec=InferenceInvocation)
+    )
 
-    invocation_manager.record_agent_usage(child_id, 10, 4)
-    invocation_manager.record_agent_usage(outer_id, 5, 2)
-    invocation_manager.record_agent_usage(inner_id, 99, 1)
-    invocation_manager.record_agent_usage(tool_id, 50, 50)
-    invocation_manager.record_agent_usage(custom_id, 30, 30)
-    invocation_manager.record_agent_usage(child_id, None, None)
+    invocation_manager.record_inference_usage_for_agent(
+        child_id, outer_id, 10, 4
+    )
+    # Re-recording the same run (e.g. agent flush followed by on_llm_error) is a no-op.
+    invocation_manager.record_inference_usage_for_agent(
+        child_id, outer_id, 10, 4
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        second_id, outer_id, None, None
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        second_id, outer_id, 5, 2
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), inner_id, 99, 1
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), tool_id, 50, 50
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), custom_id, 30, 30
+    )
 
     assert outer.input_tokens == 15
     assert outer.output_tokens == 6
