@@ -14,6 +14,9 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
+from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
 
@@ -84,6 +87,7 @@ async def test_async_completion_no_content(
         span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
         == TEXT_COMPLETION_OPERATION_NAME
     )
+    assert span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "completions"
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
     assert_inference_event_without_content(log_exporter.get_finished_logs())
@@ -211,6 +215,7 @@ async def test_async_completion_streaming_no_content(
         span.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
         == TEXT_COMPLETION_OPERATION_NAME
     )
+    assert span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "completions"
     assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 

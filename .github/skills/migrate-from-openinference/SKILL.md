@@ -93,10 +93,10 @@ package.** Pivot the work:
    the spans; there is nothing to re-implement, and no `src/` instrumentor /
    patcher to write.
 2. **Write conformance tests against the native instrumentation.** Follow
-   step 8 / the `write-conformance-tests` skill, but each scenario's `run()`
-   configures providers and enables the **native** tracer (e.g. sets a global
-   `TracerProvider`) instead of calling a `*Instrumentor` — then runs the
-   emitted telemetry through weaver live-check.
+   step 8 / the `write-conformance-tests` skill, but each scenario program
+   enables the library's **native** tracing (it picks up the global providers
+   `opentelemetry-instrument` sets) instead of relying on a `*Instrumentor` —
+   the runner then checks the emitted telemetry with weaver live-check.
 3. **Identify gaps / inconsistencies** between the native output and the
    GenAI semconv: missing operations, wrong operation name, legacy/duplicate
    attributes, no metrics, no content-capture controls, no util-genai
@@ -429,6 +429,7 @@ exception event.
 tests/
   cassettes/<scenario>.yaml
   conformance/
+    conformance.yaml
     inference.py / embedding.py / ...   # see step 8
   conftest.py
   test_<existing>.py                    # unit tests; refactor onto helpers
@@ -530,15 +531,14 @@ Add current `util/opentelemetry-util-genai` and `instrumentation/opentelemetry-i
 ### 8. Conformance scenarios
 
 Author conformance scenarios using the **`write-conformance-tests`** skill —
-it's the generic procedure (scenario modules, the `test_conformance.py`
-runner, declared gaps, lib-specific assertions, weaver policies) and applies
-to any instrumentation. Migration-specific notes on top of that skill:
+it's the generic procedure (scenario programs, `conformance.yaml`, cassette
+replay, declared gaps, what goes in unit tests) and applies to any
+instrumentation. Migration-specific notes on top of that skill:
 
 - Don't migrate OpenInference's end-to-end demos. New packages still need minimal `manual/`
   and `zero-code/` examples under `examples/`, as required by the instrumentation review rules.
 - For an operation blocked by a util-genai/semconv gap, point the
-  `expected_violations` / `xfail` `reason=` at the gap row in
-  `MIGRATION_REPORT.md`.
+  `expected_violations` `reason` at the gap row in `MIGRATION_REPORT.md`.
 
 ### 9. Cassettes (or a transport proxy)
 
@@ -562,11 +562,10 @@ responses instead of `@pytest.mark.vcr`. When you go this route:
   streaming SSE payloads) as the canned responses, so fidelity is preserved.
 - Still register the shared VCR plugins in `conftest.py` (the shared
   `fixture_vcr` is autouse) and keep `vcr_config`.
-- **Use the same mechanism in conformance scenarios.** Conformance does not
-  require VCR — a scenario can build its client with the same transport mock
-  and ignore the injected `vcr` (see the `write-conformance-tests` skill).
-  Pick one mechanism (cassettes *or* transport mock) and use it consistently
-  across the whole package.
+- **Conformance scenarios still need cassettes.** They run as separate
+  processes and replay cassettes through `genai-cassette-server` (see the
+  `write-conformance-tests` skill), so keep cassettes for the requests they
+  make, e.g. built from the same recorded response bodies.
 - **Mention the choice in `MIGRATION_REPORT.md`** (the `review-migration` skill
   flags missing cassettes; note that the package mocks the transport by
   design so the absence is not a gap).

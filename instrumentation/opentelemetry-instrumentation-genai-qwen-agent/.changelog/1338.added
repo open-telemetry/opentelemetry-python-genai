@@ -1,0 +1,1 @@
+Record `gen_ai.invoke_agent.inference_calls` and `gen_ai.invoke_agent.tool_calls` metrics on Qwen-Agent `invoke_agent` invocations.

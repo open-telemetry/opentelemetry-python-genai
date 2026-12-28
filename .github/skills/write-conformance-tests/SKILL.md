@@ -1,364 +1,237 @@
 ---
 name: write-conformance-tests
-description: Author GenAI conformance-test scenarios for an OpenTelemetry instrumentation package - Scenario subclasses under tests/conformance/, the test_conformance.py runner, declared gaps, validate overrides, and weaver live-check policies. Use when adding or updating conformance tests for any instrumentation, whether greenfield or ported.
+description: Author GenAI conformance-test scenarios for an OpenTelemetry instrumentation package - standalone scenario programs under tests/conformance/, conformance.yaml expectations and declared gaps, and cassette replay through genai-cassette-server. Use when adding or updating conformance tests for any instrumentation, whether greenfield or ported, or when moving a package off the old test_conformance.py runner.
 ---
 
 # Write GenAI conformance tests
 
-Conformance tests validate that an instrumentation package emits telemetry
-matching the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai)
-via Weaver live-check. They apply to **any** instrumentation package —
-greenfield or ported — and don't depend on how the package was built.
+Conformance tests check that an instrumentation package emits telemetry matching the
+[GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai).
+They run on the `genai-conformance` runner from
+[semantic-conventions-conformance](https://github.com/open-telemetry/semantic-conventions-conformance):
+each scenario runs as its own process under `opentelemetry-instrument`, its HTTP calls are
+answered by a local server, and its telemetry is exported to Weaver live-check.
 
-This skill covers authoring the `tests/conformance/<scenario>.py` modules and
-the `tests/test_conformance.py` runner. For the always-on rules that hold even
-without this skill loaded, see the **Conformance tests** section of
-[instrumentation/AGENTS.md](../../../instrumentation/AGENTS.md#conformance-tests).
+A package ships:
+
+1. `tests/conformance/<scenario>.py` - standalone programs that call the library.
+2. `tests/conformance/conformance.yaml` - the server, how each scenario runs, what it must emit,
+   and its declared gaps.
+
+There is no `test_conformance.py`. Lib-specific assertions the yaml can't express belong in unit
+tests (see [What goes in unit tests](#what-goes-in-unit-tests)).
+
+Packages that still have `tests/test_conformance.py` use the old in-process runner and are being
+moved over. New packages use the yaml runner. To move a package, port each `Scenario` to a
+program plus a yaml entry with the same requests, cassettes, span counts, and metrics, and move
+`validate()` checks the yaml can't express into unit tests. The openai package is the reference.
+
+The always-on rules are in the **Conformance tests** section of
+[instrumentation/AGENTS.md](../../../instrumentation/AGENTS.md#conformance-tests). Runner
+reference:
+[tools/runner/README.md](https://github.com/open-telemetry/semantic-conventions-conformance/blob/main/tools/runner/README.md).
 
 ## One scenario per operation
 
-Put one scenario per emitted semconv operation under `tests/conformance/`.
-Write a scenario for **every** semconv operation the library emits, even one
-currently blocked by a util-genai or semconv gap. Skipping the scenario hides
-the gap; writing it records the gap (see [Declared gaps](#declared-gaps)). 
-**Never** drop a scenario file because it would fail today.
+Write a scenario for **every** semconv operation the library emits, even one currently blocked
+by a util-genai or semconv gap. Skipping the scenario hides the gap; writing it records the gap
+(see [Declared gaps](#declared-gaps)). **Never** drop a scenario because it fails today.
+
+One scenario per operation or code path: ten small scenarios tell you which path broke, one big
+one only tells you something did.
 
 ## Recommended scenarios
 
-Cover the scenarios below that apply to the library. Skip a row only when the
-library genuinely can't perform that operation (e.g. an inference-only
-client has no `embeddings` scenario).
+Cover the rows that apply. Skip a row only when the library can't perform that operation.
 
 **LLM client instrumentations:**
 
 | Scenario | File | Covers |
 |---|---|---|
 | Inference | `inference.py` | A `chat` operation. |
-| Tool calling | `tool_calling.py` | A `chat` turn where the model returns tool calls and a follow-up turn feeds tool results back. Asserts tool calls and tool results are present on input/output **messages**. weaver will validate the format. Do **not** expect `execute_tool` spans unless the client library itself instruments tool execution — most don't; tool execution is the caller's code. |
-| Multimodal content | `multimodal.py` | A `chat` turn carrying the **non-text parts** the client accepts (inline image/audio bytes, media URLs, file refs, …), asserting each round-trips onto the messages. Cover only the part types the library emits — see [Message-part coverage](#message-part-coverage). |
-| Reasoning | `reasoning.py` | A `chat` turn against a reasoning model where the response carries reasoning/thinking content, asserting a `reasoning` part lands on an output message. Only when the client surfaces reasoning content — see [Message-part coverage](#message-part-coverage). |
+| Streaming | `inference_streaming.py` | A streamed `chat`, drained completely. |
+| Tool calling | `tool_calling.py` | A `chat` turn returning tool calls, then a turn feeding tool results back. Don't expect `execute_tool` spans unless the library itself instruments tool execution. |
+| Multimodal content | `multimodal.py` | A `chat` turn with the non-text parts the client accepts (inline bytes, media URLs, file refs). |
+| Reasoning | `reasoning.py` | A `chat` turn whose response carries reasoning content. |
 | Embeddings | `embedding.py` | An `embeddings` operation. |
 
 **Agent / orchestration instrumentations:**
 
 | Scenario | File | Covers |
 |---|---|---|
-| Agent invocation with tooling | `invoke_agent.py` | An `invoke_agent` run that calls at least one tool — expects `invoke_agent` plus the nested `execute_tool` / `chat` spans the framework emits. |
-| Multi-agent orchestration | `multi_agent.py` | One agent handing off to / invoking another — expects nested `invoke_agent` spans under the orchestrator. |
+| Agent invocation with tools | `invoke_agent.py` | `invoke_agent` plus the nested `execute_tool` / `chat` spans the framework emits. |
+| Multi-agent orchestration | `multi_agent.py` | One agent handing off to or invoking another. |
 | Workflows | `invoke_workflow.py` | An `invoke_workflow` run wrapping the agent/tool spans it drives. |
 
-## Message-part coverage
+## Scenario programs
 
-Weaver validates a part's *shape*, not *which* part types a scenario
-exercised — a text-only scenario leaves the package's image/audio/file/tool
-mapping unverified. So exercise **every non-text part type the library can
-emit** and assert it landed on a message. Cover only what the package
-instruments: walk its wrappers (the step-6 mapping for a port) for which
-`opentelemetry.util.genai.types` parts they produce.
-
-| Part `type` | util-genai type | Emitted when the library accepts… |
-|---|---|---|
-| `text` | `TextPart` | plain text (always) |
-| `tool_call` / `tool_call_response` | `ToolCallRequestPart` / `ToolCallResponsePart` | function/tool calling — covered by `tool_calling.py` |
-| `server_tool_call` / `server_tool_call_response` | `ServerToolCallPart` / `ServerToolCallResponsePart` | vendor server-side tools (web_search, code_interpreter, …) |
-| `reasoning` | `ReasoningPart` | reasoning / thinking items |
-| `blob` | `BlobPart` | inline image/audio/video **bytes** (`modality` distinguishes them) |
-| `uri` | `UriPart` | an external media **URL** (`modality`) |
-| `file` | `FilePart` | a **file reference** / id (`modality`) |
-
-Group by shared turn/cassette — typically one `multimodal.py` for the
-image/audio/file/url inputs the client accepts, `tool_calling.py` for tool
-parts, and `reasoning.py` for `reasoning` parts (a reasoning model emits
-those on output messages, not input). `type` alone gives `blob` / `uri` /
-`file`; to tell image from
-audio from video, read the part's `modality` with a `_part_fields` helper
-returning `(type, modality)` tuples (defined alongside `_part_types` in
-[Overriding `validate`](#overriding-validate)):
-
-```python
-def validate(self, report: LiveCheckReport) -> None:
-    super().validate(report)
-    chat_spans = [
-        entry["span"]
-        for entry in report["samples"]
-        if "span" in entry
-        and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-    ]
-    input_parts = {
-        (t, m)
-        for span in chat_spans
-        for t, m in _part_fields(_attr(span, "gen_ai.input.messages"))
-    }
-    # e.g. an inline image + an audio URL were sent
-    assert ("blob", "image") in input_parts, (
-        f"no image blob, saw {input_parts}"
-    )
-    assert ("uri", "audio") in input_parts, f"no audio uri, saw {input_parts}"
-```
-
-If a part type the library accepts can't round-trip yet (a util-genai/semconv
-gap), still write the scenario and record it as a
-[declared gap](#declared-gaps) — never silently omit the part.
-
-## Scenario modules
-
-Each scenario module defines a subclass of `Scenario` from
-`opentelemetry.test_util_genai.conformance`. It sets the `expected_spans` /
-`expected_metrics` ClassVars and implements
-`run(self, *, tracer_provider, meter_provider, logger_provider, vcr)`.
-
-`expected_spans` is a `dict[str, int]` of exact per-operation span counts
-(e.g. `{"chat": 2}` for a tool-calling turn's two LLM calls); the base
-`validate` fails on any mismatch. Pin real counts here — don't re-assert them
-in a `validate` override. `expected_metrics` is a tuple of metric names that
-must each appear at least once.
-Drive instrumentation through the shared `instrument` context manager (not
-`instr.instrument()` / `trace.set_tracer_provider`). The runner injects an
-already-configured `vcr`, so a cassette-based scenario just calls
-`vcr.use_cassette(...)`:
+A scenario is a plain program: build the client, call the library, exit. No pytest, no
+providers or exporters, no `instrument()` call, no VCR. The runner sets the OTLP endpoint, and
+`conformance.yaml` sets the base URL and keys through the environment.
 
 ```python
 # tests/conformance/inference.py
-from typing import Any
+from openai import OpenAI
 
-from opentelemetry.instrumentation.genai.<lib> import <Lib>Instrumentor
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import Scenario
-from opentelemetry.test_util_genai.instrumentor import instrument
-
-
-class InferenceScenario(Scenario):
-    expected_spans = {"chat": 1}
-    expected_metrics = (
-        "gen_ai.client.inference.duration",
-        "gen_ai.client.token.usage",
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            <Lib>Instrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            with vcr.use_cassette("inference.yaml"):
-                ...  # call the patched API
+OpenAI().chat.completions.create(
+    messages=[{"role": "user", "content": "Say this is a test"}],
+    model="gpt-4o-mini",
+    service_tier="auto",
+    stream=False,
+)
 ```
 
-One operation per scenario. No env vars, no logging config.
+- Read endpoints and keys from env vars declared in `conformance.yaml`, not hardcoded.
+- Send the same requests the cassette recorded, in the same order.
+- Drain streams completely in streaming scenarios.
+- Keep in-process fakes only for things with no HTTP layer (e.g. a vector DB).
+- Offer only process-local, side-effect-free tools defined in the scenario, and disable framework
+  built-ins such as shell, file system, code execution, or browser tools.
 
-**VCR cassettes are not required — a transport mock works too.** Mock HTTP
-however the package's **unit** tests already do, and use the **same pattern
-across every scenario in that package** (don't mix cassettes and transport
-mocks within one lib). If the package mocks the transport (e.g.
-`httpx.MockTransport`, `respx`) instead of replaying cassettes, build the
-client with that transport inside `run()` and ignore the injected `vcr`:
+## Cassette replay
 
-```python
-    def run(self, *, tracer_provider, meter_provider, logger_provider, vcr) -> None:
-        with instrument(
-            <Lib>Instrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            client = <Lib>(transport=httpx.MockTransport(_handler))  # canned response
-            client.<method>(...)  # call the patched API
+Scenarios replay the package's VCR cassettes through `genai-cassette-server` from
+`opentelemetry-test-util-genai`, declared as the scenario server. The runner starts it on
+`${PORT}` and passes its URL as `${MOCK_SERVER_URL}`. A scenario picks its cassettes through
+its base URL: `${MOCK_SERVER_URL}/cassettes/<name>[,<name>...]/<api prefix>`.
+
+- Requests match on method, path, and query, across the named cassettes in order.
+- Every recorded interaction is replayed once. Name a cassette twice to replay it twice. Once
+  all of them have been replayed, the next request starts over.
+- An unmatched request gets a 404, so the scenario fails instead of reaching the network.
+- Reuse the cassettes unit tests already record; add `<scenario>_conformance.yaml` cassettes only
+  for requests no unit test records. Record and scrub them the same way as unit-test cassettes.
+
+The upstream `genai-mock-server` works too, but it couples scenarios to its supported behaviors
+and prompt markers. Prefer cassettes unless the mock already covers everything the package needs.
+
+**AI-generated cassettes.** Lacking provider access, you may synthesize a cassette from the
+provider's API reference. Start it with a `# TODO: this is generated by AI, re-record` comment,
+mention it in the PR, and suggest a follow-up issue to re-record it against the real provider.
+
+## conformance.yaml
+
+```yaml
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: openai
+instrumentation_library: opentelemetry-instrumentation-genai-openai
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-openai/tests/cassettes
+
+env:
+  OPENAI_API_KEY: test_openai_api_key
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.service_tier: auto
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
 ```
 
-`vcr` stays in the signature either way (the runner always passes it).
+- `--cassettes` is relative to the repo root, because the runner starts the server from
+  wherever pytest runs.
+- Don't add a `weaver:` block: a package `weaver.config` replaces the runner's default filters
+  instead of adding to them.
+- A scenario-level `env` overrides the top-level one. Use it for the base URL and for a scenario
+  that needs a different content-capture mode or other config.
+
+## Expectations
+
+Declare `spans`, `metrics`, and `events` upfront for **every** scenario. Each key is exact:
+nothing missing, nothing extra; `events: []` means no events.
+
+- `spans`: `match` selects by attribute value, span `kind`, or exact `name`; `expect.count` is
+  exact, and a span no entry selects fails as undeclared.
+- `expect.attributes`: an exact value, `present: true|false`, or `distinct: N` across the
+  selected spans. Assert the value whenever the scenario determines it (request params, finish
+  reason, tool names).
+- `metrics` / `events`: exact lists of names.
+
+To bring up a new scenario, run it, read
+`tests/conformance/output/weaver-reports/<scenario>.json`, and write the expectations from what
+it emitted. Check each emitted signal is correct before declaring it; don't copy a bug into the
+expectations.
+
+## What goes in unit tests
+
+Weaver validates shape and requirement levels; the yaml adds counts and span attribute values.
+Anything else lib-specific is tested in the package's unit tests:
+
+- which message part types landed on input/output messages (tool calls, tool results,
+  reasoning, blobs, URIs, files) and their contents;
+- metric data-point attributes and event contents;
+- attribute value types, absence checks, and span status;
+- parent/child relations between spans;
+- behavior that differs per library version.
+
+Before adding a scenario for a new part type or attribute, check a unit test covers what the
+yaml can't. The part types to cover:
+
+| Part `type` | util-genai type | Emitted when the library accepts... |
+|---|---|---|
+| `text` | `TextPart` | plain text (always) |
+| `tool_call` / `tool_call_response` | `ToolCallRequestPart` / `ToolCallResponsePart` | function/tool calling |
+| `server_tool_call` / `server_tool_call_response` | `ServerToolCallPart` / `ServerToolCallResponsePart` | vendor server-side tools (web_search, code_interpreter, ...) |
+| `reasoning` | `ReasoningPart` | reasoning / thinking items |
+| `blob` | `BlobPart` | inline image/audio/video bytes (`modality` distinguishes them) |
+| `uri` | `UriPart` | an external media URL (`modality`) |
+| `file` | `FilePart` | a file reference / id (`modality`) |
+
+Weaver still validates each part's schema in conformance runs.
 
 ## Declared gaps
 
-**Declared gaps** go in the `expected_violations` ClassVar (a tuple of
-`ExpectedViolation`), not `xfail`. `run_conformance` fails on *undeclared*
-weaver violations and on declared violations weaver no longer reports — so
-a known util-genai/semconv gap is recorded as an `expected_violation` that
-fails loudly the moment it's fixed.
+Weaver violations fail the run unless declared under `expected_violations` with:
 
-When the gap is too big to capture as individual `expected_violations` — the
-whole operation can't run yet — skip the entire scenario instead, via
-`pytest.mark.xfail` / `skip` on the parametrize entry in
-`test_conformance.py`. Don't invent a one-off `reason=` string: **ask the
-user to file a tracking bug** and update the skip `reason=` with that issue
-(e.g. `reason="blocked by open-telemetry/...#1234"`) so the skip is traceable
-and gets revisited when the bug is fixed. **Never** drop the scenario file
-itself — a skipped scenario still records that the operation exists; a
-deleted one hides it.
+- `id`: the finding id from the runner output or weaver report (e.g.
+  `genai_expected_attribute_missing`, `genai_content_schema`, `missing_attribute`).
+- `context`: the finding's full context, matched exactly. Leave it out only when every finding
+  with that id is the same gap.
+- `reason`: why it happens, with a link to the tracking issue when there is one.
 
-## Overriding `validate`
-
-Most scenarios need no `validate()` override. Weaver checks attribute names,
-value types, span names, metric instruments, and content schemas. Base
-`Scenario.validate()` checks `expected_spans` counts and `expected_metrics`.
-
-Leave exact attribute values, message payloads, metric counts or sums, type
-checks, and negative assertions to unit tests. Override `validate()` only to
-confirm that an optional semconv attribute or part type appeared so Weaver
-validates it, such as non-text `(type, modality)` parts, `tool_call` or
-`server_tool_call` parts, `reasoning` parts, or `gen_ai.tool.definitions`.
-
-Call `super().validate(report)` first when overriding `validate()`. Read span
-samples from `report["samples"]`, where each `entry["span"]["attributes"]` is
-a list of `{"name", "value"}`:
-
-```python
-# tests/conformance/tool_calling.py
-from __future__ import annotations
-
-from typing import Any
-
-from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import Scenario
-
-
-class ToolCallingScenario(Scenario):
-    expected_spans = {"chat": 2}  # initial turn + follow-up with tool results
-    expected_metrics = ("gen_ai.client.inference.duration",)
-
-    def run(
-        self, *, tracer_provider, meter_provider, logger_provider, vcr
-    ) -> None: ...  # drive a tool-calling turn — see "Scenario modules" above
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)  # keep the expected_spans / _metrics checks
-
-        # Confirm tool_call and tool_call_response parts appeared so weaver
-        # validates their shapes.
-        chat_spans = [
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and _attr(entry["span"], "gen_ai.operation.name") == "chat"
-        ]
-        assert chat_spans, "no chat span emitted"
-
-        output_part_types = {
-            t
-            for span in chat_spans
-            for t in _part_types(_attr(span, "gen_ai.output.messages"))
-        }
-        input_part_types = {
-            t
-            for span in chat_spans
-            for t in _part_types(_attr(span, "gen_ai.input.messages"))
-        }
-        assert "tool_call" in output_part_types, (
-            f"expected a tool_call part on an output message, saw {output_part_types}"
-        )
-        assert "tool_call_response" in input_part_types, (
-            f"expected a tool_call_response part on an input message, saw {input_part_types}"
-        )
-
-
-def _attr(span: dict[str, Any], name: str) -> Any:
-    for attr in span["attributes"]:
-        if attr["name"] == name:
-            return attr["value"]
-    return None
-
-
-def _part_types(messages: list[dict[str, Any]] | None) -> list[str]:
-    # gen_ai.{input,output}.messages is a structured array of
-    # [{"role": ..., "parts": [{"type": ..., ...}]}].
-    return [
-        part["type"]
-        for message in (messages or [])
-        for part in message["parts"]
-    ]
-
-
-def _part_fields(
-    messages: list[dict[str, Any]] | None,
-) -> list[tuple[str, str | None]]:
-    # Like _part_types, but keeps modality so image/audio/video are
-    # distinguishable on blob/uri/file parts (None for parts without one).
-    return [
-        (part["type"], part.get("modality"))
-        for message in (messages or [])
-        for part in message["parts"]
-    ]
+```yaml
+  tool_calling:
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: openai.api.type
+        reason: >-
+          openai.api.type is only recorded on Responses API spans.
 ```
 
-## The test_conformance.py runner
+Declare at scenario level when that scenario must produce the finding; top-level entries are for
+package-wide gaps. A declared violation weaver stops reporting fails the run, so suppressions
+don't outlive their gap. The same violation `id` can't be declared at both levels; share repeated
+entries between scenarios with YAML anchors.
 
-`tests/test_conformance.py` guards collection with
-`pytest.importorskip("opentelemetry.test.weaver_live_check")`, parametrizes
-the scenario *instances*, and calls `run_conformance(scenario, vcr=vcr,
-weaver=weaver_live_check)` — it builds its own providers from the weaver
-OTLP endpoint, so don't pass providers/exporters:
+Real semconv violations a new scenario surfaces are instrumentation bugs or registry gaps: declare
+them and report them. Fix the instrumentation in a separate change.
 
-```python
-import pytest
-
-pytest.importorskip("opentelemetry.test.weaver_live_check")
-
-from opentelemetry.test.weaver_live_check import WeaverLiveCheck  # noqa: E402
-from opentelemetry.test_util_genai.conformance import (  # noqa: E402
-    Scenario,
-    run_conformance,
-)
-
-from .conformance.embedding import EmbeddingScenario
-from .conformance.inference import InferenceScenario
-
-
-@pytest.mark.parametrize(
-    "scenario",
-    [InferenceScenario(), EmbeddingScenario()],
-    ids=lambda s: type(s).__name__,
-)
-def test_conformance(
-    scenario: Scenario, vcr, weaver_live_check: WeaverLiveCheck
-) -> None:
-    run_conformance(scenario, vcr=vcr, weaver=weaver_live_check)
-```
-
-Do not write a separate `test_weaver_live.py`; weaver is already wired
-through `run_conformance`. The `weaver_live_check` fixture skips the test
-(rather than passing without the gate) only when it can't start (unsupported
-platform / network) — never wrap it in a try/except, which would silently
-disable the gate.
-
-## Weaver policies
-
-`weaver_live_check` enforces `policies/genai_content_validation.rego`
-(content-attribute JSON shape) and `policies/genai_span_validation.rego`
-(span name format, per-op expected attributes) — read these policy files
-when authoring scenarios; they're authoritative.
-
-`weaver_live_check` downloads the pinned weaver binary on first use (cached
-under `~/.cache/otel-conformance/weaver/`).
-
-## Recorded HTTP (cassettes or transport mock)
-
-A scenario replays one HTTP interaction per operation. Use whichever
-mechanism the package's unit tests use, consistently across all of its
-scenarios:
-
-- **VCR cassette** — `vcr.use_cassette("<scenario>.yaml")`, one committed
-  cassette per operation under `tests/cassettes/`.
-- **Transport mock** — build the SDK client with an `httpx.MockTransport`
-  (or `respx`) returning a canned response; no cassette file needed.
-
-Pick the one the lib already follows and don't mix the
-two within a package.
-
-**AI-generated cassettes.** Lacking provider access, you may synthesize a
-cassette from the provider's API reference via AI. Start the cassette with a
-`# TODO: this is generated by AI, re-record` comment, mention it in the PR,
-and suggest a follow-up issue for a human to file to re-record it against the real provider.
+When a scenario can't run in some env (e.g. an older library version lacks the API), exclude it
+there with `-k "not <scenario>"` on that env's command in `tox.ini`. `-k` matches substrings, so
+`not inference` also drops `inference_streaming`; make the expression specific. **Ask the user to
+file a tracking issue** for a scenario that can't run anywhere yet and link it in a comment.
+Never delete the scenario.
 
 ## Running
 
@@ -366,7 +239,14 @@ and suggest a follow-up issue for a human to file to re-record it against the re
 uv run tox -e py314-test-instrumentation-genai-<lib>-conformance
 ```
 
-The `*-conformance` tox envs target `tests/test_conformance.py` directly; the
-regular `*-{oldest,latest}` envs `--ignore` it so they don't need the
-OTLP/gRPC exporter or `weaver_live_check`.
-
+- The env runs `pytest <pkg>/tests/conformance/conformance.yaml`; the upstream pytest plugin
+  collects one test per scenario. Run one with `-- -k <scenario>`.
+- Weaver must be on `PATH`.
+- The runner packages come from `dev-requirements-conformance-runner.txt`, which the package's
+  `<lib>-conformance` deps in `tox.ini` include. They're pinned to the
+  semantic-conventions-conformance commit in `SEMCONV_CONFORMANCE_REF` in `versions.env`, which
+  tox loads into every env. Bump it by hand; the repo has no releases.
+- Raw weaver reports go to `tests/conformance/output/` and `data.json` to `tests/conformance/`
+  (both gitignored).
+- Regular `*-{oldest,latest}` envs don't collect the yaml, so they don't need the runner or
+  weaver.
