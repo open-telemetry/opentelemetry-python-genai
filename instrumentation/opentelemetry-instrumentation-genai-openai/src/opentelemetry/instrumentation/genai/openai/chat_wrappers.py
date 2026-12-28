@@ -101,7 +101,9 @@ class _ChatStreamMixin:
             return
 
         for choice in chunk.choices:
-            if not choice.delta:
+            # Some OpenAI-compatible providers send a null delta on the
+            # chunk carrying the finish reason.
+            if not choice.delta and not choice.finish_reason:
                 continue
 
             for idx in range(len(self._self_choice_buffers), choice.index + 1):
@@ -111,6 +113,9 @@ class _ChatStreamMixin:
                 self._self_choice_buffers[
                     choice.index
                 ].finish_reason = choice.finish_reason
+
+            if not choice.delta:
+                continue
 
             if choice.delta.content is not None:
                 self._self_choice_buffers[choice.index].append_text_content(

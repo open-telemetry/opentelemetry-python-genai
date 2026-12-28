@@ -19,10 +19,16 @@ import openai._base_client as base_client
 import pytest
 from openai import NotFoundError, Stream
 from openai.types import Completion
+from openai.types.chat.completion_create_params import (
+    CompletionCreateParamsStreaming,
+)
 from pydantic import BaseModel
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -41,6 +47,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.status import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 from .test_utils import (
     COMPLETION_MODEL,
@@ -829,6 +836,79 @@ _CHAT_ANSWER = {
         }
     ],
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("content", "finish_reason"),
+    [("Hi", "length"), (None, "stop"), (None, None)],
+)
+async def test_chat_completion_streaming_null_delta(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    asynchronous: bool,
+    content: str | None,
+    finish_reason: str | None,
+) -> None:
+    chunk = {**_CHAT_ANSWER, "object": "chat.completion.chunk"}
+    terminal = {"index": 0, "delta": None, "finish_reason": finish_reason}
+    events = [{**chunk, "choices": [terminal]}]
+    if content is not None:
+        first = {
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": None,
+        }
+        events = [{**chunk, "choices": [first]}, *events]
+    params: CompletionCreateParamsStreaming = {
+        "model": DEFAULT_MODEL,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+    }
+    with instrument(
+        OpenAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+    ):
+        if asynchronous:
+            async with _async_client(_sse_handler(events)) as async_client:
+                stream = await async_client.chat.completions.create(**params)
+                chunks = [item async for item in stream]
+        else:
+            with _client(_sse_handler(events)) as client:
+                chunks = list(client.chat.completions.create(**params))
+
+    choice = chunks[-1].choices[0]
+    assert choice.delta is None
+    assert choice.finish_reason == finish_reason
+    (span,) = span_exporter.get_finished_spans()
+    reasons = GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+    output = GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    if finish_reason is None:
+        assert reasons not in span.attributes
+        assert output not in span.attributes
+        return
+
+    assert span.attributes.get(reasons) == (finish_reason,)
+    if content_capture is ContentCapturingMode.SPAN_ONLY:
+        parts = [{"type": "text", "content": content}] if content else []
+        assert_messages_attribute(
+            span.attributes[output],
+            [
+                {
+                    "role": "assistant",
+                    "parts": parts,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        )
+    else:
+        assert output not in span.attributes
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
