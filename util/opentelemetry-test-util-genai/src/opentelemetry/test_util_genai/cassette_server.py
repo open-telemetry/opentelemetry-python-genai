@@ -74,23 +74,23 @@ class _Replayer:
         self._cassettes: dict[str, Cassette] = {}
 
     def _cassette(self, names: str) -> Cassette:
-        with self._lock:
-            cassette = self._cassettes.get(names)
-            if cassette is None or cassette.all_played:
-                self._cassettes[names] = Cassette.load(
-                    path=str(self._directory / names),
-                    serializer=yamlserializer,
-                    persister=_ConcatenatingPersister,
-                    record_mode="none",
-                    match_on=(matchers.method, matchers.path, matchers.query),
-                )
-            return self._cassettes[names]
+        cassette = self._cassettes.get(names)
+        if cassette is None or cassette.all_played:
+            self._cassettes[names] = Cassette.load(
+                path=str(self._directory / names),
+                serializer=yamlserializer,
+                persister=_ConcatenatingPersister,
+                record_mode="none",
+                match_on=(matchers.method, matchers.path, matchers.query),
+            )
+        return self._cassettes[names]
 
     def replay(
         self, names: str, method: str, target: str, body: bytes
     ) -> dict[str, Any]:
         request = Request(method, f"http://replay{target}", body or None, {})
-        return self._cassette(names).play_response(request)
+        with self._lock:
+            return self._cassette(names).play_response(request)
 
 
 def _handler(replayer: _Replayer) -> type[BaseHTTPRequestHandler]:
