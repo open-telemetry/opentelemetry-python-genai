@@ -235,9 +235,10 @@ Instrumentation runs on every call of the instrumented library.
   other instrumentations). Keep your own helpers private. For the instrumented library, prefer
   its public API and use internals only when there is no good public way to do it.
 - Exception: protected stream-wrapper hooks and helpers meant for subclasses (`_process_chunk`,
-  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`),
-  `_self_*` attributes, and `_attach_to_context`. They're internal to end users but part of the
-  contract between util and instrumentations.
+  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`,
+  `_execution_context` as long as the override enters `super()`), `_self_*` attributes, and
+  `_attach_to_context`. They're internal to end users but part of the contract between util and
+  instrumentations.
 
 ## Exception handling
 

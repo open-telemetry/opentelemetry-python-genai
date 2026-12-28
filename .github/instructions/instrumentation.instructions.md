@@ -172,7 +172,8 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
   Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
-  `_finalize_on_close`, `_finalize_on_aclose`, `_self_*` attributes, `_attach_to_context`
+  `_finalize_on_close`, `_finalize_on_aclose`, `_execution_context` (overrides that enter
+  `super()`), `_self_*` attributes, `_attach_to_context`
   ([#1105](https://github.com/open-telemetry/opentelemetry-python-genai/issues/1105)). See
   [private APIs](../../instrumentation/AGENTS.md#private-apis).
 - Instrumentation should not change what a call returns or when its work happens. Flag: work the SDK

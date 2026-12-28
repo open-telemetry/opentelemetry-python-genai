@@ -50,6 +50,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     raw_vertex_thoughts_tokens,
     resolve_response_model_and_id,
     response_fields_from_generation,
+    response_id_fallback_from_generation,
     to_input_messages,
 )
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
@@ -334,6 +335,7 @@ def _generation_response_fields(
 ) -> tuple[str | None, str | None]:
     generation_model: str | None = None
     generation_response_id: str | None = None
+    generation_response_id_fallback: str | None = None
     for generations in response.generations:
         for generation in generations:
             gen_model, gen_response_id = response_fields_from_generation(
@@ -342,11 +344,23 @@ def _generation_response_fields(
             generation_model = generation_model or gen_model
             generation_response_id = generation_response_id or gen_response_id
             if (
+                generation_response_id is None
+                and generation_response_id_fallback is None
+            ):
+                generation_response_id_fallback = (
+                    response_id_fallback_from_generation(generation)
+                )
+            if (
                 generation_model is not None
                 and generation_response_id is not None
             ):
                 return generation_model, generation_response_id
-    return generation_model, generation_response_id
+    return (
+        generation_model,
+        generation_response_id
+        if generation_response_id is not None
+        else generation_response_id_fallback,
+    )
 
 
 def _record_inference_result(

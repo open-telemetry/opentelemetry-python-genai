@@ -39,6 +39,11 @@ if TYPE_CHECKING:
     from openai.types.responses.response_usage import ResponseUsage
     from openai.types.responses.tool_param import ToolParam
 
+    from opentelemetry.util.genai.invocation import (
+        FetchResponseInvocation,
+        InferenceInvocation,
+    )
+
 try:
     from openai.types.responses.response import Response
     from openai.types.responses.response_function_tool_call import (
@@ -978,6 +983,18 @@ def _parse_raw_response(
         return None
 
 
+def _set_response_usage(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    response: Response,
+) -> None:
+    tokens = extract_usage_tokens(response.usage)
+    invocation.input_tokens = tokens.input_tokens
+    invocation.output_tokens = tokens.output_tokens
+    invocation.cache_write_input_tokens = tokens.cache_write_input_tokens
+    invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
+    invocation.thinking_tokens = tokens.thinking_tokens
+
+
 def set_invocation_response_attributes(
     invocation,
     response: object,
@@ -997,12 +1014,7 @@ def set_invocation_response_attributes(
 
     invocation.response_service_tier = response.service_tier
 
-    tokens = extract_usage_tokens(response.usage)
-    invocation.input_tokens = tokens.input_tokens
-    invocation.output_tokens = tokens.output_tokens
-    invocation.cache_write_input_tokens = tokens.cache_write_input_tokens
-    invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
-    invocation.thinking_tokens = tokens.thinking_tokens
+    _set_response_usage(invocation, response)
 
     finish_reasons = extract_finish_reasons(response)
     if finish_reasons:
@@ -1025,8 +1037,7 @@ def set_fetch_response_attributes(
 ) -> None:
     """Record a fetched response on a ``fetch_response`` invocation.
 
-    Token usage is deliberately not recorded: the fetch performs no inference
-    and the counts on the fetched response belong to the original generation.
+    The span describes the original usage without emitting usage metrics.
     The original input messages are not part of the fetched response either, so
     only the system instructions and output messages it carries are captured.
     """
@@ -1038,6 +1049,7 @@ def set_fetch_response_attributes(
 
     invocation.response_model_name = served_model or response.model
     invocation.response_status = response.status
+    _set_response_usage(invocation, response)
     invocation.finish_reasons = extract_finish_reasons(response) or None
 
     # `service_tier` is absent from the Response model on some supported SDK
