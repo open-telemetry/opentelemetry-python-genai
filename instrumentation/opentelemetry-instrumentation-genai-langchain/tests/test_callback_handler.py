@@ -1992,9 +1992,7 @@ async def test_retriever_invocation(
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
     assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "retrieval"
-    assert attrs.get(GenAI.GEN_AI_PROVIDER_NAME) == metadata.get(
-        "ls_vector_store_provider"
-    )
+    assert GenAI.GEN_AI_PROVIDER_NAME not in attrs
     assert attrs.get(GenAI.GEN_AI_REQUEST_MODEL) == metadata.get(
         "ls_embedding_model"
     )

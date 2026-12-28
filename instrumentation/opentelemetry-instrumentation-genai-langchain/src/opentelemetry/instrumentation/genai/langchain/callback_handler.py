@@ -1246,13 +1246,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if not self._enabled:
             return
         meta = metadata or {}
-        provider = meta.get("ls_vector_store_provider") or None
         request_model = meta.get("ls_embedding_model") or None
         parent_context = self._invocation_manager.get_parent_context(
             parent_run_id
         )
         retrieval = self._telemetry_handler.retrieval(
-            provider=provider,
             request_model=request_model,
             context=parent_context,
             _attach_to_context=False,
