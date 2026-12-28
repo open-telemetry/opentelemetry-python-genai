@@ -910,7 +910,7 @@ def test_extract_input_messages_reasoning_before_parallel_tool_calls(
         (None, "incomplete", {"reason": "max_output_tokens"}, "length"),
         (None, "incomplete", {"reason": "content_filter"}, "content_filter"),
         (None, "failed", None, "error"),
-        (None, "cancelled", None, "error"),
+        (None, "cancelled", None, "interrupted"),
         (None, "in_progress", None, None),
         (None, "queued", None, None),
         ("in_progress", "completed", None, None),
@@ -1906,7 +1906,7 @@ def test_response_extractors_ignore_invalid_shapes_without_validation(
     [
         ({"status": "completed"}, ["stop"]),
         ({"status": "failed"}, ["error"]),
-        ({"status": "cancelled"}, ["error"]),
+        ({"status": "cancelled"}, ["interrupted"]),
         (
             {
                 "status": "incomplete",

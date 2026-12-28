@@ -1,0 +1,1 @@
+Report `"interrupted"` in `gen_ai.response.finish_reasons` for caller-closed streams without an error (instead of `"error"` or omitted) and for `cancelled` Responses, and report `"error"` when a streamed `responses.retrieve` ends before a final status arrives.

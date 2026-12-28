@@ -65,6 +65,7 @@ async def test_streamed_refusal_is_captured_in_output_messages(
         assert len(list(stream)) == len(_REFUSAL_CHUNKS)
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
     assert span.attributes["gen_ai.output.messages"] == (
         {
             "role": "assistant",
@@ -74,6 +75,5 @@ async def test_streamed_refusal_is_captured_in_output_messages(
                     "content": "I'm sorry, I can't help with that.",
                 },
             ),
-            "finish_reason": "stop",
         },
     )

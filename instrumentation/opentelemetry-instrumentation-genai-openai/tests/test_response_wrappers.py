@@ -84,6 +84,7 @@ def _fake_invocation(**overrides):
     """A stand-in for an invocation with the stream wrapper's context hooks."""
     fields = {
         "request_model": None,
+        "finish_reasons": None,
         "stop": _noop_stop,
         "fail": _noop_fail,
         "_on_stream_chunk": _noop_on_stream_chunk,

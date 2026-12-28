@@ -31,13 +31,18 @@ from smolagents.models import (
 from smolagents.monitoring import Timing, TokenUsage
 
 from opentelemetry.instrumentation.genai.smolagents import (
+    SmolagentsInstrumentor,
+)
+from opentelemetry.instrumentation.genai.smolagents import (
     patch as patch_module,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
 from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
+from opentelemetry.util.genai.types import ContentCapturingMode
 
 from .test_utils import (
     BrokenTool,
@@ -771,20 +776,42 @@ def test_terminal_step_error_is_reported_as_error_finish_reason(
 
 
 def test_streaming_run_close_finalizes_once(
-    instrument_with_content, span_exporter
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
 ) -> None:
-    agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
-    stream = agent.run("Test question", stream=True)
+    with instrument(
+        SmolagentsInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture.name,
+    ):
+        agent = CodeAgent(tools=[], model=FakeCodeModel(), max_steps=3)
+        stream = agent.run("Test question", stream=True)
 
-    # No ``FinalAnswerStep`` was observed, so no output is recorded.
-    stream.close()
-    stream.close()
+        # No ``FinalAnswerStep`` was observed, so no output is recorded.
+        stream.close()
+        stream.close()
 
     agent_spans = spans_by_operation(
         span_exporter.get_finished_spans(), "invoke_agent"
     )
     assert len(agent_spans) == 1
+    assert agent_spans[0].status.status_code == StatusCode.UNSET
     assert attr(agent_spans[0], GenAI.GEN_AI_OUTPUT_MESSAGES) is None
+    assert attr(agent_spans[0], GenAI.GEN_AI_RESPONSE_FINISH_REASONS) == (
+        "interrupted",
+    )
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        inputs = parse_messages(agent_spans[0], GenAI.GEN_AI_INPUT_MESSAGES)
+        assert inputs[0]["parts"] == [
+            {"type": "text", "content": "Test question"}
+        ]
+    else:
+        assert attr(agent_spans[0], GenAI.GEN_AI_INPUT_MESSAGES) is None
 
 
 @pytest.mark.parametrize("use_closing", [True, False])

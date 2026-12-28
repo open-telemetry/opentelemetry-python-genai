@@ -347,6 +347,7 @@ class AsyncAgnoWorkflowStreamWrapper(
 
 class _ModelStreamMixin:
     _self_invocation: InferenceInvocation | None
+    _self_exhausted: bool
     _self_start_invocation: Callable[[], InferenceInvocation] | None
     _self_assistant_message: Message | None
     _self_stream_data: MessageData | None
@@ -435,6 +436,8 @@ class _ModelStreamMixin:
         )
         if finish_reasons:
             invocation.finish_reasons = finish_reasons
+        elif error is None and not self._self_exhausted:
+            invocation.finish_reasons = ["interrupted"]
 
         if invocation.should_capture_content:
             if self._self_assistant_message is not None and (

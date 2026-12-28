@@ -105,11 +105,13 @@ class RawResponseProxy(_ObjectProxy):
         invocation: InferenceInvocation,
         capture_content: bool,
         is_beta: bool = False,
+        is_stream: bool = False,
     ) -> None:
         super().__init__(raw_response)
         self._self_invocation = invocation
         self._self_capture_content = capture_content
         self._self_is_beta = is_beta
+        self._self_is_stream = is_stream
         # The span is ours to end until a stream wrapper takes it over.
         self._self_span_open = True
         # Response telemetry is settled: whichever path saw the body first
@@ -337,7 +339,7 @@ class RawResponseProxy(_ObjectProxy):
         if wrapper is None:
             # Nothing read the body, so there are no response attributes to
             # recover; just end the span.
-            self._finalize_once()
+            self._finalize_unparsed_close()
         elif type(wrapper) is AsyncMessagesStreamWrapper:
             # Nothing here can await the wrapper; httpx also rejects a sync
             # close of an async response, so the ``aclose`` fallback is the one
@@ -357,7 +359,7 @@ class RawResponseProxy(_ObjectProxy):
         if wrapper is None:
             # Nothing read the body, so there are no response attributes to
             # recover; just end the span.
-            self._finalize_once()
+            self._finalize_unparsed_close()
         elif type(wrapper) is AsyncMessagesStreamWrapper:
             try:
                 await wrapper.close()
@@ -368,6 +370,18 @@ class RawResponseProxy(_ObjectProxy):
                 )
         else:
             self._close_stream_wrapper(wrapper)
+
+    def _finalize_unparsed_close(self) -> None:
+        if not self._self_span_open:
+            return
+        http_response = getattr(self.__wrapped__, "http_response", None)
+        if (
+            self._self_is_stream
+            and not getattr(http_response, "is_stream_consumed", False)
+            and not self._self_invocation.finish_reasons
+        ):
+            self._self_invocation.finish_reasons = ["interrupted"]
+        self._finalize_once()
 
     def _close_stream_wrapper(self, wrapper: Any) -> None:
         try:
@@ -616,6 +630,7 @@ def wrap_raw_response(
     invocation: InferenceInvocation,
     capture_content: bool,
     is_beta: bool = False,
+    is_stream: bool = False,
 ) -> Any:
     """Wrap a ``with_raw_response`` / ``with_streaming_response`` result.
 
@@ -636,5 +651,9 @@ def wrap_raw_response(
         return result
 
     return RawResponseProxy(
-        result, invocation, capture_content, is_beta=is_beta
+        result,
+        invocation,
+        capture_content,
+        is_beta=is_beta,
+        is_stream=is_stream,
     )
