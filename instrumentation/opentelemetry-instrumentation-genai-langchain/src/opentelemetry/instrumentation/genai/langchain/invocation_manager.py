@@ -4,27 +4,38 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TypeAlias
+from typing import TypeAlias, TypeGuard
 from uuid import UUID
 
 from opentelemetry.context import Context
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.util.genai.invocation import (
     InferenceInvocation,
     LocalAgentInvocation,
     RetrievalInvocation,
     ToolInvocation,
-    WorkflowInvocation,
 )
 
-__all__ = ["_InvocationManager", "_PromptContext"]
+__all__ = ["_InvocationManager", "_PromptContext", "_is_agent"]
 
 _AnyInvocation: TypeAlias = (
     InferenceInvocation
     | ToolInvocation
-    | WorkflowInvocation
     | LocalAgentInvocation
     | RetrievalInvocation
 )
+_INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
+
+
+def _is_agent(
+    invocation: _AnyInvocation | None,
+) -> TypeGuard[LocalAgentInvocation]:
+    return (
+        isinstance(invocation, LocalAgentInvocation)
+        and invocation.operation_name != _INVOKE_WORKFLOW
+    )
 
 
 @dataclass(frozen=True)
@@ -100,7 +111,7 @@ class _InvocationManager:
             current = parent_run_id
             while current is not None:
                 invocation = self.get_invocation(current)
-                if isinstance(invocation, LocalAgentInvocation):
+                if _is_agent(invocation):
                     if tool_call:
                         if invocation.tool_calls is not None:
                             invocation.tool_calls += 1
