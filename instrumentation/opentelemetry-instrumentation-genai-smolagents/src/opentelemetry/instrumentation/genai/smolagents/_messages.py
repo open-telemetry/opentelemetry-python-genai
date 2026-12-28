@@ -22,8 +22,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from PIL.Image import Image
-from smolagents.models import get_tool_json_schema
-from smolagents.utils import encode_image_base64
 
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -42,6 +40,14 @@ if TYPE_CHECKING:
     from smolagents.agents import MultiStepAgent
     from smolagents.models import ChatMessage, MessageRole
     from smolagents.tools import Tool
+
+    # smolagents leaves these untyped or returning a bare ``dict``.
+    def get_tool_json_schema(tool: Tool) -> dict[str, Any]: ...
+    def encode_image_base64(image: Image) -> str: ...
+
+else:
+    from smolagents.models import get_tool_json_schema
+    from smolagents.utils import encode_image_base64
 
 _logger = logging.getLogger(__name__)
 
@@ -97,7 +103,7 @@ def _decode_base64_image(image: str) -> tuple[bytes, str] | None:
 
 def _encode_base64_image(image: Image) -> str | None:
     try:
-        encoded = encode_image_base64(image)
+        return encode_image_base64(image)
     except BaseException:  # pylint: disable=broad-except
         _logger.debug(
             "Failed to encode image of type %s, dropping it from telemetry",
@@ -105,7 +111,6 @@ def _encode_base64_image(image: Image) -> str | None:
             exc_info=True,
         )
         return None
-    return encoded if isinstance(encoded, str) else None
 
 
 def _image_blob(image: Image | str) -> BlobPart | None:
@@ -131,7 +136,11 @@ def _image_part_from_element(
     content_type = element.get("type")
     if content_type == "image_url":
         image_url = element.get("image_url")
-        url = image_url.get("url") if isinstance(image_url, dict) else None
+        url = (
+            cast(_ContentElement, image_url).get("url")
+            if isinstance(image_url, dict)
+            else None
+        )
         if isinstance(url, str) and url:
             return UriPart(mime_type=None, modality=Modality.IMAGE, uri=url)
         return None
@@ -150,13 +159,15 @@ def _parts_from_content(
         parts.append(TextPart(content=content))
         return parts
     if isinstance(content, (list, tuple)):
-        for element in content:
-            if not isinstance(element, dict):
+        # Plain-dict messages come from the caller unvalidated.
+        for raw_element in cast(Sequence[object], content):
+            if not isinstance(raw_element, dict):
                 _logger.debug(
                     "Unknown message content dropped from telemetry: %s",
-                    type(element).__name__,
+                    type(raw_element).__name__,
                 )
                 continue
+            element = cast(_ContentElement, raw_element)
             if element.get("type") == "text" and (text := element.get("text")):
                 parts.append(TextPart(content=text))
                 continue
@@ -235,7 +246,9 @@ def _tool_parameters(tool: _ModelCallable) -> dict[str, Any] | None:
             exc_info=True,
         )
         return None
-    return parameters if isinstance(parameters, dict) else None
+    if not isinstance(parameters, dict):
+        return None
+    return cast(dict[str, Any], parameters)
 
 
 def to_tool_definitions(
