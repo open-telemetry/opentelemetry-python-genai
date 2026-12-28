@@ -337,9 +337,13 @@ With ``SPAN_ONLY``, ``genai-openai`` records image URLs as ``uri`` parts. It
 records image data URLs and audio input as ``blob`` parts that hold the decoded
 bytes, so these spans can be large and can contain private data.
 
-``gen_ai.system_instructions`` is no longer set on any span or event. System
-prompts, including an agent's instructions, appear as messages with the role
-``system`` inside ``gen_ai.input.messages``.
+For chat completions, ``gen_ai.system_instructions`` is no longer set. System
+prompts, including an agent's instructions when the agent uses chat completions,
+appear as messages with the role ``system`` inside ``gen_ai.input.messages``.
+For the Responses API, ``genai-openai`` still records ``instructions=`` in
+``gen_ai.system_instructions``: on the span with ``SPAN_ONLY`` or
+``SPAN_AND_EVENT``, and on the event with ``EVENT_ONLY`` or ``SPAN_AND_EVENT``.
+Update queries that read instructions to look at both attributes.
 
 Example queries
 ---------------
@@ -383,7 +387,10 @@ Before::
 
 After::
 
-    sum by (gen_ai_provider_name) (gen_ai_client_inference_duration_seconds_count{gen_ai_provider_name="openai"})
+    sum by (gen_ai_provider_name) ({__name__=~"gen_ai_client_(inference|embeddings)_duration_seconds_count", gen_ai_provider_name="openai"})
+
+The old metric counted embeddings calls too. The regular expression keeps them in
+the total by reading both the chat and the embeddings series.
 
 Errors by type
 ~~~~~~~~~~~~~~
@@ -394,7 +401,7 @@ Before::
 
 After::
 
-    sum by (error_type) (gen_ai_client_inference_duration_seconds_count{error_type!=""})
+    sum by (error_type) ({__name__=~"gen_ai_client_(inference|embeddings)_duration_seconds_count", error_type!=""})
 
 The values change too: ``InternalServerError`` becomes ``openai.InternalServerError``.
 
