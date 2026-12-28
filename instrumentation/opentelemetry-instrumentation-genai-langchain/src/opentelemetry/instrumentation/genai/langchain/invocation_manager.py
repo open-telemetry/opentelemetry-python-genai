@@ -222,10 +222,9 @@ class _InvocationManager:
                             (child_id, inv, tuple(child_state.stream_chunks))
                         )
                     continue
-                if isinstance(
+                if _is_agent(inv) or isinstance(
                     inv,
                     (
-                        LocalAgentInvocation,
                         ToolInvocation,
                         RetrievalInvocation,
                     ),

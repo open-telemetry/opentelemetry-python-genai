@@ -626,7 +626,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if self._telemetry_handler.should_capture_content():
             invocation.output_messages = make_last_output_message(outputs)
 
-        if isinstance(invocation, LocalAgentInvocation):
+        if _is_agent(invocation):
             self._flush_pending_agent_usage(run_id)
         invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id)
@@ -647,7 +647,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
-        if isinstance(invocation, LocalAgentInvocation):
+        if _is_agent(invocation):
             self._flush_pending_agent_usage(run_id)
         invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
