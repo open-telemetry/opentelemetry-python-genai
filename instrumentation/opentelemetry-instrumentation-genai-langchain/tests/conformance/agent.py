@@ -9,15 +9,17 @@ import os
 from typing import Any
 from unittest import mock
 
-from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
+from tests._api import create_agent_with_filtered_tools
 
 from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
+from opentelemetry.test.weaver_live_check import LiveCheckReport
 from opentelemetry.test_util_genai.conformance import (
     ExpectedViolation,
     Scenario,
@@ -92,9 +94,9 @@ class AgentScenario(Scenario):
                 metadata = {"session_id": "test-session-conformance"}
                 if self.agent_name is not None:
                     metadata["agent_name"] = self.agent_name
-                agent = create_agent(llm, tools=[multiply, add]).with_config(
-                    {"metadata": metadata}
-                )
+                agent = create_agent_with_filtered_tools(
+                    llm, [multiply, add]
+                ).with_config({"metadata": metadata})
                 with vcr.use_cassette("agent_conformance.yaml"):
                     agent.invoke(
                         {
@@ -103,6 +105,20 @@ class AgentScenario(Scenario):
                             ]
                         }
                     )
+
+    def validate(self, report: LiveCheckReport) -> None:
+        super().validate(report)
+        for sample in report["samples"]:
+            if "span" not in sample:
+                continue
+            attrs = {
+                a["name"]: a["value"] for a in sample["span"]["attributes"]
+            }
+            if (
+                attrs.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
+                == gen_ai_attributes.GenAiOperationNameValues.INVOKE_AGENT.value
+            ):
+                assert gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS in attrs
 
 
 class NamedAgentScenario(AgentScenario):

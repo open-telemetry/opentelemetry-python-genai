@@ -17,10 +17,16 @@ from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
-from tests._api import FakeChatModel, FakeRetriever, finished_span
+from tests._api import (
+    FakeChatModel,
+    FakeRetriever,
+    create_agent_with_filtered_tools,
+    finished_span,
+)
 from tests._api import invoke as _invoke
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -28,6 +34,10 @@ from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.types import ContentCapturingMode
+
+AGENT_FACTORIES = [create_react_agent]
+if hasattr(langchain.agents, "create_agent"):
+    AGENT_FACTORIES.append(langchain.agents.create_agent)
 
 
 @pytest.mark.skipif(
@@ -39,39 +49,13 @@ def test_agent_tools_before_model_filtering(
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
 ) -> None:
-    from langchain.agents import create_agent
-    from langchain.agents.middleware import (
-        ModelRequest,
-        ModelResponse,
-        wrap_model_call,
-    )
-    from langchain_openai import custom_tool
-
     @tool
     def lookup(item: str) -> str:
         """Look up an item."""
         return item
 
-    @custom_tool
-    def buy(item: str) -> str:
-        """Buy an item."""
-        return item
-
-    @tool
-    def run(callback: Callable[[], str]) -> str:
-        """Run a callback."""
-        return callback()
-
-    @wrap_model_call
-    def read_only(
-        request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
-    ) -> ModelResponse:
-        return handler(request.override(tools=[lookup]))
-
-    agent = create_agent(
-        FakeChatModel(responses=[AIMessage(content="done")]),
-        [lookup, buy, run],
-        middleware=[read_only],
+    agent = create_agent_with_filtered_tools(
+        FakeChatModel(responses=[AIMessage(content="done")]), [lookup]
     )
     agent.invoke({"messages": [("user", "hi")]})
 
@@ -94,7 +78,18 @@ def test_agent_tools_before_model_filtering(
     assert [t["name"] for t in chat_span.attributes[key]] == ["lookup"]
 
 
+def _assert_agent_tools(
+    span: ReadableSpan, capture: ContentCapturingMode, names: list[str]
+) -> None:
+    key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
+    if names and capture == ContentCapturingMode.SPAN_ONLY:
+        assert [t["name"] for t in span.attributes[key]] == names
+    else:
+        assert key not in span.attributes
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
 @pytest.mark.parametrize(
@@ -108,6 +103,7 @@ def test_agent_tools_before_model_filtering(
     ],
 )
 async def test_native_agent_call_counts(
+    agent_factory: Callable[..., Runnable],
     asynchronous: bool,
     streaming: bool,
     failure: str | None,
@@ -150,11 +146,10 @@ async def test_native_agent_call_counts(
         if retry
         else model
     )
-    agent = create_react_agent(
-        runnable,
-        ToolNode([calculate], handle_tool_errors=False) if use_tool else [],
-        name="counter-agent",
-    )
+    tools = [calculate] if use_tool else []
+    if agent_factory is create_react_agent and use_tool:
+        tools = ToolNode(tools, handle_tool_errors=False)
+    agent = agent_factory(runnable, tools, name="counter-agent")
     inputs = {"messages": [("user", "calculate")]}
 
     async def run() -> None:
@@ -176,11 +171,9 @@ async def test_native_agent_call_counts(
     spans = span_exporter.get_finished_spans()
     agent_span = finished_span(span_exporter, "invoke_agent counter-agent")
     assert agent_span.parent is None
-    key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
-    if use_tool and content_capture == ContentCapturingMode.SPAN_ONLY:
-        assert [t["name"] for t in agent_span.attributes[key]] == ["calculate"]
-    else:
-        assert key not in agent_span.attributes
+    _assert_agent_tools(
+        agent_span, content_capture, ["calculate"] if use_tool else []
+    )
     assert agent_span.status.status_code == (
         StatusCode.ERROR if failure else StatusCode.UNSET
     )
@@ -244,8 +237,12 @@ def _assert_agent_counts(
             assert type(point.sum) is int
 
 
-def _agent_with_tool(agent_tool: BaseTool, name: str) -> Runnable:
-    return create_react_agent(
+def _agent_with_tool(
+    agent_tool: BaseTool,
+    name: str,
+    agent_factory: Callable[..., Runnable] = create_react_agent,
+) -> Runnable:
+    return agent_factory(
         FakeChatModel(
             responses=[
                 AIMessage(
@@ -377,9 +374,12 @@ async def test_workflow_does_not_own_agent_call_counts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
 @pytest.mark.parametrize("ending", ["sync-close", "async-close", "cancel"])
 async def test_native_agent_partial_call_counts(
+    agent_factory: Callable[..., Runnable],
     ending: str,
+    content_capture: ContentCapturingMode,
     span_exporter: InMemorySpanExporter,
     metric_reader: InMemoryMetricReader,
     instrument_langchain: None,
@@ -400,7 +400,7 @@ async def test_native_agent_partial_call_counts(
         coroutine=acalculate,
         description="Calculate an answer.",
     )
-    agent = _agent_with_tool(calculation, "partial-agent")
+    agent = _agent_with_tool(calculation, "partial-agent", agent_factory)
     inputs = {"messages": [("user", "calculate")]}
     if ending == "sync-close":
         stream = agent.stream(inputs, stream_mode="updates")
@@ -430,6 +430,7 @@ async def test_native_agent_partial_call_counts(
 
     assert started.is_set() == (ending == "cancel")
     span = finished_span(span_exporter, "invoke_agent partial-agent")
+    _assert_agent_tools(span, content_capture, ["calculate"])
     if ending == "cancel":
         assert (
             span.attributes[error_attributes.ERROR_TYPE]
