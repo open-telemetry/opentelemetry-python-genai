@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -42,12 +43,52 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
+    AsyncToolStreamWrapper,
     SyncStreamWrapper,
+    SyncToolStreamWrapper,
 )
 from opentelemetry.util.genai.types import (
     OutputMessage,
     TextPart,
 )
+
+
+_ACTIVE_AGENT_INVOCATION: ContextVar[LocalAgentInvocation | None] = ContextVar(
+    "_ACTIVE_AGENT_INVOCATION", default=None
+)
+_CALL_COUNT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def activate_agent_scope(
+    invocation: LocalAgentInvocation | None,
+) -> Iterator[None]:
+    scope_handle = _ACTIVE_AGENT_INVOCATION.set(invocation)
+    try:
+        yield
+    finally:
+        _ACTIVE_AGENT_INVOCATION.reset(scope_handle)
+
+
+def get_active_agent_invocation() -> LocalAgentInvocation | None:
+    return _ACTIVE_AGENT_INVOCATION.get()
+
+
+def record_agent_inference_call(
+    agent: LocalAgentInvocation | None,
+) -> None:
+    if agent is not None:
+        with _CALL_COUNT_LOCK:
+            if agent.inference_calls is not None:
+                agent.inference_calls += 1
+
+
+def record_agent_tool_call() -> None:
+    agent = _ACTIVE_AGENT_INVOCATION.get()
+    if agent is not None:
+        with _CALL_COUNT_LOCK:
+            if agent.tool_calls is not None:
+                agent.tool_calls += 1
 
 
 def _extract_chunk_content(chunk: Any) -> str | None:
@@ -186,6 +227,14 @@ class AgnoAgentStreamWrapper(_AgentStreamMixin, SyncStreamWrapper[Any]):
         self._self_completed_content = None
         self._self_finish_reason = "stop"
 
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with (
+            super()._execution_context(),
+            activate_agent_scope(self._self_agent_invocation),
+        ):
+            yield
+
 
 class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
     """Asynchronous stream wrapper for Agno Agent and Team runs."""
@@ -202,6 +251,32 @@ class AsyncAgnoAgentStreamWrapper(_AgentStreamMixin, AsyncStreamWrapper[Any]):
         self._self_content_parts = []
         self._self_completed_content = None
         self._self_finish_reason = "stop"
+
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with (
+            super()._execution_context(),
+            activate_agent_scope(self._self_agent_invocation),
+        ):
+            yield
+
+
+class AgnoSyncToolStreamWrapper(SyncToolStreamWrapper[Any]):
+    """Sync tool stream wrapper that isolates nested calls from outer agents."""
+
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with super()._execution_context(), activate_agent_scope(None):
+            yield
+
+
+class AgnoAsyncToolStreamWrapper(AsyncToolStreamWrapper[Any]):
+    """Async tool stream wrapper that isolates nested calls from outer agents."""
+
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with super()._execution_context(), activate_agent_scope(None):
+            yield
 
 
 class _WorkflowStreamMixin:
@@ -323,6 +398,11 @@ class AgnoWorkflowStreamWrapper(_WorkflowStreamMixin, SyncStreamWrapper[Any]):
         self._self_finish_reason = "stop"
         self._self_on_close = on_close
 
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with super()._execution_context(), activate_agent_scope(None):
+            yield
+
 
 class AsyncAgnoWorkflowStreamWrapper(
     _WorkflowStreamMixin, AsyncStreamWrapper[Any]
@@ -343,6 +423,11 @@ class AsyncAgnoWorkflowStreamWrapper(
         self._self_completed_content = None
         self._self_finish_reason = "stop"
         self._self_on_close = on_close
+
+    @contextlib.contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        with super()._execution_context(), activate_agent_scope(None):
+            yield
 
 
 class _ModelStreamMixin:
@@ -492,7 +577,7 @@ class AgnoModelStreamWrapper(_ModelStreamMixin, SyncStreamWrapper[Any]):
     def _execution_context(self) -> Iterator[None]:
         token = _CURRENT_MODEL_STREAM.set(self)
         try:
-            with super()._execution_context():
+            with super()._execution_context(), activate_agent_scope(None):
                 yield
         finally:
             _CURRENT_MODEL_STREAM.reset(token)
@@ -562,7 +647,7 @@ class AsyncAgnoModelStreamWrapper(_ModelStreamMixin, AsyncStreamWrapper[Any]):
     def _execution_context(self) -> Iterator[None]:
         token = _CURRENT_MODEL_STREAM.set(self)
         try:
-            with super()._execution_context():
+            with super()._execution_context(), activate_agent_scope(None):
                 yield
         finally:
             _CURRENT_MODEL_STREAM.reset(token)
