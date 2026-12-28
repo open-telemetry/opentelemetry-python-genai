@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
-from langchain_core.runnables import Runnable, RunnableConfig
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
 from tests._api import FakeChatModel, FakeRetriever, finished_span
 from tests._api import invoke as _invoke
@@ -251,6 +252,51 @@ async def test_native_agent_counter_ownership(
     _assert_agent_counts(
         metric_reader, {"outer-agent": (2, 1), "inner-agent": (1, 0)}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_workflow_does_not_own_agent_call_counts(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_langchain: None,
+) -> None:
+    @tool
+    def calculate() -> str:
+        """Return the calculation result."""
+        return "42"
+
+    summarizer = FakeChatModel(
+        responses=[AIMessage(content="summary")], model_name="summary-model"
+    )
+
+    def summarize(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [summarizer.invoke(state["messages"])]}
+
+    async def asummarize(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [await summarizer.ainvoke(state["messages"])]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("agent", _agent_with_tool(calculate, "member-agent"))
+    graph.add_node("summarize", RunnableLambda(summarize, afunc=asummarize))
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", "summarize")
+    graph.add_edge("summarize", END)
+    workflow = graph.compile(name="outer-workflow")
+
+    await _invoke(workflow, {"messages": [("user", "hi")]}, asynchronous)
+
+    workflow_span = finished_span(
+        span_exporter, "invoke_workflow outer-workflow"
+    )
+    agent_span = finished_span(span_exporter, "invoke_agent member-agent")
+    assert agent_span.parent == workflow_span.context
+    assert (
+        finished_span(span_exporter, "chat summary-model").parent
+        == workflow_span.context
+    )
+    _assert_agent_counts(metric_reader, {"member-agent": (2, 1)})
 
 
 @pytest.mark.asyncio

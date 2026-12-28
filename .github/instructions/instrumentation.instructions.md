@@ -92,8 +92,8 @@ provider-name maps) that exist in, or belong in, the util, and use or mimicry of
 (`_`-prefixed) util APIs.
 
 **Conformance.** Every semconv operation the package emits needs a scenario. Flag new attributes,
-modes, or streaming variants not exercised by a scenario, and `expected_metrics` not updated when
-the util adds a signal.
+modes, or streaming variants not exercised by a scenario, and `metrics` / `events` lists in
+`conformance.yaml` not updated when the util adds a signal.
 
 **Return contract.** Flag wrappers that change the returned type or shape (`isinstance` breaks, a
 coroutine becomes a value), trigger work early (`raw_response.parse()`, reading request bodies,
@@ -172,7 +172,8 @@ prefer opt-in or additive. Breaking changes need explicit justification in the P
 - Flag code that imports, calls, reads, sets, or mimics private (`_`-prefixed) util APIs, including
   stand-ins that fake util internals (e.g. a `_suspended` attribute) instead of a real invocation.
   Exceptions: `_process_chunk`, `_on_stream_end`, `_on_stream_error`, `_set_stream`,
-  `_finalize_on_close`, `_finalize_on_aclose`, `_self_*` attributes, `_attach_to_context`
+  `_finalize_on_close`, `_finalize_on_aclose`, `_execution_context` (overrides that enter
+  `super()`), `_self_*` attributes, `_attach_to_context`
   ([#1105](https://github.com/open-telemetry/opentelemetry-python-genai/issues/1105)). See
   [private APIs](../../instrumentation/AGENTS.md#private-apis).
 - Instrumentation should not change what a call returns or when its work happens. Flag: work the SDK
@@ -252,16 +253,13 @@ Flag, with a link to the rule:
   responses) before committing. Examples: `authorization`, `openai-organization`,
   `openai-project`, `Set-Cookie`, and any response-body field tied to a real
   account.
-- Conformance: packages ship `tests/conformance/<scenario>.py` modules (each
-  defining a subclass of
-  `opentelemetry.test_util_genai.conformance.Scenario` that sets
-  `expected_spans`, `expected_metrics`, and implements `run(...)`) and a
-  `tests/test_conformance.py` that runs them via
-  `opentelemetry.test_util_genai.conformance.run_conformance`. Flag
-  `Scenario.validate()` overrides that duplicate unit tests: exact attribute
-  values, message payloads, metric sums, attribute types, or span counts
-  already in `expected_spans`. Keep `validate()` for checking that optional
-  semconv attributes or message part types appeared so Weaver validates them.
+- Conformance: packages ship `tests/conformance/<scenario>.py` programs and a
+  `tests/conformance/conformance.yaml` run by the `genai-conformance` runner, with
+  cassettes replayed through `genai-cassette-server`. Flag new `Scenario` classes or
+  `tests/test_conformance.py` files (the old in-process runner), scenarios whose
+  `spans`, `metrics`, or `events` aren't declared, and conformance checks that
+  duplicate unit tests. Checks the yaml can't express (message part types, metric
+  data-point attributes, absence checks) belong in unit tests.
 
 ## 7. Examples
 

@@ -306,6 +306,11 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         self._finished: bool = False
 
     @property
+    def operation_name(self) -> str:
+        """The ``gen_ai.operation.name`` this invocation records, e.g. ``invoke_agent`` or ``invoke_workflow``."""
+        return self._operation_name
+
+    @property
     def should_capture_content(self) -> bool:
         """Return True when message content should be captured for this invocation."""
         return self._content_capturing_mode in (

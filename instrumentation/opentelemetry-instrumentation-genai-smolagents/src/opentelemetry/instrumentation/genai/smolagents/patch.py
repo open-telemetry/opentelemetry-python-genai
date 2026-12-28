@@ -11,6 +11,8 @@ suitable for :func:`wrapt.wrap_function_wrapper`:
 - :func:`model_generate_stream` wraps ``generate_stream`` -> ``chat`` span, held
   open until the stream is drained.
 - :func:`agent_run` wraps ``MultiStepAgent.run`` -> ``invoke_agent`` span.
+- :func:`agent_finalize_step` wraps ``MultiStepAgent._finalize_step`` -> adds
+  the step's token usage to the run being executed.
 
 Original library exceptions are re-raised unmodified. Telemetry is finalized
 through ``invocation.stop()`` or ``invocation.fail(exc)``.
@@ -19,12 +21,14 @@ through ``invocation.stop()`` or ``invocation.fail(exc)``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator, Mapping
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast
 
 from smolagents import AgentMaxStepsError
 from smolagents.agents import RunResult
-from smolagents.memory import ActionStep, FinalAnswerStep
+from smolagents.memory import ActionStep, FinalAnswerStep, PlanningStep
 from smolagents.models import REMOVE_PARAMETER
 
 from opentelemetry.semconv._incubating.attributes import (
@@ -50,12 +54,12 @@ from .provider import resolve_provider
 
 if TYPE_CHECKING:
     from smolagents.agents import MultiStepAgent
-    from smolagents.memory import PlanningStep
     from smolagents.models import (
         ChatMessage,
         ChatMessageStreamDelta,
         Model,
     )
+    from smolagents.tools import Tool
 
 _logger = logging.getLogger(__name__)
 
@@ -65,11 +69,21 @@ _Wrapper: TypeAlias = Callable[
     [Callable[..., Any], _InstanceT, tuple[Any, ...], dict[str, Any]], Any
 ]
 
-# Quote the alias because ``PlanningStep`` and ``ChatMessageStreamDelta`` are
-# imported only for type checking.
+# Quote the alias because ``ChatMessageStreamDelta`` is imported only for type
+# checking.
 _RunStreamChunk: TypeAlias = (
     "ActionStep | PlanningStep | FinalAnswerStep | ChatMessageStreamDelta"
 )
+
+
+# Typed views of attributes smolagents leaves unparameterized.
+class _ModelKwargs(Protocol):
+    kwargs: dict[str, Any]
+
+
+class _AgentTools(Protocol):
+    tools: dict[str, Tool]
+    managed_agents: dict[str, MultiStepAgent]
 
 
 def _finish(
@@ -120,8 +134,8 @@ def _merged_request_kwargs(
         merged["response_format"] = response_format
     call_kwargs = bound.get("kwargs")
     if isinstance(call_kwargs, dict):
-        merged.update(call_kwargs)
-    for name, value in instance.kwargs.items():
+        merged.update(cast(dict[str, Any], call_kwargs))
+    for name, value in cast(_ModelKwargs, instance).kwargs.items():
         if value is REMOVE_PARAMETER:
             merged.pop(name, None)
         else:
@@ -135,7 +149,7 @@ def _stop_sequences(merged: dict[str, Any]) -> list[str] | None:
     if isinstance(stop, str):
         return [stop]
     if isinstance(stop, (list, tuple)):
-        return [str(item) for item in stop]
+        return [str(item) for item in cast(Sequence[object], stop)]
     return None
 
 
@@ -163,7 +177,7 @@ def _output_type(merged: dict[str, Any]) -> str | None:
     response_format = merged.get("response_format")
     if not isinstance(response_format, Mapping):
         return None
-    format_type = response_format.get("type")
+    format_type = cast(Mapping[str, object], response_format).get("type")
     if not isinstance(format_type, str):
         return None
     output_type = _OUTPUT_TYPE_MAP.get(format_type, format_type)
@@ -221,7 +235,9 @@ def _record_request(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> None:
-    bound = bind_arguments(wrapped, args, kwargs, apply_defaults=True)
+    bound: dict[str, Any] = bind_arguments(
+        wrapped, args, kwargs, apply_defaults=True
+    )
     _apply_request_parameters(invocation, instance, bound)
     invocation.tool_definitions = to_tool_definitions(
         bound.get("tools_to_call_from")
@@ -407,6 +423,57 @@ def _record_run_answer(
         ]
 
 
+class _RunUsage:
+    def __init__(self) -> None:
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.counted: bool = False
+
+    def add(self, step: ActionStep | PlanningStep) -> None:
+        usage = step.token_usage
+        if usage is None:
+            return
+        self.input_tokens += usage.input_tokens
+        self.output_tokens += usage.output_tokens
+        self.counted = True
+
+    def apply(self, invocation: LocalAgentInvocation) -> None:
+        if self.counted:
+            invocation.input_tokens = self.input_tokens
+            invocation.output_tokens = self.output_tokens
+
+
+# A step counts toward the run whose code finalizes it, so interleaved runs on
+# the same agent and managed agents each count only their own steps.
+_current_run_usage: ContextVar[_RunUsage | None] = ContextVar(
+    "smolagents_run_usage", default=None
+)
+
+
+@contextmanager
+def _counting(usage: _RunUsage) -> Iterator[None]:
+    previous = _current_run_usage.set(usage)
+    try:
+        yield
+    finally:
+        _current_run_usage.reset(previous)
+
+
+def agent_finalize_step(
+    wrapped: Callable[..., Any],
+    instance: MultiStepAgent,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    usage = _current_run_usage.get()
+    step = args[0] if args else kwargs.get("memory_step")
+    try:
+        return wrapped(*args, **kwargs)
+    finally:
+        if usage is not None and isinstance(step, (ActionStep, PlanningStep)):
+            usage.add(step)
+
+
 class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
     def __init__(
         self,
@@ -419,6 +486,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
         super().__init__(stream, invocation=invocation)
         self._self_agent_invocation = invocation
         self._self_agent = agent
+        self._self_usage = _RunUsage()
         self._self_capture_content = capture_content
         self._self_final_output: object = None
         self._self_saw_final = False
@@ -433,6 +501,13 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
         except BaseException:  # pylint: disable=broad-except
             pass
 
+    @contextmanager
+    def _execution_context(self) -> Iterator[None]:
+        # A streamed run only executes while a read or a cleanup drives the
+        # generator, and closing it mid-step finalizes the running step.
+        with super()._execution_context(), _counting(self._self_usage):
+            yield
+
     def _process_chunk(self, chunk: _RunStreamChunk) -> None:
         if isinstance(chunk, FinalAnswerStep):
             self._self_final_output = chunk.output
@@ -441,6 +516,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
 
     def _on_stream_end(self) -> None:
         try:
+            self._self_usage.apply(self._self_agent_invocation)
             if self._self_saw_final:
                 _record_run_answer(
                     self._self_agent_invocation,
@@ -452,6 +528,7 @@ class _AgentRunStreamWrapper(SyncStreamWrapper[_RunStreamChunk]):
             _finish(self._self_agent_invocation)
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._self_usage.apply(self._self_agent_invocation)
         _finish(self._self_agent_invocation, error)
 
 
@@ -464,8 +541,9 @@ def _record_agent(
 ) -> None:
     invocation.agent_description = agent.description
     # Managed agents are exposed to the model as tools.
+    agent_tools = cast(_AgentTools, agent)
     invocation.tool_definitions = to_tool_definitions(
-        [*agent.tools.values(), *agent.managed_agents.values()]
+        [*agent_tools.tools.values(), *agent_tools.managed_agents.values()]
     )
     if capture_content:
         invocation.input_messages = task_to_input_messages(
@@ -490,7 +568,7 @@ def _record_agent_run(
 
     if bound.get("stream") and isinstance(result, Generator):
         return _AgentRunStreamWrapper(
-            result,
+            cast("Generator[_RunStreamChunk, None, None]", result),
             invocation,
             agent,
             capture_content=capture_content,
@@ -528,7 +606,12 @@ def agent_run(handler: TelemetryHandler) -> _Wrapper[MultiStepAgent]:
             _record_agent(
                 invocation, agent, bound, capture_content=capture_content
             )
-            result = wrapped(*args, **kwargs)
+            usage = _RunUsage()
+            try:
+                with _counting(usage):
+                    result = wrapped(*args, **kwargs)
+            finally:
+                usage.apply(invocation)
             stream = _record_agent_run(
                 invocation,
                 agent,
