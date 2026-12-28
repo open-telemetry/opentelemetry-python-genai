@@ -5,9 +5,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, TypeGuard, cast
 from urllib.parse import urlsplit
 
@@ -96,21 +95,52 @@ _OPENAI_MODEL_CLASSES = ("ChatOpenAI", "OpenAI")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
+class _SerializedModel(dict[str, Any]):
+    # Keep endpoint data out of the mapping shared with other callbacks.
+    endpoint: tuple[str | None, int | None]
+
+
+def wrap_model_dump(
+    wrapped: Callable[..., dict[str, Any]],
+    instance: None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    serialized = wrapped(*args, **kwargs)
+    if (
+        not args
+        or type(args[0]).__name__ not in _OPENAI_MODEL_CLASSES
+        or not type(args[0]).__module__.startswith("langchain_openai.")
+    ):
+        return serialized
+
+    # The SDK resolves OPENAI_BASE_URL at client creation. LangChain omits
+    # this value from the constructor arguments passed to callbacks.
+    model = args[0]
+    client = getattr(model, "root_client", None)
+    if client is None:
+        client = getattr(getattr(model, "client", None), "_client", None)
+    base_url = getattr(client, "base_url", None)
+    if base_url is None:
+        return serialized
+
+    result = _SerializedModel(serialized)
+    result.endpoint = _parse_server_url(str(base_url))
+    return result
+
+
 def resolve_server_address_and_port(
     serialized: Mapping[str, Any],
 ) -> tuple[str | None, int | None]:
     """Return the ``server.address`` and ``server.port`` of a serialized model."""
+    if isinstance(serialized, _SerializedModel):
+        return serialized.endpoint
+
     kwargs: Mapping[str, Any] = serialized.get("kwargs") or {}
     for key in _ENDPOINT_KWARGS:
         if isinstance(url := kwargs.get(key), str) and url:
             return _parse_server_url(url)
 
-    class_path: Sequence[str] = serialized.get("id") or ()
-    if class_path and class_path[-1] in _OPENAI_MODEL_CLASSES:
-        # LangChain leaves the endpoint unset when the OpenAI SDK resolves it.
-        return _parse_server_url(
-            os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-        )
     return None, None
 
 

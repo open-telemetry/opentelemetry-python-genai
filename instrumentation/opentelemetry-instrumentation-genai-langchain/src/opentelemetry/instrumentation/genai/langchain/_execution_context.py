@@ -29,6 +29,9 @@ from opentelemetry.instrumentation.genai.langchain._run_context import (
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
 )
+from opentelemetry.instrumentation.genai.langchain.utils import (
+    wrap_model_dump,
+)
 from opentelemetry.instrumentation.utils import unwrap
 
 __all__ = ["_ExecutionContext"]
@@ -246,6 +249,14 @@ class _ExecutionContext:
             )
 
     def instrument(self) -> None:
+        for module in ("chat_models", "llms"):
+            self._patch(
+                f"langchain_core.language_models.{module}",
+                None,
+                "dumpd",
+                lambda _original: wrap_model_dump,
+            )
+
         for module_name, class_name, method in _METHODS:
             self._patch(module_name, class_name, method, self._wrap)
 

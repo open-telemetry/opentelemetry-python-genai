@@ -13,6 +13,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
+from langchain_core.load import dumpd
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -2452,6 +2453,29 @@ def test_server_address(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes.get(server_attributes.SERVER_ADDRESS) == address
     assert span.attributes.get(server_attributes.SERVER_PORT) == port
+
+
+@pytest.mark.parametrize("model_class", [ChatOpenAI, OpenAI])
+def test_server_address_uses_initialized_client(
+    span_exporter, start_instrumentation, monkeypatch, model_class
+):
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com:8443/v1")
+    model = model_class(model="test-model", api_key="test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.example.com/v1")
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+
+    # Other callbacks receive the original serialized fields.
+    assert model._serialized == dumpd(model)
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS]
+        == "proxy.example.com"
+    )
+    assert span.attributes[server_attributes.SERVER_PORT] == 8443
 
 
 def test_server_address_omitted_for_other_models(
