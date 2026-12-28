@@ -1,0 +1,1 @@
+Preserve parent span context, agent call counts, prompt context, and top-level workflow spans across LangSmith middleware and `@traceable` runs.

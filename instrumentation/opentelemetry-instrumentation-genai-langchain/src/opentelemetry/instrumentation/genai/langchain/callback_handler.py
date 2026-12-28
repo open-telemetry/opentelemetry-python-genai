@@ -464,6 +464,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> Any:
         if not self._enabled:
             return
+        parent_run_id = self._invocation_manager.resolve_parent_run_id(
+            parent_run_id
+        )
         serialized = serialized or {}
         parent_agent_name, ancestor_agent_names = self._find_agent_context(
             parent_run_id
@@ -718,6 +721,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         kwargs: dict[str, Any],
         operation_name: str | None = None,
     ) -> InferenceInvocation:
+        parent_run_id = self._invocation_manager.resolve_parent_run_id(
+            parent_run_id
+        )
         if "invocation_params" in kwargs:
             params = (
                 kwargs["invocation_params"].get("params")
@@ -1153,6 +1159,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> None:
         if not self._enabled:
             return
+        parent_run_id = self._invocation_manager.resolve_parent_run_id(
+            parent_run_id
+        )
         self._invocation_manager.record_agent_call(
             parent_run_id, tool_call=True
         )
@@ -1242,6 +1251,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> Any:
         if not self._enabled:
             return
+        parent_run_id = self._invocation_manager.resolve_parent_run_id(
+            parent_run_id
+        )
         meta = metadata or {}
         provider = meta.get("ls_vector_store_provider") or None
         request_model = meta.get("ls_embedding_model") or None

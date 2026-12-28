@@ -14,7 +14,12 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.prebuilt import ToolNode, create_react_agent
-from tests._api import FakeChatModel, FakeRetriever, finished_span
+from tests._api import (
+    FakeChatModel,
+    FakeRetriever,
+    assert_agent_counts,
+    finished_span,
+)
 from tests._api import invoke as _invoke
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -130,7 +135,7 @@ async def test_native_agent_call_counts(
         assert (
             chats[0].attributes[error_attributes.ERROR_TYPE] == "RuntimeError"
         )
-    _assert_agent_counts(
+    assert_agent_counts(
         metric_reader,
         {
             "counter-agent": (
@@ -139,35 +144,6 @@ async def test_native_agent_call_counts(
             )
         },
     )
-
-
-def _assert_agent_counts(
-    metric_reader: InMemoryMetricReader,
-    expected: dict[str, tuple[int, int]],
-) -> None:
-    data = metric_reader.get_metrics_data()
-    assert data is not None
-    metrics = {
-        metric.name: metric
-        for resource in data.resource_metrics
-        for scope in resource.scope_metrics
-        for metric in scope.metrics
-    }
-    for index, name in enumerate(
-        (
-            "gen_ai.invoke_agent.inference_calls",
-            "gen_ai.invoke_agent.tool_calls",
-        )
-    ):
-        points = metrics[name].data.data_points
-        assert len(points) == len(expected)
-        assert {
-            point.attributes[gen_ai_attributes.GEN_AI_AGENT_NAME]: point.sum
-            for point in points
-        } == {agent: counts[index] for agent, counts in expected.items()}
-        for point in points:
-            assert point.count == 1
-            assert type(point.sum) is int
 
 
 def _agent_with_tool(agent_tool: BaseTool, name: str) -> Runnable:
@@ -248,7 +224,7 @@ async def test_native_agent_counter_ownership(
         ("chat retrieval-model", retrieval_span),
     ):
         assert finished_span(span_exporter, name).parent == parent.context
-    _assert_agent_counts(
+    assert_agent_counts(
         metric_reader, {"outer-agent": (2, 1), "inner-agent": (1, 0)}
     )
 
@@ -312,6 +288,6 @@ async def test_native_agent_partial_call_counts(
             span.attributes[error_attributes.ERROR_TYPE]
             == "asyncio.exceptions.CancelledError"
         )
-    _assert_agent_counts(
+    assert_agent_counts(
         metric_reader, {"partial-agent": (1, int(ending == "cancel"))}
     )

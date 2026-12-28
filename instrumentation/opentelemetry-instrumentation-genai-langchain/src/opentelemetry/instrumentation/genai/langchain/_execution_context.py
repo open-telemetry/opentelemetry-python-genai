@@ -14,7 +14,7 @@ from inspect import iscoroutinefunction, signature
 from typing import Any, cast
 from uuid import UUID
 
-from langchain_core.callbacks import BaseCallbackManager
+from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
 from wrapt import wrap_function_wrapper
 
 from opentelemetry.context import attach, detach, get_current
@@ -22,6 +22,7 @@ from opentelemetry.instrumentation.genai.langchain._run_context import (
     _astart_run,
     _RunScope,
     _start_run,
+    _wrap_astart_llm_run,
     _wrap_call,
     _wrap_run,
     _wrap_stream,
@@ -66,11 +67,13 @@ class _ExecutionContext:
         on_tool_error: Callable[..., None],
         on_retriever_error: Callable[..., None],
         refresh_handlers: Callable[[BaseCallbackManager], None],
+        handler: BaseCallbackHandler,
     ) -> None:
         self._invocations = invocations
         self._on_tool_error = on_tool_error
         self._on_retriever_error = on_retriever_error
         self._refresh_handlers = refresh_handlers
+        self._handler = handler
         self._patched: list[tuple[Any, str]] = []
 
     @contextmanager
@@ -343,14 +346,30 @@ class _ExecutionContext:
                 "on_tool_start",
                 "on_retriever_start",
             ):
-                self._patch(
-                    "langchain_core.callbacks.manager",
-                    class_name,
-                    method,
-                    lambda _original, wrapper=wrapper: partial(
-                        wrapper, refresh_handlers=self._refresh_handlers
-                    ),
-                )
+                if (
+                    class_name == "AsyncCallbackManager"
+                    and method == "on_llm_start"
+                ):
+                    self._patch(
+                        "langchain_core.callbacks.manager",
+                        class_name,
+                        method,
+                        partial(
+                            _wrap_astart_llm_run,
+                            refresh_handlers=self._refresh_handlers,
+                            handler=self._handler,
+                            invocations=self._invocations,
+                        ),
+                    )
+                else:
+                    self._patch(
+                        "langchain_core.callbacks.manager",
+                        class_name,
+                        method,
+                        lambda _original, wrapper=wrapper: partial(
+                            wrapper, refresh_handlers=self._refresh_handlers
+                        ),
+                    )
 
         for module_name, class_name, methods in (
             (

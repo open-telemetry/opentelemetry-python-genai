@@ -21,8 +21,8 @@ from inspect import BoundArguments, Signature, signature
 from typing import Any
 from uuid import UUID
 
-from langchain_core.callbacks import BaseCallbackManager
-from langchain_core.callbacks.manager import BaseRunManager
+from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
+from langchain_core.callbacks.manager import BaseRunManager, ahandle_event
 
 try:
     # LangChain mints time-ordered run ids; use the same generator so the ids
@@ -44,6 +44,7 @@ __all__ = [
     "_RunScope",
     "_astart_run",
     "_start_run",
+    "_wrap_astart_llm_run",
     "_wrap_call",
     "_wrap_run",
     "_wrap_stream",
@@ -169,6 +170,59 @@ async def _astart_run(
     result = await wrapped(*args, **kwargs)
     _started(result)
     return result
+
+
+def _wrap_astart_llm_run(
+    original: Callable[..., Any],
+    *,
+    refresh_handlers: Callable[[BaseCallbackManager], None],
+    handler: BaseCallbackHandler,
+    invocations: _InvocationManager,
+) -> Callable[..., Any]:
+    parameters = _signature(original)
+
+    @wraps(original)
+    async def astart_llm_run(
+        wrapped: Callable[..., Any],
+        instance: BaseCallbackManager,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        refresh_handlers(instance)
+        result = await wrapped(*args, **kwargs)
+        # langchain-core's AsyncCallbackManager.on_llm_start skips non-inline
+        # handlers whenever an inline handler (e.g. LangChainTracer) is active.
+        if (
+            not handler.run_inline
+            and handler in instance.handlers
+            and any(h.run_inline for h in instance.handlers)
+        ):
+            bound = parameters.bind(instance, *args, **kwargs)
+            serialized = bound.arguments["serialized"]
+            prompts = bound.arguments["prompts"]
+            extra_kwargs = dict(bound.arguments.get("kwargs") or {})
+            tasks = [
+                ahandle_event(
+                    [handler],
+                    "on_llm_start",
+                    "ignore_llm",
+                    serialized,
+                    [prompt],
+                    run_id=manager.run_id,
+                    parent_run_id=manager.parent_run_id,
+                    tags=manager.tags,
+                    metadata=manager.metadata,
+                    **extra_kwargs,
+                )
+                for prompt, manager in zip(prompts, result)
+                if invocations.get_invocation(manager.run_id) is None
+            ]
+            if tasks:
+                await asyncio.gather(*tasks)
+        _started(result)
+        return result
+
+    return astart_llm_run
 
 
 class _SyncContextStream(SyncStreamWrapper[Any]):
