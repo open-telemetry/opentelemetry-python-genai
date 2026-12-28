@@ -438,6 +438,7 @@ def _control_flow_errors() -> tuple[type[BaseException], ...]:
     except ImportError:  # LangGraph is optional
         return ()
     # interrupt() and Command(graph=Command.PARENT) travel as exceptions.
+    # So does a drained run (GraphDrained), which can be resumed.
     return (GraphBubbleUp,)
 
 

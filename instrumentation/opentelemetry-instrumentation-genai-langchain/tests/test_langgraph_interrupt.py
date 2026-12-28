@@ -16,6 +16,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+try:
+    from langgraph.errors import GraphDrained
+    from langgraph.runtime import RunControl
+except ImportError:  # added in newer LangGraph releases
+    GraphDrained = RunControl = None
+
 from opentelemetry.test_util_genai.logs import assert_no_warnings
 from opentelemetry.trace import StatusCode
 
@@ -200,3 +206,46 @@ def test_real_tool_error_still_fails_tool_span(
     assert span.name == "execute_tool broken"
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes["error.type"] == "ValueError"
+
+
+@pytest.mark.skipif(
+    RunControl is None, reason="this LangGraph release cannot drain a run"
+)
+@pytest.mark.asyncio
+@_MODES
+async def test_drain_does_not_fail_workflow_span(
+    mode: str, span_exporter, instrument_langchain
+) -> None:
+    control = RunControl()
+
+    def first(_: _State) -> _State:
+        control.request_drain()
+        return {"answer": "first"}
+
+    def second(_: _State) -> _State:
+        return {"answer": "second"}
+
+    builder = StateGraph(_State)
+    builder.add_node("first", first)
+    builder.add_node("second", second)
+    builder.add_edge(START, "first")
+    builder.add_edge("first", "second")
+    builder.add_edge("second", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config: Any = {"configurable": {"thread_id": "drain"}}
+
+    with pytest.raises(GraphDrained):
+        if mode == "invoke":
+            graph.invoke({"answer": ""}, config, control=control)
+        elif mode == "ainvoke":
+            await graph.ainvoke({"answer": ""}, config, control=control)
+        elif mode == "stream":
+            list(graph.stream({"answer": ""}, config, control=control))
+        else:
+            async for _ in graph.astream(
+                {"answer": ""}, config, control=control
+            ):
+                pass
+
+    assert graph.get_state(config).next == ("second",)
+    _assert_spans_not_failed(span_exporter, "invoke_workflow", 1)
