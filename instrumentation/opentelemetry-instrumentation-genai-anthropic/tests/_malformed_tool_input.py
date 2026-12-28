@@ -1,16 +1,27 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""A model can stream invalid JSON as tool input; only that input is lost."""
+"""Streams with invalid JSON as tool input, and the assertions on their spans."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
+from anthropic import Anthropic, AsyncAnthropic
 from anthropic.types import beta as beta_types
-from tests._sse_transport import (
+
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
+from opentelemetry.test_util_genai.content import get_content_attribute
+
+from ._sse_transport import (
     MESSAGE_ID,
     MESSAGE_START,
     MODEL,
@@ -21,17 +32,7 @@ from tests._sse_transport import (
     sse,
 )
 
-from opentelemetry.instrumentation.genai.anthropic import wrappers
-from opentelemetry.sdk.trace import ReadableSpan
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-    InMemorySpanExporter,
-)
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.test_util_genai.content import get_content_attribute
-
-REQUEST: dict[str, Any] = {
+MALFORMED_TOOL_INPUT_REQUEST: dict[str, Any] = {
     "model": "claude-sonnet-4-20250514",
     "max_tokens": 100,
     "messages": [{"role": "user", "content": "Save a note"}],
@@ -97,12 +98,12 @@ def _response(output_tokens: int, *blocks: list[bytes]) -> list[bytes]:
 # The last part would complete valid JSON if the invalid one were dropped.
 MALFORMED_RESPONSE = _response(
     7,
-    _tool_use(0, "malformed", '{"note": "a"', "oops", ', "extra": 1}'),
+    _tool_use(0, "malformed", '{"note": "a"', ",}", ', "extra": 1}'),
     _tool_use(1, "sibling", '{"note": ', '"b"}'),
 )
 MALFORMED_THEN_MCP_RESPONSE = _response(
     7,
-    _tool_use(0, "malformed", '{"note": "a"', "oops"),
+    _tool_use(0, "malformed", '{"note": "a"', ",}"),
     _tool_use(
         1,
         "mcp",
@@ -121,30 +122,36 @@ requires_mcp_blocks = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(name="bodies", autouse=True)
-def fixture_bodies(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
-    """Serve a malformed tool input first, then a valid one."""
-    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
-    bodies = [MALFORMED_RESPONSE, NEXT_RESPONSE]
+class _ServedSSE(ObservedSSE):
+    def __init__(self, chunks: list[bytes]) -> None:
+        super().__init__([])
+        self._chunks = chunks
 
-    def read(self: Any) -> Iterator[bytes]:
-        yield from bodies.pop(0)
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._chunks
 
-    async def aread(self: Any) -> Any:
-        for chunk in bodies.pop(0):
+
+class _AsyncServedSSE(AsyncObservedSSE):
+    def __init__(self, chunks: list[bytes]) -> None:
+        super().__init__([])
+        self._chunks = chunks
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
             yield chunk
 
-    monkeypatch.setattr(ObservedSSE, "__iter__", read)
-    monkeypatch.setattr(AsyncObservedSSE, "__aiter__", aread)
-    yield bodies
+
+def client_serving(*responses: list[bytes]) -> Anthropic:
+    """Return a client that gets one of ``responses`` per request, in order."""
+    remaining = iter(responses)
+    return observed_client([], body=lambda *_: _ServedSSE(next(remaining)))
 
 
-@pytest.fixture(name="with_content", params=[False, True])
-def fixture_with_content(request: pytest.FixtureRequest) -> bool:
-    request.getfixturevalue(
-        "instrument_with_content" if request.param else "instrument_no_content"
+def async_client_serving(*responses: list[bytes]) -> AsyncAnthropic:
+    remaining = iter(responses)
+    return async_observed_client(
+        [], body=lambda *_: _AsyncServedSSE(next(remaining))
     )
-    return request.param
 
 
 def _assert_recorded(
@@ -172,7 +179,7 @@ def _assert_recorded(
     } == arguments
 
 
-def _assert_both_recorded(
+def assert_malformed_and_next_recorded(
     span_exporter: InMemorySpanExporter, with_content: bool
 ) -> None:
     malformed, following = span_exporter.get_finished_spans()
@@ -185,37 +192,7 @@ def _assert_both_recorded(
     _assert_recorded(following, with_content, 5, {"next": {"note": "c"}})
 
 
-@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
-def test_malformed_tool_input_keeps_recording(
-    span_exporter: InMemorySpanExporter, with_content: bool, beta: bool
-) -> None:
-    client = observed_client([])
-    malformed_api = client.beta.messages if beta else client.messages
-    for api, response in (
-        (malformed_api, MALFORMED_RESPONSE),
-        (client.messages, NEXT_RESPONSE),
-    ):
-        assert len(list(api.create(**REQUEST))) == len(response)
-    _assert_both_recorded(span_exporter, with_content)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
-async def test_async_malformed_tool_input_keeps_recording(
-    span_exporter: InMemorySpanExporter, with_content: bool, beta: bool
-) -> None:
-    client = async_observed_client([])
-    malformed_api = client.beta.messages if beta else client.messages
-    for api, response in (
-        (malformed_api, MALFORMED_RESPONSE),
-        (client.messages, NEXT_RESPONSE),
-    ):
-        stream = await api.create(**REQUEST)
-        assert len([event async for event in stream]) == len(response)
-    _assert_both_recorded(span_exporter, with_content)
-
-
-def _assert_mcp_block_recorded(span_exporter: InMemorySpanExporter) -> None:
+def assert_mcp_block_recorded(span_exporter: InMemorySpanExporter) -> None:
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes is not None
     (message,) = get_content_attribute(
@@ -229,29 +206,3 @@ def _assert_mcp_block_recorded(span_exporter: InMemorySpanExporter) -> None:
         "server_name": "notes",
         "arguments": {"note": "b"},
     }
-
-
-@requires_mcp_blocks
-def test_malformed_tool_input_keeps_beta_only_blocks(
-    span_exporter: InMemorySpanExporter,
-    instrument_with_content: Any,
-    bodies: list[Any],
-) -> None:
-    bodies[:] = [MALFORMED_THEN_MCP_RESPONSE]
-    list(observed_client([]).beta.messages.create(**REQUEST))
-    _assert_mcp_block_recorded(span_exporter)
-
-
-@requires_mcp_blocks
-@pytest.mark.asyncio
-async def test_async_malformed_tool_input_keeps_beta_only_blocks(
-    span_exporter: InMemorySpanExporter,
-    instrument_with_content: Any,
-    bodies: list[Any],
-) -> None:
-    bodies[:] = [MALFORMED_THEN_MCP_RESPONSE]
-    async for _ in await async_observed_client([]).beta.messages.create(
-        **REQUEST
-    ):
-        pass
-    _assert_mcp_block_recorded(span_exporter)

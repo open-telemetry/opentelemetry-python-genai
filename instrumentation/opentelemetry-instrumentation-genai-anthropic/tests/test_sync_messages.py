@@ -43,6 +43,7 @@ from opentelemetry.context import Context
 from opentelemetry.instrumentation.genai.anthropic import (
     AnthropicInstrumentor,
     _raw_response,
+    wrappers,
 )
 from opentelemetry.instrumentation.genai.anthropic._raw_response import (
     RawResponseProxy,
@@ -64,6 +65,16 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.trace import StatusCode
 
+from ._malformed_tool_input import (
+    MALFORMED_RESPONSE,
+    MALFORMED_THEN_MCP_RESPONSE,
+    MALFORMED_TOOL_INPUT_REQUEST,
+    NEXT_RESPONSE,
+    assert_malformed_and_next_recorded,
+    assert_mcp_block_recorded,
+    client_serving,
+    requires_mcp_blocks,
+)
 from .conftest import (
     UNSET_SENTINELS,
     assert_multimodal_input,
@@ -4947,3 +4958,35 @@ def test_sync_raw_response_close_after_parse_runs_in_caller_context(
 
     assert closes
     assert set(closes) == {trace.INVALID_SPAN_ID}
+
+
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+@pytest.mark.parametrize("with_content", [False, True])
+def test_sync_messages_create_malformed_tool_input_keeps_recording(
+    span_exporter, request, monkeypatch, with_content, beta
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    request.getfixturevalue(
+        "instrument_with_content" if with_content else "instrument_no_content"
+    )
+    client = client_serving(MALFORMED_RESPONSE, NEXT_RESPONSE)
+    malformed_api = client.beta.messages if beta else client.messages
+    for api, response in (
+        (malformed_api, MALFORMED_RESPONSE),
+        (client.messages, NEXT_RESPONSE),
+    ):
+        stream = api.create(**MALFORMED_TOOL_INPUT_REQUEST)
+        assert len(list(stream)) == len(response)
+
+    assert_malformed_and_next_recorded(span_exporter, with_content)
+
+
+@requires_mcp_blocks
+def test_sync_messages_create_malformed_tool_input_keeps_beta_only_blocks(
+    span_exporter, instrument_with_content, monkeypatch
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    client = client_serving(MALFORMED_THEN_MCP_RESPONSE)
+    list(client.beta.messages.create(**MALFORMED_TOOL_INPUT_REQUEST))
+
+    assert_mcp_block_recorded(span_exporter)
