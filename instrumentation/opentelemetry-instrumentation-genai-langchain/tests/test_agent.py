@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
+import langchain.agents
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
@@ -25,6 +27,71 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
+from opentelemetry.util.genai.types import ContentCapturingMode
+
+
+@pytest.mark.skipif(
+    not hasattr(langchain.agents, "create_agent"),
+    reason="requires LangChain 1.x",
+)
+def test_agent_tools_before_model_filtering(
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import (
+        ModelRequest,
+        ModelResponse,
+        wrap_model_call,
+    )
+    from langchain_openai import custom_tool
+
+    @tool
+    def lookup(item: str) -> str:
+        """Look up an item."""
+        return item
+
+    @custom_tool
+    def buy(item: str) -> str:
+        """Buy an item."""
+        return item
+
+    @tool
+    def run(callback: Callable[[], str]) -> str:
+        """Run a callback."""
+        return callback()
+
+    @wrap_model_call
+    def read_only(
+        request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
+    ) -> ModelResponse:
+        return handler(request.override(tools=[lookup]))
+
+    agent = create_agent(
+        FakeChatModel(responses=[AIMessage(content="done")]),
+        [lookup, buy, run],
+        middleware=[read_only],
+    )
+    agent.invoke({"messages": [("user", "hi")]})
+
+    agent_span = finished_span(span_exporter, "invoke_agent")
+    chat_span = finished_span(span_exporter, "chat test-model")
+    key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
+    if content_capture == ContentCapturingMode.NO_CONTENT:
+        assert key not in agent_span.attributes
+        assert key not in chat_span.attributes
+        return
+
+    normal, custom, unsupported = agent_span.attributes[key]
+    assert normal["name"] == "lookup"
+    assert normal["description"] == "Look up an item."
+    assert normal["parameters"]["properties"]["item"]["type"] == "string"
+    assert custom == {"type": "custom", "name": "buy"}
+    assert unsupported["name"] == "run"
+    assert unsupported["description"] == "Run a callback."
+    assert "parameters" not in unsupported
+    assert [t["name"] for t in chat_span.attributes[key]] == ["lookup"]
 
 
 @pytest.mark.asyncio
@@ -46,6 +113,7 @@ async def test_native_agent_call_counts(
     failure: str | None,
     use_tool: bool,
     retry: bool,
+    content_capture: ContentCapturingMode,
     span_exporter: InMemorySpanExporter,
     metric_reader: InMemoryMetricReader,
     instrument_langchain: None,
@@ -108,6 +176,11 @@ async def test_native_agent_call_counts(
     spans = span_exporter.get_finished_spans()
     agent_span = finished_span(span_exporter, "invoke_agent counter-agent")
     assert agent_span.parent is None
+    key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
+    if use_tool and content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert [t["name"] for t in agent_span.attributes[key]] == ["calculate"]
+    else:
+        assert key not in agent_span.attributes
     assert agent_span.status.status_code == (
         StatusCode.ERROR if failure else StatusCode.UNSET
     )
@@ -240,9 +313,13 @@ async def test_native_agent_counter_ownership(
     )
 
     dispatch_span = finished_span(span_exporter, "execute_tool delegate")
+    inner_span = finished_span(span_exporter, "invoke_agent inner-agent")
+    assert (
+        gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS not in inner_span.attributes
+    )
     retrieval_span = finished_span(span_exporter, "retrieval")
+    assert inner_span.parent == dispatch_span.context
     for name, parent in (
-        ("invoke_agent inner-agent", dispatch_span),
         ("chat tool-model", dispatch_span),
         ("execute_tool nested_calculation", dispatch_span),
         ("retrieval", dispatch_span),

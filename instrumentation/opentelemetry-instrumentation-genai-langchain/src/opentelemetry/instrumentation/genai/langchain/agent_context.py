@@ -17,12 +17,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
     CREATE_AGENT_INTEGRATIONS,
     create_agent_graph_name,
 )
+
+if TYPE_CHECKING:
+    from langchain_core.tools import BaseTool
+    from langgraph.pregel import Pregel
 
 _REACT_AGENT_MODULE = "langgraph.prebuilt.chat_agent_executor"
 
@@ -32,6 +36,7 @@ class _PendingAgent:
     """An agent graph that has started running but whose root run is not seen yet."""
 
     name: str | None
+    tools: Mapping[str, BaseTool] | None = None
     claimed: bool = False
 
 
@@ -99,11 +104,17 @@ def _agent_name(graph: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _push(name: str | None) -> _PendingAgent:
-    """Announce ``name`` as the innermost running agent."""
-    entry = _PendingAgent(name)
+def _pending_agent(graph: Pregel[Any, Any, Any, Any]) -> _PendingAgent | None:
+    is_agent, name = _agent_name(graph)
+    if not is_agent:
+        return None
+    node = graph.nodes.get("tools")
+    tools = getattr(node.bound, "tools_by_name", None) if node else None
+    return _PendingAgent(name, tools)
+
+
+def _push(entry: _PendingAgent) -> None:
     _pending.set(_pending.get() + (entry,))
-    return entry
 
 
 def _pop(entry: _PendingAgent) -> None:
@@ -123,10 +134,10 @@ def wrap_stream(
 
     ``Pregel.invoke`` runs through ``stream``, so this covers both entry points.
     """
-    is_agent, name = _agent_name(instance)
-    if not is_agent:
+    entry = _pending_agent(instance)
+    if entry is None:
         return wrapped(*args, **kwargs)
-    return _announce_at_stream_start(wrapped(*args, **kwargs), name)
+    return _announce_at_stream_start(wrapped(*args, **kwargs), entry)
 
 
 def wrap_astream(
@@ -139,16 +150,16 @@ def wrap_astream(
 
     ``Pregel.ainvoke`` runs through ``astream``, so this covers both entry points.
     """
-    is_agent, name = _agent_name(instance)
-    if not is_agent:
+    entry = _pending_agent(instance)
+    if entry is None:
         return wrapped(*args, **kwargs)
-    return _announce_at_astream_start(wrapped(*args, **kwargs), name)
+    return _announce_at_astream_start(wrapped(*args, **kwargs), entry)
 
 
 def _announce_at_stream_start(
-    stream: Iterator[Any], name: str | None
+    stream: Iterator[Any], entry: _PendingAgent
 ) -> Iterator[Any]:
-    """Announce ``name`` for the first step of ``stream`` only.
+    """Announce the agent for the first step of ``stream`` only.
 
     The graph opens its root run before it can produce anything, so the
     announcement has served its purpose once the first item is in hand.
@@ -159,7 +170,7 @@ def _announce_at_stream_start(
     # A generator body runs in the consumer's context, so the announcement lands
     # where the callbacks fire - on the first ``next()``, not here.
     iterator = iter(stream)
-    entry = _push(name)
+    _push(entry)
     try:
         first = next(iterator)
     except StopIteration:
@@ -171,11 +182,11 @@ def _announce_at_stream_start(
 
 
 async def _announce_at_astream_start(
-    stream: AsyncIterator[Any], name: str | None
+    stream: AsyncIterator[Any], entry: _PendingAgent
 ) -> AsyncIterator[Any]:
-    """Announce ``name`` for the first step of ``stream`` only."""
+    """Announce the agent for the first step of ``stream`` only."""
     iterator = stream.__aiter__()
-    entry = _push(name)
+    _push(entry)
     try:
         first = await iterator.__anext__()
     except StopAsyncIteration:

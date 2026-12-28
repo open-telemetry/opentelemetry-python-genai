@@ -1,0 +1,1 @@
+Record configured LangChain tools on `invoke_agent` spans when content capture is enabled.

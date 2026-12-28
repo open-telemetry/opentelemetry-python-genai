@@ -326,6 +326,7 @@ async def test_create_agent_astream_root(
 
 
 class _MarkedAgentGraph:
+    nodes = {}
     config = {"metadata": {"ls_integration": "langchain_create_agent"}}
 
 

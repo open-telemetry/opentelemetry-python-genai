@@ -15,6 +15,8 @@ application:
   LangGraph ``StateGraph`` — capturing the overall input and output of the run.
 * **Agent spans** for agent invocations nested inside a workflow, including the
   agent name, id, description, and conversation/session id when available.
+  With content capture enabled, ``gen_ai.tool.definitions`` records local tools
+  configured on ``create_agent`` or ``create_react_agent`` before middleware filtering.
 * **Inference spans** for model calls: ``chat`` for chat models and
   ``text_completion`` for text-completion LLMs such as
   ``langchain_openai.OpenAI``.
