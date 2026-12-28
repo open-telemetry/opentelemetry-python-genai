@@ -27,6 +27,7 @@ from llama_index.core.base.llms.types import (
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
+from llama_index.core.memory import Memory
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -63,6 +64,7 @@ from opentelemetry.util.genai.types import (
     ReasoningPart,
     TextPart,
     ToolCallRequestPart,
+    ToolCallResponsePart,
     UriPart,
 )
 
@@ -179,6 +181,43 @@ def test_input_message_preserves_multimodal_blocks() -> None:
             modality="document",
         ),
         ReasoningPart(content="Consider the available evidence."),
+    ]
+
+
+def test_input_message_converts_tool_result_to_response_part() -> None:
+    message = ChatMessage(
+        role="tool",
+        blocks=[TextBlock(text="22 degrees")],
+        additional_kwargs={"tool_call_id": "weather-call"},
+    )
+
+    converted = _input_message(message)
+
+    assert converted.role == "tool"
+    assert converted.parts == [
+        ToolCallResponsePart(id="weather-call", response="22 degrees")
+    ]
+
+
+def test_input_message_keeps_media_returned_by_tool() -> None:
+    message = ChatMessage(
+        role="tool",
+        blocks=[
+            TextBlock(text="chart attached"),
+            ImageBlock(url="https://example.com/chart.png"),
+        ],
+        additional_kwargs={"tool_call_id": "chart-call"},
+    )
+
+    converted = _input_message(message)
+
+    assert converted.parts == [
+        ToolCallResponsePart(id="chart-call", response="chart attached"),
+        UriPart(
+            uri="https://example.com/chart.png",
+            mime_type="image/png",
+            modality="image",
+        ),
     ]
 
 
@@ -374,6 +413,58 @@ async def test_agent_run_captures_chat_message_input(
             "role": "user",
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_agent_history_tool_result_keeps_call_id(
+    span_exporter, instrument_llama_index_with_content
+) -> None:
+    def echo(value: str) -> str:
+        return value
+
+    def respond(messages, **kwargs):
+        if messages[-1].role.value == "tool":
+            return ChatMessage(role="assistant", content="done")
+        return ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="tool-1",
+                    tool_name="echo",
+                    tool_kwargs={"value": "sunny"},
+                )
+            ],
+        )
+
+    agent = FunctionAgent(
+        name="history-agent",
+        tools=[FunctionTool.from_defaults(echo)],
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True, response_generator=respond
+        ),
+        streaming=False,
+    )
+    workflow = AgentWorkflow(agents=[agent])
+    memory = Memory.from_defaults()
+    await workflow.run(user_msg="first turn", memory=memory)
+    span_exporter.clear()
+
+    # The second run replays the first turn, tool result included, from memory.
+    await workflow.run(user_msg="second turn", memory=memory)
+
+    span = _spans_named(span_exporter, "invoke_agent history-agent")[0]
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        message["parts"] for message in messages if message["role"] == "tool"
+    ] == [
+        (
+            {
+                "type": "tool_call_response",
+                "id": "tool-1",
+                "response": "sunny",
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio

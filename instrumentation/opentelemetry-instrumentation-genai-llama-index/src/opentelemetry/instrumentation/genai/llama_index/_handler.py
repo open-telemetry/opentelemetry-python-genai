@@ -68,6 +68,7 @@ from opentelemetry.util.genai.types import (
     SystemInstructionPart,
     TextPart,
     ToolCallRequestPart,
+    ToolCallResponsePart,
     ToolDefinition,
     UriPart,
 )
@@ -196,11 +197,33 @@ def _audio_mime_type(format_: str | None) -> str | None:
     return guess_type(f"file.{format_}")[0] or f"audio/{format_}"
 
 
+def _tool_message_parts(message: ChatMessage) -> list[MessagePart]:
+    """Convert a tool result message, keeping the ID of the call it answers."""
+    call_id = message.additional_kwargs.get("tool_call_id")
+    response = ToolCallResponsePart(
+        response=message.content,
+        id=call_id if isinstance(call_id, str) else None,
+    )
+    # ``content`` only joins the text blocks, so keep any media next to it.
+    return [
+        response,
+        *(
+            part
+            for part in _chat_message_parts(message)
+            if not isinstance(part, TextPart)
+        ),
+    ]
+
+
 def _input_message(message: ChatMessage) -> InputMessage:
     """Map a LlamaIndex chat message to a semconv input message."""
     return InputMessage(
         role=message.role.value,
-        parts=_chat_message_parts(message),
+        parts=(
+            _tool_message_parts(message)
+            if message.role.value == Role.TOOL.value
+            else _chat_message_parts(message)
+        ),
     )
 
 
