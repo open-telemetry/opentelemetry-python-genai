@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
+    CREATE_AGENT_INTEGRATIONS,
     create_agent_graph_name,
 )
 
@@ -89,7 +90,7 @@ def _agent_name(graph: Any) -> tuple[bool, str | None]:
             typed_metadata = cast("Mapping[str, Any]", metadata)
             if (
                 typed_metadata.get("ls_integration")
-                == "langchain_create_agent"
+                in CREATE_AGENT_INTEGRATIONS
             ):
                 return True, None
     react_name = _react_agent_name(graph)
