@@ -66,10 +66,14 @@ class _ExecutionContext:
         on_tool_error: Callable[..., None],
         on_retriever_error: Callable[..., None],
         refresh_handlers: Callable[[BaseCallbackManager], None],
+        on_llm_error: Callable[..., None] | None = None,
+        on_chain_error: Callable[..., None] | None = None,
     ) -> None:
         self._invocations = invocations
         self._on_tool_error = on_tool_error
         self._on_retriever_error = on_retriever_error
+        self._on_llm_error = on_llm_error
+        self._on_chain_error = on_chain_error
         self._refresh_handlers = refresh_handlers
         self._patched: list[tuple[Any, str]] = []
 
@@ -168,7 +172,9 @@ class _ExecutionContext:
                     # leaves the gather before that, with no handler around
                     # the await.
                     if not isinstance(error, Exception):
-                        _RunScope(run_id, self._invocations).finish(error)
+                        _RunScope(
+                            run_id, self._invocations, self._on_llm_error
+                        ).finish(error)
                     raise
 
         return asynchronous if iscoroutinefunction(original) else sync
@@ -352,16 +358,18 @@ class _ExecutionContext:
                     ),
                 )
 
-        for module_name, class_name, methods in (
+        for module_name, class_name, methods, on_error in (
             (
                 "langchain_core.language_models.chat_models",
                 "BaseChatModel",
                 ("stream", "astream"),
+                self._on_llm_error,
             ),
             (
                 "langchain_core.language_models.llms",
                 "BaseLLM",
                 ("stream", "astream"),
+                self._on_llm_error,
             ),
             (
                 "langchain_core.runnables.base",
@@ -370,6 +378,7 @@ class _ExecutionContext:
                     "_transform_stream_with_config",
                     "_atransform_stream_with_config",
                 ),
+                self._on_chain_error,
             ),
             # RunnableLambda.astream does not forward aclose to its inner
             # transform iterator, so its own boundary needs finalization too.
@@ -377,13 +386,20 @@ class _ExecutionContext:
                 "langchain_core.runnables.base",
                 "RunnableLambda",
                 ("stream", "astream"),
+                self._on_chain_error,
             ),
             (
                 "langchain_core.runnables.branch",
                 "RunnableBranch",
                 ("stream", "astream"),
+                self._on_chain_error,
             ),
-            ("langgraph.pregel", "Pregel", ("stream", "astream")),
+            (
+                "langgraph.pregel",
+                "Pregel",
+                ("stream", "astream"),
+                self._on_chain_error,
+            ),
         ):
             for method, asynchronous in zip(methods, (False, True)):
                 self._patch(
@@ -394,6 +410,7 @@ class _ExecutionContext:
                         _wrap_stream,
                         invocations=self._invocations,
                         asynchronous=asynchronous,
+                        on_error=on_error,
                     ),
                 )
 

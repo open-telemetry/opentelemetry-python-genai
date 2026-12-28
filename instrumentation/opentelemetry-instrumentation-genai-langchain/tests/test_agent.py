@@ -8,22 +8,29 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import httpx
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
+from openai import OpenAI
 from tests._api import FakeChatModel, FakeRetriever, finished_span
 from tests._api import invoke as _invoke
 
+from opentelemetry.instrumentation.genai.langchain import LangChainInstrumentor
+from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
 
@@ -461,4 +468,244 @@ def test_native_agent_omits_token_usage_when_unavailable(
     assert (
         gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS
         not in agent_span.attributes
+    )
+
+
+async def _drain_agent_stream(
+    agent: Runnable,
+    inputs: dict[str, Any],
+    asynchronous: bool,
+) -> None:
+    if asynchronous:
+        async for _ in agent.astream(inputs, stream_mode="messages"):
+            pass
+    else:
+        for _ in agent.stream(inputs, stream_mode="messages"):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_agent_streaming_records_token_usage(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(message=AIMessageChunk(content="Hi ")),
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="there",
+                    usage_metadata={
+                        "input_tokens": 12,
+                        "output_tokens": 5,
+                        "total_tokens": 17,
+                    },
+                )
+            ),
+        ],
+    )
+    agent = create_react_agent(model, [], name="stream-usage-agent")
+    await _drain_agent_stream(
+        agent, {"messages": [("user", "hi")]}, asynchronous
+    )
+
+    agent_span = finished_span(
+        span_exporter, "invoke_agent stream-usage-agent"
+    )
+    assert agent_span.status.status_code == StatusCode.UNSET
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == 12
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == 5
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_agent_streaming_partial_error_records_token_usage(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    error = ConnectionError("stream dropped")
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="Hi ",
+                    usage_metadata={
+                        "input_tokens": 5,
+                        "output_tokens": 2,
+                        "total_tokens": 7,
+                    },
+                ),
+                generation_info={"finish_reason": "length"},
+            ),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+        ],
+        stream_error=error,
+    )
+    agent = create_react_agent(model, [], name="stream-error-usage-agent")
+    with pytest.raises(ConnectionError) as raised:
+        await _drain_agent_stream(
+            agent, {"messages": [("user", "hi")]}, asynchronous
+        )
+    assert raised.value is error
+
+    agent_span = finished_span(
+        span_exporter, "invoke_agent stream-error-usage-agent"
+    )
+    assert agent_span.status.status_code == StatusCode.ERROR
+    assert (
+        agent_span.attributes[error_attributes.ERROR_TYPE] == "ConnectionError"
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 5
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == 2
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_agent_streaming_close_records_token_usage(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="unused")],
+        chunks=[
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="Hi ",
+                    usage_metadata={
+                        "input_tokens": 7,
+                        "output_tokens": 3,
+                        "total_tokens": 10,
+                    },
+                )
+            ),
+            ChatGenerationChunk(message=AIMessageChunk(content="there")),
+            ChatGenerationChunk(message=AIMessageChunk(content="!")),
+        ],
+    )
+    agent = create_react_agent(model, [], name="stream-close-usage-agent")
+    inputs = {"messages": [("user", "hi")]}
+    if asynchronous:
+        stream = agent.astream(inputs, stream_mode="messages")
+        await anext(stream)
+        await anext(stream)
+        await stream.aclose()
+    else:
+        stream = agent.stream(inputs, stream_mode="messages")
+        next(stream)
+        next(stream)
+        stream.close()
+
+    agent_span = finished_span(
+        span_exporter, "invoke_agent stream-close-usage-agent"
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == 3
+    )
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "error"])
+def test_native_agent_records_suppressed_provider_usage(
+    fail: bool,
+    tracer_provider: TracerProvider,
+    meter_provider: Any,
+    logger_provider: Any,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hi"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 14,
+                    "completion_tokens": 6,
+                    "total_tokens": 20,
+                },
+            },
+        )
+
+    client = OpenAI(
+        api_key="test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        max_retries=0,
+    )
+    provider_error = RuntimeError("post-provider failure")
+
+    class SuppressedProviderChatModel(FakeChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            client.chat.completions.create(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            if fail:
+                raise provider_error
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    with (
+        instrument(
+            OpenAIInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+        ),
+        instrument(
+            LangChainInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+        ),
+    ):
+        agent = create_react_agent(
+            SuppressedProviderChatModel(responses=[AIMessage(content="hi")]),
+            [],
+            name="suppressed-provider-agent",
+        )
+        if fail:
+            with pytest.raises(RuntimeError) as raised:
+                agent.invoke({"messages": [("user", "hi")]})
+            assert raised.value is provider_error
+        else:
+            agent.invoke({"messages": [("user", "hi")]})
+
+    agent_span = finished_span(
+        span_exporter, "invoke_agent suppressed-provider-agent"
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == 14
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == 6
     )

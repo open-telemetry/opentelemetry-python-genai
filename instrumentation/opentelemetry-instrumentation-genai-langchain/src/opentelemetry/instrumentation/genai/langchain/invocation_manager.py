@@ -7,6 +7,8 @@ from threading import Lock
 from typing import TypeAlias, TypeGuard
 from uuid import UUID
 
+from langchain_core.outputs import ChatGenerationChunk
+
 from opentelemetry.context import Context
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
@@ -50,11 +52,13 @@ class _InvocationState:
     children: list[UUID] = field(default_factory=lambda: list())
     parent_run_id: UUID | None = None
     ended: bool = False
+    usage_recorded: bool = False
     agent_name: str | None = None
     prompt_context: _PromptContext | None = None
     pending_prompt_contexts: list[_PromptContext] = field(
         default_factory=lambda: list[_PromptContext]()
     )
+    accumulated_chunk: ChatGenerationChunk | None = None
 
 
 class _InvocationManager:
@@ -95,6 +99,22 @@ class _InvocationManager:
         invocation_state = self._invocations.get(run_id)
         return invocation_state.parent_run_id if invocation_state else None
 
+    def add_stream_chunk(
+        self, run_id: UUID, chunk: ChatGenerationChunk
+    ) -> None:
+        invocation_state = self._invocations.get(run_id)
+        if invocation_state is None:
+            return
+        invocation_state.accumulated_chunk = (
+            chunk
+            if invocation_state.accumulated_chunk is None
+            else invocation_state.accumulated_chunk + chunk
+        )
+
+    def get_stream_chunk(self, run_id: UUID) -> ChatGenerationChunk | None:
+        invocation_state = self._invocations.get(run_id)
+        return invocation_state.accumulated_chunk if invocation_state else None
+
     def get_parent_context(self, parent_run_id: UUID | None) -> Context | None:
         current = parent_run_id
         while current is not None:
@@ -132,6 +152,81 @@ class _InvocationManager:
                     invocation.tool_calls += 1
             elif invocation.inference_calls is not None:
                 invocation.inference_calls += 1
+
+    def record_inference_usage_for_agent(
+        self,
+        run_id: UUID,
+        parent_run_id: UUID | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None:
+        if input_tokens is None and output_tokens is None:
+            return
+        with self._call_count_lock:
+            state = self._invocations.get(run_id)
+            if state is not None:
+                if state.usage_recorded:
+                    return
+                state.usage_recorded = True
+            invocation = self._find_enclosing_agent(parent_run_id)
+            if invocation is None or invocation.inference_calls is None:
+                return
+            if isinstance(input_tokens, int) and not isinstance(
+                input_tokens, bool
+            ):
+                prev_in = (
+                    invocation.input_tokens
+                    if isinstance(invocation.input_tokens, int)
+                    and not isinstance(invocation.input_tokens, bool)
+                    else 0
+                )
+                invocation.input_tokens = prev_in + input_tokens
+            if isinstance(output_tokens, int) and not isinstance(
+                output_tokens, bool
+            ):
+                prev_out = (
+                    invocation.output_tokens
+                    if isinstance(invocation.output_tokens, int)
+                    and not isinstance(invocation.output_tokens, bool)
+                    else 0
+                )
+                invocation.output_tokens = prev_out + output_tokens
+
+    def pending_agent_inferences(
+        self, agent_run_id: UUID
+    ) -> list[tuple[UUID, InferenceInvocation, ChatGenerationChunk | None]]:
+        """Return unrecorded descendant inference states directly owned by an agent."""
+        with self._call_count_lock:
+            root = self._invocations.get(agent_run_id)
+            if root is None:
+                return []
+            result: list[
+                tuple[UUID, InferenceInvocation, ChatGenerationChunk | None]
+            ] = []
+            stack = list(reversed(root.children))
+            while stack:
+                child_id = stack.pop()
+                child_state = self._invocations.get(child_id)
+                if child_state is None:
+                    continue
+                inv = child_state.invocation
+                if isinstance(inv, InferenceInvocation):
+                    if not child_state.usage_recorded:
+                        result.append(
+                            (child_id, inv, child_state.accumulated_chunk)
+                        )
+                    continue
+                if isinstance(
+                    inv,
+                    (
+                        LocalAgentInvocation,
+                        ToolInvocation,
+                        RetrievalInvocation,
+                    ),
+                ):
+                    continue
+                stack.extend(reversed(child_state.children))
+            return result
 
     def record_agent_usage(
         self,

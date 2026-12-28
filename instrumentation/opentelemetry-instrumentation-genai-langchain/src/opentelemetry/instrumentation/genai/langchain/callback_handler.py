@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.messages import AIMessageChunk, BaseMessage, ToolMessage
 from langchain_core.outputs import (
     ChatGeneration,
     ChatGenerationChunk,
@@ -624,6 +624,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if self._telemetry_handler.should_capture_content():
             invocation.output_messages = make_last_output_message(outputs)
 
+        if isinstance(invocation, LocalAgentInvocation):
+            self._flush_pending_agent_usage(run_id)
         invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id)
 
@@ -643,6 +645,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
+        if isinstance(invocation, LocalAgentInvocation):
+            self._flush_pending_agent_usage(run_id)
         invocation.fail(error)
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
@@ -849,6 +853,22 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             return
 
         llm_invocation.record_stream_chunk()
+        if isinstance(chunk, ChatGenerationChunk):
+            if self._telemetry_handler.should_capture_content():
+                chunk_to_record = chunk
+            else:
+                msg = chunk.message
+                chunk_to_record = ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content="",
+                        name=msg.name,
+                        response_metadata=msg.response_metadata,
+                        usage_metadata=getattr(msg, "usage_metadata", None),
+                        id=msg.id,
+                    ),
+                    generation_info=chunk.generation_info,
+                )
+            self._invocation_manager.add_stream_chunk(run_id, chunk_to_record)
 
     def on_llm_end(
         self,
@@ -874,10 +894,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._record_text_completion(llm_invocation, response)
         else:
             self._record_response(llm_invocation, response)
+        llm_invocation.stop()
         self._record_agent_inference_usage(
             llm_invocation, run_id, parent_run_id
         )
-        llm_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def _record_agent_inference_usage(
@@ -891,11 +911,88 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if parent_run_id is not None
             else self._invocation_manager.get_parent_run_id(run_id)
         )
-        self._invocation_manager.record_agent_usage(
+        self._invocation_manager.record_inference_usage_for_agent(
+            run_id,
             resolved_parent,
             llm_invocation.input_tokens,
             llm_invocation.output_tokens,
         )
+
+    def _flush_pending_agent_usage(self, agent_run_id: UUID) -> None:
+        for (
+            child_run_id,
+            llm_invocation,
+            chunk,
+        ) in self._invocation_manager.pending_agent_inferences(agent_run_id):
+            if (
+                chunk is not None
+                and llm_invocation.input_tokens is None
+                and llm_invocation.output_tokens is None
+            ):
+                usage_metadata = getattr(chunk.message, "usage_metadata", None)
+                if isinstance(usage_metadata, Mapping):
+                    self._apply_chat_message_usage(
+                        llm_invocation,
+                        cast(Mapping[str, Any], usage_metadata),
+                        getattr(chunk, "generation_info", None),
+                    )
+            self._record_agent_inference_usage(
+                llm_invocation, child_run_id, None
+            )
+
+    @staticmethod
+    def _apply_chat_message_usage(
+        llm_invocation: InferenceInvocation,
+        usage_metadata: Mapping[str, Any],
+        generation_info: Mapping[str, Any] | None,
+    ) -> None:
+        input_tokens = usage_metadata.get("input_tokens", 0)
+        if not isinstance(input_tokens, int) or isinstance(input_tokens, bool):
+            input_tokens = 0
+        llm_invocation.input_tokens = input_tokens
+
+        output_tokens = usage_metadata.get("output_tokens", 0)
+        if not isinstance(output_tokens, int) or isinstance(
+            output_tokens, bool
+        ):
+            output_tokens = 0
+
+        token_details = _apply_token_details(
+            llm_invocation,
+            usage_metadata,
+        )
+
+        raw_usage = (
+            generation_info.get("usage_metadata")
+            if generation_info is not None
+            else None
+        )
+        raw_usage_map = (
+            cast(Mapping[str, AnyValue], raw_usage)
+            if isinstance(raw_usage, Mapping)
+            else None
+        )
+        if raw_usage_map is not None and not raw_usage_matches_message_usage(
+            usage_metadata,
+            raw_usage_map,
+            input_tokens,
+            output_tokens,
+        ):
+            raw_usage_map = None
+        llm_invocation.output_tokens = normalize_output_tokens(
+            output_tokens,
+            token_details.get("reasoning_tokens"),
+            raw_usage_map,
+            provider=llm_invocation.provider,
+        )
+        if (
+            llm_invocation.thinking_tokens is None
+            and raw_usage_map is not None
+        ):
+            llm_invocation.thinking_tokens = raw_vertex_thoughts_tokens(
+                raw_usage_map,
+                provider=llm_invocation.provider,
+            )
 
     def _record_response(
         self,
@@ -1004,62 +1101,14 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
 
                     # Get token usage if available
                     if chat_generation.message.usage_metadata:
-                        usage_metadata = chat_generation.message.usage_metadata
-                        input_tokens = usage_metadata.get("input_tokens", 0)
-                        if not isinstance(input_tokens, int) or isinstance(
-                            input_tokens, bool
-                        ):
-                            input_tokens = 0
-                        llm_invocation.input_tokens = input_tokens
-
-                        output_tokens = usage_metadata.get("output_tokens", 0)
-                        if not isinstance(output_tokens, int) or isinstance(
-                            output_tokens, bool
-                        ):
-                            output_tokens = 0
-
-                        # Cache, reasoning, and modality token break-downs
-                        token_details = _apply_token_details(
+                        self._apply_chat_message_usage(
                             llm_invocation,
-                            cast(Mapping[str, Any], usage_metadata),
+                            cast(
+                                Mapping[str, Any],
+                                chat_generation.message.usage_metadata,
+                            ),
+                            generation_info,
                         )
-
-                        raw_usage = (
-                            generation_info.get("usage_metadata")
-                            if generation_info is not None
-                            else None
-                        )
-                        raw_usage_map = (
-                            cast(Mapping[str, AnyValue], raw_usage)
-                            if isinstance(raw_usage, Mapping)
-                            else None
-                        )
-                        if (
-                            raw_usage_map is not None
-                            and not raw_usage_matches_message_usage(
-                                usage_metadata,
-                                raw_usage_map,
-                                input_tokens,
-                                output_tokens,
-                            )
-                        ):
-                            raw_usage_map = None
-                        llm_invocation.output_tokens = normalize_output_tokens(
-                            output_tokens,
-                            token_details.get("reasoning_tokens"),
-                            raw_usage_map,
-                            provider=llm_invocation.provider,
-                        )
-                        if (
-                            llm_invocation.thinking_tokens is None
-                            and raw_usage_map is not None
-                        ):
-                            llm_invocation.thinking_tokens = (
-                                raw_vertex_thoughts_tokens(
-                                    raw_usage_map,
-                                    provider=llm_invocation.provider,
-                                )
-                            )
                     else:
                         _record_reported_token_usage(
                             llm_invocation, response, generation_info
@@ -1139,28 +1188,44 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         # langchain-core passes the partial result of a failed or closed stream
         # as chunks. Plain generations only carry the error's HTTP metadata.
         response = kwargs.get("response")
+        streamed: list[list[Generation]] = []
         if isinstance(response, LLMResult):
-            streamed: list[list[Generation]] = [
-                [g for g in gens if isinstance(g, ChatGenerationChunk)]
-                for gens in response.generations
+            streamed = [
+                gens
+                for gens in (
+                    [
+                        cast(Generation, g)
+                        for g in gens
+                        if isinstance(g, ChatGenerationChunk)
+                    ]
+                    for gens in response.generations
+                )
+                if gens
             ]
-            if streamed := [gens for gens in streamed if gens]:
-                self._record_response(
-                    llm_invocation,
-                    LLMResult(generations=streamed),
-                    # The caller closed the stream before it finished.
-                    missing_finish_reason="interrupted"
-                    if isinstance(error, GeneratorExit)
-                    else "error",
-                )
-                self._record_agent_inference_usage(
-                    llm_invocation, run_id, parent_run_id
-                )
+        if not streamed:
+            accumulated_chunk = self._invocation_manager.get_stream_chunk(
+                run_id
+            )
+            if isinstance(accumulated_chunk, ChatGenerationChunk):
+                chunk_gen: Generation = accumulated_chunk
+                streamed = [[chunk_gen]]
+        if streamed:
+            self._record_response(
+                llm_invocation,
+                LLMResult(generations=streamed),
+                # The caller closed the stream before it finished.
+                missing_finish_reason="interrupted"
+                if isinstance(error, GeneratorExit)
+                else "error",
+            )
         # LangChain reports a stream closed by the caller as an error.
         if isinstance(error, GeneratorExit):
             llm_invocation.stop()
         else:
             llm_invocation.fail(error)
+        self._record_agent_inference_usage(
+            llm_invocation, run_id, parent_run_id
+        )
         self._invocation_manager.delete_invocation_state(run_id=run_id)
 
     def on_tool_start(

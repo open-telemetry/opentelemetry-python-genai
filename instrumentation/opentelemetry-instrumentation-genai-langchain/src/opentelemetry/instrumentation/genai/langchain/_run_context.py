@@ -256,6 +256,7 @@ def _wrap_stream(
     original: Callable[..., Any],
     invocations: _InvocationManager,
     asynchronous: bool,
+    on_error: Callable[..., None] | None = None,
 ) -> Callable[..., Any]:
     parameters = _signature(original)
 
@@ -266,7 +267,7 @@ def _wrap_stream(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        scope = _RunScope(None, invocations)
+        scope = _RunScope(None, invocations, on_error)
         bound = parameters.bind(instance, *args, **kwargs)
 
         def start() -> Any:
