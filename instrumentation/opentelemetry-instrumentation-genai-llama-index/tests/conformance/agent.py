@@ -32,7 +32,7 @@ from opentelemetry.test_util_genai.instrumentor import instrument
 
 
 class AgentScenario(Scenario):
-    expected_spans = {"invoke_agent": 3, "execute_tool": 1}
+    expected_spans = {"invoke_agent": 4, "execute_tool": 1}
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
         "gen_ai.invoke_agent.inference_calls",
@@ -107,6 +107,18 @@ class AgentScenario(Scenario):
                 streaming=False,
             )
             asyncio.run(run_agent(react_agent, "What is two plus two?"))
+
+            streaming_agent = ReActAgent(
+                name="streaming-react-agent",
+                llm=MockFunctionCallingLLM(
+                    is_chat_model=True,
+                    response_generator=react_response_generator,
+                ),
+                streaming=True,
+            )
+            asyncio.run(
+                run_agent(streaming_agent, "Stream what two plus two is.")
+            )
 
             with patch.dict(
                 os.environ,

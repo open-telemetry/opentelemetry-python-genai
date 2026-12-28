@@ -12,7 +12,7 @@ from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from mimetypes import guess_type
-from types import AsyncGeneratorType, GeneratorType
+from types import AsyncGeneratorType, FrameType, GeneratorType
 from typing import Any, TypeAlias, cast
 
 from llama_index.core.agent.workflow.base_agent import BaseWorkflowAgent
@@ -113,12 +113,16 @@ def _is_generator_stream(value: Any) -> bool:
     return isinstance(value, (AsyncGeneratorType, GeneratorType))
 
 
-def _stream_is_alive(stream: Any) -> bool:
+def _stream_frame(stream: Any) -> FrameType | None:
     if isinstance(stream, AsyncGeneratorType):
-        return stream.ag_frame is not None
+        return stream.ag_frame
     if isinstance(stream, GeneratorType):
-        return stream.gi_frame is not None
-    return False
+        return stream.gi_frame
+    return None
+
+
+def _stream_is_alive(stream: Any) -> bool:
+    return _stream_frame(stream) is not None
 
 
 def _stream_is_running(stream: Any) -> bool:
@@ -127,6 +131,18 @@ def _stream_is_running(stream: Any) -> bool:
     if isinstance(stream, GeneratorType):
         return stream.gi_running
     return False
+
+
+def _any_frame_on_current_stack(target_frames: set[FrameType]) -> bool:
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            if frame in target_frames:
+                return True
+            frame = frame.f_back
+        return False
+    finally:
+        del frame
 
 
 def _method_name(span_id: str) -> str:
@@ -854,7 +870,11 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         return any(adapter._invocation is invocation for adapter in adapters)
 
     def _has_running_llm_stream(self, owner: LocalAgentInvocation) -> bool:
-        """Return whether ``owner`` is currently executing a deferred LLM stream.
+        """Return whether the current call stack is inside a deferred LLM stream.
+
+        Checking frame membership on the current stack distinguishes deferred
+        delegation from an independent sibling task running while another
+        stream on the same agent is suspended at an ``await``.
 
         Must be called while holding ``self.lock``.
         """
@@ -862,18 +882,21 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         if not refs:
             return False
         live: list[weakref.ReferenceType[Any]] = []
-        running = False
+        running_frames: set[FrameType] = set()
         for ref in refs:
             stream = ref()
-            if stream is not None and _stream_is_alive(stream):
+            frame = _stream_frame(stream) if stream is not None else None
+            if stream is not None and frame is not None:
                 live.append(ref)
                 if _stream_is_running(stream):
-                    running = True
+                    running_frames.add(frame)
         if live:
             self._active_llm_streams[owner] = live
         else:
             self._active_llm_streams.pop(owner, None)
-        return running
+        if not running_frames:
+            return False
+        return _any_frame_on_current_stack(running_frames)
 
     def _register_llm_stream(
         self, owner: LocalAgentInvocation, stream: Any

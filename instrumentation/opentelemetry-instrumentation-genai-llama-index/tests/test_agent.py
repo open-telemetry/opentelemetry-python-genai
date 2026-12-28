@@ -16,6 +16,7 @@ from llama_index.core.agent.workflow import (
     FunctionAgent,
     ReActAgent,
 )
+from llama_index.core.base.base_retriever import BaseRetriever
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatResponse,
@@ -35,6 +36,7 @@ from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
 from llama_index.core.llms.callbacks import llm_chat_callback
 from llama_index.core.llms.custom import CustomLLM
 from llama_index.core.llms.llm import LLM
+from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -2226,3 +2228,273 @@ async def test_early_stopping_generate_counts_final_inference_call(
     inferences, tools = _agent_call_counts(metric_reader)
     assert inferences == {"early-stop-agent": [2], "wf-early-stop": [2]}
     assert tools == {"early-stop-agent": [0], "wf-early-stop": [0]}
+
+
+@pytest.mark.asyncio
+async def test_retriever_internal_llm_calls_excluded_outside_tools(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    inner_llm = _mock_llm(
+        lambda _m, **_k: ChatMessage(role="assistant", content="reranked")
+    )
+
+    class _LLMRetriever(BaseRetriever):
+        def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
+            inner_llm.chat(
+                [ChatMessage(role="user", content=query_bundle.query_str)]
+            )
+            return [NodeWithScore(node=TextNode(text="doc"), score=1.0)]
+
+        async def _aretrieve(
+            self, query_bundle: QueryBundle
+        ) -> list[NodeWithScore]:
+            await inner_llm.achat(
+                [ChatMessage(role="user", content=query_bundle.query_str)]
+            )
+            return [NodeWithScore(node=TextNode(text="doc"), score=1.0)]
+
+    retriever = _LLMRetriever()
+
+    class _RetrievingAgent(FunctionAgent):
+        async def take_step(self, ctx, llm_input, tools, memory):
+            retriever.retrieve("sync query")
+            await retriever.aretrieve("async query")
+            return await super().take_step(ctx, llm_input, tools, memory)
+
+    agent = _RetrievingAgent(
+        name="retrieving-agent",
+        llm=_mock_llm(
+            lambda _m, **_k: ChatMessage(role="assistant", content="answered")
+        ),
+        streaming=False,
+    )
+    await agent.run(user_msg="Find docs")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"retrieving-agent": [1]}
+    assert tools == {"retrieving-agent": [0]}
+
+
+@pytest.mark.asyncio
+async def test_overlapping_sibling_llm_call_counted_while_stream_awaits(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    stream_awaiting = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    class _AwaitingStreamLLM(LLM):
+        @property
+        def metadata(self) -> LLMMetadata:
+            return LLMMetadata(
+                model_name="awaiting-stream", is_chat_model=True
+            )
+
+        @llm_chat_callback()
+        def chat(self, messages, **kwargs: Any) -> ChatResponse:
+            return ChatResponse(
+                message=ChatMessage(role="assistant", content="sibling")
+            )
+
+        @llm_chat_callback()
+        def stream_chat(self, messages, **kwargs: Any) -> ChatResponseGen:
+            yield ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: streamed"
+                ),
+                delta="Thought: ok.\nAnswer: streamed",
+            )
+
+        @llm_chat_callback()
+        async def achat(self, messages, **kwargs: Any) -> ChatResponse:
+            return self.chat(messages, **kwargs)
+
+        @llm_chat_callback()
+        async def astream_chat(
+            self, messages, **kwargs: Any
+        ) -> ChatResponseAsyncGen:
+            async def _gen() -> ChatResponseAsyncGen:
+                stream_awaiting.set()
+                await release_stream.wait()
+                for chunk in self.stream_chat(messages, **kwargs):
+                    yield chunk
+
+            return _gen()
+
+        def complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        def stream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponseGen:
+            raise NotImplementedError
+
+        async def acomplete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        async def astream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ):
+            raise NotImplementedError
+
+    llm = _AwaitingStreamLLM()
+
+    class _ConcurrentStepAgent(ReActAgent):
+        async def take_step(self, ctx, llm_input, tools, memory):
+            async def _sibling() -> None:
+                await stream_awaiting.wait()
+                await llm.achat([ChatMessage(role="user", content="side")])
+                release_stream.set()
+
+            step_result, _ = await asyncio.gather(
+                super().take_step(ctx, llm_input, tools, memory),
+                _sibling(),
+            )
+            return step_result
+
+    await _ConcurrentStepAgent(
+        name="overlapping-agent",
+        llm=llm,
+        streaming=True,
+    ).run(user_msg="Hello")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"overlapping-agent": [2]}
+    assert tools == {"overlapping-agent": [0]}
+
+
+@pytest.mark.asyncio
+async def test_streaming_failures_and_cancellation_count_inference_once(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    mode = "ok"
+    cancel_gate = asyncio.Event()
+    stream_started = asyncio.Event()
+
+    class _FlakyStreamLLM(LLM):
+        @property
+        def metadata(self) -> LLMMetadata:
+            return LLMMetadata(model_name="flaky-stream", is_chat_model=True)
+
+        @llm_chat_callback()
+        def chat(self, messages, **kwargs: Any) -> ChatResponse:
+            raise NotImplementedError
+
+        @llm_chat_callback()
+        def stream_chat(self, messages, **kwargs: Any) -> ChatResponseGen:
+            yield ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: ok"
+                ),
+                delta="Thought: ok.\nAnswer: ok",
+            )
+
+        @llm_chat_callback()
+        async def achat(self, messages, **kwargs: Any) -> ChatResponse:
+            raise NotImplementedError
+
+        @llm_chat_callback()
+        async def astream_chat(
+            self, messages, **kwargs: Any
+        ) -> ChatResponseAsyncGen:
+            if mode == "provider_error":
+                raise RuntimeError("provider stream failure")
+
+            async def _gen() -> ChatResponseAsyncGen:
+                if mode == "mid_stream_error":
+                    yield ChatResponse(
+                        message=ChatMessage(role="assistant", content="part"),
+                        delta="part",
+                    )
+                    raise RuntimeError("mid-stream failure")
+                if mode == "cancel":
+                    yield ChatResponse(
+                        message=ChatMessage(role="assistant", content="part"),
+                        delta="part",
+                    )
+                    stream_started.set()
+                    await cancel_gate.wait()
+                for chunk in self.stream_chat(messages, **kwargs):
+                    yield chunk
+
+            return _gen()
+
+        def complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        def stream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponseGen:
+            raise NotImplementedError
+
+        async def acomplete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        async def astream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ):
+            raise NotImplementedError
+
+    llm = _FlakyStreamLLM()
+
+    mode = "provider_error"
+    with pytest.raises(RuntimeError, match="provider stream failure"):
+        await ReActAgent(
+            name="stream-provider-err", llm=llm, streaming=True
+        ).run(user_msg="hi")
+
+    mode = "mid_stream_error"
+    wf_member = ReActAgent(
+        name="wf-mid-stream-err",
+        description="Fails mid-stream.",
+        llm=llm,
+        streaming=True,
+    )
+    with pytest.raises(RuntimeError, match="mid-stream failure"):
+        await AgentWorkflow(
+            agents=[wf_member], root_agent="wf-mid-stream-err"
+        ).run(user_msg="hi")
+
+    mode = "cancel"
+    cancelled_agent = ReActAgent(
+        name="stream-cancelled", llm=llm, streaming=True
+    )
+
+    async def _run_cancelled() -> Any:
+        return await cancelled_agent.run(user_msg="hi")
+
+    task = asyncio.create_task(_run_cancelled())
+    await stream_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Later calls still count after provider error, mid-stream failure, and cancel.
+    mode = "ok"
+    await ReActAgent(
+        name="stream-after-failures", llm=llm, streaming=True
+    ).run(user_msg="hi")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {
+        "stream-provider-err": [1],
+        "wf-mid-stream-err": [1],
+        "stream-cancelled": [1],
+        "stream-after-failures": [1],
+    }
+    assert tools == {
+        "stream-provider-err": [0],
+        "wf-mid-stream-err": [0],
+        "stream-cancelled": [0],
+        "stream-after-failures": [0],
+    }
