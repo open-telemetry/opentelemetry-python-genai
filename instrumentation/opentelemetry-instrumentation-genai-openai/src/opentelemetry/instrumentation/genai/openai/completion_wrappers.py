@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
 
 from openai import AsyncStream, Stream
 from openai.types import Completion, CompletionUsage
@@ -15,8 +14,6 @@ from opentelemetry.util.genai.invocation import InferenceInvocation
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamWrapper,
-    finalize_on_aclose,
-    finalize_on_close,
 )
 
 from ._raw_response import _http_lib
@@ -35,8 +32,6 @@ class _CompletionStreamMixin:
     _self_response_id: str | None
     _self_system_fingerprint: str | None
     _self_usage: CompletionUsage | None
-    # True while the SDK stream is producing a chunk.
-    _self_reading: bool
 
     def _init_state(
         self, invocation: InferenceInvocation, capture_content: bool
@@ -47,7 +42,6 @@ class _CompletionStreamMixin:
         self._self_response_id = None
         self._self_system_fingerprint = None
         self._self_usage = None
-        self._self_reading = False
 
     def _process_chunk(self, chunk: Completion) -> None:
         if not isinstance(chunk, Completion):
@@ -127,32 +121,11 @@ class CompletionStreamWrapper(
         super().__init__(stream, invocation=invocation)
         self._init_state(invocation, capture_content)
 
-    def _advance(self, read: Callable[[], Completion]) -> Completion:
-        def tracked_read() -> Completion:
-            self._self_reading = True
-            try:
-                return read()
-            finally:
-                self._self_reading = False
-
-        return super()._advance(tracked_read)
-
-    def _finalize_success(self) -> None:
-        # The SDK closes the HTTP response inside a read before it re-raises a
-        # mid-stream error, which runs the raw-response close hook. The read
-        # finalizes with its own outcome instead.
-        if not self._self_reading:
-            super()._finalize_success()
-
     @property
     def response(self) -> _http_lib.Response:
         # A caller can close this HTTP response instead of the stream, so
         # that close has to finalize telemetry too.
-        return finalize_on_close(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_close(self._self_stream.response)
 
 
 class AsyncCompletionStreamWrapper(
@@ -168,31 +141,10 @@ class AsyncCompletionStreamWrapper(
         super().__init__(stream, invocation=invocation)
         self._init_state(invocation, capture_content)
 
-    async def _advance(
-        self, read: Callable[[], Awaitable[Completion]]
-    ) -> Completion:
-        async def tracked_read() -> Completion:
-            self._self_reading = True
-            try:
-                return await read()
-            finally:
-                self._self_reading = False
-
-        return await super()._advance(tracked_read)
-
-    def _finalize_success(self) -> None:
-        # See CompletionStreamWrapper._finalize_success.
-        if not self._self_reading:
-            super()._finalize_success()
-
     @property
     def response(self) -> _http_lib.Response:
         # See CompletionStreamWrapper.response.
-        return finalize_on_aclose(
-            self._self_stream.response,
-            self._finalize_success,
-            execution_context=self._execution_context,
-        )
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 __all__ = [

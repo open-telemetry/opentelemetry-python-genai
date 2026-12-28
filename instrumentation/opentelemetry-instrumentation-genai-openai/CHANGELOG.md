@@ -15,6 +15,74 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add support for configuring content capture modes programmatically
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Trace legacy completions (`client.completions.create`), sync, async and
+  streamed, as `text_completion` operations.
+  ([#1137](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1137))
+- Record `gen_ai.request.stream = true` on streaming `responses.retrieve`
+  (`fetch_response`) spans.
+  ([#1198](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1198))
+
+### Changed
+
+- Require `opentelemetry-util-genai` from the same minor release, e.g. `>=
+  1.4b0, <1.5`.
+  ([#1159](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1159))
+- Require `opentelemetry-api ~= 1.46`.
+  ([#1175](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1175))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for inference operations.
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+- Record the service tier as `gen_ai.request.service_tier` and
+  `gen_ai.response.service_tier` instead of `openai.request.service_tier` and
+  `openai.response.service_tier`; the requested tier is now recorded when it is
+  `auto` or passed in `extra_body` to the Responses API.
+  ([#1271](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1271))
+
+### Removed
+
+- Remove ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable.
+  ``gen_ai.client.inference.operation.details`` events are now emitted by
+  default whenever the logger is enabled and can be disabled via logger
+  configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+
+### Fixed
+
+- Fix embedding dimension counts for explicitly requested base64 responses
+  without changing the SDK's returned embeddings.
+  ([#981](https://github.com/open-telemetry/opentelemetry-python-genai/pull/981))
+- Record `tool_call` instead of `tool_calls`/`function_call` in
+  `gen_ai.response.finish_reasons`.
+  ([#1049](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1049))
+- Fix chat spans from `chat.completions.stream()` not ending when the `with`
+  block is exited before the stream is fully read, and record exceptions raised
+  inside the block.
+  ([#1054](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1054))
+- Record errors on chat spans when a raw response stream fails during
+  iteration.
+  ([#1192](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1192))
+- Record `gen_ai.request.temperature`, `gen_ai.request.top_p`,
+  `gen_ai.request.presence_penalty` and `gen_ai.request.frequency_penalty` from
+  chat and completion requests as doubles, as the semantic conventions define,
+  also when the value is a whole number such as `1`.
+  ([#1219](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1219))
+- Trace calls through cached `with_raw_response` and `with_streaming_response`
+  accessors with the current providers after `uninstrument()` and a later
+  `instrument()`.
+  ([#1231](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1231))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added

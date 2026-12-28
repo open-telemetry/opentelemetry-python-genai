@@ -9,6 +9,8 @@ runs in-process without the ``claude`` CLI.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import inspect
 from typing import Any
 
@@ -850,7 +852,7 @@ def test_caller_context_kept_while_stream_is_idle(
     assert len(agent_spans(span_exporter)) == 2
 
 
-def test_caller_exception_inside_context_finalizes_agent_span(
+def test_caller_exception_inside_aclosing_ends_agent_span(
     span_exporter, tracer_provider, instrument_claude_agent_sdk
 ) -> None:
     tracer = tracer_provider.get_tracer("test")
@@ -858,7 +860,8 @@ def test_caller_exception_inside_context_finalizes_agent_span(
     async def _run() -> tuple[int, int]:
         with tracer.start_as_current_span("caller") as caller:
             with pytest.raises(CallerError):
-                async with open_stream(single_turn()) as stream:
+                stream = open_stream(single_turn())
+                async with contextlib.aclosing(stream):
                     seen = 0
                     async for _ in stream:
                         seen += 1
@@ -869,11 +872,43 @@ def test_caller_exception_inside_context_finalizes_agent_span(
 
     caller_id, current_id = anyio.run(_run)
 
-    # __aexit__ finalizes telemetry and restores the caller's context.
+    # The caller's error only reaches the stream as aclose(), an early end.
+    assert current_id == caller_id
+    (agent,) = agent_spans(span_exporter)
+    assert agent.status.status_code.name == "UNSET"
+    assert "error.type" not in agent.attributes
+
+
+@pytest.mark.parametrize("raise_error", [True, False])
+def test_dropped_stream_ends_agent_span_as_abandoned(
+    span_exporter, tracer_provider, instrument_claude_agent_sdk, raise_error
+) -> None:
+    tracer = tracer_provider.get_tracer("test")
+
+    async def _run() -> tuple[int, int]:
+        with tracer.start_as_current_span("caller") as caller:
+            stream = open_stream(single_turn())
+            error = CallerError("caller failed")
+            try:
+                async for _ in stream:
+                    if raise_error:
+                        raise error
+                    break
+            except CallerError as caught:
+                assert caught is error
+            else:
+                assert not raise_error
+            del stream, _
+            gc.collect()
+            current = trace.get_current_span().get_span_context()
+            return caller.get_span_context().span_id, current.span_id
+
+    caller_id, current_id = anyio.run(_run)
+
     assert current_id == caller_id
     (agent,) = agent_spans(span_exporter)
     assert agent.status.status_code.name == "ERROR"
-    assert agent.attributes["error.type"].endswith("CallerError")
+    assert agent.attributes["error.type"] == "_OTHER"
 
 
 def test_cancellation_marks_agent_span_failed(

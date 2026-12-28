@@ -72,12 +72,12 @@ Capture Message Content
 ***********************
 
 By default, prompts and completions are not captured. To capture message content, set the
-environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of
+environment variable ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT``:
 
 ::
 
-    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT
+    export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_AND_EVENT
 
 Alternatively, content capture can be configured programmatically by passing a
 ``ContentCapturingMode`` as ``content_capturing_mode`` to ``instrument()``.
@@ -100,6 +100,11 @@ The Claude Code CLI used by ``claude-agent-sdk`` ships its own
 `OpenTelemetry tracing <https://code.claude.com/docs/en/agent-sdk/observability>`_,
 disabled by default. When it's enabled, this instrumentation doesn't report
 ``query()`` calls to avoid duplicate spans.
+
+This instrumentation detects built-in tracing as enabled when
+``CLAUDE_CODE_ENABLE_TELEMETRY=1``, ``CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`` and
+``OTEL_TRACES_EXPORTER`` (other than ``none``) are all set, in the process
+environment or ``ClaudeAgentOptions.env``.
 
 To use the built-in tracing instead, uninstall this package::
 

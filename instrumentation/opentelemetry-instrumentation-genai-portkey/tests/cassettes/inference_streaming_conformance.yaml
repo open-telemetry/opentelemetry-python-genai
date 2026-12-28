@@ -9,7 +9,8 @@ interactions:
           }
         ],
         "model": "gemini-3.5-flash",
-        "stream": true
+        "stream": true,
+        "service_tier": "flex"
       }
     headers:
       accept:
@@ -21,7 +22,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '102'
+      - '124'
       content-type:
       - application/json
       host:
@@ -61,9 +62,9 @@ interactions:
   response:
     body:
       string: |+
-        data: {"id":"google-1787667883708","object":"chat.completion.chunk","created":1787667883,"model":"gemini-3.5-flash","provider":"google","choices":[{"delta":{"role":"assistant","content":"This is a test.","content_blocks":[{"index":0,"delta":{"text":"This is a test."}}]},"index":0,"finish_reason":null}],"usage":{"prompt_tokens":6,"completion_tokens":222,"total_tokens":228,"completion_tokens_details":{"reasoning_tokens":217},"prompt_tokens_details":{"cached_tokens":0}}}
+        data: {"id":"google-1787667883708","object":"chat.completion.chunk","created":1787667883,"model":"gemini-3.5-flash","provider":"google","choices":[{"delta":{"role":"assistant","content":"This is a test.","content_blocks":[{"index":0,"delta":{"text":"This is a test."}}]},"index":0,"finish_reason":null}],"usage":{"prompt_tokens":6,"completion_tokens":222,"total_tokens":228,"completion_tokens_details":{"reasoning_tokens":217},"prompt_tokens_details":{"cached_tokens":0}},"service_tier":"flex"}
 
-        data: {"id":"google-1787667883708","object":"chat.completion.chunk","created":1787667883,"model":"gemini-3.5-flash","provider":"google","choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":"STOP"}],"usage":{"prompt_tokens":6,"completion_tokens":222,"total_tokens":228,"completion_tokens_details":{"reasoning_tokens":217},"prompt_tokens_details":{"cached_tokens":0}}}
+        data: {"id":"google-1787667883708","object":"chat.completion.chunk","created":1787667883,"model":"gemini-3.5-flash","provider":"google","choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":"STOP"}],"usage":{"prompt_tokens":6,"completion_tokens":222,"total_tokens":228,"completion_tokens_details":{"reasoning_tokens":217},"prompt_tokens_details":{"cached_tokens":0}},"service_tier":"flex"}
 
     headers:
       Set-Cookie: test_set_cookie

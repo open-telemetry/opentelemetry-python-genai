@@ -35,9 +35,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import (
-    gen_ai_metrics as GenAIMetrics,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
 
 
@@ -285,13 +282,10 @@ def test_invalid_base64_embedding_preserves_token_usage(
     token_metric = next(
         metric
         for metric in metrics[0].scope_metrics[0].metrics
-        if metric.name == GenAIMetrics.GEN_AI_CLIENT_TOKEN_USAGE
+        if metric.name == "gen_ai.client.embeddings.operation.input_tokens"
     )
     (point,) = token_metric.data.data_points
-    assert (
-        point.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-        == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-    )
+    assert "gen_ai.token.type" not in point.attributes
     assert point.sum == response.usage.prompt_tokens
     assert "Failed to decode base64 embedding dimensions" in caplog.text
 

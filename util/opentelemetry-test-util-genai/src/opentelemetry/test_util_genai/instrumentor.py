@@ -6,7 +6,7 @@
 Every instrumentation's ``tests/conftest.py`` carries a handful of fixtures
 shaped like:
 
-- set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT``
+- set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``
 - ``instrumentor.instrument(tracer_provider=..., logger_provider=..., meter_provider=...)``
 - ``yield instrumentor``
 - restore env vars; ``instrumentor.uninstrument()``
@@ -25,7 +25,7 @@ from typing import Any
 
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.util.genai.environment_variables import (
-    OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
 )
 
 # Sentinel marking "completion_hook not supplied" so ``None`` stays a valid,
@@ -62,7 +62,7 @@ def instrument(
                 yield instrumentor
 
     ``content_capture`` is forwarded to
-    ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` (left untouched by
+    ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` (left untouched by
     default). Pass ``extra_env`` for anything else. ``completion_hook`` is
     forwarded to ``instrumentor.instrument(completion_hook=...)`` when provided
     (left off entirely by default so the instrumentor's own default resolution
@@ -72,9 +72,7 @@ def instrument(
     """
     overrides: dict[str, str] = {}
     if content_capture is not None:
-        overrides[OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT] = (
-            content_capture
-        )
+        overrides[OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT] = content_capture
     if extra_env:
         overrides.update(extra_env)
     previous = {k: os.environ.get(k) for k in overrides}

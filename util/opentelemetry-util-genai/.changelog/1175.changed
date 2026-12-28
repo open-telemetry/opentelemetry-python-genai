@@ -1,1 +1,0 @@
-Require `opentelemetry-api ~= 1.46` and migrate to the stable `opentelemetry.logs` API.

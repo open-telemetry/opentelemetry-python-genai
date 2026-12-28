@@ -15,6 +15,76 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add support for configuring content capture modes programmatically
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Record `gen_ai.request.stream = true` on Bedrock `invoke_agent` and
+  `invoke_inline_agent` (`invoke_agent`) spans.
+  ([#1198](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1198))
+
+### Changed
+
+- BREAKING: Record Bedrock Converse prompt variables via
+  `invocation.prompt_variables` as the structured `gen_ai.prompt.variables`
+  attribute respecting content-capture mode.
+  ([#1110](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1110))
+- Require `opentelemetry-util-genai` from the same minor release, e.g. `>=
+  1.4b0, <1.5`.
+  ([#1159](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1159))
+- Require `opentelemetry-api ~= 1.46`.
+  ([#1175](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1175))
+- Emit `gen_ai.client.invoke_agent.duration` instead of
+  `gen_ai.client.operation.duration` (and stop emitting
+  `gen_ai.client.token.usage`) for remote `invoke_agent` and
+  `invoke_inline_agent` calls.
+  ([#1265](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1265))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for inference operations.
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+
+### Removed
+
+- Remove ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable.
+  ``gen_ai.client.inference.operation.details`` events are now emitted by
+  default whenever the logger is enabled and can be disabled via logger
+  configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+
+### Fixed
+
+- Record request parameters and input messages for `invoke_model` and
+  `invoke_model_with_response_stream` calls whose `body` is a seekable
+  file-like object, from the reads the SDK performs on it.
+  ([#871](https://github.com/open-telemetry/opentelemetry-python-genai/pull/871))
+- Respect content capture mode for Bedrock Converse prompt variables when a
+  completion hook is configured.
+  ([#941](https://github.com/open-telemetry/opentelemetry-python-genai/pull/941))
+- Include cached tokens in `gen_ai.usage.input_tokens` for Bedrock Converse and
+  ConverseStream.
+  ([#1018](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1018))
+- Include cache read and cache write tokens in `gen_ai.usage.input_tokens` for
+  InvokeModel and InvokeModelWithResponseStream.
+  ([#1058](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1058))
+- Capture Mistral and OpenAI stop sequences in Bedrock InvokeModel request
+  telemetry.
+  ([#1076](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1076))
+- Capture Nova top-p, top-k, max tokens and stop sequences in Bedrock
+  InvokeModel request telemetry.
+  ([#1077](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1077))
+- Record `gen_ai.request.temperature` and `gen_ai.request.top_p` from Converse
+  requests as doubles, as the semantic conventions define, also when the value
+  is a whole number such as `1`.
+  ([#1153](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1153))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added

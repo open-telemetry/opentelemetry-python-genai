@@ -40,7 +40,7 @@ class _ConformanceRetriever(BaseRetriever):
 
 class RetrievalScenario(Scenario):
     expected_spans = {"retrieval": 1}
-    expected_metrics = ("gen_ai.client.operation.duration",)
+    expected_metrics = ("gen_ai.retrieval.duration",)
     expected_violations = (
         ExpectedViolation(
             advice_id="genai_expected_attribute_missing",

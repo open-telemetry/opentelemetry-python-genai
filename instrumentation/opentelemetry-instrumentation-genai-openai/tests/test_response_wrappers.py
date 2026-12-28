@@ -191,6 +191,13 @@ class _FakeAsyncStream:
     async def close(self):
         self.close_calls += 1
 
+    # Like the SDK's ``AsyncStream``, closes on exit.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
+
     async def get_final_response(self):
         self.get_final_response_calls += 1
         return self._final_response

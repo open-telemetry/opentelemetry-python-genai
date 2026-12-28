@@ -11,7 +11,7 @@ view of the performance and behavior of your Qwen-Agent application.
 
 Note: `.env <.env>`_ file configures additional environment variables:
 
-- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`` configures
+- ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`` configures
   Qwen-Agent instrumentation to capture prompt and completion contents on
   span attributes.
 

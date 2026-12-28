@@ -87,6 +87,9 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     safe_int,
 )
 from opentelemetry.instrumentation.utils import unwrap
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
     ErrorTypeValues,
 )
@@ -128,6 +131,7 @@ _AGNO_TOOLS_MODULE = "agno.tools.function"
 _FUNCTION_CALL_CLASS = "FunctionCall"
 _AGNO_WORKFLOW_MODULE = "agno.workflow.workflow"
 _WORKFLOW_CLASS = "Workflow"
+_INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
 _AGNO_KNOWLEDGE_MODULE = "agno.knowledge.knowledge"
 _KNOWLEDGE_CLASS = "Knowledge"
 _AGNO_MODELS_MODULE = "agno.models.base"
@@ -688,9 +692,28 @@ _EMBEDDER_METHOD_FACTORIES: tuple[
 )
 
 
-def _extract_input_content(input_val: Any) -> str:
+def _extract_input_content(
+    input_val: Any,
+    *,
+    treat_message_dict: bool = True,
+) -> str:
     if input_val is None:
         return ""
+    if isinstance(input_val, Mapping):
+        typed_mapping = cast(Mapping[str, Any], input_val)
+        if treat_message_dict:
+            from agno.models.message import Message
+
+            try:
+                # strict=True avoids coercing/consuming iterator-valued list
+                # fields before Agno processes the input.
+                message = Message.model_validate(typed_mapping, strict=True)
+            except Exception:
+                pass
+            else:
+                if message.content is not None:
+                    return format_content(message.content)
+        return format_content(typed_mapping)
     content = _get_property_value(input_val, "content")
     if content is not None:
         return format_content(content)
@@ -757,7 +780,11 @@ def _set_invocation_input(
     if capture_content:
         input_val = get_argument("input", wrapped, args, kwargs)
         if input_val is not None:
-            content_str = _extract_input_content(input_val)
+            content_str = _extract_input_content(
+                input_val,
+                treat_message_dict=invocation.operation_name
+                != _INVOKE_WORKFLOW,
+            )
             invocation.input_messages = [
                 InputMessage(
                     role=Role.USER.value, parts=[TextPart(content=content_str)]
@@ -866,8 +893,9 @@ def _set_continue_invocation_input(
     if not capture_content:
         return
     messages: list[InputMessage] = []
+    is_agent = invocation.operation_name != _INVOKE_WORKFLOW
 
-    if isinstance(invocation, LocalAgentInvocation):
+    if is_agent:
         # In Agno agents, tool results can be passed as:
         # - updated_tools: list of ToolExecution objects or dicts
         # - requirements: list of RunRequirement objects containing tool_execution
@@ -925,9 +953,7 @@ def _set_continue_invocation_input(
             )
 
     input_val = (
-        get_argument("input", wrapped, args, kwargs)
-        if isinstance(invocation, LocalAgentInvocation)
-        else None
+        get_argument("input", wrapped, args, kwargs) if is_agent else None
     )
     if input_val is not None:
         content_str = _extract_input_content(input_val)
@@ -941,7 +967,7 @@ def _set_continue_invocation_input(
 
     invocation.input_messages = messages
 
-    if isinstance(invocation, LocalAgentInvocation):
+    if is_agent:
         instructions_val = get_argument(
             "additional_instructions", wrapped, args, kwargs
         )
@@ -1494,7 +1520,9 @@ def _start_background_workflow_invocation(
     )
 
     if capture_content and input_val is not None:
-        content_str = _extract_input_content(input_val)
+        content_str = _extract_input_content(
+            input_val, treat_message_dict=False
+        )
         if content_str:
             invocation.input_messages = [
                 InputMessage(
@@ -1610,7 +1638,9 @@ def _workflow_aexecute_workflow_agent(
         )
 
         if capture_content and user_input is not None:
-            content_str = _extract_input_content(user_input)
+            content_str = _extract_input_content(
+                user_input, treat_message_dict=False
+            )
             if content_str:
                 invocation.input_messages = [
                     InputMessage(

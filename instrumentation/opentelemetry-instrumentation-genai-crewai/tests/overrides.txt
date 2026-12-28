@@ -1,5 +1,9 @@
-# CrewAI 1.10.1 caps opentelemetry-api and opentelemetry-sdk below the
-# workspace's supported ~=1.46 line. Relax those transitive caps so the
-# instrumentation package can be tested with the repository's OTel stack.
+# CrewAI caps the OpenTelemetry API, SDK and OTLP exporters below the
+# workspace's supported ~=1.46 line. Relax those transitive caps together so
+# the instrumentation package can be tested with the repository's OTel stack.
 opentelemetry-api ~= 1.46
 opentelemetry-sdk ~= 1.46
+opentelemetry-proto ~= 1.46
+opentelemetry-exporter-otlp-proto-common ~= 1.46
+opentelemetry-exporter-otlp-proto-grpc ~= 1.46
+opentelemetry-exporter-otlp-proto-http ~= 1.46

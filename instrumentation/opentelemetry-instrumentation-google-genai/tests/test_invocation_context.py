@@ -26,6 +26,10 @@ from opentelemetry import context, trace
 from opentelemetry.instrumentation.google_genai import (
     GoogleGenAiSdkInstrumentor,
 )
+from opentelemetry.instrumentation.google_genai.generate_content import (
+    _ASYNC_MODEL_CALL_METHOD,
+    _SYNC_MODEL_CALL_METHOD,
+)
 from opentelemetry.instrumentation.google_genai.interactions import (
     _HAS_INTERACTIONS,
     AsyncInteractionsResource,
@@ -56,7 +60,7 @@ def _interaction() -> Any:
 _CASES: dict[str, tuple[type, str, Callable[[], Any], Callable[..., Any]]] = {
     "generate_content": (
         Models,
-        "generate_content",
+        _SYNC_MODEL_CALL_METHOD,
         lambda: GenerateContentResponse(candidates=[]),
         lambda c: c.models.generate_content(
             model="gemini-2.5-flash", contents="Hello"
@@ -91,7 +95,7 @@ _ASYNC_CASES: dict[
 ] = {
     "generate_content": (
         AsyncModels,
-        "generate_content",
+        _ASYNC_MODEL_CALL_METHOD,
         _CASES["generate_content"][2],
         lambda c: c.aio.models.generate_content(
             model="gemini-2.5-flash", contents="Hello"

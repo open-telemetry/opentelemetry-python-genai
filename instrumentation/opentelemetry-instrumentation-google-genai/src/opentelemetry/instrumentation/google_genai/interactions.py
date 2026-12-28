@@ -181,6 +181,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import decode_base64
 
+from .generate_content import merge_modality_tokens
+
 _logger = logging.getLogger(__name__)
 
 
@@ -313,6 +315,16 @@ def _apply_response_identity(
         invocation.response_model_name = interaction.model
         if interaction.id:
             invocation.response_id = interaction.id
+        _apply_response_service_tier(invocation, interaction)
+
+
+def _apply_response_service_tier(
+    invocation: InferenceInvocation | FetchResponseInvocation,
+    interaction: Interaction | None,
+) -> None:
+    service_tier = _get_field(interaction, "service_tier")
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 def _apply_usage(
@@ -327,10 +339,19 @@ def _apply_usage(
     if not hop_usages:
         return
     invocation.input_tokens = _sum_tokens(
-        usage.total_input_tokens for usage in hop_usages
+        _sum_tokens(
+            (
+                usage.total_input_tokens,
+                _get_field(usage, "total_tool_use_tokens"),
+            )
+        )
+        for usage in hop_usages
     )
+    # total_output_tokens excludes thoughts; output_tokens must be the full
+    # output count including reasoning tokens.
     invocation.output_tokens = _sum_tokens(
-        usage.total_output_tokens for usage in hop_usages
+        _sum_tokens((usage.total_output_tokens, usage.total_thought_tokens))
+        for usage in hop_usages
     )
     invocation.cache_read_input_tokens = _sum_tokens(
         usage.total_cached_tokens for usage in hop_usages
@@ -341,7 +362,11 @@ def _apply_usage(
             usage.total_thought_tokens for usage in hop_usages
         )
         invocation.set_input_tokens(
-            _modality_tokens(hop_usages, "input_tokens_by_modality")
+            _modality_tokens(
+                hop_usages,
+                "input_tokens_by_modality",
+                "tool_use_tokens_by_modality",
+            )
         )
         invocation.set_output_tokens(
             _modality_tokens(hop_usages, "output_tokens_by_modality")
@@ -357,25 +382,24 @@ def _sum_tokens(counts: Iterable[int | None]) -> int | None:
 
 
 def _modality_tokens(
-    hop_usages: Sequence[Usage], name: str
+    hop_usages: Sequence[Usage], *names: str
 ) -> ModalityTokens | None:
-    totals: dict[str, int | None] = {}
-    reported = False
+    groups: list[ModalityTokens | None] = []
     for usage in hop_usages:
-        entries = _get_field(usage, name)
-        if entries is None:
-            continue
-        reported = True
-        for entry in entries:
-            modality = _get_field(entry, "modality") or ""
-            tokens = _get_field(entry, "tokens")
-            if modality not in totals:
-                totals[modality] = tokens
-            else:
-                totals[modality] = _sum_tokens((totals[modality], tokens))
-    if not reported:
-        return None
-    return list(totals.items())
+        for name in names:
+            entries = _get_field(usage, name)
+            if entries is None:
+                continue
+            groups.append(
+                [
+                    (
+                        _get_field(entry, "modality") or "",
+                        _get_field(entry, "tokens"),
+                    )
+                    for entry in entries
+                ]
+            )
+    return merge_modality_tokens(*groups)
 
 
 def _get_field(obj: Any, name: str) -> Any:
@@ -624,24 +648,6 @@ def _interactions_input_to_messages(
     return [InputMessage(role=Role.USER.value, parts=parts)]
 
 
-def _get_interaction_output_text(interaction: Interaction) -> str:
-    if getattr(interaction, "output_text", None):
-        return interaction.output_text
-
-    texts = []
-    if interaction.steps:
-        for step in interaction.steps:
-            if getattr(step, "type", None) == "model_output":
-                content = getattr(step, "content", None)
-                if content:
-                    for item in content:
-                        if getattr(item, "type", None) == "text" and hasattr(
-                            item, "text"
-                        ):
-                            texts.append(item.text)
-    return "".join(texts)
-
-
 # It doesn't make sense for this to be a list of OutputMessage (per semconv),
 # because this API doesn't return conversation history as output (unlike the generate_content API).
 # Model's response is returned as a list of steps:
@@ -663,9 +669,6 @@ def _interactions_response_to_messages(
                 text = item.text
                 parts.append(TextPart(content=text))
 
-    if not any(isinstance(part, TextPart) for part in parts):
-        if output_text := _get_interaction_output_text(interaction):
-            parts.append(TextPart(content=output_text))
     if not parts:
         return []
     return [
@@ -743,6 +746,7 @@ def _apply_fetched_interaction_attributes(
             interaction itself carries no content.
     """
     invocation.response_model_name = _get_field(response, "model")
+    _apply_response_service_tier(invocation, response)
     status = _get_field(response, "status")
     invocation.response_status = _interaction_response_status(status)
     finish_reason = _interaction_finish_reason(status)
@@ -871,6 +875,12 @@ class _CreateStreamMixin(_InteractionStreamMixin):
         # hop ever completing.
         if _get_field(chunk, "event_type") == "interaction.created":
             self._close_hop(None)
+            # Set eagerly so the streaming timing metrics carry
+            # gen_ai.response.service_tier.
+            if isinstance(self._self_invocation, InferenceInvocation):
+                _apply_response_service_tier(
+                    self._self_invocation, _get_field(chunk, "interaction")
+                )
 
     def _close_hop(self, completed: Interaction | None) -> None:
         """Keep the hop's output apart from the next hop's reused indices."""
@@ -941,6 +951,10 @@ class InteractionsStreamWrapper(
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncInteractionsStreamWrapper(
     _CreateStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -956,6 +970,10 @@ class AsyncInteractionsStreamWrapper(
         self._self_hop_usages = []
         self._self_closed_hop_parts = []
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 def _maybe_json(value: str) -> Any:
@@ -1220,6 +1238,10 @@ class _FetchStreamMixin(_InteractionStreamMixin):
             return
         self._self_invocation.stop()
 
+    def _on_stream_error(self, error: BaseException) -> None:
+        self._record_response()
+        super()._on_stream_error(error)
+
 
 class FetchInteractionStreamWrapper(
     _FetchStreamMixin, SyncStreamWrapper[InteractionSSEEvent]
@@ -1241,6 +1263,10 @@ class FetchInteractionStreamWrapper(
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
 
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_close(self._self_stream.response)
+
 
 class AsyncFetchInteractionStreamWrapper(
     _FetchStreamMixin, AsyncStreamWrapper[InteractionSSEEvent]
@@ -1257,6 +1283,10 @@ class AsyncFetchInteractionStreamWrapper(
         self._self_invocation = invocation
         self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
+
+    @property
+    def response(self) -> Any:
+        return self._finalize_on_aclose(self._self_stream.response)
 
 
 _GENERIC_TOOL_TYPES = frozenset(
@@ -1375,7 +1405,12 @@ def _explicit_request_fields(value: object) -> Mapping[str, object]:
 
 def _interaction_request(kwargs: dict[str, Any]) -> Mapping[str, object]:
     body = _get_field(kwargs.get("request"), "body")
-    return _explicit_request_fields(body) if body is not None else kwargs
+    request = _explicit_request_fields(body) if body is not None else kwargs
+    # The SDK merges extra_body over the serialized request body.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, Mapping) and "service_tier" in extra_body:
+        return {**request, "service_tier": extra_body["service_tier"]}
+    return request
 
 
 def _is_interaction_stream(
@@ -1460,6 +1495,13 @@ def _apply_interaction_request_attributes(
     previous_interaction_id = _get_field(request, "previous_interaction_id")
     if isinstance(previous_interaction_id, str) and previous_interaction_id:
         invocation.previous_response_id = previous_interaction_id
+    service_tier = _get_field(request, "service_tier")
+    if (
+        isinstance(invocation, InferenceInvocation)
+        and isinstance(service_tier, str)
+        and service_tier
+    ):
+        invocation.request_service_tier = service_tier
 
     config = _explicit_request_fields(_get_field(request, "generation_config"))
     invocation.temperature = _coerce_float(_get_field(config, "temperature"))
@@ -1493,7 +1535,7 @@ _TRUE_STREAM_STRINGS = frozenset({"1", "true", "yes", "on", "t", "y"})
 
 
 def _requests_stream(value: object) -> bool:
-    """Whether the SDK sends a create request with this ``stream`` as streaming.
+    """Whether the SDK sends a request with this ``stream`` as streaming.
 
     Google GenAI >= 2.9.0 validates ``stream`` as a pydantic bool and rejects
     other values before sending; older SDKs stream on any truthy value.
@@ -1607,6 +1649,7 @@ def _start_interactions_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
+    streaming = _requests_stream(_get_field(request, "stream"))
     if agent := _get_field(request, "agent"):
         invocation: InferenceInvocation | RemoteAgentInvocation = (
             telemetry_handler.invoke_remote_agent(
@@ -1614,6 +1657,7 @@ def _start_interactions_invocation(
                 request_model=_get_field(request, "model"),
                 server_address=server_address,
                 agent_name=agent,
+                request_stream=True if streaming else None,
                 _attach_to_context=False,
             )
         )
@@ -1625,12 +1669,10 @@ def _start_interactions_invocation(
             error_type_resolver=resolve_error_type,
             _attach_to_context=False,
         )
-    # Raw-response streams are returned unparsed, never reaching the stream
-    # wrapper that would otherwise flag the request.
-    if isinstance(invocation, InferenceInvocation) and _requests_stream(
-        _get_field(request, "stream")
-    ):
-        invocation.request_stream = True
+        # Raw-response streams are returned unparsed, never reaching the stream
+        # wrapper that would otherwise flag the request.
+        if streaming:
+            invocation.request_stream = True
     _apply_interaction_request_attributes(invocation, request)
 
     input_capture: _PendingInputCapture | None = None
@@ -1841,12 +1883,11 @@ def _start_fetch_invocation(
         if is_vertex
         else GenAIAttributes.GenAiSystemValues.GEMINI.value
     )
-    streaming = bool(kwargs.get("stream"))
-    # gen_ai.request.stream is not part of the fetch_response span's attributes;
-    # a resumed fetch is identified by gen_ai.request.stream_cursor instead.
+    streaming = _requests_stream(kwargs.get("stream"))
     invocation = telemetry_handler.fetch_response(
         provider=provider,
         response_id=interaction_id,
+        request_stream=True if streaming else None,
         server_address=server_address,
         error_type_resolver=resolve_error_type,
         _attach_to_context=False,

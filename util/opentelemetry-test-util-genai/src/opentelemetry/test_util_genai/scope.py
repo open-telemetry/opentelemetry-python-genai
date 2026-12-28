@@ -16,8 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.semconv.schemas import Schemas
-from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.handler import _SCHEMA_URL, TelemetryHandler
 
 from .instrumentor import instrument
 
@@ -60,7 +59,7 @@ class TelemetryHandlerScopeTest:
 
         scope_name = self.instrumentation_scope_name
         scope_version = self.instrumentation_scope_version
-        schema_url = Schemas.V1_37_0.value
+        schema_url = _SCHEMA_URL
 
         (span,) = span_exporter.get_finished_spans()
         assert span.instrumentation_scope.name == scope_name

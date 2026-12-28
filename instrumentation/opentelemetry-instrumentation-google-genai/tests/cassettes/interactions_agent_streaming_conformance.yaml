@@ -1,0 +1,104 @@
+interactions:
+- request:
+    body: |-
+      {
+        "agent": "deep-research-preview-04-2026",
+        "background": true,
+        "input": "What is the capital of France? Reply in one sentence.",
+        "stream": true
+      }
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '137'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.0.0 gl-python/3.14.3
+      x-goog-api-client:
+      - google-genai-sdk/3.0.0 gl-python/3.14.3
+      x-goog-api-key:
+      - test_google_genai_api_key
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: |+
+        event: interaction.created
+        data: {"interaction":{"id":"v1_ChdkM1VZYThuU0pLYWd5dE1QeU11MzhBMBIXZDNVWWE4blNKS2FneXRNUHlNdTM4QTA","status":"in_progress","object":"interaction","agent":"deep-research-preview-04-2026"},"event_type":"interaction.created"}
+
+        event: interaction.status_update
+        data: {"interaction_id":"v1_ChdkM1VZYThuU0pLYWd5dE1QeU11MzhBMBIXZDNVWWE4blNKS2FneXRNUHlNdTM4QTA","status":"in_progress","event_type":"interaction.status_update"}
+
+        : keep-alive
+
+        event: step.start
+        data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":0,"delta":{},"event_id":"v1_MF90aG91Z2h0XzI3MA==","event_type":"step.delta"}
+
+        : keep-alive
+
+        event: step.delta
+        data: {"index":0,"delta":{},"event_id":"v1_MF90aG91Z2h0XzM2MQ==","event_type":"step.delta"}
+
+        : keep-alive
+
+        event: step.stop
+        data: {"index":0,"event_type":"step.stop"}
+
+        event: step.start
+        data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"text":"# The Capital City of France\n\nSpanning an area of 105 square kilometers along the Seine River in the north-central Île-de-France region [cite: 1, 2, 3], Paris—operating within the Europe/Paris time zone [cite: 4] and internationally renowned for landmarks such as the Louvre and the Eiffel Tower, as well as its profound global influence on gastronomy, education, and tourism [cite: 1, 3, 5]—stands as the capital and most populous city of France with over two million residents [cite: 2, 5], functioning as the nation's premier administrative, commercial, and cultural center continuously since its 1944 liberation, despite the temporary relocation of the government to municipalities like Tours, Versailles, Bordeaux, and Vichy during previous historical conflicts [cite: 6].\n\n**Sources:**\n1. [britannica.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQH47oNIjKCMsb182uuTPl9MXNyUDlMeN__nT_ZxGiREkNAibfpuOBrfUTvpx2v1xWIpLvzxJ4HM9EWMvzKLCXn5L8XLIvaOkX-1Oj9RJsPD5U2mLqB4yngCLzVE-9LCfMXQUKcao8Xc-rvsh8r50x4AKC1QQ7fN5wCzdHDtLzLH3WALHmDLA1ZpyRPf14LdczgU)\n2. [coe.int](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQG2G6Jl57GPh_-pBVYQC319tBAQXtLplK6FmE_p66ahRwijdeGBMUoe02Gnirl6SJdCvGpITfAFBRAKhnCanYO36pq97sFChYvJS0Jik0DXr1MG8QcxmugvxU7kA4PMsWm7uYElrF3aQIhS)\n3. [mapy.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGBDYo91CM_eXz2-n9STe8aENqdQu2YhCM9sYR_nDZZqrIXjj3GyCsSzJNxEQH85jXcCWXpF0nrOUQdVLIGK_vOXGxtKLFzShVn1DDntUctw0NRE_XXcA-I6v3EUW6V)\n4. [Current time information in France.](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQHnrzesrb0RsMSzIzWspDKP5DHF-Ea6plSanA0drEAFLRZbsQNx-kqVG-utv-0I7wgY-HT84tfPPOlVCI-oySl3PV_8-TrTtlUfb6l7C0rlr0MR1fM2Lgh_4-mUNJk4jcLGc80R)\n5. [wikipedia.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGlmROx322xDNkGTGCFuMI_K_OFbc9eKba_JQaZhGcFuyIpJJ5lz5qWMqEs2T4HPSR4eLFCp8txaxSpll1DfzTJos1COzHp6-4AxPNvsRc64RujYmfkG9G62A==)\n6. [wikipedia.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQE7sANvpY1xrT2GDFxe1Ur9A_tDfTK0rSp18fE9t6Ye7CIrDBzPp5WLUJOjg_ZPETmmmuXsTR8p7aTEfO_1o3YgxE9tu1zNseVbp7VD9B44XhEUFPwrmxG1nzMxrjnHpchrWih5D_k15vy8Tq4Eig==)\n","type":"text"},"event_type":"step.delta"}
+
+        event: step.delta
+        data: {"index":1,"delta":{"annotations":[{"start_index":137,"end_index":152,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQG2G6Jl57GPh_-pBVYQC319tBAQXtLplK6FmE_p66ahRwijdeGBMUoe02Gnirl6SJdCvGpITfAFBRAKhnCanYO36pq97sFChYvJS0Jik0DXr1MG8QcxmugvxU7kA4PMsWm7uYElrF3aQIhS","title":"","type":"url_citation"},{"start_index":137,"end_index":152,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGBDYo91CM_eXz2-n9STe8aENqdQu2YhCM9sYR_nDZZqrIXjj3GyCsSzJNxEQH85jXcCWXpF0nrOUQdVLIGK_vOXGxtKLFzShVn1DDntUctw0NRE_XXcA-I6v3EUW6V","title":"","type":"url_citation"},{"start_index":137,"end_index":152,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQH47oNIjKCMsb182uuTPl9MXNyUDlMeN__nT_ZxGiREkNAibfpuOBrfUTvpx2v1xWIpLvzxJ4HM9EWMvzKLCXn5L8XLIvaOkX-1Oj9RJsPD5U2mLqB4yngCLzVE-9LCfMXQUKcao8Xc-rvsh8r50x4AKC1QQ7fN5wCzdHDtLzLH3WALHmDLA1ZpyRPf14LdczgU","title":"","type":"url_citation"},{"start_index":206,"end_index":215,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQHnrzesrb0RsMSzIzWspDKP5DHF-Ea6plSanA0drEAFLRZbsQNx-kqVG-utv-0I7wgY-HT84tfPPOlVCI-oySl3PV_8-TrTtlUfb6l7C0rlr0MR1fM2Lgh_4-mUNJk4jcLGc80R","title":"","type":"url_citation"},{"start_index":379,"end_index":394,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGBDYo91CM_eXz2-n9STe8aENqdQu2YhCM9sYR_nDZZqrIXjj3GyCsSzJNxEQH85jXcCWXpF0nrOUQdVLIGK_vOXGxtKLFzShVn1DDntUctw0NRE_XXcA-I6v3EUW6V","title":"","type":"url_citation"},{"start_index":379,"end_index":394,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGlmROx322xDNkGTGCFuMI_K_OFbc9eKba_JQaZhGcFuyIpJJ5lz5qWMqEs2T4HPSR4eLFCp8txaxSpll1DfzTJos1COzHp6-4AxPNvsRc64RujYmfkG9G62A==","title":"","type":"url_citation"},{"start_index":379,"end_index":394,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQH47oNIjKCMsb182uuTPl9MXNyUDlMeN__nT_ZxGiREkNAibfpuOBrfUTvpx2v1xWIpLvzxJ4HM9EWMvzKLCXn5L8XLIvaOkX-1Oj9RJsPD5U2mLqB4yngCLzVE-9LCfMXQUKcao8Xc-rvsh8r50x4AKC1QQ7fN5wCzdHDtLzLH3WALHmDLA1ZpyRPf14LdczgU","title":"","type":"url_citation"},{"start_index":484,"end_index":496,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQG2G6Jl57GPh_-pBVYQC319tBAQXtLplK6FmE_p66ahRwijdeGBMUoe02Gnirl6SJdCvGpITfAFBRAKhnCanYO36pq97sFChYvJS0Jik0DXr1MG8QcxmugvxU7kA4PMsWm7uYElrF3aQIhS","title":"","type":"url_citation"},{"start_index":484,"end_index":496,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGlmROx322xDNkGTGCFuMI_K_OFbc9eKba_JQaZhGcFuyIpJJ5lz5qWMqEs2T4HPSR4eLFCp8txaxSpll1DfzTJos1COzHp6-4AxPNvsRc64RujYmfkG9G62A==","title":"","type":"url_citation"},{"start_index":772,"end_index":781,"url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQE7sANvpY1xrT2GDFxe1Ur9A_tDfTK0rSp18fE9t6Ye7CIrDBzPp5WLUJOjg_ZPETmmmuXsTR8p7aTEfO_1o3YgxE9tu1zNseVbp7VD9B44XhEUFPwrmxG1nzMxrjnHpchrWih5D_k15vy8Tq4Eig==","title":"","type":"url_citation"}],"type":"text_annotation_delta"},"event_type":"step.delta"}
+
+        event: step.stop
+        data: {"index":1,"event_type":"step.stop"}
+
+        event: interaction.completed
+        data: {"interaction":{"id":"v1_ChdkM1VZYThuU0pLYWd5dE1QeU11MzhBMBIXZDNVWWE4blNKS2FneXRNUHlNdTM4QTA","status":"completed","usage":{"total_tokens":30115,"total_input_tokens":20422,"input_tokens_by_modality":[{"modality":"text","tokens":20422}],"total_cached_tokens":0,"total_output_tokens":744,"output_tokens_by_modality":[{"modality":"text","tokens":744}],"total_tool_use_tokens":3177,"total_thought_tokens":5772,"grounding_tool_count":[{"type":"google_search","count":2}],"initial_input_tokens":20422},"created":"2026-12-08T21:24:08Z","updated":"2026-12-08T21:24:08Z","object":"interaction","agent":"deep-research-preview-04-2026"},"event_type":"interaction.completed"}
+
+        event: done
+        data: [DONE]
+
+    headers:
+      Set-Cookie: test_set_cookie
+      content-length:
+      - '7109'
+      content-type:
+      - text/event-stream
+      date:
+      - Tue, 08 Dec 2026 21:24:10 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=3179
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-goog-api-key: test_google_genai_api_key
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

@@ -54,7 +54,7 @@ jobs:
           util_is_dev=false
           while IFS= read -r package; do
             [[ -z "$package" ]] && continue
-            version=$(./scripts/eachdist.py version --package "$package")
+            version=$(./scripts/version_utils.py version --package "$package")
             if [[ "$version" == *.dev ]]; then
               echo "Skipping ${package}: version still has .dev suffix (${version})"
               [[ "$package" == "opentelemetry-util-genai" ]] && util_is_dev=true
@@ -67,7 +67,7 @@ jobs:
             fi
             echo "Ready: ${package} v${version}"
             packages+=("$package")
-          done < <(./scripts/eachdist.py list-release-packages)
+          done < <(./scripts/version_utils.py list-release-packages)
 
           if [[ ${#packages[@]} -eq 0 ]]; then
             echo "No packages ready for release"
@@ -208,7 +208,7 @@ jobs:
           fi
 
           message="Post-release version bump and updates"
-          body="Regenerate instrumentation README, bump eachdist.ini and all package version.py files to the next \`.dev\` version, and move the instrumentations' \`opentelemetry-util-genai\` pin to that minor."
+          body="Regenerate instrumentation README, bump all package version.py files to the next \`.dev\` version, and move the instrumentations' \`opentelemetry-util-genai\` pin to that minor."
           branch="otelbot/bump-after-release-all-$(date +%Y%m%d)"
 
           git commit -a -m "$message"

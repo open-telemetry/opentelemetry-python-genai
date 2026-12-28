@@ -6,6 +6,14 @@ import unittest.mock
 
 from google.genai.models import AsyncModels, Models
 
+from opentelemetry.instrumentation.google_genai.generate_content import (
+    _ASYNC_MODEL_CALL_METHOD,
+    _ASYNC_STREAM_INNER_IS_COROUTINE,
+    _ASYNC_STREAM_MODEL_CALL_METHOD,
+    _SYNC_MODEL_CALL_METHOD,
+    _SYNC_STREAM_MODEL_CALL_METHOD,
+)
+
 from ..common.base import TestCase as CommonTestCaseBase
 from .util import convert_to_response, create_response
 
@@ -37,14 +45,22 @@ def _async_wrapper(mock_generate_content):
 
 # Helper used in "_install_mocks" below.
 def _async_stream_wrapper(mock_generate_content_stream):
-    async def _wrapped(*args, **kwargs):
-        async def _internal_generator():
-            for result in mock_generate_content_stream(*args, **kwargs):
-                yield result
+    if _ASYNC_STREAM_INNER_IS_COROUTINE:
 
-        return _internal_generator()
+        async def _wrapped(*args, **kwargs):
+            async def _internal_generator():
+                for result in mock_generate_content_stream(*args, **kwargs):
+                    yield result
 
-    return _wrapped
+            return _internal_generator()
+
+        return _wrapped
+
+    async def _wrapped_gen(*args, **kwargs):
+        for result in mock_generate_content_stream(*args, **kwargs):
+            yield result
+
+    return _wrapped_gen
 
 
 class TestCase(CommonTestCaseBase):
@@ -57,11 +73,17 @@ class TestCase(CommonTestCaseBase):
             raise unittest.SkipTest("Skipping testcase base.")
         self._generate_content_mock = None
         self._generate_content_stream_mock = None
-        self._original_generate_content = Models.generate_content
-        self._original_generate_content_stream = Models.generate_content_stream
-        self._original_async_generate_content = AsyncModels.generate_content
-        self._original_async_generate_content_stream = (
-            AsyncModels.generate_content_stream
+        self._original_generate_content = getattr(
+            Models, _SYNC_MODEL_CALL_METHOD
+        )
+        self._original_generate_content_stream = getattr(
+            Models, _SYNC_STREAM_MODEL_CALL_METHOD
+        )
+        self._original_async_generate_content = getattr(
+            AsyncModels, _ASYNC_MODEL_CALL_METHOD
+        )
+        self._original_async_generate_content_stream = getattr(
+            AsyncModels, _ASYNC_STREAM_MODEL_CALL_METHOD
         )
         self._responses = []
         self._response_index = 0
@@ -126,32 +148,53 @@ class TestCase(CommonTestCaseBase):
         output_wrapped_stream = _wrap_output_stream(
             self._generate_content_stream_mock
         )
-        Models.generate_content = output_wrapped
-        Models.generate_content_stream = output_wrapped_stream
-        AsyncModels.generate_content = _async_wrapper(output_wrapped)
-        AsyncModels.generate_content_stream = _async_stream_wrapper(
-            output_wrapped_stream
+        setattr(Models, _SYNC_MODEL_CALL_METHOD, output_wrapped)
+        setattr(Models, _SYNC_STREAM_MODEL_CALL_METHOD, output_wrapped_stream)
+        setattr(
+            AsyncModels,
+            _ASYNC_MODEL_CALL_METHOD,
+            _async_wrapper(output_wrapped),
+        )
+        setattr(
+            AsyncModels,
+            _ASYNC_STREAM_MODEL_CALL_METHOD,
+            _async_stream_wrapper(output_wrapped_stream),
         )
 
     def tearDown(self):
         super().tearDown()
         if self._generate_content_mock is None:
-            assert Models.generate_content == self._original_generate_content
             assert (
-                Models.generate_content_stream
+                getattr(Models, _SYNC_MODEL_CALL_METHOD)
+                == self._original_generate_content
+            )
+            assert (
+                getattr(Models, _SYNC_STREAM_MODEL_CALL_METHOD)
                 == self._original_generate_content_stream
             )
             assert (
-                AsyncModels.generate_content
+                getattr(AsyncModels, _ASYNC_MODEL_CALL_METHOD)
                 == self._original_async_generate_content
             )
             assert (
-                AsyncModels.generate_content_stream
+                getattr(AsyncModels, _ASYNC_STREAM_MODEL_CALL_METHOD)
                 == self._original_async_generate_content_stream
             )
-        Models.generate_content = self._original_generate_content
-        Models.generate_content_stream = self._original_generate_content_stream
-        AsyncModels.generate_content = self._original_async_generate_content
-        AsyncModels.generate_content_stream = (
-            self._original_async_generate_content_stream
+        setattr(
+            Models, _SYNC_MODEL_CALL_METHOD, self._original_generate_content
+        )
+        setattr(
+            Models,
+            _SYNC_STREAM_MODEL_CALL_METHOD,
+            self._original_generate_content_stream,
+        )
+        setattr(
+            AsyncModels,
+            _ASYNC_MODEL_CALL_METHOD,
+            self._original_async_generate_content,
+        )
+        setattr(
+            AsyncModels,
+            _ASYNC_STREAM_MODEL_CALL_METHOD,
+            self._original_async_generate_content_stream,
         )

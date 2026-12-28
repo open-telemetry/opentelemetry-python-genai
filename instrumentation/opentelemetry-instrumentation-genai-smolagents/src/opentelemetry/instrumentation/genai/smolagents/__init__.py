@@ -34,11 +34,11 @@ Configuration
 -------------
 
 Message content capture can be configured by setting the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT``. Supported values are
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``. Supported values are
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, and ``SPAN_AND_EVENT``.
 
 Captured content can be forwarded to external storage with a completion hook.
-Set ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` (with
+Set ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` (with
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH``), or pass one programmatically
 via ``instrument(completion_hook=...)`` which takes precedence over the
 environment variable.
@@ -64,6 +64,7 @@ from opentelemetry.util.genai.handler import TelemetryHandler
 
 from .package import _instruments
 from .patch import (
+    agent_finalize_step,
     agent_run,
     model_generate,
     model_generate_stream,
@@ -117,6 +118,7 @@ class SmolagentsInstrumentor(BaseInstrumentor):
     # only ``_instrument`` / ``_uninstrument`` rebind.
     _wrapped_generate_classes: list[type] = []
     _wrapped_generate_stream_classes: list[type] = []
+    _wrapped_agent_finalize_step = False
     _wrapped_agent_run = False
 
     def instrumentation_dependencies(self) -> Collection[str]:
@@ -145,6 +147,7 @@ class SmolagentsInstrumentor(BaseInstrumentor):
 
         self._wrapped_generate_classes = []
         self._wrapped_generate_stream_classes = []
+        self._wrapped_agent_finalize_step = False
         self._wrapped_agent_run = False
         try:
             for model_cls in _model_classes_defining("generate"):
@@ -162,6 +165,13 @@ class SmolagentsInstrumentor(BaseInstrumentor):
                     model_generate_stream(handler),
                 )
                 self._wrapped_generate_stream_classes.append(model_cls)
+
+            wrap_function_wrapper(
+                "smolagents",
+                "MultiStepAgent._finalize_step",
+                agent_finalize_step,
+            )
+            self._wrapped_agent_finalize_step = True
 
             # TODO: emit a span per agent step once the semantic conventions
             # define an operation for one iteration of a reason-and-act loop.
@@ -188,6 +198,10 @@ class SmolagentsInstrumentor(BaseInstrumentor):
         for model_cls in self._wrapped_generate_stream_classes:
             unwrap(model_cls, "generate_stream")
         self._wrapped_generate_stream_classes = []
+
+        if self._wrapped_agent_finalize_step:
+            unwrap(smolagents.MultiStepAgent, "_finalize_step")
+            self._wrapped_agent_finalize_step = False
 
         if self._wrapped_agent_run:
             unwrap(smolagents.MultiStepAgent, "run")

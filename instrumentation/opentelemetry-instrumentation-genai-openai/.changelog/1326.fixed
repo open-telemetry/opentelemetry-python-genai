@@ -1,0 +1,1 @@
+Record OpenAI Responses reasoning output items that omit `status` by falling back to the response status and `incomplete_details.reason`.

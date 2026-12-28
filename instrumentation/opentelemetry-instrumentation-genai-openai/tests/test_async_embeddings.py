@@ -3,8 +3,11 @@
 
 """Unit tests for OpenAI Async Embeddings API instrumentation."""
 
+from unittest import mock
+
 import pytest
 from openai import AsyncOpenAI, NotFoundError
+from openai._legacy_response import LegacyAPIResponse
 
 from opentelemetry.semconv._incubating.attributes import (
     error_attributes as ErrorAttributes,
@@ -12,7 +15,6 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.util.genai.utils import is_experimental_mode
 
 from .test_utils import (
@@ -203,22 +205,31 @@ async def test_async_embeddings_error_handling(
 
 @pytest.mark.asyncio
 @pytest.mark.vcr()
+@pytest.mark.parametrize(
+    "raw", [False, True], ids=["create", "with_raw_response"]
+)
 async def test_async_embeddings_token_metrics(
     span_exporter,
     metric_reader,
     async_openai_client,
     instrument_no_content,
     vcr,
+    raw,
 ):
     """Test that token usage metrics are correctly recorded for async embeddings"""
     latest_experimental_enabled = is_experimental_mode()
     input_text = "This is a test for async embeddings token metrics"
 
+    embeddings = async_openai_client.embeddings
+    if raw:
+        embeddings = embeddings.with_raw_response
     with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
-        response = await async_openai_client.embeddings.create(
+        response = await embeddings.create(
             model=DEFAULT_EMBEDDING_MODEL,
             input=input_text,
         )
+    if raw:
+        response = response.parse()
 
     # Verify spans
     spans = span_exporter.get_finished_spans()
@@ -241,23 +252,13 @@ async def test_async_embeddings_token_metrics(
         (
             m
             for m in metric_data
-            if m.name == gen_ai_metrics.GEN_AI_CLIENT_TOKEN_USAGE
+            if m.name == "gen_ai.client.embeddings.operation.input_tokens"
         ),
         None,
     )
     assert token_metric is not None
 
-    # Find the input token data point
-    input_token_point = None
-    for point in token_metric.data.data_points:
-        if (
-            point.attributes[GenAIAttributes.GEN_AI_TOKEN_TYPE]
-            == GenAIAttributes.GenAiTokenTypeValues.INPUT.value
-        ):
-            input_token_point = point
-            break
-
-    assert input_token_point is not None, "Input token metric not found"
+    (input_token_point,) = token_metric.data.data_points
 
     # Verify the token counts match what was reported in the response
     assert input_token_point.sum == response.usage.prompt_tokens
@@ -302,3 +303,52 @@ async def test_async_embeddings_with_encoding_format(
         in spans[0].attributes
     )
     assert isinstance(response.data[0].embedding, str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cassette, extra_kwargs",
+    [
+        ("test_async_embeddings_no_content.yaml", {}),
+        (
+            "test_async_embeddings_with_encoding_format.yaml",
+            {"encoding_format": "base64"},
+        ),
+    ],
+    ids=["float", "base64"],
+)
+async def test_async_embeddings_with_raw_response_without_parse(
+    span_exporter,
+    async_openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    extra_kwargs,
+):
+    """Recorded when the caller only reads headers, without running parse()."""
+    with (
+        vcr.use_cassette(cassette),
+        mock.patch.object(LegacyAPIResponse, "parse", autospec=True) as parse,
+    ):
+        raw_response = (
+            await async_openai_client.embeddings.with_raw_response.create(
+                model=DEFAULT_EMBEDDING_MODEL,
+                input="This is a test for async embeddings",
+                **extra_kwargs,
+            )
+        )
+        assert raw_response.headers
+    parse.assert_not_called()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_embedding_attributes(
+        span,
+        DEFAULT_EMBEDDING_MODEL,
+        is_experimental_mode(),
+        raw_response.parse(),
+    )
+    # The helper skips the dimension check when the attribute is missing.
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 1536
+    )

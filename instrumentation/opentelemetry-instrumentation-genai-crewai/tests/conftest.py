@@ -30,3 +30,20 @@ def instrument_crewai(
         meter_provider=meter_provider,
     ) as instrumentor:
         yield instrumentor
+
+
+@pytest.fixture
+def instrument_crewai_with_content(
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> Iterator[CrewAIInstrumentor]:
+    """Instrument CrewAI and capture content on spans."""
+    with instrument(
+        CrewAIInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ) as instrumentor:
+        yield instrumentor

@@ -1,0 +1,1 @@
+Stop failing `interactions.create` and `interactions.get` calls on a text block without text when content capture is on.

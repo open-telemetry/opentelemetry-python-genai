@@ -37,7 +37,7 @@ Many LLM platforms support the OpenAI SDK. This means systems such as the follow
    * - `Groq <https://console.groq.com/docs/openai>`_
      - ``groq``
    * - `MistralAI <https://docs.mistral.ai/api/>`_
-     - ``mistral_ai``
+     - ``mistral``
 
 Installation
 ------------
@@ -67,9 +67,10 @@ You can also optionally capture prompts and completions as log events.
 
 Fetching a stored response with ``client.responses.retrieve(...)`` performs no
 inference, so it is reported as a ``fetch_response`` operation rather than as an
-inference call. Its span carries the fetched response's identifier, model,
-status, and finish reasons, but no token usage — those counts belong to the
-operation that originally generated the response.
+inference call. The span includes the response identifier, model, status,
+finish reasons, and any token counts returned by the provider. Those counts
+describe the original generation, so fetches don't record token usage
+metrics.
 
 Make sure to configure OpenTelemetry tracing, logging, and events to capture all telemetry emitted by the instrumentation.
 
@@ -107,7 +108,7 @@ Enabling message content
 
 Message content such as the contents of the prompt, completion, function arguments and return values
 are not captured by default. To capture message content, set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of the following values:
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of the following values:
 
 - ``span_only`` - capture content on *span* attributes.
 - ``event_only`` - capture content on *event* attributes.
@@ -132,7 +133,7 @@ Uploading prompts and completions
 
 To enable the built-in upload hook, set:
 
-- ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload``
+- ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload``
 - ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to an ``fsspec``-compatible URI/path
   (e.g. ``/path/to/prompts`` or ``gs://my_bucket``).
 

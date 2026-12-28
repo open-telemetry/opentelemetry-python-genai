@@ -55,12 +55,23 @@ jobs:
           enable-cache: true
           cache-suffix: ${{ matrix.tox_env }}
 
-      - name: Read pinned weaver version
-        if: ${{ matrix.needs_weaver }}
+      - name: Read pinned versions
         id: versions
         run: |
           # shellcheck disable=SC2002
-          cat versions.env | grep -E '^WEAVER_VERSION=' >> "$GITHUB_OUTPUT"
+          cat versions.env | grep -E '^(WEAVER_VERSION|SEMCONV_GENAI_REF)=' >> "$GITHUB_OUTPUT"
+
+      # Tests validate content against the semconv-genai JSON schemas.
+      - name: Cache semconv-genai registry
+        id: semconv-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/otel-conformance/semconv
+          key: semconv-genai-${{ runner.os }}-${{ steps.versions.outputs.SEMCONV_GENAI_REF }}-${{ hashFiles('util/opentelemetry-test-util-genai/src/opentelemetry/test_util_genai/_setup_weaver.py') }}
+
+      - name: Fetch semconv-genai registry
+        if: ${{ steps.semconv-cache.outputs.cache-hit != 'true' }}
+        run: python util/opentelemetry-test-util-genai/src/opentelemetry/test_util_genai/_setup_weaver.py
 
       - name: Install weaver ${{ steps.versions.outputs.WEAVER_VERSION }}
         if: ${{ matrix.needs_weaver }}

@@ -78,6 +78,13 @@ class _FakeSyncStream:
         if self._close_error is not None:
             raise self._close_error
 
+    # Like the SDK's ``Stream``, closes on exit.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
 
 class _FakeAsyncStream:
     def __init__(
@@ -110,6 +117,13 @@ class _FakeAsyncStream:
         self.close_calls += 1
         if self._close_error is not None:
             raise self._close_error
+
+    # Like the SDK's ``AsyncStream``, closes on exit.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def get_final_message(self):
         return self.final_message

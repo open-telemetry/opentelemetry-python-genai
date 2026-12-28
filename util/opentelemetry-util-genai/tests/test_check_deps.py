@@ -184,6 +184,80 @@ class TestCheckInstrumentsMatch(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("does not match", errors[0])
 
+    def test_instrumentation_without_instruments_extra_fails(self):
+        instr_dir = (
+            Path(self.temp_dir.name)
+            / "instrumentation"
+            / "opentelemetry-instrumentation-genai-empty"
+        )
+        (instr_dir / "src").mkdir(parents=True)
+        errors = check_instruments_match(instr_dir, {"project": {}})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("must declare a non-empty", errors[0])
+
+    def test_instrumentation_with_empty_instruments_extra_fails(self):
+        instr_dir = (
+            Path(self.temp_dir.name)
+            / "instrumentation"
+            / "opentelemetry-instrumentation-genai-empty"
+        )
+        src_dir = instr_dir / "src" / "pkg"
+        src_dir.mkdir(parents=True)
+        (src_dir / "package.py").write_text(
+            "_instruments = ()\n", encoding="utf-8"
+        )
+        pyproject = {"project": {"optional-dependencies": {"instruments": []}}}
+        errors = check_instruments_match(instr_dir, pyproject)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("must declare a non-empty", errors[0])
+
+    def test_instrumentation_with_instruments_any_passes(self):
+        instr_dir = (
+            Path(self.temp_dir.name)
+            / "instrumentation"
+            / "opentelemetry-instrumentation-genai-any"
+        )
+        src_dir = instr_dir / "src" / "pkg"
+        src_dir.mkdir(parents=True)
+        (src_dir / "package.py").write_text(
+            '_instruments = ("some-pkg >= 1.0.0, < 2",)\n',
+            encoding="utf-8",
+        )
+        pyproject = {
+            "project": {
+                "optional-dependencies": {
+                    "instruments-any": ["some-pkg >= 1.0.0, < 2"]
+                }
+            }
+        }
+        self.assertEqual(check_instruments_match(instr_dir, pyproject), [])
+
+    def test_instrumentation_with_unbounded_instruments_any_fails(self):
+        instr_dir = (
+            Path(self.temp_dir.name)
+            / "instrumentation"
+            / "opentelemetry-instrumentation-genai-any"
+        )
+        (instr_dir / "src").mkdir(parents=True)
+        pyproject = {
+            "project": {
+                "optional-dependencies": {"instruments-any": ["some-pkg"]}
+            }
+        }
+        errors = check_instruments_match(instr_dir, pyproject)
+        self.assertEqual(len(errors), 2)
+        self.assertIn("missing a lower bound", errors[0])
+        self.assertIn("missing an upper bound", errors[1])
+
+    def test_util_without_instruments_extra_passes(self):
+        util_dir = (
+            Path(self.temp_dir.name) / "util" / "opentelemetry-util-genai"
+        )
+        (util_dir / "src").mkdir(parents=True)
+        self.assertEqual(
+            check_instruments_match(util_dir, {"project": {}}), []
+        )
+
 
 class TestCheckLatestRequirements(unittest.TestCase):
     def setUp(self):
