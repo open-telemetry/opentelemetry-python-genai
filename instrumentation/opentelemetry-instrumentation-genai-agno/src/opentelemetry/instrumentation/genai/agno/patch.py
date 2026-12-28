@@ -87,6 +87,9 @@ from opentelemetry.instrumentation.genai.agno.utils import (
     safe_int,
 )
 from opentelemetry.instrumentation.utils import unwrap
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
     ErrorTypeValues,
 )
@@ -128,6 +131,7 @@ _AGNO_TOOLS_MODULE = "agno.tools.function"
 _FUNCTION_CALL_CLASS = "FunctionCall"
 _AGNO_WORKFLOW_MODULE = "agno.workflow.workflow"
 _WORKFLOW_CLASS = "Workflow"
+_INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
 _AGNO_KNOWLEDGE_MODULE = "agno.knowledge.knowledge"
 _KNOWLEDGE_CLASS = "Knowledge"
 _AGNO_MODELS_MODULE = "agno.models.base"
@@ -778,9 +782,8 @@ def _set_invocation_input(
         if input_val is not None:
             content_str = _extract_input_content(
                 input_val,
-                treat_message_dict=not isinstance(
-                    invocation, WorkflowInvocation
-                ),
+                treat_message_dict=invocation.operation_name
+                != _INVOKE_WORKFLOW,
             )
             invocation.input_messages = [
                 InputMessage(
@@ -890,8 +893,9 @@ def _set_continue_invocation_input(
     if not capture_content:
         return
     messages: list[InputMessage] = []
+    is_agent = invocation.operation_name != _INVOKE_WORKFLOW
 
-    if isinstance(invocation, LocalAgentInvocation):
+    if is_agent:
         # In Agno agents, tool results can be passed as:
         # - updated_tools: list of ToolExecution objects or dicts
         # - requirements: list of RunRequirement objects containing tool_execution
@@ -949,9 +953,7 @@ def _set_continue_invocation_input(
             )
 
     input_val = (
-        get_argument("input", wrapped, args, kwargs)
-        if isinstance(invocation, LocalAgentInvocation)
-        else None
+        get_argument("input", wrapped, args, kwargs) if is_agent else None
     )
     if input_val is not None:
         content_str = _extract_input_content(input_val)
@@ -965,7 +967,7 @@ def _set_continue_invocation_input(
 
     invocation.input_messages = messages
 
-    if isinstance(invocation, LocalAgentInvocation):
+    if is_agent:
         instructions_val = get_argument(
             "additional_instructions", wrapped, args, kwargs
         )

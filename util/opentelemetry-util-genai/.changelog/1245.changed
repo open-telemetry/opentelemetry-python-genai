@@ -1,0 +1,1 @@
+Make `WorkflowInvocation` an alias of `LocalAgentInvocation` and add a read-only `operation_name` property to invocations; tell workflows from agents by `operation_name` (`invoke_workflow` or `invoke_agent`).
