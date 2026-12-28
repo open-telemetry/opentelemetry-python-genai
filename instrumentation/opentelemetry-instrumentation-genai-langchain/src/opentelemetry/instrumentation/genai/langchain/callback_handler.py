@@ -874,8 +874,28 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._record_text_completion(llm_invocation, response)
         else:
             self._record_response(llm_invocation, response)
+        self._record_agent_inference_usage(
+            llm_invocation, run_id, parent_run_id
+        )
         llm_invocation.stop()
         self._invocation_manager.delete_invocation_state(run_id=run_id)
+
+    def _record_agent_inference_usage(
+        self,
+        llm_invocation: InferenceInvocation,
+        run_id: UUID,
+        parent_run_id: UUID | None,
+    ) -> None:
+        resolved_parent = (
+            parent_run_id
+            if parent_run_id is not None
+            else self._invocation_manager.get_parent_run_id(run_id)
+        )
+        self._invocation_manager.record_agent_usage(
+            resolved_parent,
+            llm_invocation.input_tokens,
+            llm_invocation.output_tokens,
+        )
 
     def _record_response(
         self,
@@ -1132,6 +1152,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     missing_finish_reason="interrupted"
                     if isinstance(error, GeneratorExit)
                     else "error",
+                )
+                self._record_agent_inference_usage(
+                    llm_invocation, run_id, parent_run_id
                 )
         # LangChain reports a stream closed by the caller as an error.
         if isinstance(error, GeneratorExit):

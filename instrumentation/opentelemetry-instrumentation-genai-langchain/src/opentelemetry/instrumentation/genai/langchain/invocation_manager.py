@@ -104,26 +104,67 @@ class _InvocationManager:
             current = self.get_parent_run_id(current)
         return None
 
+    def _find_enclosing_agent(
+        self, parent_run_id: UUID | None
+    ) -> LocalAgentInvocation | None:
+        current = parent_run_id
+        while current is not None:
+            invocation = self.get_invocation(current)
+            if _is_agent(invocation):
+                return invocation
+            if isinstance(
+                invocation,
+                (InferenceInvocation, ToolInvocation, RetrievalInvocation),
+            ):
+                return None
+            current = self.get_parent_run_id(current)
+        return None
+
     def record_agent_call(
         self, parent_run_id: UUID | None, *, tool_call: bool = False
     ) -> None:
         with self._call_count_lock:
-            current = parent_run_id
-            while current is not None:
-                invocation = self.get_invocation(current)
-                if _is_agent(invocation):
-                    if tool_call:
-                        if invocation.tool_calls is not None:
-                            invocation.tool_calls += 1
-                    elif invocation.inference_calls is not None:
-                        invocation.inference_calls += 1
-                    return
-                if isinstance(
-                    invocation,
-                    (InferenceInvocation, ToolInvocation, RetrievalInvocation),
-                ):
-                    return
-                current = self.get_parent_run_id(current)
+            invocation = self._find_enclosing_agent(parent_run_id)
+            if invocation is None:
+                return
+            if tool_call:
+                if invocation.tool_calls is not None:
+                    invocation.tool_calls += 1
+            elif invocation.inference_calls is not None:
+                invocation.inference_calls += 1
+
+    def record_agent_usage(
+        self,
+        parent_run_id: UUID | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None:
+        if input_tokens is None and output_tokens is None:
+            return
+        with self._call_count_lock:
+            invocation = self._find_enclosing_agent(parent_run_id)
+            if invocation is None or invocation.inference_calls is None:
+                return
+            if isinstance(input_tokens, int) and not isinstance(
+                input_tokens, bool
+            ):
+                prev_in = (
+                    invocation.input_tokens
+                    if isinstance(invocation.input_tokens, int)
+                    and not isinstance(invocation.input_tokens, bool)
+                    else 0
+                )
+                invocation.input_tokens = prev_in + input_tokens
+            if isinstance(output_tokens, int) and not isinstance(
+                output_tokens, bool
+            ):
+                prev_out = (
+                    invocation.output_tokens
+                    if isinstance(invocation.output_tokens, int)
+                    and not isinstance(invocation.output_tokens, bool)
+                    else 0
+                )
+                invocation.output_tokens = prev_out + output_tokens
 
     def set_prompt_context(
         self, run_id: UUID, prompt_context: _PromptContext

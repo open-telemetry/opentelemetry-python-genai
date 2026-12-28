@@ -361,3 +361,104 @@ async def test_native_agent_partial_call_counts(
     _assert_agent_counts(
         metric_reader, {"partial-agent": (1, int(ending == "cancel"))}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_agent_records_summed_token_usage(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    inputs = {"messages": [("user", "hi")]}
+    nested_model = FakeChatModel(
+        responses=[
+            AIMessage(
+                content="nested answer",
+                usage_metadata={
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150,
+                },
+            )
+        ],
+        model_name="tool-model",
+    )
+
+    @tool
+    def nested_call() -> str:
+        """Invoke a nested model inside a tool boundary."""
+        nested_model.invoke("hi")
+        return "42"
+
+    async def anested_call() -> str:
+        await nested_model.ainvoke("hi")
+        return "42"
+
+    dispatch = StructuredTool.from_function(
+        func=nested_call.func,
+        coroutine=anested_call,
+        name="nested_call",
+        description="Invoke a nested model inside a tool boundary.",
+    )
+    outer = create_react_agent(
+        FakeChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "nested_call", "args": {}, "id": "1"}
+                    ],
+                    usage_metadata={
+                        "input_tokens": 12,
+                        "output_tokens": 5,
+                        "total_tokens": 17,
+                    },
+                ),
+                AIMessage(
+                    content="done",
+                    usage_metadata={
+                        "input_tokens": 20,
+                        "output_tokens": 8,
+                        "total_tokens": 28,
+                    },
+                ),
+            ]
+        ),
+        [dispatch],
+        name="usage-agent",
+    )
+
+    await _invoke(outer, inputs, asynchronous)
+
+    agent_span = finished_span(span_exporter, "invoke_agent usage-agent")
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS]
+        == 32
+    )
+    assert (
+        agent_span.attributes[gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS]
+        == 13
+    )
+
+
+def test_native_agent_omits_token_usage_when_unavailable(
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    agent = create_react_agent(
+        FakeChatModel(responses=[AIMessage(content="done")]),
+        [],
+        name="no-usage-agent",
+    )
+    agent.invoke({"messages": [("user", "hi")]})
+
+    agent_span = finished_span(span_exporter, "invoke_agent no-usage-agent")
+    assert (
+        gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS
+        not in agent_span.attributes
+    )
+    assert (
+        gen_ai_attributes.GEN_AI_USAGE_OUTPUT_TOKENS
+        not in agent_span.attributes
+    )
