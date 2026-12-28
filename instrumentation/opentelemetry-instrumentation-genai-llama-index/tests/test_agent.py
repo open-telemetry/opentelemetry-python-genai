@@ -19,14 +19,18 @@ from llama_index.core.agent.workflow import (
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatResponse,
+    CompletionResponse,
+    CompletionResponseGen,
     DocumentBlock,
     ImageBlock,
+    LLMMetadata,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
+from llama_index.core.llms.custom import CustomLLM
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -1859,3 +1863,289 @@ def test_open_span_lookup_holds_the_handler_lock() -> None:
     assert handler._is_open_tool(cast(Any, object())) is False
     assert handler.open_spans.locked_during_iteration is True
     assert handler.lock.locked() is False
+
+
+def _agent_call_counts(
+    metric_reader,
+) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+    data = metric_reader.get_metrics_data()
+    inferences: dict[str, list[float]] = {}
+    tools: dict[str, list[float]] = {}
+    targets = {
+        "gen_ai.invoke_agent.inference_calls": inferences,
+        "gen_ai.invoke_agent.tool_calls": tools,
+    }
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                bucket = targets.get(metric.name)
+                if bucket is None:
+                    continue
+                for point in metric.data.data_points:
+                    assert (
+                        point.attributes[GenAIAttributes.GEN_AI_OPERATION_NAME]
+                        == "invoke_agent"
+                    )
+                    agent_name = str(
+                        point.attributes[GenAIAttributes.GEN_AI_AGENT_NAME]
+                    )
+                    bucket.setdefault(agent_name, []).append(point.sum)
+    return inferences, tools
+
+
+def _mock_llm(response_generator) -> MockFunctionCallingLLM:
+    return MockFunctionCallingLLM(
+        is_chat_model=True,
+        response_generator=response_generator,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_records_inference_and_tool_call_counts(
+    instrument_llama_index,
+    metric_reader,
+    streaming: bool,
+) -> None:
+    async def weather(value: str) -> str:
+        return f"Sunny in {value}"
+
+    agent = FunctionAgent(
+        name="weather-agent",
+        llm=_mock_llm(_tool_then_answer("weather", "Paris")),
+        tools=[weather],
+        streaming=streaming,
+    )
+    direct = ReActAgent(
+        name="direct-agent",
+        llm=_mock_llm(
+            lambda _m, **_k: ChatMessage(
+                role="assistant", content="Thought: ok.\nAnswer: 4"
+            )
+        ),
+        streaming=False,
+    )
+    await agent.run(user_msg="Weather?")
+    await direct.run(user_msg="2 + 2")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"weather-agent": [2], "direct-agent": [1]}
+    assert tools == {"weather-agent": [1], "direct-agent": [0]}
+    assert instrument_llama_index._span_handler.open_spans == {}
+
+
+@pytest.mark.asyncio
+async def test_custom_llm_streaming_counts_inference_once(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    class _StreamingCustomLLM(CustomLLM):
+        @property
+        def metadata(self) -> LLMMetadata:
+            return LLMMetadata(model_name="custom-stream")
+
+        def complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            return CompletionResponse(text="Thought: ok.\nAnswer: 4")
+
+        def stream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponseGen:
+            yield CompletionResponse(
+                text="Thought: ok.\nAnswer: 4", delta="Thought: ok.\nAnswer: 4"
+            )
+
+    agent = ReActAgent(
+        name="custom-stream-agent",
+        llm=_StreamingCustomLLM(),
+        streaming=True,
+    )
+    await agent.run(user_msg="2 + 2")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"custom-stream-agent": [1]}
+    assert tools == {"custom-stream-agent": [0]}
+
+
+@pytest.mark.asyncio
+async def test_agent_counts_failed_inference_and_tool_calls(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    async def failing_tool(value: str) -> str:
+        raise RuntimeError(f"boom: {value}")
+
+    async def amake_error_output(_raw: Any) -> ToolOutput:
+        return ToolOutput(
+            content="Service unavailable",
+            tool_name="err_tool",
+            raw_input={"value": "x"},
+            raw_output=None,
+            is_error=True,
+        )
+
+    def raise_llm(_messages, **_kwargs):
+        raise RuntimeError("llm failure")
+
+    with pytest.raises(RuntimeError, match="llm failure"):
+        await FunctionAgent(
+            name="failing-llm",
+            llm=_mock_llm(raise_llm),
+            streaming=False,
+        ).run(user_msg="Hi")
+
+    await FunctionAgent(
+        name="failing-tool",
+        llm=_mock_llm(_tool_then_answer("failing_tool", "x")),
+        tools=[failing_tool],
+        streaming=False,
+    ).run(user_msg="Run")
+
+    err_tool = FunctionTool.from_defaults(
+        lambda value: value,
+        name="err_tool",
+        description="Returns an error ToolOutput.",
+        async_callback=amake_error_output,
+    )
+    await FunctionAgent(
+        name="tool-result-error",
+        llm=_mock_llm(_tool_then_answer("err_tool", "x")),
+        tools=[err_tool],
+        streaming=False,
+    ).run(user_msg="Run")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {
+        "failing-llm": [1],
+        "failing-tool": [2],
+        "tool-result-error": [2],
+    }
+    assert tools == {
+        "failing-llm": [0],
+        "failing-tool": [1],
+        "tool-result-error": [1],
+    }
+
+
+@pytest.mark.asyncio
+async def test_workflow_handoff_and_nested_agent_scope_call_counts(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    router = FunctionAgent(
+        name="router-agent",
+        description="Routes requests.",
+        llm=_mock_llm(
+            lambda _m, **_k: ChatMessage(
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(
+                        tool_call_id="handoff-1",
+                        tool_name="handoff",
+                        tool_kwargs={
+                            "to_agent": "worker-agent",
+                            "reason": "delegate",
+                        },
+                    )
+                ],
+            )
+        ),
+        streaming=False,
+    )
+    worker = ReActAgent(
+        name="worker-agent",
+        description="Answers requests.",
+        llm=_mock_llm(
+            lambda _m, **_k: ChatMessage(
+                role="assistant", content="Thought: done.\nAnswer: ok"
+            )
+        ),
+        streaming=False,
+    )
+    await AgentWorkflow(
+        agents=[router, worker], root_agent="router-agent"
+    ).run(user_msg="Handle this")
+
+    sub_agent = ReActAgent(
+        name="sub-agent",
+        llm=_mock_llm(
+            lambda _m, **_k: ChatMessage(
+                role="assistant", content="Thought: sub.\nAnswer: sub-done"
+            )
+        ),
+        streaming=False,
+    )
+    tool_llm = _mock_llm(
+        lambda _m, **_k: ChatMessage(role="assistant", content="helper-output")
+    )
+
+    async def delegate_tool(value: str) -> str:
+        await tool_llm.achat([ChatMessage(role="user", content=value)])
+        return str(await sub_agent.run(user_msg=value))
+
+    outer = FunctionAgent(
+        name="outer-agent",
+        llm=_mock_llm(_tool_then_answer("delegate_tool", "hello")),
+        tools=[delegate_tool],
+        streaming=False,
+    )
+    await outer.run(user_msg="Delegate")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {
+        "router-agent": [1],
+        "worker-agent": [1],
+        "outer-agent": [2],
+        "sub-agent": [1],
+    }
+    assert tools == {
+        "router-agent": [1],
+        "worker-agent": [0],
+        "outer-agent": [1],
+        "sub-agent": [0],
+    }
+
+
+@pytest.mark.asyncio
+async def test_early_stopping_generate_counts_final_inference_call(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    async def noop(value: str) -> str:
+        return value
+
+    loop_resp = lambda _m, **_k: ChatMessage(
+        role="assistant",
+        blocks=[
+            ToolCallBlock(
+                tool_call_id="call-1",
+                tool_name="noop",
+                tool_kwargs={"value": "x"},
+            )
+        ],
+    )
+    standalone = FunctionAgent(
+        name="early-stop-agent",
+        llm=_mock_llm(loop_resp),
+        tools=[noop],
+        streaming=False,
+    )
+    await standalone.run(
+        user_msg="Loop", max_iterations=1, early_stopping_method="generate"
+    )
+
+    member = FunctionAgent(
+        name="wf-early-stop",
+        description="Loops on a tool.",
+        llm=_mock_llm(loop_resp),
+        tools=[noop],
+        streaming=False,
+    )
+    await AgentWorkflow(agents=[member], root_agent="wf-early-stop").run(
+        user_msg="Loop", max_iterations=1, early_stopping_method="generate"
+    )
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"early-stop-agent": [2], "wf-early-stop": [2]}
+    assert tools == {"early-stop-agent": [0], "wf-early-stop": [0]}
