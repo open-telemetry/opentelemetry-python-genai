@@ -839,11 +839,15 @@ _CHAT_ANSWER = {
     indirect=True,
     ids=["without-content", "with-content"],
 )
+@pytest.mark.parametrize(
+    "path", ["response", "stream", "early_close", "error"]
+)
 async def test_chat_custom_tool_calls(
     span_exporter: InMemorySpanExporter,
     instrument_with_content: OpenAIInstrumentor,
     content_mode: tuple[bool, str],
     asynchronous: bool,
+    path: str,
 ) -> None:
     def assistant_message(call_id: str, text: str) -> dict:
         return {
@@ -857,26 +861,68 @@ async def test_chat_custom_tool_calls(
             ],
         }
 
-    choice = {
-        "index": 0,
-        "finish_reason": "tool_calls",
-        "message": assistant_message("call_2", "print(42)"),
-    }
-    handler = _json_handler({**_CHAT_ANSWER, "choices": [choice]})
+    streaming = path in ("stream", "early_close")
+    if streaming:
+        handler = _sse_handler(
+            [
+                {
+                    **_CHAT_ANSWER,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {"index": 0, "delta": delta, "finish_reason": reason}
+                    ],
+                }
+                for delta, reason in [({"content": "ok"}, None), ({}, "stop")]
+            ]
+        )
+    elif path == "error":
+        handler = _json_handler(
+            {"error": {"message": "Not found"}}, status=404
+        )
+    else:
+        choice = {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": assistant_message("call_2", "print(42)"),
+        }
+        handler = _json_handler({**_CHAT_ANSWER, "choices": [choice]})
     messages = [
         assistant_message("call_1", '{"value": 42}'),
         {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
     ]
+    kwargs = {
+        "model": DEFAULT_MODEL,
+        "messages": messages,
+        "stream": streaming,
+    }
     if asynchronous:
         async with _async_client(handler) as client:
-            await client.chat.completions.create(
-                model=DEFAULT_MODEL, messages=messages
-            )
+            if path == "error":
+                with pytest.raises(NotFoundError):
+                    await client.chat.completions.create(**kwargs)
+            elif streaming:
+                stream = await client.chat.completions.create(**kwargs)
+                assert (await anext(stream)).choices[0].delta.content == "ok"
+                if path == "early_close":
+                    await stream.close()
+                else:
+                    assert len([chunk async for chunk in stream]) == 1
+            else:
+                await client.chat.completions.create(**kwargs)
     else:
         with _client(handler) as client:
-            client.chat.completions.create(
-                model=DEFAULT_MODEL, messages=messages
-            )
+            if path == "error":
+                with pytest.raises(NotFoundError):
+                    client.chat.completions.create(**kwargs)
+            elif streaming:
+                stream = client.chat.completions.create(**kwargs)
+                assert next(stream).choices[0].delta.content == "ok"
+                if path == "early_close":
+                    stream.close()
+                else:
+                    assert len(list(stream)) == 1
+            else:
+                client.chat.completions.create(**kwargs)
 
     (span,) = span_exporter.get_finished_spans()
     inputs = GenAIAttributes.GEN_AI_INPUT_MESSAGES
@@ -886,17 +932,16 @@ async def test_chat_custom_tool_calls(
         assert outputs not in span.attributes
         return
 
-    for attribute, call_id, text in (
-        (inputs, "call_1", '{"value": 42}'),
-        (outputs, "call_2", "print(42)"),
-    ):
-        (part,) = span.attributes[attribute][0]["parts"]
-        assert part == {
-            "type": "tool_call",
-            "id": call_id,
-            "name": "code_exec",
-            "arguments": text,
-        }
+    (part,) = span.attributes[inputs][0]["parts"]
+    assert part == {
+        "type": "tool_call",
+        "id": "call_1",
+        "name": "code_exec",
+        "arguments": '{"value": 42}',
+    }
+    if path == "response":
+        (output,) = span.attributes[outputs][0]["parts"]
+        assert output == {**part, "id": "call_2", "arguments": "print(42)"}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
