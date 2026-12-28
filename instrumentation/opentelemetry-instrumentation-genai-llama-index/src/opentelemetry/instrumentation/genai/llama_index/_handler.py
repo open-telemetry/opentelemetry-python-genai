@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import inspect
 import logging
 import math
@@ -12,7 +14,7 @@ from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from mimetypes import guess_type
-from types import AsyncGeneratorType, FrameType, GeneratorType
+from types import AsyncGeneratorType, CoroutineType, FrameType, GeneratorType
 from typing import Any, TypeAlias, cast
 
 from llama_index.core.agent.workflow.base_agent import BaseWorkflowAgent
@@ -143,6 +145,64 @@ def _any_frame_on_current_stack(target_frames: set[FrameType]) -> bool:
         return False
     finally:
         del frame
+
+
+def _task_awaited_by_streams(running_streams: Sequence[Any]) -> bool:
+    try:
+        current_task = asyncio.current_task()
+    except RuntimeError:
+        return False
+    if current_task is None:
+        return False
+    stack: list[Any] = [
+        root
+        for stream in running_streams
+        if (root := getattr(stream, "ag_await", None)) is not None
+    ]
+    seen: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        oid = id(obj)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if obj is current_task:
+            return True
+        if isinstance(obj, asyncio.Task):
+            coro: Any = cast(Any, obj).get_coro()
+            if coro is not None:
+                stack.append(coro)
+        elif isinstance(obj, asyncio.Future):
+            children: Any = getattr(cast(Any, obj), "_children", None)
+            if children:
+                stack.extend(children)
+        elif isinstance(obj, CoroutineType):
+            if obj.cr_await is not None:
+                stack.append(obj.cr_await)
+        elif isinstance(obj, AsyncGeneratorType):
+            if obj.ag_await is not None:
+                stack.append(obj.ag_await)
+        elif isinstance(obj, GeneratorType):
+            yieldfrom: Any = getattr(cast(Any, obj), "gi_yieldfrom", None)
+            if yieldfrom is not None:
+                stack.append(yieldfrom)
+        elif type(obj).__name__ in {
+            "FutureIter",
+            "async_generator_asend",
+            "async_generator_athrow",
+        }:
+            for ref in gc.get_referents(obj):
+                if isinstance(
+                    ref,
+                    (
+                        asyncio.Future,
+                        AsyncGeneratorType,
+                        CoroutineType,
+                        GeneratorType,
+                    ),
+                ):
+                    stack.append(cast(Any, ref))
+    return False
 
 
 def _method_name(span_id: str) -> str:
@@ -870,11 +930,11 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         return any(adapter._invocation is invocation for adapter in adapters)
 
     def _has_running_llm_stream(self, owner: LocalAgentInvocation) -> bool:
-        """Return whether the current call stack is inside a deferred LLM stream.
+        """Return whether the current call belongs to a deferred LLM stream.
 
-        Checking frame membership on the current stack distinguishes deferred
-        delegation from an independent sibling task running while another
-        stream on the same agent is suspended at an ``await``.
+        Checks both the current call stack and any child asyncio task awaited
+        by a running stream so deferred delegation is deduplicated without
+        suppressing an independent sibling task while another stream awaits I/O.
 
         Must be called while holding ``self.lock``.
         """
@@ -883,6 +943,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             return False
         live: list[weakref.ReferenceType[Any]] = []
         running_frames: set[FrameType] = set()
+        running_streams: list[Any] = []
         for ref in refs:
             stream = ref()
             frame = _stream_frame(stream) if stream is not None else None
@@ -890,13 +951,16 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 live.append(ref)
                 if _stream_is_running(stream):
                     running_frames.add(frame)
+                    running_streams.append(stream)
         if live:
             self._active_llm_streams[owner] = live
         else:
             self._active_llm_streams.pop(owner, None)
         if not running_frames:
             return False
-        return _any_frame_on_current_stack(running_frames)
+        return _any_frame_on_current_stack(
+            running_frames
+        ) or _task_awaited_by_streams(running_streams)
 
     def _register_llm_stream(
         self, owner: LocalAgentInvocation, stream: Any

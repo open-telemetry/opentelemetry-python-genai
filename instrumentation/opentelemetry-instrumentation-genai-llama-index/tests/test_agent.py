@@ -2369,6 +2369,82 @@ async def test_overlapping_sibling_llm_call_counted_while_stream_awaits(
 
 
 @pytest.mark.asyncio
+async def test_deferred_stream_task_delegation_counts_inference_once(
+    instrument_llama_index,
+    metric_reader,
+) -> None:
+    class _TaskDelegatingStreamLLM(LLM):
+        @property
+        def metadata(self) -> LLMMetadata:
+            return LLMMetadata(model_name="task-stream", is_chat_model=True)
+
+        @llm_chat_callback()
+        def chat(self, messages, **kwargs: Any) -> ChatResponse:
+            return ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: delegated"
+                ),
+                delta="Thought: ok.\nAnswer: delegated",
+            )
+
+        @llm_chat_callback()
+        def stream_chat(self, messages, **kwargs: Any) -> ChatResponseGen:
+            raise NotImplementedError
+
+        @llm_chat_callback()
+        async def achat(self, messages, **kwargs: Any) -> ChatResponse:
+            await asyncio.sleep(0)
+            return ChatResponse(
+                message=ChatMessage(
+                    role="assistant", content="Thought: ok.\nAnswer: delegated"
+                ),
+                delta="Thought: ok.\nAnswer: delegated",
+            )
+
+        @llm_chat_callback()
+        async def astream_chat(
+            self, messages, **kwargs: Any
+        ) -> ChatResponseAsyncGen:
+            async def _gen() -> ChatResponseAsyncGen:
+                response = await asyncio.create_task(
+                    self.achat(messages, **kwargs)
+                )
+                yield response
+
+            return _gen()
+
+        def complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        def stream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponseGen:
+            raise NotImplementedError
+
+        async def acomplete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ) -> CompletionResponse:
+            raise NotImplementedError
+
+        async def astream_complete(
+            self, prompt: str, formatted: bool = False, **kwargs: Any
+        ):
+            raise NotImplementedError
+
+    await ReActAgent(
+        name="task-delegating-agent",
+        llm=_TaskDelegatingStreamLLM(),
+        streaming=True,
+    ).run(user_msg="Hello")
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {"task-delegating-agent": [1]}
+    assert tools == {"task-delegating-agent": [0]}
+
+
+@pytest.mark.asyncio
 async def test_streaming_failures_and_cancellation_count_inference_once(
     instrument_llama_index,
     metric_reader,
