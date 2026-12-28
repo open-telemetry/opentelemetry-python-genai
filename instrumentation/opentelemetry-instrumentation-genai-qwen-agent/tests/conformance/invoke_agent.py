@@ -17,7 +17,9 @@ from opentelemetry.instrumentation.genai.qwen_agent import (
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import Scenario
+from opentelemetry.test_util_genai.conformance import (
+    Scenario,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 
 
@@ -56,6 +58,8 @@ class InvokeAgentScenario(Scenario):
     expected_spans = {"invoke_agent": 2, "execute_tool": 2}
     expected_metrics = (
         "gen_ai.invoke_agent.duration",
+        "gen_ai.invoke_agent.inference_calls",
+        "gen_ai.invoke_agent.tool_calls",
         "gen_ai.execute_tool.duration",
     )
 
