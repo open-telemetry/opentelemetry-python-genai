@@ -903,10 +903,14 @@ def _workflow_review_input(
             "user_input",
             "selected_choices",
             "edited_output",
-            "rejection_feedback",
         )
         if (value := getattr(step, name, None)) is not None
     }
+    # Agno keeps rejection feedback if the reviewer later confirms the step.
+    if answers.get("confirmed") is False:
+        feedback = getattr(step, "rejection_feedback", None)
+        if feedback is not None:
+            answers["rejection_feedback"] = feedback
     return format_content(answers) if answers else None
 
 

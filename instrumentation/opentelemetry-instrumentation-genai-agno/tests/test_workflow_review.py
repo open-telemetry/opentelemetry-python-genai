@@ -123,10 +123,14 @@ async def test_explicit_review_answers(
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
+    "approved", [False, True], ids=["rejected", "approved-after-rejection"]
+)
+@pytest.mark.parametrize(
     "mode", ["NO_CONTENT", "EVENT_ONLY", "SPAN_ONLY", "SPAN_AND_EVENT"]
 )
-async def test_rejection_capture(
+async def test_confirmation_capture(
     mode,
+    approved,
     stream,
     use_async,
     tracer_provider,
@@ -135,22 +139,32 @@ async def test_rejection_capture(
     span_exporter,
     log_exporter,
 ):
-    from agno.run.workflow import RunStatus, WorkflowRunOutput
-    from agno.workflow.types import StepRequirement
+    from agno.db.in_memory import InMemoryDb
+    from agno.run.workflow import RunStatus
+    from agno.workflow.step import Step
+    from agno.workflow.types import HumanReview, StepInput, StepOutput
 
-    response = WorkflowRunOutput(
-        workflow_id="review",
-        status=RunStatus.paused,
-        paused_step_index=0,
-        step_requirements=[
-            StepRequirement(
-                step_id="private",
-                requires_confirmation=True,
-                confirmed=False,
-                rejection_feedback="sensitive review",
+    def execute(step_input: StepInput) -> StepOutput:
+        return StepOutput(content=step_input.input)
+
+    workflow = Workflow(
+        name="review",
+        db=InMemoryDb(),
+        steps=[
+            Step(
+                name="reviewed step",
+                executor=execute,
+                human_review=HumanReview(requires_confirmation=True),
             )
         ],
     )
+    response = workflow.run("workflow input")
+    assert response.status == RunStatus.paused
+    (requirement,) = response.step_requirements
+    requirement.reject("sensitive review")
+    if approved:
+        requirement.confirm()
+
     with instrument(
         AgnoInstrumentor(),
         tracer_provider=tracer_provider,
@@ -158,7 +172,6 @@ async def test_rejection_capture(
         logger_provider=logger_provider,
         content_capture=mode,
     ):
-        workflow = Workflow(name="review", steps=[])
         if use_async:
             result = await workflow.acontinue_run(response, stream=stream)
             if stream:
@@ -174,10 +187,10 @@ async def test_rejection_capture(
         assert message["role"] == "user"
         (part,) = message["parts"]
         assert part["type"] == "text"
-        assert json.loads(part["content"]) == {
-            "confirmed": False,
-            "rejection_feedback": "sensitive review",
-        }
+        expected = {"confirmed": approved}
+        if not approved:
+            expected["rejection_feedback"] = "sensitive review"
+        assert json.loads(part["content"]) == expected
     else:
         assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
         assert "sensitive review" not in str(span.attributes)
