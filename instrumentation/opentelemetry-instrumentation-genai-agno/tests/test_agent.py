@@ -2700,20 +2700,61 @@ def test_message_list_input_preserves_roles_and_parts(
     use_async: bool,
     stream: bool,
 ) -> None:
-    """Test Message and list[Message] inputs preserve roles and message parts."""
+    """Test Message and list[Message] inputs preserve roles, names, and parts."""
     from agno.models.message import Message
 
     agent = Agent(name="msg-list-agent", model=MockModel(id="mock-model"))
     message_list = [
-        Message(role="system", content="Be brief"),
-        Message(role="user", content="Hi"),
-        Message(role="assistant", content="Hello"),
-        Message(role="user", content="Weather?"),
+        Message(role="system", name="sys", content="Be brief"),
+        Message(role="user", name="alice", content="Weather?"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking forecast",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "NYC"}',
+                    },
+                }
+            ],
+            content="Calling weather tool",
+        ),
+        Message(
+            role="tool",
+            name="get_weather",
+            tool_call_id="call_1",
+            content="Sunny",
+        ),
     ]
-    single_message = Message(role="assistant", content="Prior turn")
+    single_message = Message(
+        role="assistant", name="helper", content="Prior turn"
+    )
     dict_message_list = [
-        {"role": "system", "content": "Rule"},
-        {"role": "user", "content": "Question"},
+        {"role": "system", "name": "policy", "content": "Rule"},
+        {
+            "role": "assistant",
+            "name": "bot",
+            "tool_calls": [
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": '{"key": "v"}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": "lookup",
+            "tool_call_id": "call_2",
+            "content": "val",
+        },
     ]
 
     _run_dict_inputs(
@@ -2730,24 +2771,121 @@ def test_message_list_input_preserves_roles_and_parts(
     assert len(spans) == 3
 
     list_msgs = spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    assert [
-        (m["role"], [p["content"] for p in m["parts"]]) for m in list_msgs
-    ] == [
-        ("system", ["Be brief"]),
-        ("user", ["Hi"]),
-        ("assistant", ["Hello"]),
-        ("user", ["Weather?"]),
-    ]
+    assert list_msgs == (
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be brief"},),
+        },
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": ({"type": "text", "content": "Weather?"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking forecast"},
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "NYC"},
+                },
+                {"type": "text", "content": "Calling weather tool"},
+            ),
+        },
+        {
+            "role": "tool",
+            "name": "get_weather",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_1",
+                    "response": "Sunny",
+                },
+            ),
+        },
+    )
 
     single_msgs = spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    assert len(single_msgs) == 1
-    assert single_msgs[0]["role"] == "assistant"
-    assert single_msgs[0]["parts"][0]["content"] == "Prior turn"
+    assert single_msgs == (
+        {
+            "role": "assistant",
+            "name": "helper",
+            "parts": ({"type": "text", "content": "Prior turn"},),
+        },
+    )
 
     dict_msgs = spans[2].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
-    assert [
-        (m["role"], [p["content"] for p in m["parts"]]) for m in dict_msgs
-    ] == [
-        ("system", ["Rule"]),
-        ("user", ["Question"]),
+    assert dict_msgs == (
+        {
+            "role": "system",
+            "name": "policy",
+            "parts": ({"type": "text", "content": "Rule"},),
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": (
+                {
+                    "type": "tool_call",
+                    "id": "call_2",
+                    "name": "lookup",
+                    "arguments": {"key": "v"},
+                },
+            ),
+        },
+        {
+            "role": "tool",
+            "name": "lookup",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_2",
+                    "response": "val",
+                },
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_message_list_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Message and list[Message] inputs are omitted when capture is disabled."""
+    from agno.models.message import Message
+
+    agent = Agent(name="msg-list-agent-nc", model=MockModel(id="mock-model"))
+    message_list = [
+        Message(role="system", name="sys", content="Secret system"),
+        Message(role="user", name="alice", content="Secret prompt"),
     ]
+    single_message = Message(
+        role="assistant", name="helper", content="Secret turn"
+    )
+    dict_message_list = [
+        {"role": "system", "name": "policy", "content": "Secret rule"},
+        {"role": "user", "name": "bob", "content": "Secret question"},
+    ]
+
+    _run_dict_inputs(
+        [
+            (agent, message_list),
+            (agent, single_message),
+            (agent, dict_message_list),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes

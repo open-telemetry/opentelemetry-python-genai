@@ -815,9 +815,9 @@ def _extract_input_messages(
                 pass
             else:
                 return format_model_input_messages([message])
-    content_str = _extract_input_content(
-        input_val, treat_message_dict=treat_message_dict
-    )
+    # Any Mapping reaching here already failed validation (or had detection
+    # disabled), so skip repeating Message.model_validate in the fallback.
+    content_str = _extract_input_content(input_val, treat_message_dict=False)
     if content_str or allow_empty_fallback:
         return [
             InputMessage(
