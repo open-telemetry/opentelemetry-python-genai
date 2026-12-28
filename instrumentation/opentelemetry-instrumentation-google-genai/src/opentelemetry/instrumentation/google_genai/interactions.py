@@ -1259,6 +1259,10 @@ class _FetchStreamMixin(_InteractionStreamMixin):
             return
         self._self_invocation.stop()
 
+    def _on_stream_error(self, error: BaseException) -> None:
+        self._record_response()
+        super()._on_stream_error(error)
+
 
 class FetchInteractionStreamWrapper(
     _FetchStreamMixin, SyncStreamWrapper[InteractionSSEEvent]
