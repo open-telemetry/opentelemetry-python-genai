@@ -1,0 +1,2 @@
+﻿Drop `gen_ai.provider.name` from LangChain retrieval spans (`on_retriever_start`) instead of populating it with `ls_vector_store_provider`
+([#1418](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1418))
