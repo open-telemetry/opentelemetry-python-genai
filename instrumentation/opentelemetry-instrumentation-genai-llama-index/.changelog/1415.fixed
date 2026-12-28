@@ -1,0 +1,1 @@
+Record LlamaIndex tool result messages as `tool_call_response` parts with their call ID.
