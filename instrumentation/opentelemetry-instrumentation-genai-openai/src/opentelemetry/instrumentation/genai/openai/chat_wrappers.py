@@ -112,6 +112,9 @@ class _ChatStreamMixin:
                     choice.index
                 ].finish_reason = choice.finish_reason
 
+            if not self._self_capture_content:
+                continue
+
             if choice.delta.content is not None:
                 self._self_choice_buffers[choice.index].append_text_content(
                     choice.delta.content

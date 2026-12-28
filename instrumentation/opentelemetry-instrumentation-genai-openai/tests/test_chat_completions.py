@@ -1394,6 +1394,77 @@ def test_chat_completion_streaming(
         )
 
 
+@pytest.mark.parametrize(
+    "cassette, prompt, expected",
+    [
+        ("test_chat_completion_streaming.yaml", USER_ONLY_PROMPT, None),
+        (
+            "test_chat_completion_streaming_refusal.yaml",
+            REFUSAL_PROMPT,
+            REFUSAL_TEXT,
+        ),
+    ],
+)
+def test_chat_completion_streaming_capture_off_drops_text_and_refusal(
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    prompt,
+    expected,
+):
+    with vcr.use_cassette(cassette):
+        response = openai_client.chat.completions.create(
+            model=DEFAULT_MODEL,
+            messages=prompt,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        streamed = ""
+        for chunk in response:
+            if chunk.choices:
+                delta = chunk.choices[0].delta
+                streamed += (delta.content or "") + (
+                    getattr(delta, "refusal", None) or ""
+                )
+
+    assert streamed
+    if expected is not None:
+        assert streamed == expected
+    (choice,) = response._self_choice_buffers
+    assert choice.text_content == []
+    assert choice.refusal == []
+    assert choice.tool_calls_buffers == []
+    (span,) = span_exporter.get_finished_spans()
+    assert "gen_ai.output.messages" not in span.attributes
+
+
+def test_chat_completion_streaming_captures_refusal(
+    span_exporter, openai_client, instrument_with_content, vcr
+):
+    with vcr.use_cassette("test_chat_completion_streaming_refusal.yaml"):
+        response = openai_client.chat.completions.create(
+            messages=REFUSAL_PROMPT,
+            model=DEFAULT_MODEL,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        streamed_refusal = ""
+        for chunk in response:
+            if chunk.choices:
+                streamed_refusal += (
+                    getattr(chunk.choices[0].delta, "refusal", None) or ""
+                )
+
+    assert streamed_refusal == REFUSAL_TEXT
+    (span,) = span_exporter.get_finished_spans()
+    assert_messages_attribute(
+        span.attributes["gen_ai.output.messages"],
+        format_simple_expected_output_message(REFUSAL_TEXT),
+    )
+
+
 def test_chat_completion_streaming_reports_reasoning_tokens(
     span_exporter, openai_client, instrument_no_content, vcr
 ):
@@ -2058,6 +2129,12 @@ def chat_completion_multiple_tools_streaming(
 
     # sanity check
     assert "tool_calls" == finish_reason
+
+    if not expect_content:
+        (choice,) = response._self_choice_buffers
+        assert choice.text_content == []
+        assert choice.refusal == []
+        assert choice.tool_calls_buffers == []
 
     spans = span_exporter.get_finished_spans()
     assert_all_attributes(
