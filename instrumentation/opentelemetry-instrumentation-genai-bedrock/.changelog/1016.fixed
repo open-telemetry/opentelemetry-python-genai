@@ -1,1 +1,1 @@
-Capture Amazon Nova output messages and finish reason from invoke_model_with_response_stream.
+Capture Amazon Nova output messages, finish reason and token counts from invoke_model_with_response_stream.

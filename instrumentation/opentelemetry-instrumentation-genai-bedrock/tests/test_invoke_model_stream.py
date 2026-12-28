@@ -471,6 +471,44 @@ def test_stream_wrapper_nova_coalesces_text_blocks_around_tool_call(
     )
 
 
+def test_stream_wrapper_nova_coalesces_reasoning_blocks(
+    tracer_provider,
+    span_exporter,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT"
+    )
+    # Shape of a Nova 2 Lite stream with reasoning enabled: reasoning and text
+    # chunks each come in their own content block.
+    deltas: list[dict[str, object]] = [
+        {"reasoningContent": {"text": "[REDACTED]"}},
+        {"reasoningContent": {"text": "."}},
+        {"text": "The ball costs $"},
+        {"text": "0.05."},
+        {"reasoningContent": {"text": "Check"}},
+        {"reasoningContent": {"text": " it."}},
+        {"text": "Done."},
+    ]
+    chunks: list[dict[str, object]] = [{"messageStart": {"role": "assistant"}}]
+    for idx, delta in enumerate(deltas):
+        chunks.append(
+            {"contentBlockDelta": {"delta": delta, "contentBlockIndex": idx}}
+        )
+        chunks.append({"contentBlockStop": {"contentBlockIndex": idx}})
+    chunks.append({"messageStop": {"stopReason": "end_turn"}})
+    _run_nova_invoke_stream(tracer_provider, chunks)
+
+    (span,) = span_exporter.get_finished_spans()
+    (output_message,) = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_message["parts"] == (
+        {"type": "reasoning", "content": "[REDACTED]."},
+        {"type": "text", "content": "The ball costs $0.05."},
+        {"type": "reasoning", "content": "Check it."},
+        {"type": "text", "content": "Done."},
+    )
+
+
 @pytest.mark.parametrize(
     "malformed",
     [

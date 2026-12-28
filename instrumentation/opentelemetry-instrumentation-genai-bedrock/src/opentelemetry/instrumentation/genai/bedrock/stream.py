@@ -55,13 +55,13 @@ else:
 def _build_stream_parts(
     all_indices: set[int],
     text_blocks: dict[int, list[str]],
-    reasoning_blocks: dict[int, str],
+    reasoning_blocks: dict[int, list[str]],
     tool_blocks: dict[int, dict[str, Any]],
 ) -> list[MessagePart]:
     parts: list[MessagePart] = []
     for idx in sorted(all_indices):
         if idx in reasoning_blocks:
-            parts.append(ReasoningPart(content=reasoning_blocks[idx]))
+            parts.append(ReasoningPart(content="".join(reasoning_blocks[idx])))
         if idx in text_blocks:
             parts.append(TextPart(content="".join(text_blocks[idx])))
         if idx in tool_blocks:
@@ -122,7 +122,7 @@ def _process_converse_event(
             stream._self_all_block_indices.add(idx)
             tool_use = start.get("toolUse")
             if _is_dict(tool_use):
-                stream._self_text_run_index = None
+                stream._self_run = None
                 stream._self_tool_blocks[idx] = {
                     "toolUseId": tool_use.get("toolUseId"),
                     "name": tool_use.get("name", ""),
@@ -157,6 +157,23 @@ def _process_converse_event(
                 stream._self_cache_write_input_tokens = _safe_int(usage[key])
 
 
+def _run_index(
+    stream: _BedrockConverseStreamMixin | _BedrockInvokeModelStreamMixin,
+    kind: str,
+    idx: int,
+) -> int:
+    """Return the block index to record a text or reasoning delta under.
+
+    Nova invoke_model streams put each text or reasoning chunk in its own
+    content block, so consecutive blocks of one kind form one part.
+    """
+    if not stream._self_coalesce_blocks:
+        return idx
+    if stream._self_run is None or stream._self_run[0] != kind:
+        stream._self_run = (kind, idx)
+    return stream._self_run[1]
+
+
 def _process_converse_delta(
     stream: _BedrockConverseStreamMixin | _BedrockInvokeModelStreamMixin,
     idx: int,
@@ -166,12 +183,7 @@ def _process_converse_delta(
         text = delta["text"]
         if not isinstance(text, str):
             return
-        if stream._self_coalesce_text:
-            # Nova invoke_model streams put each text chunk in its own
-            # content block, so consecutive text blocks form one part.
-            if stream._self_text_run_index is None:
-                stream._self_text_run_index = idx
-            idx = stream._self_text_run_index
+        idx = _run_index(stream, "text", idx)
         stream._self_all_block_indices.add(idx)
         # Keep fragments in a list and join once at finalization, so a
         # long coalesced run is not re-copied on every delta.
@@ -179,10 +191,10 @@ def _process_converse_delta(
     elif "reasoningContent" in delta:
         rc_delta = delta["reasoningContent"]
         if _is_dict(rc_delta) and isinstance(rc_delta.get("text"), str):
-            stream._self_text_run_index = None
+            idx = _run_index(stream, "reasoning", idx)
             stream._self_all_block_indices.add(idx)
-            stream._self_reasoning_blocks[idx] = (
-                stream._self_reasoning_blocks.get(idx, "") + rc_delta["text"]
+            stream._self_reasoning_blocks.setdefault(idx, []).append(
+                rc_delta["text"]
             )
     elif "toolUse" in delta:
         tool_delta = delta["toolUse"]
@@ -191,7 +203,7 @@ def _process_converse_delta(
         input_str = tool_delta.get("input", "")
         if not isinstance(input_str, str):
             return
-        stream._self_text_run_index = None
+        stream._self_run = None
         stream._self_all_block_indices.add(idx)
         if idx not in stream._self_tool_blocks:
             stream._self_tool_blocks[idx] = {
@@ -212,11 +224,11 @@ class _BedrockConverseStreamMixin:
     _self_cache_read_input_tokens: int | None
     _self_cache_write_input_tokens: int | None
     _self_text_blocks: dict[int, list[str]]
-    _self_reasoning_blocks: dict[int, str]
+    _self_reasoning_blocks: dict[int, list[str]]
     _self_tool_blocks: dict[int, dict[str, Any]]
     _self_all_block_indices: set[int]
-    _self_coalesce_text: bool
-    _self_text_run_index: int | None
+    _self_coalesce_blocks: bool
+    _self_run: tuple[str, int] | None
 
     def _init_converse_stream(
         self,
@@ -236,8 +248,8 @@ class _BedrockConverseStreamMixin:
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
         self._self_all_block_indices = set()
-        self._self_coalesce_text = False
-        self._self_text_run_index = None
+        self._self_coalesce_blocks = False
+        self._self_run = None
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
         _process_converse_event(self, chunk)
@@ -327,11 +339,11 @@ class _BedrockInvokeModelStreamMixin:
     _self_cache_write_input_tokens: int | None
     _self_accumulated_text: list[str]
     _self_text_blocks: dict[int, list[str]]
-    _self_reasoning_blocks: dict[int, str]
+    _self_reasoning_blocks: dict[int, list[str]]
     _self_tool_blocks: dict[int, dict[str, Any]]
     _self_all_block_indices: set[int]
-    _self_coalesce_text: bool
-    _self_text_run_index: int | None
+    _self_coalesce_blocks: bool
+    _self_run: tuple[str, int] | None
 
     def _init_invoke_model_stream(
         self,
@@ -352,8 +364,8 @@ class _BedrockInvokeModelStreamMixin:
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
         self._self_all_block_indices = set()
-        self._self_coalesce_text = True
-        self._self_text_run_index = None
+        self._self_coalesce_blocks = True
+        self._self_run = None
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
         raw_bytes = (
@@ -440,7 +452,7 @@ class _BedrockInvokeModelStreamMixin:
                         self._self_text_blocks[idx] = [cb["text"]]
                     elif cb_type in ("thinking", "redacted_thinking"):
                         thinking = cb.get("thinking") or cb.get("data") or ""
-                        self._self_reasoning_blocks[idx] = thinking
+                        self._self_reasoning_blocks[idx] = [thinking]
         elif msg_type == "content_block_delta":
             delta = chunk_data.get("delta", {})
             if _is_dict(delta) and self._self_capture_content:
@@ -452,9 +464,8 @@ class _BedrockInvokeModelStreamMixin:
                         delta["text"]
                     )
                 elif delta_type == "thinking_delta" and "thinking" in delta:
-                    self._self_reasoning_blocks[idx] = (
-                        self._self_reasoning_blocks.get(idx, "")
-                        + delta["thinking"]
+                    self._self_reasoning_blocks.setdefault(idx, []).append(
+                        delta["thinking"]
                     )
                 elif (
                     delta_type == "input_json_delta"
