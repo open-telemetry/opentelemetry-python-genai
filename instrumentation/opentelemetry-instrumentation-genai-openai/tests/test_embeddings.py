@@ -3,6 +3,8 @@
 
 """Unit tests for OpenAI Embeddings API instrumentation."""
 
+from unittest import mock
+
 import pytest
 from openai import (
     NOT_GIVEN,
@@ -10,6 +12,12 @@ from openai import (
     NotFoundError,
     OpenAI,
 )
+from openai._legacy_response import LegacyAPIResponse
+
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 
 try:
     from openai import not_given  # pylint: disable=no-name-in-module
@@ -354,8 +362,16 @@ def test_embeddings_model_not_found(
     )
 
 
+@pytest.mark.parametrize(
+    "raw", [False, True], ids=["create", "with_raw_response"]
+)
 def test_embeddings_token_metrics(
-    span_exporter, metric_reader, openai_client, instrument_no_content, vcr
+    span_exporter,
+    metric_reader,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    raw,
 ):
     """Test that token usage metrics are correctly recorded"""
 
@@ -363,11 +379,16 @@ def test_embeddings_token_metrics(
 
     input_text = "This is a test for embeddings token metrics"
 
+    embeddings = openai_client.embeddings
+    if raw:
+        embeddings = embeddings.with_raw_response
     with vcr.use_cassette("test_embeddings_token_metrics.yaml"):
-        response = openai_client.embeddings.create(
+        response = embeddings.create(
             model=DEFAULT_EMBEDDING_MODEL,
             input=input_text,
         )
+    if raw:
+        response = response.parse()
 
     # Verify spans
     spans = span_exporter.get_finished_spans()
@@ -411,3 +432,79 @@ def test_embeddings_token_metrics(
 
     # Verify the token counts match what was reported in the response
     assert input_token_point.sum == response.usage.prompt_tokens
+
+
+@pytest.mark.parametrize(
+    "cassette, extra_kwargs",
+    [
+        ("test_embeddings_no_content.yaml", {}),
+        (
+            "test_embeddings_with_encoding_format.yaml",
+            {"encoding_format": "base64"},
+        ),
+    ],
+    ids=["float", "base64"],
+)
+def test_embeddings_with_raw_response_without_parse(
+    span_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    cassette,
+    extra_kwargs,
+):
+    """Recorded when the caller only reads headers, without running parse()."""
+    with (
+        vcr.use_cassette(cassette),
+        mock.patch.object(LegacyAPIResponse, "parse", autospec=True) as parse,
+    ):
+        raw_response = openai_client.embeddings.with_raw_response.create(
+            model=DEFAULT_EMBEDDING_MODEL,
+            input="This is a test for embeddings",
+            **extra_kwargs,
+        )
+        assert raw_response.headers
+    parse.assert_not_called()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_embedding_attributes(
+        span,
+        DEFAULT_EMBEDDING_MODEL,
+        is_experimental_mode(),
+        raw_response.parse(),
+    )
+    # The helper skips the dimension check when the attribute is missing.
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
+        == 1536
+    )
+
+
+def test_embeddings_with_raw_response_null_data(
+    span_exporter, instrument_no_content
+):
+    """A null ``data`` must not drop the model and token usage."""
+    body = {
+        "object": "list",
+        "data": None,
+        "model": DEFAULT_EMBEDDING_MODEL,
+        "usage": {"prompt_tokens": 7, "total_tokens": 7},
+    }
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json=body)
+    )
+    with httpx.Client(transport=transport) as http_client:
+        OpenAI(
+            api_key="test", http_client=http_client
+        ).embeddings.with_raw_response.create(
+            model=DEFAULT_EMBEDDING_MODEL, input="test"
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    attributes = span.attributes
+    assert (
+        attributes[GenAIAttributes.GEN_AI_RESPONSE_MODEL]
+        == DEFAULT_EMBEDDING_MODEL
+    )
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 7
+    assert GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT not in attributes

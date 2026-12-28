@@ -275,6 +275,17 @@ def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
 
 
+def _as_double(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except OverflowError:
+            # An integer too large for a double is not a valid sampling value;
+            # drop the attribute and leave the call itself to Anthropic.
+            return None
+    return None
+
+
 def extract_params(  # pylint: disable=too-many-locals
     *,
     max_tokens: int | None = None,
@@ -300,28 +311,17 @@ def extract_params(  # pylint: disable=too-many-locals
     max_tokens = _none_if_unset(max_tokens)
     model = _none_if_unset(model)
     stop_sequences = _none_if_unset(stop_sequences)
-    temperature = _none_if_unset(temperature)
+    temperature = _as_double(_none_if_unset(temperature))
     top_k = _none_if_unset(top_k)
-    top_p = _none_if_unset(top_p)
+    top_p = _as_double(_none_if_unset(top_p))
     service_tier = _none_if_unset(service_tier)
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
-        body_temperature = body.get("temperature")
-        if (
-            temperature is None
-            and isinstance(body_temperature, (int, float))
-            and not isinstance(body_temperature, bool)
-        ):
-            temperature = float(body_temperature)
-
-        body_top_p = body.get("top_p")
-        if (
-            top_p is None
-            and isinstance(body_top_p, (int, float))
-            and not isinstance(body_top_p, bool)
-        ):
-            top_p = float(body_top_p)
+        if temperature is None:
+            temperature = _as_double(body.get("temperature"))
+        if top_p is None:
+            top_p = _as_double(body.get("top_p"))
 
         body_top_k = body.get("top_k")
         if (

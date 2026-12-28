@@ -47,6 +47,9 @@ _OpenAIOmit = getattr(openai, "Omit", None)
 
 SUPPORTED_RAPI_RESPONSE_HEADERS = ("x-ms-served-model",)
 
+# semconv defines no `openai.api.type` value for the legacy Completions API.
+_COMPLETIONS_API_TYPE = "completions"
+
 
 def get_served_model(headers: Mapping[str, str] | None) -> str | None:
     """Responses API (RAPI) may include the served model in the
@@ -261,6 +264,9 @@ def create_completion_invocation(
         kwargs,
         client_instance,
         GenAIAttributes.GenAiOperationNameValues.TEXT_COMPLETION.value,
+    )
+    invocation.attributes[OpenAIAttributes.OPENAI_API_TYPE] = (
+        _COMPLETIONS_API_TYPE
     )
     if invocation.should_capture_content:
         invocation.input_messages = _prompt_to_input_messages(

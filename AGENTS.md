@@ -114,7 +114,8 @@ Copy the shape from an existing package — paths in `tox.ini` are repo-root-rel
   untyped; `src/**` is never excluded.
 - **Version**: start at the repo's current version series - copy `version.py` from an existing
   package.
-- **Release wiring**: add the package to `eachdist.ini` and to the package lists in
+- **Release wiring**: add the package to `[tool.opentelemetry.release]` in the
+  root `pyproject.toml` and to the package lists in
   `.github/workflows/release-package.yml` and
   `prepare-backport-patch.yml`.
 

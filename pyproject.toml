@@ -79,6 +79,27 @@ members = [
   "util/opentelemetry-util-genai",
 ]
 
+# Packages the release workflows may publish.
+[tool.opentelemetry.release]
+packages = [
+  "opentelemetry-instrumentation-genai-agno",
+  "opentelemetry-instrumentation-genai-anthropic",
+  "opentelemetry-instrumentation-genai-bedrock",
+  "opentelemetry-instrumentation-genai-claude-agent-sdk",
+  "opentelemetry-instrumentation-genai-dspy",
+  "opentelemetry-instrumentation-genai-langchain",
+  "opentelemetry-instrumentation-genai-llama-index",
+  "opentelemetry-instrumentation-genai-ollama",
+  "opentelemetry-instrumentation-genai-openai",
+  "opentelemetry-instrumentation-genai-openai-agents",
+  "opentelemetry-instrumentation-genai-portkey",
+  "opentelemetry-instrumentation-genai-qwen-agent",
+  "opentelemetry-instrumentation-genai-qwenpaw",
+  "opentelemetry-instrumentation-genai-smolagents",
+  "opentelemetry-instrumentation-google-genai",
+  "opentelemetry-util-genai",
+]
+
 [tool.ruff]
 # https://docs.astral.sh/ruff/configuration/
 line-length = 79

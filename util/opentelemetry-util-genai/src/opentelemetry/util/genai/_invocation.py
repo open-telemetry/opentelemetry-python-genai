@@ -61,16 +61,19 @@ from opentelemetry.util.genai.utils import (
 from opentelemetry.util.types import AttributeValue
 
 _GEN_AI_PROMPT_VARIABLES: Final = "gen_ai.prompt.variables"
+_GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 ContextToken: TypeAlias = Token[Context]
 
 __all__ = [
+    "_GEN_AI_RESPONSE_CACHED",
     "ContextData",
     "ContextToken",
     "GenAIInvocation",
     "_is_active_completion_hook",
     "_resolve_suppressed_content_and_hook",
+    "_strip_cached_usage_attributes",
     "get_content_attributes",
 ]
 
@@ -120,6 +123,17 @@ class ContextData:
                 self.attributes.setdefault(k, v)
             for k, v in other.metric_attributes.items():
                 self.metric_attributes.setdefault(k, v)
+
+
+def _strip_cached_usage_attributes(
+    attributes: dict[str, AttributeValue],
+) -> dict[str, AttributeValue]:
+    """Drop raw ``gen_ai.usage.*`` attributes on cached invocations."""
+    return {
+        k: v
+        for k, v in attributes.items()
+        if not k.startswith("gen_ai.usage.")
+    }
 
 
 def _is_active_completion_hook(hook: CompletionHook | None) -> bool:

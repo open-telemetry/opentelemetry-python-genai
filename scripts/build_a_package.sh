@@ -50,7 +50,7 @@ distdir="${basedir}/dist"
 mkdir -p "$distdir"
 rm -rf "${distdir:?}/"*
 
-directory_with_package=$(./scripts/eachdist.py find-package --package "$pkg_name")
+directory_with_package=$(./scripts/version_utils.py find-package --package "$pkg_name")
 
 if [ ! -f "$directory_with_package/pyproject.toml" ]; then
   echo "Error! pyproject.toml not found for $pkg_name, can't build."

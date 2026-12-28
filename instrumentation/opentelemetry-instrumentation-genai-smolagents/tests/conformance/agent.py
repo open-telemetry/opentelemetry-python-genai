@@ -24,6 +24,7 @@ class AgentScenario(Scenario):
     # enabled here. Tool calls are not instrumented yet.
     expected_spans = {"invoke_agent": 1}
     expected_metrics = ("gen_ai.invoke_agent.duration",)
+    stream = False
 
     def run(
         self,
@@ -52,7 +53,14 @@ class AgentScenario(Scenario):
                     api_base="https://api.openai.com/v1",
                 )
                 agent = ToolCallingAgent(tools=[], model=model, max_steps=3)
-                agent.run(
+                result = agent.run(
                     "Describe what you see in this image briefly.",
                     images=[Image.open(image_path)],
+                    stream=self.stream,
                 )
+                if self.stream:
+                    list(result)
+
+
+class StreamedAgentScenario(AgentScenario):
+    stream = True
