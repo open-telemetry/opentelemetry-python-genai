@@ -1152,6 +1152,9 @@ def test_invoke_model_openai(
     assert (
         span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "chatcmpl-123"
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
 
     if content_capture.name == "SPAN_ONLY":
         (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
@@ -1159,8 +1162,202 @@ def test_invoke_model_openai(
         assert message["parts"] == (
             {"type": "text", "content": "Write a haiku"},
         )
+        (output_message,) = span.attributes[
+            GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+        ]
+        assert output_message["role"] == "assistant"
+        assert output_message["finish_reason"] == "stop"
+        assert output_message["parts"] == (
+            {
+                "type": "text",
+                "content": (
+                    "<reasoning>Write about spring.</reasoning>"
+                    "Rain taps on new leaves\n"
+                    "A sparrow shakes off the dark\n"
+                    "Morning fills the sky"
+                ),
+            },
+        )
     else:
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+
+
+@pytest.mark.parametrize(
+    (
+        "model_id",
+        "response_body",
+        "expected_finish_reasons",
+        "expected_output",
+    ),
+    [
+        pytest.param(
+            "openai.gpt-oss-20b-1:0",
+            {
+                "id": "chatcmpl-tool-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_weather_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": '{"city": "Paris"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+            ("tool_call",),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "tool_call",
+                    "parts": (
+                        {
+                            "type": "tool_call",
+                            "id": "call_weather_1",
+                            "name": "get_weather",
+                            "arguments": {"city": "Paris"},
+                        },
+                    ),
+                },
+            ),
+            id="openai_tool_calls",
+        ),
+        pytest.param(
+            "mistral.mistral-large-2407-v1:0",
+            {
+                "id": "cmpl-mistral-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Paris",
+                        },
+                        "stop_reason": "stop",
+                    }
+                ],
+            },
+            ("stop",),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "stop",
+                    "parts": ({"type": "text", "content": "Paris"},),
+                },
+            ),
+            id="mistral_chat_completion",
+        ),
+        pytest.param(
+            "deepseek.r1-v1:0",
+            {
+                "choices": [
+                    {
+                        "text": "Paris",
+                        "stop_reason": "stop",
+                    }
+                ],
+            },
+            ("stop",),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "stop",
+                    "parts": ({"type": "text", "content": "Paris"},),
+                },
+            ),
+            id="deepseek_text_choice",
+        ),
+        pytest.param(
+            "openai.gpt-oss-20b-1:0",
+            {
+                "id": "chatcmpl-multi-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "First"},
+                        "finish_reason": "stop",
+                    },
+                    {
+                        "index": 1,
+                        "message": {"role": "assistant", "content": "Second"},
+                        "finish_reason": "length",
+                    },
+                ],
+            },
+            ("stop", "length"),
+            (
+                {
+                    "role": "assistant",
+                    "finish_reason": "stop",
+                    "parts": ({"type": "text", "content": "First"},),
+                },
+                {
+                    "role": "assistant",
+                    "finish_reason": "length",
+                    "parts": ({"type": "text", "content": "Second"},),
+                },
+            ),
+            id="multiple_choices",
+        ),
+    ],
+)
+def test_invoke_model_choices_formats(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+    model_id: str,
+    response_body: dict[str, object],
+    expected_finish_reasons: tuple[str, ...],
+    expected_output: tuple[dict[str, object], ...],
+) -> None:
+    request_body = {
+        "messages": [{"role": "user", "content": "Capital of France?"}]
+    }
+    raw_response_bytes = json.dumps(response_body).encode("utf-8")
+    invoke_params = {
+        "modelId": model_id,
+        "contentType": "application/json",
+        "body": json.dumps(request_body),
+    }
+
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response(
+            "invoke_model",
+            service_response={
+                "contentType": "application/json",
+                "body": StreamingBody(
+                    io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+                ),
+            },
+            expected_params=invoke_params,
+        )
+        response = bedrock_client.invoke_model(**invoke_params)
+        assert response["body"].read() == raw_response_bytes
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS]
+        == expected_finish_reasons
+    )
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+            == expected_output
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
 
 
 def test_is_embedding_model() -> None:

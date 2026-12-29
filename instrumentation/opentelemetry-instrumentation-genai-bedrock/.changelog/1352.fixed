@@ -1,0 +1,1 @@
+Record `gen_ai.response.finish_reasons` and `gen_ai.output.messages` for `invoke_model` and `invoke_model_with_response_stream` responses with `choices` payloads.

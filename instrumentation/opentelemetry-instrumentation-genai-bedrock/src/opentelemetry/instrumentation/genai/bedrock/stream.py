@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
@@ -28,10 +28,12 @@ from opentelemetry.util.genai.types import (
 )
 
 from .extractors import (
+    _extract_choice_finish_reason,
     _first_not_none,
     _is_dict,
     _is_list,
     _parse_body,
+    _parse_tool_arguments,
     _safe_int,
     _total_input_tokens,
     extract_embedding_response,
@@ -67,14 +69,7 @@ def _build_stream_parts(
         if idx in tool_blocks:
             tool_info = tool_blocks[idx]
             raw_input = "".join(tool_info.get("input_chunks", []))
-            args: object
-            if raw_input:
-                try:
-                    args = json.loads(raw_input)
-                except Exception:
-                    args = raw_input
-            else:
-                args = {}
+            args = _parse_tool_arguments(raw_input)
             parts.append(
                 ToolCallRequestPart(
                     id=tool_info.get("id") or tool_info.get("toolUseId"),
@@ -259,6 +254,34 @@ class AsyncBedrockConverseStreamWrapper(
         self._init_converse_stream(invocation, capture_content=capture_content)
 
 
+class _StreamToolCallState:
+    id: str | None
+    name: str
+    argument_chunks: list[str]
+
+    def __init__(self) -> None:
+        self.id = None
+        self.name = ""
+        self.argument_chunks = []
+
+
+class _StreamChoiceState:
+    role: str
+    text: list[str]
+    reasoning: list[str]
+    refusal: list[str]
+    tool_calls: dict[int, _StreamToolCallState]
+    tool_call_order: list[int]
+
+    def __init__(self) -> None:
+        self.role = "assistant"
+        self.text = []
+        self.reasoning = []
+        self.refusal = []
+        self.tool_calls = {}
+        self.tool_call_order = []
+
+
 class _BedrockInvokeModelStreamMixin:
     _self_invocation: InferenceInvocation
     _self_capture_content: bool
@@ -273,6 +296,8 @@ class _BedrockInvokeModelStreamMixin:
     _self_reasoning_blocks: dict[int, str]
     _self_tool_blocks: dict[int, dict[str, Any]]
     _self_all_block_indices: list[int]
+    _self_choice_finish_reasons: dict[int, str]
+    _self_choices: dict[int, _StreamChoiceState]
 
     def _init_invoke_model_stream(
         self,
@@ -293,6 +318,8 @@ class _BedrockInvokeModelStreamMixin:
         self._self_reasoning_blocks = {}
         self._self_tool_blocks = {}
         self._self_all_block_indices = []
+        self._self_choice_finish_reasons = {}
+        self._self_choices = {}
 
     def _process_chunk(self, chunk: dict[str, Any]) -> None:
         raw_bytes = (
@@ -461,11 +488,155 @@ class _BedrockInvokeModelStreamMixin:
                 self._self_accumulated_text.append(chunk_data["text"])
             if chunk_data.get("is_finished"):
                 self._self_stop_reason = "COMPLETE"
+        elif "choices" in chunk_data and _is_list(chunk_data["choices"]):
+            self._process_choices_chunk(chunk_data["choices"])
+
+    def _process_choices_chunk(self, choices: Sequence[Any]) -> None:
+        for pos, choice in enumerate(choices):
+            if not _is_dict(choice):
+                continue
+            raw_idx = choice.get("index")
+            choice_idx = (
+                raw_idx
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                else pos
+            )
+            choice_finish = _extract_choice_finish_reason(choice)
+            if choice_finish is not None:
+                self._self_choice_finish_reasons[choice_idx] = choice_finish
+
+            if not self._self_capture_content:
+                continue
+
+            delta = choice.get("delta")
+            message = choice.get("message")
+            payload = (
+                delta
+                if _is_dict(delta)
+                else message
+                if _is_dict(message)
+                else None
+            )
+            if payload is not None:
+                state = self._self_choices.setdefault(
+                    choice_idx, _StreamChoiceState()
+                )
+                raw_role = payload.get("role")
+                if isinstance(raw_role, str) and raw_role:
+                    state.role = raw_role
+                reasoning = payload.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    state.reasoning.append(reasoning)
+                content = payload.get("content")
+                if isinstance(content, str) and content:
+                    state.text.append(content)
+                refusal = payload.get("refusal")
+                if isinstance(refusal, str) and refusal:
+                    state.refusal.append(refusal)
+                raw_tool_calls = payload.get("tool_calls")
+                if _is_list(raw_tool_calls):
+                    for tc in raw_tool_calls:
+                        if not _is_dict(tc):
+                            continue
+                        raw_tc_idx = tc.get("index")
+                        if isinstance(raw_tc_idx, int) and not isinstance(
+                            raw_tc_idx, bool
+                        ):
+                            tc_idx = raw_tc_idx
+                        elif (
+                            tc.get("id") is not None
+                            or not state.tool_call_order
+                        ):
+                            tc_idx = max(state.tool_calls, default=-1) + 1
+                        else:
+                            tc_idx = state.tool_call_order[-1]
+                        if tc_idx not in state.tool_calls:
+                            state.tool_calls[tc_idx] = _StreamToolCallState()
+                            state.tool_call_order.append(tc_idx)
+                        tc_state = state.tool_calls[tc_idx]
+                        if tc.get("id") is not None:
+                            tc_state.id = str(tc["id"])
+                        func = tc.get("function")
+                        if _is_dict(func):
+                            tc_name = func.get("name")
+                            tc_args = func.get("arguments")
+                        else:
+                            tc_name = tc.get("name")
+                            tc_args = tc.get("arguments")
+                        if (
+                            not tc_state.name
+                            and isinstance(tc_name, str)
+                            and tc_name
+                        ):
+                            tc_state.name = tc_name
+                        if isinstance(tc_args, str) and tc_args:
+                            tc_state.argument_chunks.append(tc_args)
+                        elif _is_dict(tc_args):
+                            tc_state.argument_chunks.append(
+                                json.dumps(tc_args)
+                            )
+            else:
+                text = choice.get("text")
+                if isinstance(text, str) and text:
+                    state = self._self_choices.setdefault(
+                        choice_idx, _StreamChoiceState()
+                    )
+                    state.text.append(text)
+
+    def _build_choice_output_messages(self) -> list[OutputMessage]:
+        output_messages: list[OutputMessage] = []
+        all_choice_indices = sorted(
+            set(self._self_choices) | set(self._self_choice_finish_reasons)
+        )
+        for idx in all_choice_indices:
+            choice_state = self._self_choices.get(idx)
+            parts: list[MessagePart] = []
+            role = "assistant"
+            if choice_state is not None:
+                role = choice_state.role
+                if choice_state.reasoning:
+                    parts.append(
+                        ReasoningPart(content="".join(choice_state.reasoning))
+                    )
+                if choice_state.text:
+                    parts.append(TextPart(content="".join(choice_state.text)))
+                if choice_state.refusal:
+                    parts.append(
+                        TextPart(content="".join(choice_state.refusal))
+                    )
+                for tc_idx in choice_state.tool_call_order:
+                    tc = choice_state.tool_calls[tc_idx]
+                    parts.append(
+                        ToolCallRequestPart(
+                            id=tc.id,
+                            name=tc.name,
+                            arguments=_parse_tool_arguments(
+                                "".join(tc.argument_chunks)
+                            ),
+                        )
+                    )
+            choice_finish = self._self_choice_finish_reasons.get(idx)
+            if parts or choice_finish:
+                output_messages.append(
+                    OutputMessage(
+                        role=role,
+                        parts=parts,
+                        finish_reason=choice_finish,
+                    )
+                )
+        return output_messages
 
     def _on_stream_end(self) -> None:
-        finish_reason = map_finish_reason(self._self_stop_reason)
-        if finish_reason:
-            self._self_invocation.finish_reasons = [finish_reason]
+        finish_reason: str | None = None
+        if self._self_choice_finish_reasons:
+            self._self_invocation.finish_reasons = [
+                self._self_choice_finish_reasons[idx]
+                for idx in sorted(self._self_choice_finish_reasons)
+            ]
+        else:
+            finish_reason = map_finish_reason(self._self_stop_reason)
+            if finish_reason:
+                self._self_invocation.finish_reasons = [finish_reason]
 
         self._self_invocation.input_tokens = _total_input_tokens(
             self._self_input_tokens,
@@ -484,27 +655,32 @@ class _BedrockInvokeModelStreamMixin:
             )
 
         if self._self_capture_content:
-            parts: list[MessagePart] = []
-            if self._self_all_block_indices:
-                parts = _build_stream_parts(
-                    self._self_all_block_indices,
-                    self._self_text_blocks,
-                    self._self_reasoning_blocks,
-                    self._self_tool_blocks,
-                )
-            elif self._self_accumulated_text:
-                parts.append(
-                    TextPart(content="".join(self._self_accumulated_text))
-                )
-
-            if parts or finish_reason:
-                self._self_invocation.output_messages = [
-                    OutputMessage(
-                        role=self._self_role,
-                        parts=parts,
-                        finish_reason=finish_reason or "error",
+            if self._self_choices or self._self_choice_finish_reasons:
+                output_messages = self._build_choice_output_messages()
+                if output_messages:
+                    self._self_invocation.output_messages = output_messages
+            else:
+                parts: list[MessagePart] = []
+                if self._self_all_block_indices:
+                    parts = _build_stream_parts(
+                        self._self_all_block_indices,
+                        self._self_text_blocks,
+                        self._self_reasoning_blocks,
+                        self._self_tool_blocks,
                     )
-                ]
+                elif self._self_accumulated_text:
+                    parts.append(
+                        TextPart(content="".join(self._self_accumulated_text))
+                    )
+
+                if parts or finish_reason:
+                    self._self_invocation.output_messages = [
+                        OutputMessage(
+                            role=self._self_role,
+                            parts=parts,
+                            finish_reason=finish_reason or "error",
+                        )
+                    ]
 
         self._self_invocation.stop()
 
