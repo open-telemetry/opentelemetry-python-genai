@@ -10,16 +10,26 @@ from unittest.mock import MagicMock, patch
 import ollama
 
 from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from .conftest import CHAT_MODEL, HOST
+from .conftest import CHAT_MODEL, HOST, VcrFixture, client_chat
 
 MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 
 
 def test_completion_hook_passed_to_instrument_is_called(
-    tracer_provider, logger_provider, meter_provider, span_exporter, vcr
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     hook = MagicMock()
     with instrument(
         OllamaInstrumentor(),
@@ -30,8 +40,8 @@ def test_completion_hook_passed_to_instrument_is_called(
         completion_hook=hook,
     ):
         with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-            response = ollama.Client(host=HOST).chat(
-                model=CHAT_MODEL, messages=MESSAGES
+            response = client_chat(
+                ollama.Client(host=HOST), model=CHAT_MODEL, messages=MESSAGES
             )
 
     hook.on_completion.assert_called_once()
@@ -41,12 +51,16 @@ def test_completion_hook_passed_to_instrument_is_called(
     assert kwargs["inputs"][0].parts[0].content == MESSAGES[0]["content"]
     assert kwargs["outputs"][0].parts[0].content == response.message.content
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert "gen_ai.input.messages" not in span.attributes
 
 
 def test_completion_hook_defaults_to_load_completion_hook(
-    tracer_provider, logger_provider, meter_provider, vcr
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    vcr: VcrFixture,
+) -> None:
     # load_completion_hook resolves OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK.
     default_hook = MagicMock()
     with (
@@ -62,7 +76,9 @@ def test_completion_hook_defaults_to_load_completion_hook(
         ),
     ):
         with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-            ollama.Client(host=HOST).chat(model=CHAT_MODEL, messages=MESSAGES)
+            client_chat(
+                ollama.Client(host=HOST), model=CHAT_MODEL, messages=MESSAGES
+            )
 
     load_hook.assert_called_once()
     default_hook.on_completion.assert_called_once()

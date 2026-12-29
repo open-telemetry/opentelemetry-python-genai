@@ -10,8 +10,6 @@ Weaver live-check.
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 # Skip collection when weaver_live_check isn't installed (non-conformance envs).
@@ -30,6 +28,7 @@ from .conformance.inference_streaming import (
     InferenceStreamingScenario,
 )
 from .conformance.tool_calling import ToolCallingScenario
+from .conftest import VcrFixture
 
 
 @pytest.mark.parametrize(
@@ -44,6 +43,6 @@ from .conformance.tool_calling import ToolCallingScenario
     ids=lambda s: type(s).__name__,
 )
 def test_conformance(
-    scenario: Scenario, vcr: Any, weaver_live_check: WeaverLiveCheck
+    scenario: Scenario, vcr: VcrFixture, weaver_live_check: WeaverLiveCheck
 ) -> None:
     run_conformance(scenario, vcr=vcr, weaver=weaver_live_check)

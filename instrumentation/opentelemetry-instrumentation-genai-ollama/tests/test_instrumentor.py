@@ -5,27 +5,41 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import ollama
 
 from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.trace import TracerProvider
+
+from .conftest import HasChatMethod
 
 
-def test_instrumentation_dependencies():
+def test_instrumentation_dependencies() -> None:
     assert OllamaInstrumentor().instrumentation_dependencies() == (
         "ollama >= 0.4.0, < 1",
     )
 
 
 def test_uninstrument_restores_clients_and_module_functions(
-    tracer_provider, logger_provider, meter_provider
-):
-    originals = {
-        "Client.chat": ollama.Client.chat,
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+) -> None:
+    client_holder = cast(HasChatMethod, ollama.Client)
+    async_client_holder = cast(HasChatMethod, ollama.AsyncClient)
+    module_holder = cast(HasChatMethod, ollama)
+
+    originals: dict[str, object] = {
+        "Client.chat": client_holder.chat,
         "Client.embed": ollama.Client.embed,
-        "AsyncClient.chat": ollama.AsyncClient.chat,
+        "AsyncClient.chat": async_client_holder.chat,
         "AsyncClient.embed": ollama.AsyncClient.embed,
     }
-    module_chat, module_embed = ollama.chat, ollama.embed
+    module_chat: object = module_holder.chat
+    module_embed: object = ollama.embed
     instrumentor = OllamaInstrumentor()
 
     instrumentor.instrument(
@@ -34,16 +48,16 @@ def test_uninstrument_restores_clients_and_module_functions(
         meter_provider=meter_provider,
     )
     try:
-        assert ollama.Client.chat is not originals["Client.chat"]
+        assert client_holder.chat is not originals["Client.chat"]
         assert ollama.AsyncClient.embed is not originals["AsyncClient.embed"]
-        assert ollama.chat is not module_chat
+        assert module_holder.chat is not module_chat
         assert ollama.embed is not module_embed
     finally:
         instrumentor.uninstrument()
 
-    assert ollama.Client.chat is originals["Client.chat"]
+    assert client_holder.chat is originals["Client.chat"]
     assert ollama.Client.embed is originals["Client.embed"]
-    assert ollama.AsyncClient.chat is originals["AsyncClient.chat"]
+    assert async_client_holder.chat is originals["AsyncClient.chat"]
     assert ollama.AsyncClient.embed is originals["AsyncClient.embed"]
-    assert ollama.chat is module_chat
+    assert module_holder.chat is module_chat
     assert ollama.embed is module_embed

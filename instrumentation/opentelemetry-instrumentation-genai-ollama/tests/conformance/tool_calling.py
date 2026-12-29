@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test_util_genai.conformance import Scenario
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..conftest import CHAT_MODEL, HOST
+from ..conftest import CHAT_MODEL, HOST, client_chat
 from .inference import NO_RESPONSE_ID
 
 
@@ -47,7 +47,8 @@ class ToolCallingScenario(Scenario):
             content_capture="SPAN_ONLY",
         ):
             with vcr.use_cassette("tool_calling_conformance.yaml"):
-                ollama.Client(host=HOST).chat(
+                client_chat(
+                    ollama.Client(host=HOST),
                     model=CHAT_MODEL,
                     messages=[
                         {

@@ -19,7 +19,7 @@ from opentelemetry.test_util_genai.conformance import (
 )
 from opentelemetry.test_util_genai.instrumentor import instrument
 
-from ..conftest import CHAT_MODEL, HOST
+from ..conftest import CHAT_MODEL, HOST, client_chat
 
 # Ollama chat responses carry no response id.
 NO_RESPONSE_ID = (
@@ -57,7 +57,8 @@ class InferenceScenario(Scenario):
             content_capture="SPAN_ONLY",
         ):
             with vcr.use_cassette("inference_conformance.yaml"):
-                ollama.Client(host=HOST).chat(
+                client_chat(
+                    ollama.Client(host=HOST),
                     model=CHAT_MODEL,
                     messages=[
                         {"role": "user", "content": "Say this is a test"}

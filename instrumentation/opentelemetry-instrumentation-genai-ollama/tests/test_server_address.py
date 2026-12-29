@@ -24,5 +24,7 @@ from opentelemetry.instrumentation.genai.ollama.utils import (
         ("http://my-server", ("my-server", None)),
     ],
 )
-def test_server_address_and_port(host, expected):
+def test_server_address_and_port(
+    host: str, expected: tuple[str | None, int | None]
+) -> None:
     assert server_address_and_port(ollama.Client(host=host)) == expected

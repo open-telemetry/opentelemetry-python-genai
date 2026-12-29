@@ -7,18 +7,18 @@ from __future__ import annotations
 
 import gc
 import inspect
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, TypedDict, cast
 from unittest.mock import MagicMock
 
 import ollama
 import pytest
-from vcr import VCR
 
 from opentelemetry import trace
 from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -43,7 +43,35 @@ from opentelemetry.util.genai.types import (
     ToolCallRequestPart,
 )
 
-from .conftest import CHAT_MODEL, HOST, REASONING_MODEL
+from .conftest import (
+    CHAT_MODEL,
+    HOST,
+    REASONING_MODEL,
+    AsyncCloseableChatStream,
+    ChatOptions,
+    ChatThink,
+    ChatTool,
+    CloseableChatStream,
+    HasChatMethod,
+    RequestSpanCapture,
+    VcrFixture,
+    async_client_chat,
+    client_chat,
+    client_chat_positional,
+    module_chat,
+)
+
+
+class _BaseChatRequestKwargs(TypedDict):
+    model: str
+    messages: list[dict[str, str]]
+
+
+class ChatRequestKwargs(_BaseChatRequestKwargs, total=False):
+    tools: list[dict[str, Any]]
+    think: ChatThink
+    options: ChatOptions
+
 
 MESSAGES = [{"role": "user", "content": "Say hello in three words."}]
 
@@ -70,20 +98,26 @@ def get_weather(city: str) -> str:
     return "sunny"
 
 
-def _messages(span: Any, key: str) -> list[dict[str, Any]]:
+def _messages(span: ReadableSpan, key: str) -> list[dict[str, Any]]:
+    assert span.attributes is not None
     return get_content_attribute(span.attributes, key)
 
 
-def test_chat_records_a_chat_span(instrument_with_content, span_exporter, vcr):
+def test_chat_records_a_chat_span(
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        response = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES
+        response = client_chat(
+            ollama.Client(host=HOST), model=CHAT_MODEL, messages=MESSAGES
         )
 
     (span,) = span_exporter.get_finished_spans()
     assert span.name == f"chat {CHAT_MODEL}"
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
+    assert attrs is not None
     assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "chat"
     assert attrs[GenAI.GEN_AI_PROVIDER_NAME] == "ollama"
     assert attrs[GenAI.GEN_AI_REQUEST_MODEL] == CHAT_MODEL
@@ -108,22 +142,30 @@ def test_chat_records_a_chat_span(instrument_with_content, span_exporter, vcr):
 
 
 def test_chat_without_content_capture_records_no_messages(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST).chat(model=CHAT_MODEL, messages=MESSAGES)
+        client_chat(
+            ollama.Client(host=HOST), model=CHAT_MODEL, messages=MESSAGES
+        )
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert GenAI.GEN_AI_INPUT_MESSAGES not in span.attributes
     assert GenAI.GEN_AI_OUTPUT_MESSAGES not in span.attributes
-    assert span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] > 0
+    assert cast(int, span.attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS]) > 0
 
 
 def test_chat_records_request_options(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_request_options.yaml"):
-        ollama.Client(host=HOST).chat(
+        client_chat(
+            ollama.Client(host=HOST),
             model=CHAT_MODEL,
             messages=MESSAGES,
             format="json",
@@ -139,6 +181,7 @@ def test_chat_records_request_options(
 
     (span,) = span_exporter.get_finished_spans()
     attrs = span.attributes
+    assert attrs is not None
     assert attrs[GenAI.GEN_AI_REQUEST_TEMPERATURE] == pytest.approx(0.2)
     assert attrs[GenAI.GEN_AI_REQUEST_TOP_P] == pytest.approx(0.9)
     assert attrs[GenAI.GEN_AI_REQUEST_TOP_K] == 20
@@ -149,19 +192,25 @@ def test_chat_records_request_options(
 
 
 def test_chat_stream_records_the_drained_response(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
         chunks = list(
-            ollama.Client(host=HOST).chat(
-                model=CHAT_MODEL, messages=MESSAGES, stream=True
+            client_chat(
+                ollama.Client(host=HOST),
+                model=CHAT_MODEL,
+                messages=MESSAGES,
+                stream=True,
             )
         )
 
     (span,) = span_exporter.get_finished_spans()
     attrs = span.attributes
+    assert attrs is not None
     assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
     assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert (
@@ -172,7 +221,9 @@ def test_chat_stream_records_the_drained_response(
     assert output["parts"] == [
         {
             "type": "text",
-            "content": "".join(chunk.message.content for chunk in chunks),
+            "content": "".join(
+                chunk.message.content or "" for chunk in chunks
+            ),
         }
     ]
 
@@ -234,7 +285,9 @@ def test_chat_stream_records_the_drained_response(
             id="reasoning",
             marks=pytest.mark.skipif(
                 "think"
-                not in inspect.signature(ollama.Client.chat).parameters,
+                not in inspect.signature(
+                    cast(Any, cast(HasChatMethod, ollama.Client).chat)
+                ).parameters,
                 reason="the think parameter is unavailable on this ollama version",
             ),
         ),
@@ -245,20 +298,15 @@ async def test_chat_stream_collects_content_only_when_requested(
     logger_provider: LoggerProvider,
     meter_provider: MeterProvider,
     span_exporter: InMemorySpanExporter,
-    vcr: VCR,
+    vcr: VcrFixture,
     asynchronous: bool,
     cassette: str,
-    request_kwargs: dict[str, Any],
+    request_kwargs: ChatRequestKwargs,
     expected_finish_reason: str,
     expected_parts: list[MessagePart],
     with_completion_hook: bool,
 ) -> None:
     hook = MagicMock(spec=CompletionHook) if with_completion_hook else None
-    client = (
-        ollama.AsyncClient(host=HOST)
-        if asynchronous
-        else ollama.Client(host=HOST)
-    )
     with (
         instrument(
             instrumentor=OllamaInstrumentor(),
@@ -270,27 +318,41 @@ async def test_chat_stream_collects_content_only_when_requested(
         ),
         vcr.use_cassette(cassette) as recording,
     ):
-        response = client.chat(stream=True, **request_kwargs)
-        stream = await response if asynchronous else response
-        chunks = []
-        try:
-            while True:
-                try:
-                    chunk = (
-                        await anext(stream) if asynchronous else next(stream)
-                    )
-                except (StopIteration, StopAsyncIteration):
-                    break
-                chunks.append(chunk)
-                if hook is None:
-                    assert stream._self_content == []
-                    assert stream._self_thinking == []
-                    assert stream._self_tool_calls == []
-        finally:
-            if asynchronous:
-                await stream.aclose()
-            else:
-                stream.close()
+        chunks: list[ollama.ChatResponse] = []
+        if asynchronous:
+            async_stream: AsyncCloseableChatStream = await async_client_chat(
+                ollama.AsyncClient(host=HOST), stream=True, **request_kwargs
+            )
+            try:
+                while True:
+                    try:
+                        chunk = await anext(async_stream)
+                    except StopAsyncIteration:
+                        break
+                    chunks.append(chunk)
+                    if hook is None:
+                        assert getattr(async_stream, "_self_content") == []
+                        assert getattr(async_stream, "_self_thinking") == []
+                        assert getattr(async_stream, "_self_tool_calls") == []
+            finally:
+                await async_stream.aclose()
+        else:
+            sync_stream: CloseableChatStream = client_chat(
+                ollama.Client(host=HOST), stream=True, **request_kwargs
+            )
+            try:
+                while True:
+                    try:
+                        chunk = next(sync_stream)
+                    except StopIteration:
+                        break
+                    chunks.append(chunk)
+                    if hook is None:
+                        assert getattr(sync_stream, "_self_content") == []
+                        assert getattr(sync_stream, "_self_thinking") == []
+                        assert getattr(sync_stream, "_self_tool_calls") == []
+            finally:
+                sync_stream.close()
 
     assert chunks == [
         ollama.ChatResponse.model_validate_json(line)
@@ -298,6 +360,7 @@ async def test_chat_stream_collects_content_only_when_requested(
     ]
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         expected_finish_reason,
     )
@@ -328,13 +391,18 @@ async def test_chat_stream_collects_content_only_when_requested(
 
 
 def test_chat_stream_span_ends_only_after_the_stream_is_drained(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
-        stream = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES, stream=True
+        stream = client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            stream=True,
         )
         next(iter(stream))
         assert span_exporter.get_finished_spans() == ()
@@ -345,13 +413,18 @@ def test_chat_stream_span_ends_only_after_the_stream_is_drained(
 
 
 def test_chat_stream_span_is_not_current_between_reads(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
-        stream = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES, stream=True
+        stream = client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            stream=True,
         )
         next(iter(stream))
         assert not trace.get_current_span().get_span_context().is_valid
@@ -362,44 +435,62 @@ def test_chat_stream_span_is_not_current_between_reads(
 
 
 def test_chat_span_is_current_only_during_the_request(
-    instrument_no_content, span_exporter, vcr, request_span_capture
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+    request_span_capture: RequestSpanCapture,
+) -> None:
     seen, hook, _ = request_span_capture
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST, event_hooks={"request": [hook]}).chat(
-            model=CHAT_MODEL, messages=MESSAGES
+        client_chat(
+            ollama.Client(host=HOST, event_hooks={"request": [hook]}),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
         )
         assert not trace.get_current_span().get_span_context().is_valid
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.context is not None
     assert seen == [span.context.span_id]
 
 
 def test_chat_stream_request_runs_under_the_chat_span(
-    instrument_no_content, span_exporter, vcr, request_span_capture
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+    request_span_capture: RequestSpanCapture,
+) -> None:
     seen, hook, _ = request_span_capture
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
-        stream = ollama.Client(
-            host=HOST, event_hooks={"request": [hook]}
-        ).chat(model=CHAT_MODEL, messages=MESSAGES, stream=True)
+        stream = client_chat(
+            ollama.Client(host=HOST, event_hooks={"request": [hook]}),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            stream=True,
+        )
         for _ in stream:
             assert not trace.get_current_span().get_span_context().is_valid
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.context is not None
     assert seen == [span.context.span_id]
 
 
 def test_chat_stream_closed_after_caller_error_ends_span(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
-        stream = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES, stream=True
+        stream = client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            stream=True,
         )
         with pytest.raises(ValueError):
             for _ in stream:
@@ -414,13 +505,16 @@ def test_chat_stream_closed_after_caller_error_ends_span(
 
 
 def test_chat_stream_records_tool_calls(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     # The tool call arrives in a chunk before the final one, and the final
     # chunk reports "stop".
     with vcr.use_cassette("test_chat_stream_records_tool_calls.yaml"):
         chunks = list(
-            ollama.Client(host=HOST).chat(
+            client_chat(
+                ollama.Client(host=HOST),
                 model=CHAT_MODEL,
                 messages=[
                     {
@@ -437,6 +531,7 @@ def test_chat_stream_records_tool_calls(
     assert not chunks[-1].message.tool_calls
     assert chunks[-1].done_reason == "stop"
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "tool_call",
     )
@@ -451,17 +546,23 @@ def test_chat_stream_records_tool_calls(
 
 
 @pytest.mark.skipif(
-    "think" not in inspect.signature(ollama.Client.chat).parameters,
+    "think"
+    not in inspect.signature(
+        cast(Any, cast(HasChatMethod, ollama.Client).chat)
+    ).parameters,
     reason="the think parameter is not available on this ollama version",
 )
 def test_chat_stream_records_reasoning_and_a_length_finish(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_reasoning_and_a_length_finish.yaml"
     ):
         chunks = list(
-            ollama.Client(host=HOST).chat(
+            client_chat(
+                ollama.Client(host=HOST),
                 model=REASONING_MODEL,
                 messages=[{"role": "user", "content": "What is 17 * 23?"}],
                 think=True,
@@ -471,6 +572,7 @@ def test_chat_stream_records_reasoning_and_a_length_finish(
         )
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("length",)
     (output,) = _messages(span, GenAI.GEN_AI_OUTPUT_MESSAGES)
     assert output["parts"][0] == {
@@ -488,10 +590,15 @@ def test_chat_stream_records_reasoning_and_a_length_finish(
     ids=["dict", "function"],
 )
 def test_chat_records_tool_calls(
-    instrument_with_content, span_exporter, vcr, tool, cassette
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+    tool: ChatTool,
+    cassette: str,
+) -> None:
     with vcr.use_cassette(cassette):
-        ollama.Client(host=HOST).chat(
+        client_chat(
+            ollama.Client(host=HOST),
             model=CHAT_MODEL,
             messages=[
                 {
@@ -504,6 +611,7 @@ def test_chat_records_tool_calls(
         )
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
         "tool_call",
     )
@@ -522,9 +630,11 @@ def test_chat_records_tool_calls(
 
 
 def test_chat_records_tool_results_in_input_messages(
-    instrument_with_content, span_exporter, vcr
-):
-    messages = [
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
+    messages: list[dict[str, Any]] = [
         {"role": "user", "content": "What is the weather in Paris?"},
         {
             "role": "assistant",
@@ -543,8 +653,11 @@ def test_chat_records_tool_results_in_input_messages(
     with vcr.use_cassette(
         "test_chat_records_tool_results_in_input_messages.yaml"
     ):
-        ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=messages, tools=[WEATHER_TOOL]
+        client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=messages,
+            tools=[WEATHER_TOOL],
         )
 
     (span,) = span_exporter.get_finished_spans()
@@ -563,16 +676,22 @@ def test_chat_records_tool_results_in_input_messages(
 
 
 @pytest.mark.skipif(
-    "think" not in inspect.signature(ollama.Client.chat).parameters,
+    "think"
+    not in inspect.signature(
+        cast(Any, cast(HasChatMethod, ollama.Client).chat)
+    ).parameters,
     reason="the think parameter is not available on this ollama version",
 )
 def test_chat_records_reasoning_and_a_length_finish(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_records_reasoning_and_a_length_finish.yaml"
     ):
-        ollama.Client(host=HOST).chat(
+        client_chat(
+            ollama.Client(host=HOST),
             model=REASONING_MODEL,
             messages=[{"role": "user", "content": "What is 17 * 23?"}],
             think=True,
@@ -580,6 +699,7 @@ def test_chat_records_reasoning_and_a_length_finish(
         )
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("length",)
     (output,) = _messages(span, GenAI.GEN_AI_OUTPUT_MESSAGES)
     assert output["parts"][0]["type"] == "reasoning"
@@ -587,16 +707,21 @@ def test_chat_records_reasoning_and_a_length_finish(
 
 
 def test_chat_error_is_recorded_and_reraised(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_error_is_recorded_and_reraised.yaml"):
         with pytest.raises(ollama.ResponseError):
-            ollama.Client(host=HOST).chat(
-                model="no-such-model:1b", messages=MESSAGES
+            client_chat(
+                ollama.Client(host=HOST),
+                model="no-such-model:1b",
+                messages=MESSAGES,
             )
 
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
     assert (
         span.attributes[error_attributes.ERROR_TYPE]
         == "ollama._types.ResponseError"
@@ -604,25 +729,30 @@ def test_chat_error_is_recorded_and_reraised(
 
 
 def test_chat_with_positional_arguments(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST).chat(CHAT_MODEL, MESSAGES)
+        client_chat_positional(ollama.Client(host=HOST), CHAT_MODEL, MESSAGES)
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_REQUEST_MODEL] == CHAT_MODEL
     assert len(_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)) == 1
 
 
 def test_chat_with_a_message_generator_sends_every_message(
-    instrument_with_content, span_exporter, vcr
-):
-    def messages():
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
+    def messages() -> Iterator[dict[str, str]]:
         yield from MESSAGES
 
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        response = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=messages()
+        response = client_chat(
+            ollama.Client(host=HOST), model=CHAT_MODEL, messages=messages()
         )
 
     assert response.message.content
@@ -631,25 +761,34 @@ def test_chat_with_a_message_generator_sends_every_message(
 
 
 def test_module_level_chat_is_instrumented(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_module_level_chat_is_instrumented.yaml"):
-        ollama.chat(model=CHAT_MODEL, messages=MESSAGES)
+        module_chat(model=CHAT_MODEL, messages=MESSAGES)
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_OPERATION_NAME] == "chat"
 
 
 def test_negative_num_predict_is_not_recorded_as_max_tokens(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     # -1 means no limit and -2 means fill the context.
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES, options={"num_predict": -1}
+        client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            options={"num_predict": -1},
         )
 
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert GenAI.GEN_AI_REQUEST_MAX_TOKENS not in span.attributes
 
 
@@ -662,12 +801,20 @@ def test_negative_num_predict_is_not_recorded_as_max_tokens(
     ids=["load", "unload"],
 )
 def test_chat_without_messages_records_no_span(
-    instrument_no_content, span_exporter, vcr, messages, keep_alive, cassette
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+    messages: list[dict[str, str]],
+    keep_alive: int | None,
+    cassette: str,
+) -> None:
     # Ollama only loads or unloads the model for a chat without messages.
     with vcr.use_cassette(cassette):
-        response = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=messages, keep_alive=keep_alive
+        response = client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=messages,
+            keep_alive=keep_alive,
         )
 
     assert response.done_reason in ("load", "unload")
@@ -675,15 +822,19 @@ def test_chat_without_messages_records_no_span(
 
 
 def test_messages_without_content_are_not_recorded(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     messages = [
         {"role": "system", "content": "You are terse."},
         {"role": "assistant", "content": ""},
         *MESSAGES,
     ]
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST).chat(model=CHAT_MODEL, messages=messages)
+        client_chat(
+            ollama.Client(host=HOST), model=CHAT_MODEL, messages=messages
+        )
 
     (span,) = span_exporter.get_finished_spans()
     roles = [m["role"] for m in _messages(span, GenAI.GEN_AI_INPUT_MESSAGES)]
@@ -691,8 +842,12 @@ def test_messages_without_content_are_not_recorded(
 
 
 def test_client_created_before_instrument_is_traced(
-    tracer_provider, logger_provider, meter_provider, span_exporter, vcr
-):
+    tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     client = ollama.Client(host=HOST)
     instrumentor = OllamaInstrumentor()
     instrumentor.instrument(
@@ -702,7 +857,7 @@ def test_client_created_before_instrument_is_traced(
     )
     try:
         with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-            client.chat(model=CHAT_MODEL, messages=MESSAGES)
+            client_chat(client, model=CHAT_MODEL, messages=MESSAGES)
     finally:
         instrumentor.uninstrument()
 
@@ -710,10 +865,13 @@ def test_client_created_before_instrument_is_traced(
 
 
 def test_chat_with_message_objects(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_a_chat_span.yaml"):
-        ollama.Client(host=HOST).chat(
+        client_chat(
+            ollama.Client(host=HOST),
             model=CHAT_MODEL,
             messages=(ollama.Message(role="user", content="Hi"),),
         )
@@ -725,10 +883,13 @@ def test_chat_with_message_objects(
 
 
 def test_chat_with_a_tool_generator_sends_every_tool(
-    instrument_with_content, span_exporter, vcr
-):
+    instrument_with_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette("test_chat_records_tool_calls.yaml"):
-        response = ollama.Client(host=HOST).chat(
+        response = client_chat(
+            ollama.Client(host=HOST),
             model=CHAT_MODEL,
             messages=[
                 {
@@ -742,6 +903,7 @@ def test_chat_with_a_tool_generator_sends_every_tool(
 
     assert response.message.tool_calls
     (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
     assert (
         len(
             get_content_attribute(
@@ -753,18 +915,24 @@ def test_chat_with_a_tool_generator_sends_every_tool(
 
 
 def test_chat_stream_error_is_recorded(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     # With stream=True, Ollama raises on the first read, not on the call.
     with vcr.use_cassette("test_chat_stream_error_is_recorded.yaml"):
-        stream = ollama.Client(host=HOST).chat(
-            model="no-such-model:1b", messages=MESSAGES, stream=True
+        stream = client_chat(
+            ollama.Client(host=HOST),
+            model="no-such-model:1b",
+            messages=MESSAGES,
+            stream=True,
         )
         with pytest.raises(ollama.ResponseError):
             list(stream)
 
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
     assert (
         span.attributes[error_attributes.ERROR_TYPE]
         == "ollama._types.ResponseError"
@@ -772,13 +940,18 @@ def test_chat_stream_error_is_recorded(
 
 
 def test_abandoned_stream_still_ends_its_span(
-    instrument_no_content, span_exporter, vcr
-):
+    instrument_no_content: OllamaInstrumentor,
+    span_exporter: InMemorySpanExporter,
+    vcr: VcrFixture,
+) -> None:
     with vcr.use_cassette(
         "test_chat_stream_records_the_drained_response.yaml"
     ):
-        stream = ollama.Client(host=HOST).chat(
-            model=CHAT_MODEL, messages=MESSAGES, stream=True
+        stream = client_chat(
+            ollama.Client(host=HOST),
+            model=CHAT_MODEL,
+            messages=MESSAGES,
+            stream=True,
         )
         next(iter(stream))
         del stream
@@ -786,4 +959,5 @@ def test_abandoned_stream_still_ends_its_span(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
     assert span.attributes[error_attributes.ERROR_TYPE] == "_OTHER"
