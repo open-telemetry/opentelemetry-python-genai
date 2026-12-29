@@ -131,7 +131,19 @@ def _remove_trace_processor(
         # The application has already removed our processor or replaced the list.
         return
     if previous_processors is not None:
-        remaining = [*previous_processors, *remaining]
+        live_counts: dict[int, int] = {}
+        for live_processor in remaining:
+            key = id(live_processor)
+            live_counts[key] = live_counts.get(key, 0) + 1
+        missing: list[TracingProcessor] = []
+        for saved_processor in previous_processors:
+            key = id(saved_processor)
+            count = live_counts.get(key, 0)
+            if count > 0:
+                live_counts[key] = count - 1
+            else:
+                missing.append(saved_processor)
+        remaining = [*missing, *remaining]
     set_trace_processors(remaining)
 
 
