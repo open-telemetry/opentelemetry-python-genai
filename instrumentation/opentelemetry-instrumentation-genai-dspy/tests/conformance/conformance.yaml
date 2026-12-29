@@ -1,0 +1,170 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: dspy
+instrumentation_library: opentelemetry-instrumentation-genai-dspy
+
+env:
+  OPENAI_API_KEY: dummy
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  embedder:
+    run: opentelemetry-instrument python embedder.py local
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.response.model
+        reason: Custom Python callable embedders do not return a resolved response model name.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.usage.input_tokens
+        reason: Custom Python callable embedders do not return token usage counts.
+    spans: &embeddings_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: embeddings
+        expect:
+          count: 1
+    metrics: &embeddings_metrics
+      - gen_ai.client.embeddings.duration
+      - gen_ai.client.embeddings.operation.input_tokens
+    events: []
+
+  hosted_embedder:
+    run: opentelemetry-instrument python embedder.py hosted
+    spans: *embeddings_spans
+    metrics: *embeddings_metrics
+    events: []
+
+  lm:
+    run: opentelemetry-instrument python lm.py chat
+    expected_violations: &lm_gaps
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: server.address
+        reason: DSPy LM spans do not report server.address for this model configuration.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: openai.api.type
+        reason: DSPy LM instrumentation does not set openai.api.type on chat spans.
+    spans: &chat_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics: &chat_metrics_extended
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.cache_read.input_tokens
+      - gen_ai.client.inference.usage.cache_write.input_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+    events: &inference_events
+      - gen_ai.client.inference.operation.details
+
+  lm_responses:
+    run: opentelemetry-instrument python lm.py responses
+    expected_violations: *lm_gaps
+    spans: *chat_spans
+    metrics: *chat_metrics_extended
+    events: *inference_events
+
+  lm_streaming:
+    run: opentelemetry-instrument python lm.py streaming
+    expected_violations: *lm_gaps
+    spans: *chat_spans
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: *inference_events
+
+  react:
+    run: opentelemetry-instrument python react.py
+    expected_violations: &react_gaps
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.input_tokens
+        reason: DSPy ReAct instrumentation does not aggregate input token usage on invoke_agent spans.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.output_tokens
+        reason: DSPy ReAct instrumentation does not aggregate output token usage on invoke_agent spans.
+    spans: &react_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: invoke_agent
+        expect:
+          count: 1
+      - match:
+          attributes:
+            gen_ai.operation.name: execute_tool
+        expect:
+          count: 1
+    metrics: &react_metrics
+      - gen_ai.invoke_agent.duration
+      - gen_ai.execute_tool.duration
+    events: []
+
+  react_v2:
+    run: opentelemetry-instrument python react_v2.py
+    expected_violations: *react_gaps
+    spans: *react_spans
+    metrics: *react_metrics
+    events: []
+
+  retrieve:
+    run: opentelemetry-instrument python retrieve.py retrieve
+    expected_violations: &retrieval_address_gap
+      - id: genai_expected_attribute_missing
+        context:
+          operation: retrieval
+          missing_attribute: server.address
+        reason: In-memory DSPy retrievers do not connect to a remote server.
+    spans: &retrieval_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: retrieval
+        expect:
+          count: 1
+    metrics: &retrieval_metrics
+      - gen_ai.retrieval.duration
+    events: []
+
+  colbertv2:
+    run: opentelemetry-instrument python retrieve.py colbertv2
+    spans: *retrieval_spans
+    metrics: *retrieval_metrics
+    events: []
+
+  embeddings_retrieval:
+    run: opentelemetry-instrument python retrieve.py embeddings
+    expected_violations: *retrieval_address_gap
+    spans: *retrieval_spans
+    metrics: *retrieval_metrics
+    events: []
+
+  tool:
+    run: opentelemetry-instrument python tool.py
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: execute_tool
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.execute_tool.duration
+    events: []

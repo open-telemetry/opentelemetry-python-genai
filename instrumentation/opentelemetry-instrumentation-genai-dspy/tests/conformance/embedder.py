@@ -1,102 +1,43 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: Embedder execution for DSPy."""
+"""Conformance scenarios: Embedder execution for DSPy."""
 
 from __future__ import annotations
 
+import pathlib
+import sys
 from typing import Any
 
 import dspy
 
-from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import (
-    ExpectedViolation,
-    Scenario,
-)
-from opentelemetry.test_util_genai.instrumentor import instrument
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from conftest import run_mock_server
 
 
 def _dummy_embedder(texts: list[str], **kwargs: Any) -> list[list[float]]:
+    del kwargs
     return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
 
 
-class EmbedderScenario(Scenario):
-    expected_spans = {"embeddings": 1}
-    expected_metrics = (
-        "gen_ai.client.embeddings.duration",
-        "gen_ai.client.embeddings.operation.input_tokens",
+mode = sys.argv[1] if len(sys.argv) > 1 else "local"
+if mode == "local":
+    embedder = dspy.Embedder(
+        _dummy_embedder,
+        caching=False,
+        encoding_format="float",
+        api_base="https://api.openai.com:443/v1",
     )
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="gen_ai.response.model",
-        ),
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="gen_ai.usage.input_tokens",
-        ),
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            DSPyInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            embedder = dspy.Embedder(
-                _dummy_embedder,
-                caching=False,
-                encoding_format="float",
-                api_base="https://api.openai.com:443/v1",
-            )
-            embedder(["hello", "world"])
-
-
-class HostedEmbedderScenario(Scenario):
-    expected_spans = {"embeddings": 1}
-    expected_metrics = (
-        "gen_ai.client.embeddings.duration",
-        "gen_ai.client.embeddings.operation.input_tokens",
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        from ..conftest import run_mock_server
-
-        with (
-            run_mock_server() as server,
-            instrument(
-                DSPyInstrumentor(),
-                tracer_provider=tracer_provider,
-                logger_provider=logger_provider,
-                meter_provider=meter_provider,
-                content_capture="SPAN_ONLY",
-            ),
-        ):
-            embedder = dspy.Embedder(
-                "openai/text-embedding-3-small",
-                caching=False,
-                encoding_format="float",
-                api_base=server.url,
-                api_key="local-test-key",
-            )
-            embedder(["hello", "world"])
+    embedder(["hello", "world"])
+elif mode == "hosted":
+    with run_mock_server() as server:
+        embedder = dspy.Embedder(
+            "openai/text-embedding-3-small",
+            caching=False,
+            encoding_format="float",
+            api_base=server.url,
+        )
+        embedder(["hello", "world"])
+else:
+    raise ValueError(f"Unknown embedder conformance mode: {mode}")

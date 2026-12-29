@@ -1,23 +1,19 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: language model (inference) execution for DSPy."""
+"""Conformance scenarios: language model (inference) execution for DSPy."""
 
 from __future__ import annotations
 
+import pathlib
+import sys
 from typing import Any
 
 import dspy
 
-from opentelemetry.instrumentation.genai.dspy import DSPyInstrumentor
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import (
-    ExpectedViolation,
-    Scenario,
-)
-from opentelemetry.test_util_genai.instrumentor import instrument
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from conftest import run_mock_server
 
 
 class _FakeEngine:
@@ -95,117 +91,6 @@ class FakeLM(dspy.LM):
         )
 
 
-class LMScenario(Scenario):
-    expected_spans = {"chat": 1}
-    expected_metrics = (
-        "gen_ai.client.inference.duration",
-        "gen_ai.client.inference.operation.input_tokens",
-        "gen_ai.client.inference.operation.output_tokens",
-        "gen_ai.client.inference.usage.input_tokens",
-        "gen_ai.client.inference.usage.output_tokens",
-        "gen_ai.client.inference.usage.cache_read.input_tokens",
-        "gen_ai.client.inference.usage.cache_write.input_tokens",
-        "gen_ai.client.inference.usage.reasoning.output_tokens",
-    )
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            DSPyInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            lm = FakeLM(responses=["Paris"])
-            lm(
-                dspy.lm15.Request(
-                    model=lm.model,
-                    messages=[
-                        dspy.lm15.Message(
-                            role="user",
-                            parts=[
-                                dspy.lm15.TextPart(
-                                    text="What is the capital of France?"
-                                ),
-                                dspy.lm15.AudioPart(
-                                    data="aGVsbG8=",
-                                    media_type="audio/wav",
-                                ),
-                                dspy.lm15.VideoPart(
-                                    data="aGVsbG8=",
-                                    media_type="video/mp4",
-                                ),
-                            ],
-                        )
-                    ],
-                )
-            )
-
-
-class LMResponsesScenario(Scenario):
-    expected_spans = {"chat": 1}
-    expected_metrics = (
-        "gen_ai.client.inference.duration",
-        "gen_ai.client.inference.operation.input_tokens",
-        "gen_ai.client.inference.operation.output_tokens",
-        "gen_ai.client.inference.usage.input_tokens",
-        "gen_ai.client.inference.usage.output_tokens",
-    )
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        from ..conftest import run_mock_server
-
-        with (
-            run_mock_server() as server,
-            instrument(
-                DSPyInstrumentor(),
-                tracer_provider=tracer_provider,
-                logger_provider=logger_provider,
-                meter_provider=meter_provider,
-                content_capture="SPAN_ONLY",
-            ),
-        ):
-            lm = dspy.LM(
-                "openai/gpt-4o-mini",
-                api_base=server.url,
-                api_key="local-test-key",
-                cache=False,
-                num_retries=0,
-                timeout=5,
-                temperature=0.2,
-                max_tokens=40,
-            )
-            lm("Describe the weather.")
-            assert len(server.requests) == 1
-            assert server.requests[0]["path"] == "/v1/responses"
-
-
 class _StreamProgram(dspy.Module):
     def __init__(self, lm: dspy.LM) -> None:
         super().__init__()
@@ -221,82 +106,89 @@ class _StreamProgram(dspy.Module):
         return dspy.Prediction(answer=text)
 
 
-class LMStreamingScenario(Scenario):
-    expected_spans = {"chat": 1}
-    expected_metrics = (
-        "gen_ai.client.inference.duration",
-        "gen_ai.client.inference.operation.input_tokens",
-        "gen_ai.client.inference.operation.output_tokens",
-        "gen_ai.client.inference.usage.input_tokens",
-        "gen_ai.client.inference.usage.output_tokens",
+mode = sys.argv[1] if len(sys.argv) > 1 else "chat"
+if mode == "chat":
+    lm = FakeLM(responses=["Paris"])
+    lm(
+        dspy.lm15.Request(
+            model=lm.model,
+            messages=[
+                dspy.lm15.Message(
+                    role="user",
+                    parts=[
+                        dspy.lm15.TextPart(
+                            text="What is the capital of France?"
+                        ),
+                        dspy.lm15.AudioPart(
+                            data="aGVsbG8=",
+                            media_type="audio/wav",
+                        ),
+                        dspy.lm15.VideoPart(
+                            data="aGVsbG8=",
+                            media_type="video/mp4",
+                        ),
+                    ],
+                )
+            ],
+        )
     )
-    expected_violations = (
-        ExpectedViolation(
-            advice_id="genai_expected_attribute_missing",
-            message_substring="server.address",
-        ),
-    )
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        from ..conftest import run_mock_server
-
-        with (
-            run_mock_server() as server,
-            instrument(
-                DSPyInstrumentor(),
-                tracer_provider=tracer_provider,
-                logger_provider=logger_provider,
-                meter_provider=meter_provider,
-                content_capture="SPAN_ONLY",
-            ),
-        ):
-            lm = dspy.LM(
-                "openai/gpt-4o-mini",
-                model_type="chat",
-                api_base=server.url,
-                api_key="local-test-key",
-                cache=False,
-                num_retries=0,
-                timeout=5,
-                temperature=0.2,
-                max_tokens=40,
-            )
-            stream_fn = dspy.streamify(
-                _StreamProgram(lm),
-                is_async_program=False,
-                async_streaming=False,
-            )
-            items = list(
-                stream_fn(
-                    request=dspy.lm15.Request(
-                        model=lm.model,
-                        messages=[
-                            dspy.lm15.Message(
-                                role="user",
-                                parts=[
-                                    dspy.lm15.TextPart(
-                                        text="Describe the weather."
-                                    ),
-                                    dspy.lm15.AudioPart(
-                                        data="aGVsbG8=",
-                                        media_type="audio/wav",
-                                    ),
-                                ],
-                            )
-                        ],
-                    )
+elif mode == "responses":
+    with run_mock_server() as server:
+        lm = dspy.LM(
+            "openai/gpt-4o-mini",
+            api_base=server.url,
+            cache=False,
+            num_retries=0,
+            timeout=5,
+            temperature=0.2,
+            max_tokens=40,
+        )
+        lm("Describe the weather.")
+        assert len(server.requests) == 1
+        assert server.requests[0]["path"] == "/v1/responses"
+elif mode == "streaming":
+    with run_mock_server() as server:
+        lm = dspy.LM(
+            "openai/gpt-4o-mini",
+            model_type="chat",
+            api_base=server.url,
+            cache=False,
+            num_retries=0,
+            timeout=5,
+            temperature=0.2,
+            max_tokens=40,
+        )
+        stream_fn = dspy.streamify(
+            _StreamProgram(lm),
+            is_async_program=False,
+            async_streaming=False,
+        )
+        items = list(
+            stream_fn(
+                request=dspy.lm15.Request(
+                    model=lm.model,
+                    messages=[
+                        dspy.lm15.Message(
+                            role="user",
+                            parts=[
+                                dspy.lm15.TextPart(
+                                    text="Describe the weather."
+                                ),
+                                dspy.lm15.AudioPart(
+                                    data="aGVsbG8=",
+                                    media_type="audio/wav",
+                                ),
+                            ],
+                        )
+                    ],
                 )
             )
-            assert len(items) > 1
-            assert isinstance(items[-1], dspy.Prediction)
-            assert items[-1].answer == "This is a mock streamed response."
-            assert len(server.requests) == 1
-            assert server.requests[0]["path"] == "/v1/chat/completions"
-            assert server.requests[0]["body"].get("stream") is True
+        )
+        assert len(items) > 1
+        assert isinstance(items[-1], dspy.Prediction)
+        assert items[-1].answer == "This is a mock streamed response."
+        assert len(server.requests) == 1
+        assert server.requests[0]["path"] == "/v1/chat/completions"
+        assert server.requests[0]["body"].get("stream") is True
+else:
+    raise ValueError(f"Unknown lm conformance mode: {mode}")
