@@ -3,8 +3,10 @@
 
 # The oldest tox factor resolves declared dependencies from pyproject.toml
 # with UV_RESOLUTION=lowest-direct. Pin here only test-only deps.
-# DSPy Embedder requires numpy when called (dspy.clients.embedding.np).
+# DSPy Embedder requires numpy when called, and openai for hosted models
+# (matching dspy's optional numpy and openai extra lower bounds).
 numpy >= 1.26.0
+openai >= 1.66.2
 
 
 -e util/opentelemetry-util-genai
