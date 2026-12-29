@@ -131,7 +131,18 @@ def _remove_trace_processor(
         # The application has already removed our processor or replaced the list.
         return
     if previous_processors:
-        remaining[:0] = previous_processors
+        restore_counts: dict[int, int] = {}
+        for saved in previous_processors:
+            key = id(saved)
+            restore_counts[key] = restore_counts.get(key, 0) + 1
+        merged = list(previous_processors)
+        for registered in remaining:
+            key = id(registered)
+            if restore_counts.get(key, 0):
+                restore_counts[key] -= 1
+            else:
+                merged.append(registered)
+        remaining = merged
     set_trace_processors(remaining)
 
 
