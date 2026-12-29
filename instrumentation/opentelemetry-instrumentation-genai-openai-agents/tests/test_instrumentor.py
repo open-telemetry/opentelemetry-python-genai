@@ -314,8 +314,9 @@ def test_uninstrument_preserves_saved_processor_order(re_added: int) -> None:
         agents.tracing.set_trace_processors([first, first, second])
         instrumentor.instrument(disable_openai_trace_export=True)
         try:
+            agents.tracing.add_trace_processor(first)
             agents.tracing.add_trace_processor(added)
-            for _ in range(re_added):
+            for _ in range(re_added - 1):
                 agents.tracing.add_trace_processor(first)
         finally:
             instrumentor.uninstrument()
