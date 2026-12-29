@@ -16,9 +16,10 @@ from jsonschema import Draft7Validator
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
-from langchain_core.tools import BaseTool, StructuredTool, tool
+from langchain_core.tools import BaseTool, StructuredTool, Tool, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
+from pydantic import BaseModel
 from tests._api import (
     FakeChatModel,
     FakeRetriever,
@@ -36,6 +37,7 @@ from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.types import ContentCapturingMode
+from opentelemetry.util.types import AnyValue
 
 AGENT_FACTORIES = [create_react_agent]
 if hasattr(langchain.agents, "create_agent"):
@@ -56,8 +58,9 @@ def test_agent_tools_before_model_filtering(
         """Look up an item."""
         return item
 
+    echo = Tool(name="echo", func=str, description="Echo text.")
     agent = create_agent_with_filtered_tools(
-        FakeChatModel(responses=[AIMessage(content="done")]), [lookup]
+        FakeChatModel(responses=[AIMessage(content="done")]), [lookup, echo]
     )
     agent.invoke({"messages": [("user", "hi")]})
 
@@ -69,26 +72,45 @@ def test_agent_tools_before_model_filtering(
         assert key not in chat_span.attributes
         return
 
-    normal, custom, unsupported = agent_span.attributes[key]
+    normal, simple, custom, unsupported = agent_span.attributes[key]
     assert normal["name"] == "lookup"
     assert normal["description"] == "Look up an item."
     assert normal["parameters"]["properties"]["item"]["type"] == "string"
+    assert simple["parameters"]["properties"]["__arg1"]["type"] == "string"
     assert custom == {"type": "custom", "name": "buy"}
     assert unsupported["name"] == "run"
     assert unsupported["description"] == "Run a callback."
     assert "parameters" not in unsupported
-    assert [t["name"] for t in chat_span.attributes[key]] == ["lookup"]
+    assert [t["name"] for t in chat_span.attributes[key]] == ["lookup", "echo"]
+
+
+class _RecursiveArgs(BaseModel):
+    data: list[_RecursiveArgs]
+
+
+def _array_args(constraint: dict[str, AnyValue]) -> dict[str, AnyValue]:
+    return {
+        "type": "object",
+        "properties": {"data": {"type": "array", **constraint}},
+    }
 
 
 @pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
 @pytest.mark.parametrize(
-    "constraint",
-    [{"items": None}, {"minItems": -1}, {"unevaluatedItems": False}],
-    ids=["invalid-items", "negative-min-items", "unsupported"],
+    "args_schema",
+    [
+        pytest.param(_array_args({"items": None}), id="invalid-items"),
+        pytest.param(_array_args({"minItems": -1}), id="negative-min-items"),
+        pytest.param(
+            _array_args({"unevaluatedItems": False}), id="unsupported"
+        ),
+        pytest.param(_array_args({"$ref": "#"}), id="reference"),
+        pytest.param(_RecursiveArgs, id="recursive"),
+    ],
 )
 def test_agent_tool_parameter_schemas(
     agent_factory: Callable[..., Runnable],
-    constraint: dict[str, Any],
+    args_schema: dict[str, AnyValue] | type[BaseModel],
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
@@ -98,13 +120,8 @@ def test_agent_tool_parameter_schemas(
         """Look up entries by key."""
         return str(keys)
 
-    @tool(
-        args_schema={
-            "type": "object",
-            "properties": {"data": {"type": "array", **constraint}},
-        }
-    )
-    def store(data: list[str]) -> str:
+    @tool(args_schema=args_schema)
+    def store(data: list[str] | list[_RecursiveArgs]) -> str:
         """Store entries."""
         return str(data)
 
