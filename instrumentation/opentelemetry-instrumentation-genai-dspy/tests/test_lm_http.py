@@ -233,8 +233,10 @@ def test_http_streaming(
 
 
 @pytest.mark.skipif(
-    not hasattr(dspy, "lm15") or not importlib.util.find_spec("litellm"),
-    reason="requires dspy.lm15 and litellm",
+    DEFAULT_MODEL_TYPE != "auto"
+    or not hasattr(dspy, "lm15")
+    or not importlib.util.find_spec("litellm"),
+    reason="requires DSPy 3.5+ and litellm",
 )
 def test_http_streaming_explicit_request(
     mock_server: MockServer,
