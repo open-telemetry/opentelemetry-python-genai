@@ -33,6 +33,7 @@ dependencies = [
 upload = "opentelemetry.util.genai._upload:upload_completion_hook"
 
 [project.optional-dependencies]
+jsonschema = ["jsonschema >= 4.20, <5"]
 test = ["pytest>=7.0.0"]
 upload = ["fsspec>=2026.6.0"]
 wrapt = ["wrapt >= 1.17.0, < 3.0.0"]

@@ -83,8 +83,8 @@ def test_agent_tools_before_model_filtering(
 @pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
 @pytest.mark.parametrize(
     "constraint",
-    [{"items": None}, {"unevaluatedItems": False}],
-    ids=["invalid", "unsupported"],
+    [{"items": None}, {"minItems": -1}, {"unevaluatedItems": False}],
+    ids=["invalid-items", "negative-min-items", "unsupported"],
 )
 def test_agent_tool_parameter_schemas(
     agent_factory: Callable[..., Runnable],

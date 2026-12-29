@@ -28,6 +28,7 @@ from pydantic import PydanticUserError
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.util.genai.tool_schema import to_draft7_schema
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -428,56 +429,6 @@ def _get_property_value(obj: Any, property_name: str) -> Any:
     return getattr(obj, property_name, None)
 
 
-_Schema = dict[str, Any] | bool
-_POST_DRAFT7_CONSTRAINTS = {
-    "dependentRequired",
-    "dependentSchemas",
-    "minContains",
-    "maxContains",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-    "$dynamicRef",
-    "$recursiveRef",
-}
-
-
-def _draft7_schema(schema: _Schema) -> _Schema:
-    """Translate Pydantic's tuple schemas without changing the tool's own schema."""
-    if isinstance(schema, bool):
-        return schema
-    if not _POST_DRAFT7_CONSTRAINTS.isdisjoint(schema):
-        raise ValueError("Tool schema uses constraints unavailable in Draft 7")
-
-    result = schema.copy()
-    result.pop("$schema", None)
-    if "prefixItems" in result:
-        if "items" in result:
-            result["additionalItems"] = result["items"]
-        result["items"] = result.pop("prefixItems")
-    for key, value in result.items():
-        if key in ("properties", "patternProperties", "$defs", "definitions"):
-            result[key] = {k: _draft7_schema(v) for k, v in value.items()}
-        elif key in ("allOf", "anyOf", "oneOf") or (
-            key == "items" and isinstance(value, list)
-        ):
-            result[key] = [
-                _draft7_schema(v) for v in cast(list[_Schema], value)
-            ]
-        elif key in (
-            "items",
-            "additionalItems",
-            "additionalProperties",
-            "contains",
-            "propertyNames",
-            "not",
-            "if",
-            "then",
-            "else",
-        ):
-            result[key] = _draft7_schema(value)
-    return result
-
-
 def prepare_agent_tool_definition(tool: BaseTool) -> ToolDefinition:
     try:
         definition = convert_to_openai_tool(tool)
@@ -487,7 +438,7 @@ def prepare_agent_tool_definition(tool: BaseTool) -> ToolDefinition:
             )
         parameters = definition["function"].get("parameters")
         if parameters is not None:
-            parameters = _draft7_schema(parameters)
+            parameters = to_draft7_schema(parameters)
     except (
         AttributeError,
         KeyError,

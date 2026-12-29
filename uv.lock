@@ -4285,7 +4285,7 @@ name = "opentelemetry-instrumentation-genai-langchain"
 source = { editable = "instrumentation/opentelemetry-instrumentation-genai-langchain" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
-    { name = "opentelemetry-util-genai", extra = ["wrapt"] },
+    { name = "opentelemetry-util-genai", extra = ["jsonschema", "wrapt"] },
 ]
 
 [package.optional-dependencies]
@@ -4297,7 +4297,7 @@ instruments = [
 requires-dist = [
     { name = "langchain-core", marker = "extra == 'instruments'", specifier = ">=0.3.49,<2" },
     { name = "opentelemetry-instrumentation", specifier = ">=0.64b0,<1" },
-    { name = "opentelemetry-util-genai", extras = ["wrapt"], editable = "util/opentelemetry-util-genai" },
+    { name = "opentelemetry-util-genai", extras = ["jsonschema", "wrapt"], editable = "util/opentelemetry-util-genai" },
 ]
 provides-extras = ["instruments"]
 
@@ -4749,6 +4749,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+jsonschema = [
+    { name = "jsonschema" },
+]
 test = [
     { name = "pytest" },
 ]
@@ -4762,12 +4765,13 @@ wrapt = [
 [package.metadata]
 requires-dist = [
     { name = "fsspec", marker = "extra == 'upload'", specifier = ">=2026.6.0" },
+    { name = "jsonschema", marker = "extra == 'jsonschema'", specifier = ">=4.20,<5" },
     { name = "opentelemetry-api", specifier = "~=1.46" },
     { name = "opentelemetry-semantic-conventions", specifier = ">=0.64b0,<1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0.0" },
     { name = "wrapt", marker = "extra == 'wrapt'", specifier = ">=1.17.0,<3.0.0" },
 ]
-provides-extras = ["test", "upload", "wrapt"]
+provides-extras = ["jsonschema", "test", "upload", "wrapt"]
 
 [[package]]
 name = "orjson"
