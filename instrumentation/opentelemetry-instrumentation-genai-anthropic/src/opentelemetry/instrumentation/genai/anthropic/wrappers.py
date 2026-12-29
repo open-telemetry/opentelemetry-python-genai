@@ -21,8 +21,13 @@ try:
 except ImportError:
     import httpx as _http_lib
 
-from anthropic.types import RawContentBlockDeltaEvent, RawMessageStartEvent
+from anthropic.types import (
+    InputJSONDelta,
+    RawContentBlockDeltaEvent,
+    RawMessageStartEvent,
+)
 from anthropic.types.beta import (
+    BetaInputJSONDelta,
     BetaRawContentBlockDeltaEvent,
     BetaRawMessageStartEvent,
 )
@@ -396,7 +401,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 chunk,
                 (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
             )
-            and getattr(chunk.delta, "type", None) == "input_json_delta"
+            and isinstance(chunk.delta, (InputJSONDelta, BetaInputJSONDelta))
             else None
         )
         if tool_input_index in self._self_malformed_tool_inputs:
