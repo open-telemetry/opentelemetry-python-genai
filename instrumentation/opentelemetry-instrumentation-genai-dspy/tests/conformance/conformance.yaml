@@ -5,13 +5,17 @@ runner: genai-conformance
 instrumented_library: dspy
 instrumentation_library: opentelemetry-instrumentation-genai-dspy
 
+server:
+  run: genai-mock-server --port ${PORT}
+
 env:
   OPENAI_API_KEY: dummy
+  OPENAI_BASE_URL: ${MOCK_SERVER_URL}/v1
   OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
 
 scenarios:
   embedder:
-    run: opentelemetry-instrument python embedder.py local
+    run: opentelemetry-instrument python embedder.py
     expected_violations:
       - id: genai_expected_attribute_missing
         context:
@@ -35,13 +39,13 @@ scenarios:
     events: []
 
   hosted_embedder:
-    run: opentelemetry-instrument python embedder.py hosted
+    run: opentelemetry-instrument python hosted_embedder.py
     spans: *embeddings_spans
     metrics: *embeddings_metrics
     events: []
 
   lm:
-    run: opentelemetry-instrument python lm.py chat
+    run: opentelemetry-instrument python lm.py
     expected_violations: &lm_gaps
       - id: genai_expected_attribute_missing
         context:
@@ -72,14 +76,14 @@ scenarios:
       - gen_ai.client.inference.operation.details
 
   lm_responses:
-    run: opentelemetry-instrument python lm.py responses
+    run: opentelemetry-instrument python lm_responses.py
     expected_violations: *lm_gaps
     spans: *chat_spans
     metrics: *chat_metrics_extended
     events: *inference_events
 
   lm_streaming:
-    run: opentelemetry-instrument python lm.py streaming
+    run: opentelemetry-instrument python lm_streaming.py
     expected_violations: *lm_gaps
     spans: *chat_spans
     metrics:
@@ -127,7 +131,7 @@ scenarios:
     events: []
 
   retrieve:
-    run: opentelemetry-instrument python retrieve.py retrieve
+    run: opentelemetry-instrument python retrieve.py
     expected_violations: &retrieval_address_gap
       - id: genai_expected_attribute_missing
         context:
@@ -145,13 +149,13 @@ scenarios:
     events: []
 
   colbertv2:
-    run: opentelemetry-instrument python retrieve.py colbertv2
+    run: opentelemetry-instrument python colbertv2.py
     spans: *retrieval_spans
     metrics: *retrieval_metrics
     events: []
 
   embeddings_retrieval:
-    run: opentelemetry-instrument python retrieve.py embeddings
+    run: opentelemetry-instrument python embeddings_retrieval.py
     expected_violations: *retrieval_address_gap
     spans: *retrieval_spans
     metrics: *retrieval_metrics
