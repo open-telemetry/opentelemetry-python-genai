@@ -1,0 +1,28 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: claude-agent-sdk
+instrumentation_library: opentelemetry-instrumentation-genai-claude-agent-sdk
+
+scenarios:
+  invoke_agent:
+    run: opentelemetry-instrument python -m tests.conformance.invoke_agent
+    env:
+      PYTHONPATH: ../..
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+    spans:
+      - match:
+          kind: internal
+          attributes:
+            gen_ai.operation.name: invoke_agent
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.model: claude-sonnet-4-5
+            gen_ai.response.finish_reasons: [stop]
+            gen_ai.output.messages:
+              present: true
+    metrics:
+      - gen_ai.invoke_agent.duration
+    events: []
