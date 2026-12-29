@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agno.agent import RunOutput
-    from agno.media import Image, Video
+    from agno.media import Audio, File, Image, Video
     from agno.metrics import MessageMetrics
     from agno.models.base import MessageData, Model
     from agno.models.message import Message
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from agno.team import TeamRunOutput
 
     AgnoRunOutput = RunOutput | TeamRunOutput | WorkflowRunOutput
+    _AgnoMedia = Audio | File | Image | Video
 
 from opentelemetry.instrumentation.genai.agno.utils import (
     _get_property_value,
@@ -345,6 +346,68 @@ class AsyncAgnoWorkflowStreamWrapper(
         self._self_on_close = on_close
 
 
+_AGNO_ASSISTANT_RESPONSE_EVENT = "AssistantResponse"
+
+
+def _media_has_payload(item: _AgnoMedia) -> bool:
+    if item.content or item.url or item.filepath:
+        return True
+    if getattr(item, "transcript", None):
+        return True
+    media_ref = getattr(item, "media_reference", None)
+    if media_ref is not None and _get_property_value(media_ref, "url"):
+        return True
+    external = getattr(item, "external", None)
+    if external is not None and (
+        _get_property_value(external, "uri")
+        or _get_property_value(external, "url")
+        or _get_property_value(external, "id")
+        or _get_property_value(external, "name")
+    ):
+        return True
+    return False
+
+
+def _agno_tool_calls_have_output(
+    tool_calls: list[dict[str, Any]] | None,
+) -> bool:
+    if not tool_calls:
+        return False
+    # Provider adapters can place SDK objects (e.g. ChoiceDeltaToolCall) in
+    # tool_calls despite the list[dict] annotation.
+    for tc in tool_calls:
+        if _get_property_value(tc, "name") or _get_property_value(
+            tc, "arguments"
+        ):
+            return True
+        fn = _get_property_value(tc, "function")
+        if fn is not None and (
+            _get_property_value(fn, "name")
+            or _get_property_value(fn, "arguments")
+        ):
+            return True
+    return False
+
+
+def _has_agno_chunk_output(chunk: ModelResponse) -> bool:
+    if chunk.event and chunk.event != _AGNO_ASSISTANT_RESPONSE_EVENT:
+        return False
+    if (
+        chunk.content
+        or chunk.reasoning_content
+        or chunk.redacted_reasoning_content
+    ):
+        return True
+    if _agno_tool_calls_have_output(chunk.tool_calls):
+        return True
+    if chunk.audio is not None and _media_has_payload(chunk.audio):
+        return True
+    for media_list in (chunk.audios, chunk.images, chunk.videos, chunk.files):
+        if media_list and any(_media_has_payload(item) for item in media_list):
+            return True
+    return False
+
+
 class _ModelStreamMixin:
     _self_invocation: InferenceInvocation | None
     _self_start_invocation: Callable[[], InferenceInvocation] | None
@@ -393,6 +456,9 @@ class _ModelStreamMixin:
                 self._self_stream_images.extend(chunk.images)
             if chunk.videos:
                 self._self_stream_videos.extend(chunk.videos)
+
+    def _is_output_chunk(self, chunk: ModelResponse) -> bool:
+        return _has_agno_chunk_output(chunk)
 
     def _finalize_telemetry(self, error: BaseException | None = None) -> None:
         invocation = self._ensure_invocation()

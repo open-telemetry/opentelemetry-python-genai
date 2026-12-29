@@ -32,7 +32,9 @@ from google.genai.types import (
     GenerateContentResponse,
     GenerateContentResponseUsageMetadata,
     HttpOptions,
+    Language,
     ModalityTokenCount,
+    Part,
     Tool,
     ToolUnionDict,
     TrafficType,
@@ -886,6 +888,46 @@ def _merge_streamed_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return [merged[index] for index in sorted(merged)]
 
 
+def _part_has_output(part: Part) -> bool:
+    if part.text:
+        return True
+    if part.function_call is not None and (
+        part.function_call.name
+        or part.function_call.args
+        or getattr(part.function_call, "partial_args", None)
+    ):
+        return True
+    tool_call = getattr(part, "tool_call", None)
+    if tool_call is not None:
+        tool_type = getattr(tool_call, "tool_type", None)
+        if (
+            bool(tool_type) and tool_type != "TOOL_TYPE_UNSPECIFIED"
+        ) or getattr(tool_call, "args", None):
+            return True
+    if part.inline_data is not None and part.inline_data.data:
+        return True
+    if part.file_data is not None and part.file_data.file_uri:
+        return True
+    if part.executable_code is not None:
+        language = part.executable_code.language
+        if part.executable_code.code or (
+            bool(language) and language != Language.LANGUAGE_UNSPECIFIED
+        ):
+            return True
+    return False
+
+
+def _has_generate_content_output(chunk: GenerateContentResponse) -> bool:
+    if not chunk.candidates:
+        return False
+    for candidate in chunk.candidates:
+        if candidate.content is None or not candidate.content.parts:
+            continue
+        if any(_part_has_output(part) for part in candidate.content.parts):
+            return True
+    return False
+
+
 class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
     def __init__(
         self,
@@ -908,6 +950,9 @@ class GenerateContentStreamWrapper(SyncStreamWrapper[GenerateContentResponse]):
         )
         if chunk.candidates:
             self._self_candidates.extend(chunk.candidates)
+
+    def _is_output_chunk(self, chunk: GenerateContentResponse) -> bool:
+        return _has_generate_content_output(chunk)
 
     def _flush_output_messages(self) -> None:
         if self._self_output_flushed:
@@ -955,6 +1000,9 @@ class AsyncGenerateContentStreamWrapper(
         )
         if chunk.candidates:
             self._self_candidates.extend(chunk.candidates)
+
+    def _is_output_chunk(self, chunk: GenerateContentResponse) -> bool:
+        return _has_generate_content_output(chunk)
 
     def _flush_output_messages(self) -> None:
         if self._self_output_flushed:
