@@ -300,6 +300,31 @@ def test_uninstrument_restores_processors_in_replace_mode() -> None:
     assert restored == tuple(baseline)
 
 
+@pytest.mark.parametrize("replace", [False, True], ids=["append", "replace"])
+def test_uninstrument_preserves_processor_changes_in_replace_mode(
+    replace: bool,
+) -> None:
+    baseline = _registered_processors()
+    first = MagicMock(spec=agents.tracing.TracingProcessor)
+    second = MagicMock(spec=agents.tracing.TracingProcessor)
+    instrumentor = OpenAIAgentsInstrumentor()
+    try:
+        instrumentor.instrument(disable_openai_trace_export=True)
+        try:
+            if replace:
+                agents.tracing.set_trace_processors([first, second])
+            else:
+                agents.tracing.add_trace_processor(first)
+                agents.tracing.add_trace_processor(second)
+        finally:
+            instrumentor.uninstrument()
+
+        expected = (first, second) if replace else (*baseline, first, second)
+        assert _registered_processors() == expected
+    finally:
+        agents.tracing.set_trace_processors(list(baseline))
+
+
 def test_double_instrument_is_noop() -> None:
     instrumentor = OpenAIAgentsInstrumentor()
     try:
