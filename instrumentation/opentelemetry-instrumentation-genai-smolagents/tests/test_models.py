@@ -877,6 +877,23 @@ def test_to_input_messages_data_url_keeps_media_type() -> None:
     assert part.mime_type == "image/jpeg"
 
 
+def test_to_input_messages_decodes_image_url_data_url() -> None:
+    url = "data:image/jpeg;base64,aVZCT1J3MEtHZ28="
+    messages = to_input_messages(
+        [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": url}}],
+            }
+        ]
+    )
+    assert messages[0].parts == [
+        BlobPart(
+            mime_type="image/jpeg", modality="image", content=b"iVBORw0KGgo"
+        )
+    ]
+
+
 @pytest.mark.parametrize(
     "image",
     [
