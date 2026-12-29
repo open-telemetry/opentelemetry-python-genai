@@ -38,7 +38,7 @@ new one.
 | Area | Before | After |
 | --- | --- | --- |
 | Provider on spans | `gen_ai.system` | `gen_ai.provider.name`. The value for OpenAI is `openai` in both. |
-| Server address | Not set on `chat` spans | `server.address` and `server.port` are set on `chat` spans. |
+| Server address | Not set on `chat` spans | `server.address` and `server.port` are set on `chat` spans. `server.port` is left out when the port is 443, so calls to the default OpenAI HTTPS endpoint have `server.address` only. |
 | `error.type` value | `InternalServerError` | `openai.InternalServerError`. The value is prefixed with the module name. |
 | Response format | `gen_ai.openai.request.response_format` | `gen_ai.output.type` |
 | Streaming spans | No `gen_ai.response.finish_reasons` | `gen_ai.response.finish_reasons`, `gen_ai.request.stream` and `gen_ai.response.time_to_first_chunk` |
@@ -112,21 +112,26 @@ emits only `invoke_workflow`, `invoke_agent` and `execute_tool` spans. To keep
 `chat` spans and the inference metrics, install and instrument
 `opentelemetry-instrumentation-genai-openai` as well.
 
-With the old packages, a model call made through the Agents SDK produced a `chat`
-span from each package, and was counted twice in the duration and token metrics,
-once under each package's scope. With both new packages, it is recorded once, by
-`genai-openai`.
+With the old packages, an agent that used the Chat Completions API produced a
+`chat` span from each package for every model call, and was counted twice in the
+duration and token metrics, once under each package's scope. With both new
+packages, it is recorded once, by `genai-openai`.
+
+An agent that used the Responses API, which is the default in the Agents SDK, was
+not doubled. `openai-v2` did not instrument the Responses API, so only
+`openai-agents-v2` emitted the `chat` span. `genai-openai` instruments the
+Responses API, and its span has `openai.api.type = responses`.
 
 ### Spans and attributes
 
 | Before | After |
 | --- | --- |
-| Span `Agent workflow` | Span `invoke_workflow`, with `gen_ai.agent.invocation.root = true` |
+| Span `Agent workflow`, or the `RunConfig.workflow_name` when you set one | Span `invoke_workflow`, or `invoke_workflow <workflow_name>` when you set one. Both have `gen_ai.agent.invocation.root = true`. |
 | Spans named `unknown` | Not emitted |
 | `gen_ai.system` and `gen_ai.provider.name` on every span | Neither on agents spans. `chat` spans from `genai-openai` set `gen_ai.provider.name`. |
 | `server.address` and `server.port` on agents spans | Not set on agents spans. The old values were `api.openai.com` on spans other than `chat`, even when the request went to another host. |
 | `gen_ai.agent.id`, `gen_ai.agent.description`, `gen_ai.output.type` and `gen_ai.request.model` on agents spans | Not set |
-| `gen_ai.agent.name` on agent, tool and `chat` spans | On `invoke_agent` only (and on `execute_tool` from 1.5b0) |
+| `gen_ai.agent.name` on agent, tool and `chat` spans | On `invoke_agent`, and on `invoke_workflow` when you set `RunConfig.workflow_name` (the value is the workflow name). On `execute_tool` from 1.5b0. |
 | No token usage on `invoke_agent` | `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` |
 
 From 1.5b0, `execute_tool` spans also record `gen_ai.agent.name`, and
