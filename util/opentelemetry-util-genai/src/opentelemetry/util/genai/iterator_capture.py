@@ -233,9 +233,12 @@ class _RecordingAsyncIterator(_ObjectProxy):
         self._self_node = node
 
     def __aiter__(self) -> _RecordingAsyncIterator:
-        # Iteration has to run through ``__anext__`` below; forwarding it to
-        # the wrapped iterator would capture nothing.
-        return self
+        # The source may set itself up here, or hand out another iterator.
+        source = cast("AsyncIterator[object]", self.__wrapped__)
+        iterator = aiter(source)
+        if iterator is source:
+            return self
+        return _RecordingAsyncIterator(iterator, self._self_node)
 
     async def __anext__(self) -> object:
         iterator = cast("AsyncIterator[object]", self.__wrapped__)

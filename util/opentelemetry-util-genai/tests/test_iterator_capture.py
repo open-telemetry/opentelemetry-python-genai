@@ -528,6 +528,61 @@ class _AsyncIterableOnly:
         return gen()
 
 
+class _AsyncSetsUpInAiter:
+    """An async iterator whose source only starts inside ``__aiter__``."""
+
+    def __init__(self, hand_back_new_iterator: bool) -> None:
+        self._hand_back_new_iterator = hand_back_new_iterator
+        self._items: list[str] = []
+        self._index = 0
+
+    def __aiter__(self):
+        self._items = ["first", "second"]
+        self._index = 0
+        if self._hand_back_new_iterator:
+            return self._source()
+        return self
+
+    async def _source(self):
+        for item in self._items:
+            yield item
+
+    async def __anext__(self) -> str:
+        if not self._items:
+            raise AssertionError("iterated without calling __aiter__")
+        if self._index >= len(self._items):
+            raise StopAsyncIteration
+        item = self._items[self._index]
+        self._index += 1
+        return item
+
+
+def test_async_iterator_is_wrapped_after_aiter_sets_it_up() -> None:
+    async def run() -> None:
+        capture = IteratorCapture(
+            _AsyncSetsUpInAiter(hand_back_new_iterator=False)
+        )
+        collected = [item async for item in capture.wrapped]
+        assert collected == ["first", "second"]
+        assert capture.snapshot() == ["first", "second"]
+        assert capture.complete
+
+    asyncio.run(run())
+
+
+def test_async_iterator_wraps_the_iterator_aiter_returns() -> None:
+    async def run() -> None:
+        capture = IteratorCapture(
+            _AsyncSetsUpInAiter(hand_back_new_iterator=True)
+        )
+        collected = [item async for item in capture.wrapped]
+        assert collected == ["first", "second"]
+        assert capture.snapshot() == ["first", "second"]
+        assert capture.complete
+
+    asyncio.run(run())
+
+
 def test_async_iterable_is_captured() -> None:
     async def run() -> None:
         capture = IteratorCapture(_AsyncIterableOnly(["first", "second"]))
