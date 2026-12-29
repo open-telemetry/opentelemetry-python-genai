@@ -22,7 +22,10 @@ from .conformance.embedding import EmbeddingScenario
 from .conformance.embedding_file_body import EmbeddingFileBodyScenario
 from .conformance.inference import InferenceScenario
 from .conformance.inference_streaming import InferenceStreamingScenario
-from .conformance.invoke_agent import InvokeAgentScenario
+from .conformance.invoke_agent import (
+    InvokeAgentScenario,
+    InvokeAgentTraceScenario,
+)
 from .conformance.invoke_inline_agent import InvokeInlineAgentScenario
 from .conformance.invoke_model import InvokeModelScenario
 from .conformance.invoke_model_file_body import InvokeModelFileBodyScenario
@@ -51,6 +54,7 @@ from .conformance.tool_calling import ToolCallingScenario
         EmbeddingScenario(),
         EmbeddingFileBodyScenario(),
         InvokeAgentScenario(),
+        InvokeAgentTraceScenario(),
         InvokeInlineAgentScenario(),
         RetrieveScenario(),
         RetrieveAndGenerateScenario(),
