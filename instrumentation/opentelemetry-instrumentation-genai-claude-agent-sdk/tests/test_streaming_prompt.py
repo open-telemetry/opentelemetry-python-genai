@@ -409,3 +409,150 @@ def test_continued_run_does_not_inherit_earlier_totals(
     span = agent_spans(span_exporter)[0]
     assert span.attributes["gen_ai.usage.input_tokens"] == 50
     assert span.attributes["gen_ai.usage.output_tokens"] == 90
+
+
+def image_block(
+    data: str = "iVBORw0KGgo=", media_type: str = "image/png"
+) -> dict[str, Any]:
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    }
+
+
+def image_prompt(*blocks: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "message": {"role": "user", "content": list(blocks)},
+    }
+
+
+def test_image_only_prompt(span_exporter, capture) -> None:
+    """A prompt without text blocks still records its inline image."""
+    run_prompts([_message(), result()], [image_prompt(image_block())])
+
+    attributes = agent_spans(span_exporter)[0].attributes
+    if not capture:
+        assert "gen_ai.input.messages" not in attributes
+        return
+    inputs = get_content_attribute(attributes, "gen_ai.input.messages")
+    assert inputs[0]["parts"] == [
+        {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": b"\x89PNG\r\n\x1a\n",
+        }
+    ]
+
+
+def test_prompt_image_blocks_keep_their_order(span_exporter, capture) -> None:
+    """Text, image, bad image, text: order is kept, the bad image is skipped."""
+    blocks = [
+        {"type": "text", "text": "Before."},
+        image_block(),
+        image_block(data="not base64!"),
+        {"type": "text", "text": "After."},
+    ]
+    run_prompts([_message(), result()], [image_prompt(*blocks)])
+
+    attributes = agent_spans(span_exporter)[0].attributes
+    if not capture:
+        assert "gen_ai.input.messages" not in attributes
+        return
+    inputs = get_content_attribute(attributes, "gen_ai.input.messages")
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Before."},
+        {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": b"\x89PNG\r\n\x1a\n",
+        },
+        {"type": "text", "content": "After."},
+    ]
+
+
+@pytest.mark.skipif(
+    not _reports_model_usage(),
+    reason="this claude-agent-sdk release does not report modelUsage",
+)
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        {"resume": "session-1"},
+        {"resume": None},
+        {"continue": None},
+        {"resume=session-1": None},
+        {"from-pr": "1"},
+    ],
+)
+def test_resume_flags_in_extra_args_do_not_inherit_totals(
+    span_exporter, capture, extra_args
+) -> None:
+    """A session resumed through extra_args continues earlier totals too."""
+    messages = [
+        _message(),
+        assistant(
+            [{"type": "text", "text": "First."}], stop_reason="end_turn"
+        ),
+        result(
+            usage=(20, 38),
+            stop_reason="end_turn",
+            model_usage=model_usage(10000, 800),
+        ),
+        assistant(
+            [{"type": "text", "text": "Second."}], stop_reason="end_turn"
+        ),
+        result(
+            usage=(30, 52),
+            stop_reason="end_turn",
+            model_usage=model_usage(10300, 890),
+        ),
+    ]
+    run_prompts(
+        messages,
+        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
+        options=ClaudeAgentOptions(extra_args=extra_args),
+    )
+
+    span = agent_spans(span_exporter)[0]
+    assert span.attributes["gen_ai.usage.input_tokens"] == 50
+    assert span.attributes["gen_ai.usage.output_tokens"] == 90
+
+
+def test_second_turn_failure_keeps_first_turn(span_exporter, capture) -> None:
+    """A transport error in turn two still reports what turn one produced."""
+    import claude_agent_sdk
+
+    async def prompts():
+        yield prompt("Read /tmp/a.txt")
+        yield prompt("Now summarize it")
+
+    async def run() -> None:
+        transport = ReplayTransport(
+            two_turns(with_model_usage=False), fail_after=3
+        )
+        with pytest.raises(Exception, match="transport broke"):
+            async for _ in claude_agent_sdk.query(
+                prompt=prompts(),
+                options=ClaudeAgentOptions(),
+                transport=transport,
+            ):
+                pass
+
+    anyio.run(run)
+
+    span = agent_spans(span_exporter)[0]
+    assert span.status.status_code.name == "ERROR"
+    assert span.attributes["gen_ai.usage.input_tokens"] == 20
+    assert span.attributes["gen_ai.usage.output_tokens"] == 38
+    if capture:
+        outputs = get_content_attribute(
+            span.attributes, "gen_ai.output.messages"
+        )
+        assert [message["parts"][0]["content"] for message in outputs] == [
+            "First."
+        ]
+    else:
+        assert "gen_ai.output.messages" not in span.attributes

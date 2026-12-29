@@ -32,9 +32,11 @@ from opentelemetry.util.genai.invocation import LocalAgentInvocation
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.stream import AsyncStreamWrapper
 from opentelemetry.util.genai.types import (
+    BlobPart,
     Error,
     InputMessage,
     MessagePart,
+    Modality,
     OutputMessage,
     ReasoningPart,
     ServerToolCallPart,
@@ -43,6 +45,7 @@ from opentelemetry.util.genai.types import (
     ToolCallRequestPart,
     ToolCallResponsePart,
 )
+from opentelemetry.util.genai.utils import decode_base64
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import (
@@ -179,8 +182,25 @@ def _as_mapping(value: object) -> Mapping[str, object]:
     )
 
 
+def _image_part(source: object) -> BlobPart | None:
+    """Blob for an inline image; other sources and bad data are skipped."""
+    source_map = _as_mapping(source)
+    data = source_map.get("data")
+    if source_map.get("type") != "base64" or not isinstance(data, str):
+        return None
+    content = decode_base64(data)
+    if content is None:
+        return None
+    mime_type = source_map.get("media_type")
+    return BlobPart(
+        mime_type=mime_type if isinstance(mime_type, str) else None,
+        modality=Modality.IMAGE,
+        content=content,
+    )
+
+
 def _prompt_message(item: object) -> InputMessage | None:
-    """Input message for one streamed prompt, if it carries user text."""
+    """Input message for one streamed prompt, if it carries user content."""
     message = _as_mapping(item)
     if message.get("type", "user") != "user":
         return None
@@ -194,6 +214,10 @@ def _prompt_message(item: object) -> InputMessage | None:
             text = block_map.get("text", "")
             if block_map.get("type") == "text" and isinstance(text, str):
                 parts.append(TextPart(content=text))
+            elif block_map.get("type") == "image":
+                image = _image_part(block_map.get("source"))
+                if image is not None:
+                    parts.append(image)
     else:
         return None
     if not parts:
@@ -231,11 +255,19 @@ def _seeded_with_prior_totals(options: ClaudeAgentOptions | None) -> bool:
     ``resume``, a fork of one, and ``continue_conversation``, which picks up the
     most recent conversation in the directory. ``resume_session_at`` and
     ``resume_drops_turn`` only narrow a ``resume``, so they add nothing here.
+
+    The same flags can also be passed through ``extra_args``, where a key may
+    hold its value (``resume=<id>``). The SDK's own resume check reads them the
+    same way, and counts ``from-pr`` as a resume too.
     """
     if options is None:
         return False
+    extra_flags = {key.partition("=")[0] for key in options.extra_args}
     return bool(
-        options.resume or options.fork_session or options.continue_conversation
+        options.resume
+        or options.fork_session
+        or options.continue_conversation
+        or extra_flags & {"resume", "continue", "from-pr"}
     )
 
 
@@ -431,19 +463,19 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         _record_prompts(self._self_invocation, self._self_prompts_capture)
 
     def _on_stream_end(self) -> None:
-        self._apply_input()
-        self._apply_usage()
-        self._apply_output()
-        if self._self_result_error is not None:
-            self._self_invocation.fail(self._self_result_error)
-        else:
-            self._self_invocation.stop()
+        self._finalize(self._self_result_error)
 
     def _on_stream_error(self, error: BaseException) -> None:
+        self._finalize(error)
+
+    def _finalize(self, error: Error | BaseException | None) -> None:
         self._apply_input()
         self._apply_usage()
         self._apply_output()
-        self._self_invocation.fail(error)
+        if error is None:
+            self._self_invocation.stop()
+        else:
+            self._self_invocation.fail(error)
 
 
 def _wrap_query(handler: TelemetryHandler) -> Any:
