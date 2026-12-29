@@ -98,6 +98,8 @@ custom ones. ``uninstrument()`` restores them ahead of any processors added
 later. Re-registering the same instance counts toward its saved registrations.
 If the application has already removed the OpenTelemetry processor,
 ``uninstrument()`` leaves the current list unchanged.
+If a custom trace provider does not expose its processor list,
+OpenTelemetry replaces the processors but cannot restore them.
 Do not change trace processors while ``uninstrument()`` is running.
 Concurrent changes can be lost.
 

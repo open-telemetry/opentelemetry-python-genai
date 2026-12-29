@@ -176,7 +176,8 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         emission.
 
         When ``True``, OpenTelemetry replaces the SDK's trace processors.
-        ``uninstrument()`` restores them ahead of any processors added later,
+        If the trace provider exposes its processor list, ``uninstrument()``
+        restores the saved processors ahead of any processors added later,
         unless the application has already removed the OpenTelemetry processor.
         Re-registering the same instance counts toward its saved registrations.
         Do not change trace processors while ``uninstrument()`` is running.
