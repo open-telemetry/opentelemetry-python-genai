@@ -62,11 +62,13 @@ from ._malformed_tool_input import (
     MALFORMED_THEN_MCP_RESPONSE,
     MALFORMED_TOOL_INPUT_REQUEST,
     NEXT_RESPONSE,
+    NULL_DELTA_RESPONSE,
     assert_malformed_and_next_recorded,
     assert_mcp_block_recorded,
     async_client_serving,
     requires_mcp_blocks,
 )
+from ._sse_transport import MESSAGE_ID
 from .conftest import (
     UNSET_SENTINELS,
     assert_multimodal_input,
@@ -3897,3 +3899,21 @@ async def test_async_messages_create_malformed_tool_input_keeps_beta_only_blocks
         pass
 
     assert_mcp_block_recorded(span_exporter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+async def test_async_messages_create_null_delta_reaches_the_caller(
+    span_exporter, instrument_with_content, monkeypatch, beta
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    client = async_client_serving(NULL_DELTA_RESPONSE)
+    api = client.beta.messages if beta else client.messages
+    stream = await api.create(**MALFORMED_TOOL_INPUT_REQUEST)
+    events = [event async for event in stream]
+
+    assert len(events) == len(NULL_DELTA_RESPONSE)
+    assert events[3].delta is None
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == MESSAGE_ID
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes

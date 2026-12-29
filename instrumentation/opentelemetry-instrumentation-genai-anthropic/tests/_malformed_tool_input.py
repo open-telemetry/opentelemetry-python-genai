@@ -113,6 +113,17 @@ MALFORMED_THEN_MCP_RESPONSE = _response(
         server_name="notes",
     ),
 )
+NULL_DELTA_RESPONSE = _response(
+    7,
+    [
+        *_tool_use(0, "kept", '{"note": "a"}')[:-1],
+        sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": None},
+        ),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    ],
+)
 NEXT_RESPONSE = _response(5, _tool_use(0, "next", '{"note": ', '"c"}'))
 
 

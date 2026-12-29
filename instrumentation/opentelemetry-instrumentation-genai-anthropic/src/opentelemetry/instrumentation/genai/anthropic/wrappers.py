@@ -396,7 +396,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 chunk,
                 (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
             )
-            and chunk.delta.type == "input_json_delta"
+            and getattr(chunk.delta, "type", None) == "input_json_delta"
             else None
         )
         if tool_input_index in self._self_malformed_tool_inputs:
