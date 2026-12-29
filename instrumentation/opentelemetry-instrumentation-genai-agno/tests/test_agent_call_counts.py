@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -490,7 +491,8 @@ async def test_retrieval_internal_calls_excluded(
     assert tools == expected_tools
 
 
-def test_workflow_does_not_emit_or_leak_agent_call_counts(
+@pytest.mark.asyncio
+async def test_workflow_does_not_emit_or_leak_agent_call_counts(
     instrument_agno,
     metric_reader,
 ) -> None:
@@ -510,37 +512,55 @@ def test_workflow_does_not_emit_or_leak_agent_call_counts(
     )
     wf.run("Start workflow")
 
-    # Running a workflow inside an agent also stays isolated from the outer agent.
-    def run_workflow_tool() -> str:
-        """Execute a workflow from inside an agent tool."""
-        wf.run("Nested workflow")
-        return "wf-done"
+    def run_workflow_pre_hook(*args: Any, **kwargs: Any) -> None:
+        wf.run("Direct sync workflow")
 
     outer_wf_model = _ScriptedModel(
         id="outer-wf-model",
         turns=[
-            ModelResponse(
-                tool_calls=[_tool_call("wf1", "run_workflow_tool", {})]
-            ),
+            ModelResponse(tool_calls=[_tool_call("wf1", "_double", {"x": 3})]),
             ModelResponse(content="Outer done"),
         ],
     )
     Agent(
         name="outer-wf-agent",
         model=outer_wf_model,
-        tools=[run_workflow_tool],
-    ).run("Run nested workflow")
+        tools=[_double],
+        pre_hooks=[run_workflow_pre_hook],
+    ).run("Run sync workflow in pre-hook")
+
+    async def arun_workflow_pre_hook(*args: Any, **kwargs: Any) -> None:
+        await wf.arun("Direct async workflow")
+
+    outer_async_wf_model = _ScriptedModel(
+        id="outer-async-wf-model",
+        turns=[
+            ModelResponse(
+                tool_calls=[_tool_call("wf2", "_async_double", {"x": 4})]
+            ),
+            ModelResponse(content="Outer async done"),
+        ],
+    )
+    await Agent(
+        name="outer-wf-async-agent",
+        model=outer_async_wf_model,
+        tools=[_async_double],
+        pre_hooks=[arun_workflow_pre_hook],
+    ).arun("Run async workflow in pre-hook")
 
     inferences, tools = _agent_call_counts(metric_reader)
     assert "plain-workflow" not in inferences
     assert "plain-workflow" not in tools
-    assert inferences["wf-step-agent"] == [2]
+    assert inferences["wf-step-agent"] == [3]
     assert tools["wf-step-agent"] == [0]
     assert inferences["outer-wf-agent"] == [2]
     assert tools["outer-wf-agent"] == [1]
+    assert inferences["outer-wf-async-agent"] == [2]
+    assert tools["outer-wf-async-agent"] == [1]
 
 
-def test_errors_failed_tools_and_abandoned_stream_still_record_counts(
+@pytest.mark.asyncio
+async def test_errors_failed_tools_and_stream_termination_record_exact_counts(
     instrument_agno,
     metric_reader,
 ) -> None:
@@ -548,7 +568,7 @@ def test_errors_failed_tools_and_abandoned_stream_still_record_counts(
         """Always fails."""
         raise ValueError("tool boom")
 
-    # 1. Provider error on first inference (Agno 2.x raises; 3.x returns an error RunOutput)
+    # Agno 2.x raises provider errors while 3.x returns an error RunOutput.
     err_model = _ScriptedModel(
         id="err-model",
         turns=[RuntimeError("provider down")],
@@ -556,7 +576,6 @@ def test_errors_failed_tools_and_abandoned_stream_still_record_counts(
     with contextlib.suppress(RuntimeError):
         Agent(name="err-agent", model=err_model).run("hi")
 
-    # 2. Failed tool call still counts on the agent
     tool_err_model = _ScriptedModel(
         id="tool-err-model",
         turns=[
@@ -568,27 +587,118 @@ def test_errors_failed_tools_and_abandoned_stream_still_record_counts(
         name="tool-err-agent", model=tool_err_model, tools=[failing_tool]
     ).run("call failing tool")
 
-    # 3. Early-closed agent stream records calls completed so far
-    stream_model = _ScriptedModel(
-        id="early-close-model",
-        turns=[
-            ModelResponse(tool_calls=[_tool_call("ec1", "_double", {"x": 2})]),
-            ModelResponse(content="Second turn"),
-        ],
-    )
-    stream = Agent(
-        name="early-close-agent", model=stream_model, tools=[_double]
+    class _TwoChunkStreamModel(_ScriptedModel):
+        def __init__(
+            self,
+            *,
+            fail_second: bool = False,
+            cancel_started: asyncio.Event | None = None,
+            cancel_gate: asyncio.Event | None = None,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(turns=[], **kwargs)
+            self._fail_second = fail_second
+            self._cancel_started = cancel_started
+            self._cancel_gate = cancel_gate
+
+        def invoke_stream(
+            self, *args: Any, **kwargs: Any
+        ) -> Iterator[ModelResponse]:
+            yield ModelResponse(content="chunk-1")
+            if self._fail_second:
+                raise RuntimeError("mid-stream boom")
+            yield ModelResponse(content="chunk-2")
+
+        async def ainvoke_stream(
+            self, *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelResponse]:
+            yield ModelResponse(content="chunk-1")
+            if (
+                self._cancel_started is not None
+                and self._cancel_gate is not None
+            ):
+                self._cancel_started.set()
+                await self._cancel_gate.wait()
+            if self._fail_second:
+                raise RuntimeError("mid-stream boom")
+            yield ModelResponse(content="chunk-2")
+
+    def _consume_until_content(stream: Any) -> None:
+        for chunk in stream:
+            if getattr(chunk, "content", None) == "chunk-1":
+                return
+
+    async def _aconsume_until_content(stream: Any) -> None:
+        async for chunk in stream:
+            if getattr(chunk, "content", None) == "chunk-1":
+                return
+
+    sync_close_stream = Agent(
+        name="sync-early-close-agent",
+        model=_TwoChunkStreamModel(id="sync-close-model"),
     ).run("stream", stream=True)
-    next(iter(stream))
-    stream.close()
+    _consume_until_content(sync_close_stream)
+    sync_close_stream.close()
+
+    async_close_stream = Agent(
+        name="async-early-close-agent",
+        model=_TwoChunkStreamModel(id="async-close-model"),
+    ).arun("stream", stream=True)
+    await _aconsume_until_content(async_close_stream)
+    await async_close_stream.aclose()
+
+    with contextlib.suppress(RuntimeError):
+        for _ in Agent(
+            name="mid-stream-error-agent",
+            model=_TwoChunkStreamModel(id="mid-err-model", fail_second=True),
+        ).run("stream", stream=True):
+            pass
+
+    cancel_started = asyncio.Event()
+    cancel_gate = asyncio.Event()
+
+    async def _run_cancelled() -> None:
+        async for _ in Agent(
+            name="cancelled-stream-agent",
+            model=_TwoChunkStreamModel(
+                id="cancel-model",
+                cancel_started=cancel_started,
+                cancel_gate=cancel_gate,
+            ),
+        ).arun("stream", stream=True):
+            pass
+
+    cancel_task = asyncio.create_task(_run_cancelled())
+    await cancel_started.wait()
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    def _abandon_stream() -> None:
+        abandoned = Agent(
+            name="abandoned-stream-agent",
+            model=_TwoChunkStreamModel(id="abandoned-model"),
+        ).run("stream", stream=True)
+        _consume_until_content(abandoned)
+
+    _abandon_stream()
+    gc.collect()
 
     inferences, tools = _agent_call_counts(metric_reader)
     assert inferences["err-agent"] == [1]
     assert tools["err-agent"] == [0]
     assert inferences["tool-err-agent"] == [2]
     assert tools["tool-err-agent"] == [1]
-    assert len(inferences["early-close-agent"]) == 1
-    assert inferences["early-close-agent"][0] >= 1
+    assert inferences["sync-early-close-agent"] == [1]
+    assert tools["sync-early-close-agent"] == [0]
+    assert inferences["async-early-close-agent"] == [1]
+    assert tools["async-early-close-agent"] == [0]
+    assert inferences["mid-stream-error-agent"] == [1]
+    assert tools["mid-stream-error-agent"] == [0]
+    assert inferences["cancelled-stream-agent"] == [1]
+    assert tools["cancelled-stream-agent"] == [0]
+    assert inferences["abandoned-stream-agent"] == [1]
+    assert tools["abandoned-stream-agent"] == [0]
 
 
 def test_standalone_model_and_tool_do_not_emit_agent_call_metrics(
