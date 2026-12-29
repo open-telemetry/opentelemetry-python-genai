@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import inspect
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -327,6 +328,350 @@ def test_team_and_member_agent_counts_stay_separate(
     inferences, tools = _agent_call_counts(metric_reader)
     assert inferences == {"lead-team": [2], "math-member": [2]}
     assert tools == {"lead-team": [1], "math-member": [1]}
+
+
+@pytest.mark.asyncio
+async def test_team_async_and_streaming_counts_stay_separate(
+    instrument_agno,
+    metric_reader,
+) -> None:
+    # Sync streaming Team.run
+    sync_member = Agent(
+        name="stream-member",
+        id="stream-member",
+        model=_ScriptedModel(
+            id="stream-member-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[_tool_call("sm1", "_double", {"x": 3})]
+                ),
+                ModelResponse(content="Member got 6."),
+            ],
+        ),
+        tools=[_double],
+    )
+    sync_team = Team(
+        name="stream-sync-team",
+        model=_ScriptedModel(
+            id="stream-team-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[
+                        _tool_call(
+                            "st1",
+                            "delegate_task_to_member",
+                            {"member_id": "stream-member", "task": "Double 3"},
+                        )
+                    ]
+                ),
+                ModelResponse(content="Team streamed 6."),
+            ],
+        ),
+        members=[sync_member],
+    )
+    for _ in sync_team.run("Delegate sync stream", stream=True):
+        pass
+
+    # Async non-streaming Team.arun
+    async_member = Agent(
+        name="async-member",
+        id="async-member",
+        model=_ScriptedModel(
+            id="async-member-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[_tool_call("am1", "_async_double", {"x": 4})]
+                ),
+                ModelResponse(content="Member got 8."),
+            ],
+        ),
+        tools=[_async_double],
+    )
+    async_team = Team(
+        name="async-team",
+        model=_ScriptedModel(
+            id="async-team-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[
+                        _tool_call(
+                            "at1",
+                            "delegate_task_to_member",
+                            {"member_id": "async-member", "task": "Double 4"},
+                        )
+                    ]
+                ),
+                ModelResponse(content="Team async 8."),
+            ],
+        ),
+        members=[async_member],
+    )
+    await async_team.arun("Delegate async")
+
+    # Async streaming Team.arun
+    astream_member = Agent(
+        name="astream-member",
+        id="astream-member",
+        model=_ScriptedModel(
+            id="astream-member-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[_tool_call("asm1", "_async_double", {"x": 5})]
+                ),
+                ModelResponse(content="Member got 10."),
+            ],
+        ),
+        tools=[_async_double],
+    )
+    astream_team = Team(
+        name="stream-async-team",
+        model=_ScriptedModel(
+            id="astream-team-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[
+                        _tool_call(
+                            "ast1",
+                            "delegate_task_to_member",
+                            {
+                                "member_id": "astream-member",
+                                "task": "Double 5",
+                            },
+                        )
+                    ]
+                ),
+                ModelResponse(content="Team async streamed 10."),
+            ],
+        ),
+        members=[astream_member],
+    )
+    async for _ in astream_team.arun("Delegate async stream", stream=True):
+        pass
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {
+        "stream-sync-team": [2],
+        "stream-member": [2],
+        "async-team": [2],
+        "async-member": [2],
+        "stream-async-team": [2],
+        "astream-member": [2],
+    }
+    assert tools == {
+        "stream-sync-team": [1],
+        "stream-member": [1],
+        "async-team": [1],
+        "async-member": [1],
+        "stream-async-team": [1],
+        "astream-member": [1],
+    }
+
+
+def _agent_call_count_samples(
+    metric_reader: InMemoryMetricReader,
+) -> tuple[
+    dict[str, tuple[int, float, float, float]],
+    dict[str, tuple[int, float, float, float]],
+]:
+    metrics_data = metric_reader.get_metrics_data()
+    inferences: dict[str, tuple[int, float, float, float]] = {}
+    tools: dict[str, tuple[int, float, float, float]] = {}
+    if metrics_data is None:
+        return inferences, tools
+    for resource_metrics in metrics_data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.name not in (
+                    "gen_ai.invoke_agent.inference_calls",
+                    "gen_ai.invoke_agent.tool_calls",
+                ):
+                    continue
+                target = (
+                    inferences
+                    if metric.name == "gen_ai.invoke_agent.inference_calls"
+                    else tools
+                )
+                for dp in metric.data.data_points:
+                    attrs = dict(dp.attributes or {})
+                    assert attrs.get("gen_ai.operation.name") == "invoke_agent"
+                    name = str(attrs.get("gen_ai.agent.name") or "<unnamed>")
+                    target[name] = (dp.count, dp.sum, dp.min, dp.max)
+    return inferences, tools
+
+
+@pytest.mark.asyncio
+async def test_agent_and_team_continuation_runs_start_fresh_counts(
+    instrument_agno,
+    metric_reader,
+) -> None:
+    sync_agent = Agent(
+        name="cont-sync-agent",
+        model=_ScriptedModel(
+            id="cont-sync-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[_tool_call("cs1", "_double", {"x": 2})]
+                ),
+                ModelResponse(content="First run done."),
+                ModelResponse(content="Continued run done."),
+                ModelResponse(content="Streamed continuation done."),
+            ],
+        ),
+        tools=[_double],
+        session_id="cont-sync-session",
+    )
+    first_res = sync_agent.run("Initial")
+    cont_kwargs = (
+        {"input": "Continue"}
+        if "input" in inspect.signature(Agent.continue_run).parameters
+        else {}
+    )
+    sync_agent.continue_run(first_res, **cont_kwargs)
+    for _ in sync_agent.continue_run(first_res, stream=True, **cont_kwargs):
+        pass
+
+    async_agent = Agent(
+        name="cont-async-agent",
+        model=_ScriptedModel(
+            id="cont-async-model",
+            turns=[
+                ModelResponse(
+                    tool_calls=[_tool_call("ca1", "_async_double", {"x": 3})]
+                ),
+                ModelResponse(content="First async run done."),
+                ModelResponse(content="Continued async run done."),
+                ModelResponse(content="Streamed async continuation done."),
+            ],
+        ),
+        tools=[_async_double],
+        session_id="cont-async-session",
+    )
+    first_async_res = await async_agent.arun("Initial async")
+    acont_kwargs = (
+        {"input": "Continue async"}
+        if "input" in inspect.signature(Agent.acontinue_run).parameters
+        else {}
+    )
+    await async_agent.acontinue_run(first_async_res, **acont_kwargs)
+    async for _ in async_agent.acontinue_run(
+        first_async_res, stream=True, **acont_kwargs
+    ):
+        pass
+
+    expected_inf: dict[str, tuple[int, float, float, float]] = {
+        "cont-sync-agent": (3, 4, 1, 2),
+        "cont-async-agent": (3, 4, 1, 2),
+    }
+    expected_tools: dict[str, tuple[int, float, float, float]] = {
+        "cont-sync-agent": (3, 1, 0, 1),
+        "cont-async-agent": (3, 1, 0, 1),
+    }
+
+    if hasattr(Team, "continue_run"):
+        cont_member = Agent(
+            name="cont-team-member",
+            id="cont-team-member",
+            model=_ScriptedModel(
+                id="cont-member-model",
+                turns=[ModelResponse(content="Member sync cont.")],
+            ),
+        )
+        sync_team = Team(
+            name="cont-sync-team",
+            model=_ScriptedModel(
+                id="cont-sync-team-model",
+                turns=[
+                    ModelResponse(
+                        tool_calls=[
+                            _tool_call(
+                                "ct1",
+                                "delegate_task_to_member",
+                                {
+                                    "member_id": "cont-team-member",
+                                    "task": "First",
+                                },
+                            )
+                        ]
+                    ),
+                    ModelResponse(content="Team first done."),
+                    ModelResponse(content="Team continued done."),
+                    ModelResponse(content="Team streamed continuation done."),
+                ],
+            ),
+            members=[cont_member],
+            session_id="cont-sync-team-session",
+        )
+        team_first = sync_team.run("Team initial")
+        team_cont_kwargs = (
+            {"input": "Team continue"}
+            if "input" in inspect.signature(Team.continue_run).parameters
+            else {}
+        )
+        sync_team.continue_run(team_first, **team_cont_kwargs)
+        for _ in sync_team.continue_run(
+            team_first, stream=True, **team_cont_kwargs
+        ):
+            pass
+        expected_inf["cont-sync-team"] = (3, 4, 1, 2)
+        expected_tools["cont-sync-team"] = (3, 1, 0, 1)
+        expected_inf["cont-team-member"] = (1, 1, 1, 1)
+        expected_tools["cont-team-member"] = (1, 0, 0, 0)
+
+    if hasattr(Team, "acontinue_run"):
+        acont_member = Agent(
+            name="acont-team-member",
+            id="acont-team-member",
+            model=_ScriptedModel(
+                id="acont-member-model",
+                turns=[ModelResponse(content="Member async cont.")],
+            ),
+        )
+        async_team = Team(
+            name="cont-async-team",
+            model=_ScriptedModel(
+                id="cont-async-team-model",
+                turns=[
+                    ModelResponse(
+                        tool_calls=[
+                            _tool_call(
+                                "cat1",
+                                "delegate_task_to_member",
+                                {
+                                    "member_id": "acont-team-member",
+                                    "task": "First async",
+                                },
+                            )
+                        ]
+                    ),
+                    ModelResponse(content="Team async first done."),
+                    ModelResponse(content="Team async continued done."),
+                    ModelResponse(
+                        content="Team async streamed continuation done."
+                    ),
+                ],
+            ),
+            members=[acont_member],
+            session_id="cont-async-team-session",
+        )
+        team_afirst = await async_team.arun("Team async initial")
+        team_acont_kwargs = (
+            {"input": "Team async continue"}
+            if "input" in inspect.signature(Team.acontinue_run).parameters
+            else {}
+        )
+        await async_team.acontinue_run(team_afirst, **team_acont_kwargs)
+        async for _ in async_team.acontinue_run(
+            team_afirst, stream=True, **team_acont_kwargs
+        ):
+            pass
+        expected_inf["cont-async-team"] = (3, 4, 1, 2)
+        expected_tools["cont-async-team"] = (3, 1, 0, 1)
+        expected_inf["acont-team-member"] = (1, 1, 1, 1)
+        expected_tools["acont-team-member"] = (1, 0, 0, 0)
+
+    inferences, tools = _agent_call_count_samples(metric_reader)
+    assert inferences == expected_inf
+    assert tools == expected_tools
 
 
 def test_tool_and_streaming_tool_internal_calls_excluded_from_outer_agent(
