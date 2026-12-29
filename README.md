@@ -7,6 +7,8 @@ This repo is built on top of the OpenTelemetry [Python SDK](https://opentelemetr
 
 All instrumentations use [opentelemetry-util-genai](./util/opentelemetry-util-genai) and emit spans, metrics, and logs according to [GenAI Semantic Conventions](https://github.com/open-telemetry/semantic-conventions-genai).
 
+Moving from an older package, such as `opentelemetry-instrumentation-openai-v2`? See the [migration guide](./MIGRATION.md).
+
 
 <!-- instrumentations -->
 ## Released Instrumentations
