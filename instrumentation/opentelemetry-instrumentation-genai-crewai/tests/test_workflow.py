@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from crewai import Agent, Crew, Flow, Task
 from crewai.flow.flow import start
+from crewai.memory.unified_memory import Memory
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan
@@ -221,3 +223,47 @@ def test_flow_failure(
     assert (workflow.attributes or {})[
         error_attributes.ERROR_TYPE
     ] == "RuntimeError"
+
+
+def _fake_embedder(texts: list[str]) -> list[list[float]]:
+    return [[0.1] * 8 for _ in texts]
+
+
+@pytest.mark.usefixtures("instrument_crewai")
+def test_crew_memory_flows_are_not_workflows(
+    span_exporter: InMemorySpanExporter, tmp_path: Path
+) -> None:
+    memory = Memory(
+        llm=ScriptedLLM(responses=["{}"]),
+        embedder=_fake_embedder,
+        storage=str(tmp_path),
+    )
+    try:
+        _crew(name="math_crew", memory=memory).kickoff()
+        memory.drain_writes()
+    finally:
+        memory.close()
+
+    workflow = _only(span_exporter, "invoke_workflow")
+    assert (workflow.attributes or {})[GenAI.GEN_AI_AGENT_NAME] == "math_crew"
+    _assert_child_of(_only(span_exporter, "invoke_agent"), workflow)
+
+
+@pytest.mark.usefixtures("instrument_crewai")
+def test_declarative_flow_span(span_exporter: InMemorySpanExporter) -> None:
+    flow = Flow.from_declaration(
+        contents={
+            "schema": "crewai.flow/v1",
+            "name": "sum_flow",
+            "methods": {
+                "compute": {
+                    "start": True,
+                    "do": {"call": "expression", "expr": "2 + 3"},
+                }
+            },
+        }
+    )
+
+    flow.kickoff()
+
+    _only(span_exporter, "invoke_workflow")

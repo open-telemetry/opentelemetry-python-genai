@@ -45,11 +45,6 @@ def _tool_usage_class() -> type | None:
     return _resolve("crewai.tools.tool_usage", "ToolUsage")
 
 
-def _internal_flow_classes() -> tuple[type, ...]:
-    executor = _agent_executor_class()
-    return (executor,) if executor is not None else ()
-
-
 def _defining_class(cls: type, method: str) -> type | None:
     """Return the class in ``cls``'s MRO that defines ``method``."""
     return next((c for c in cls.__mro__ if method in c.__dict__), None)
@@ -82,7 +77,7 @@ class CrewAIInstrumentor(BaseInstrumentor):
             (
                 _defining_class(Flow, "kickoff_async"),
                 "kickoff_async",
-                patch.flow_kickoff_async(handler, _internal_flow_classes()),
+                patch.flow_kickoff_async(handler),
             ),
             (Agent, "execute_task", patch.agent_execute_task(handler)),
             (Agent, "aexecute_task", patch.agent_aexecute_task(handler)),

@@ -319,19 +319,14 @@ def crew_akickoff(handler: TelemetryHandler) -> _Wrapper[Crew]:
     return wrapper
 
 
-def flow_kickoff_async(
-    handler: TelemetryHandler, internal_flows: tuple[type, ...]
-) -> _Wrapper[Flow[Any]]:
-    """``internal_flows`` are CrewAI's own ``Flow`` subclasses, such as the
-    agent executor, which are part of an ``invoke_agent`` span."""
-
+def flow_kickoff_async(handler: TelemetryHandler) -> _Wrapper[Flow[Any]]:
     async def wrapper(
         wrapped: Callable[..., Any],
         instance: Flow[Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        if isinstance(instance, internal_flows) or _skips_workflow(
+        if type(instance).is_crewai_internal or _skips_workflow(
             instance, bind_arguments(wrapped, args, kwargs)
         ):
             return await wrapped(*args, **kwargs)
