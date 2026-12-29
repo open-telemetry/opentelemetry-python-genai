@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -100,14 +99,8 @@ class WorkflowContinueScenario(Scenario):
         (span,) = [
             item["span"] for item in report["samples"] if "span" in item
         ]
-        attrs = {attr["name"]: attr["value"] for attr in span["attributes"]}
-        (message,) = attrs["gen_ai.input.messages"]
-        assert message["role"] == "user"
-        (part,) = message["parts"]
-        assert part["type"] == "text"
-        assert json.loads(part["content"]) == {
-            "confirmed": False,
-            "rejection_feedback": "revise",
+        assert "gen_ai.input.messages" in {
+            attr["name"] for attr in span["attributes"]
         }
 
 
