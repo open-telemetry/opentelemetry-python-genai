@@ -1,66 +1,31 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+"""Conformance scenario: a ToolCallingAgent run with an image input."""
+
 from __future__ import annotations
 
 import os
 import pathlib
-from typing import Any
+import sys
 
+from PIL import Image
 from smolagents import OpenAIModel, ToolCallingAgent
 
-from opentelemetry.instrumentation.genai.smolagents import (
-    SmolagentsInstrumentor,
+stream = "--stream" in sys.argv[1:]
+image_path = (
+    pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "img.png"
 )
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import Scenario
-from opentelemetry.test_util_genai.instrumentor import instrument
 
-
-class AgentScenario(Scenario):
-    # The model call goes to the OpenAI SDK, whose instrumentation is not
-    # enabled here. Tool calls are not instrumented yet.
-    expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.invoke_agent.duration",)
-    stream = False
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        from PIL import Image
-
-        image_path = (
-            pathlib.Path(__file__).parent.parent / "fixtures" / "img.png"
-        )
-        with instrument(
-            SmolagentsInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            with vcr.use_cassette("agent_with_image.yaml"):
-                model = OpenAIModel(
-                    model_id="gpt-4o",
-                    api_key=os.getenv("OPENAI_API_KEY", "test_openai_api_key"),
-                    api_base="https://api.openai.com/v1",
-                )
-                agent = ToolCallingAgent(tools=[], model=model, max_steps=3)
-                result = agent.run(
-                    "Describe what you see in this image briefly.",
-                    images=[Image.open(image_path)],
-                    stream=self.stream,
-                )
-                if self.stream:
-                    list(result)
-
-
-class StreamedAgentScenario(AgentScenario):
-    stream = True
+model = OpenAIModel(
+    model_id="gpt-4o",
+    api_base=os.environ["OPENAI_BASE_URL"],
+)
+agent = ToolCallingAgent(tools=[], model=model, max_steps=3)
+result = agent.run(
+    "Describe what you see in this image briefly.",
+    images=[Image.open(image_path)],
+    stream=stream,
+)
+if stream:
+    list(result)

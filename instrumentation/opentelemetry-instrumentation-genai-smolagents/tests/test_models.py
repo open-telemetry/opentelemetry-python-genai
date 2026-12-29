@@ -1004,3 +1004,31 @@ def test_generate_stream_with_tuple_messages(
     assert inputs[0]["parts"] == [
         {"type": "text", "content": "Where is the Louvre?"}
     ]
+
+
+def test_vllm_multimodal_generate_records_image_uri_part(
+    instrument_with_content, span_exporter, monkeypatch
+) -> None:
+    model = vllm_model(monkeypatch)
+    model._is_vlm = True
+    model.flatten_messages_as_text = False
+    model.generate(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What breed is this dog?"},
+                    {"type": "image_url", "image_url": {"url": IMAGE_URL}},
+                ],
+            }
+        ]
+    )
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    parts = [
+        (part["type"], part.get("modality"), part.get("uri"))
+        for message in inputs
+        for part in message["parts"]
+    ]
+    assert ("uri", "image", IMAGE_URL) in parts
