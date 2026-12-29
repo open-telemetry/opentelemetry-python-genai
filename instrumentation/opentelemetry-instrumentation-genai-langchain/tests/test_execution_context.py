@@ -23,6 +23,7 @@ from langchain_core.callbacks import AsyncCallbackManager, BaseCallbackHandler
 from langchain_core.callbacks.manager import CallbackManager
 from langchain_core.documents import Document
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.llms import BaseLLM
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.retrievers import BaseRetriever
@@ -31,6 +32,7 @@ from langchain_core.runnables import base as runnables_base
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 from langchain_core.vectorstores import VectorStore
 from langchain_openai import ChatOpenAI
+from langchain_openai import OpenAI as OpenAILLM
 from openai import AsyncOpenAI, OpenAI
 from tests._api import FakeChatModel, FakeRetriever, invoke
 
@@ -114,6 +116,14 @@ async def clients(
                     client_set.stream_waiting.set()
                     await asyncio.Event().wait()
 
+    class CompletionStream(ResponseStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield completion_chunk("answer", None)
+            if client_set.stream_error is not None:
+                raise client_set.stream_error
+            yield completion_chunk("", "stop")
+            yield b"data: [DONE]\n\n"
+
     class ResponsesApiStream(ResponseStream):
         def __iter__(self) -> Iterator[bytes]:
             response = {
@@ -189,12 +199,30 @@ async def clients(
         }
         return f"data: {json.dumps(payload)}\n\n".encode()
 
+    def completion_chunk(text: str, finish_reason: str | None) -> bytes:
+        payload = {
+            "id": "cmpl-test",
+            "object": "text_completion",
+            "created": 1,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "text": text,
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+        return f"data: {json.dumps(payload)}\n\n".encode()
+
     def respond(request: httpx.Request) -> httpx.Response:
         client_set.requests.append(request)
         current = trace.get_current_span().get_span_context()
         assert request.headers["traceparent"] == (
             f"00-{current.trace_id:032x}-{current.span_id:016x}-{current.trace_flags:02x}"
         )
+        completion = request.url.path == "/v1/completions"
         if request.method == "POST" and json.loads(request.content).get(
             "stream"
         ):
@@ -204,8 +232,35 @@ async def clients(
                 stream=(
                     ResponsesApiStream()
                     if request.url.path.endswith("/responses")
+                    else CompletionStream()
+                    if completion
                     else ResponseStream()
                 ),
+            )
+        if completion:
+            prompts = json.loads(request.content)["prompt"]
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-test",
+                    "object": "text_completion",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": index,
+                            "text": "answer",
+                            "logprobs": None,
+                            "finish_reason": "stop",
+                        }
+                        for index in range(len(prompts))
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                },
             )
         return httpx.Response(
             200,
@@ -361,6 +416,65 @@ async def test_chat_model_correlates_sdk_and_http(
     assert _spans(span_exporter, _OPENAI_SCOPE) == []
     (http,) = _spans(span_exporter, _HTTP_SCOPE)
     _child(http, model_span)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_text_completion_model_correlates_sdk_and_http(
+    clients,
+    span_exporter,
+    asynchronous: bool,
+) -> None:
+    model = OpenAILLM(
+        model="test-model",
+        api_key="test",
+        http_client=clients.http,
+        http_async_client=clients.ahttp,
+    )
+    before = context.get_current()
+    result = (
+        await model.ainvoke("hello") if asynchronous else model.invoke("hello")
+    )
+    assert result == "answer"
+    assert context.get_current() is before
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.name == "text_completion test-model"
+    assert _spans(span_exporter, _OPENAI_SCOPE) == []
+    (http,) = _spans(span_exporter, _HTTP_SCOPE)
+    _child(http, model_span)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_text_completion_batch_keeps_caller_context(
+    clients,
+    span_exporter,
+    tracer_provider,
+    asynchronous: bool,
+) -> None:
+    model = OpenAILLM(
+        model="test-model",
+        api_key="test",
+        http_client=clients.http,
+        http_async_client=clients.ahttp,
+    )
+    with tracer_provider.get_tracer("test").start_as_current_span(
+        "request"
+    ) as root:
+        if asynchronous:
+            await model.agenerate(["one", "two"])
+        else:
+            model.generate(["one", "two"])
+
+    # LangChain generates every prompt of the batch in one provider call,
+    # which belongs to none of the prompts' runs.
+    model_spans = _spans(span_exporter, _LC_SCOPE)
+    assert [span.name for span in model_spans] == [
+        "text_completion test-model"
+    ] * 2
+    (inference,) = _spans(span_exporter, _OPENAI_SCOPE)
+    for span in (*model_spans, inference):
+        assert span.parent == root.get_span_context()
 
 
 @pytest.mark.asyncio
@@ -727,6 +841,8 @@ def test_uninstrument_restores_execution_methods(
         (BaseRetriever, "ainvoke"),
         (BaseChatModel, "stream"),
         (BaseChatModel, "astream"),
+        (BaseLLM, "stream"),
+        (BaseLLM, "astream"),
         (Runnable, "_call_with_config"),
         (Runnable, "_acall_with_config"),
         (Runnable, "_transform_stream_with_config"),
@@ -744,6 +860,7 @@ def test_uninstrument_restores_execution_methods(
         for manager_type in (CallbackManager, AsyncCallbackManager)
         for method in (
             "on_chain_start",
+            "on_llm_start",
             "on_chat_model_start",
             "on_tool_start",
             "on_retriever_start",

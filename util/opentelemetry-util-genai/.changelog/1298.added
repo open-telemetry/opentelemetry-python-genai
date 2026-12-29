@@ -1,0 +1,1 @@
+Expose input, output, cache read, cache write, and reasoning token counts on ``FetchResponseInvocation``.

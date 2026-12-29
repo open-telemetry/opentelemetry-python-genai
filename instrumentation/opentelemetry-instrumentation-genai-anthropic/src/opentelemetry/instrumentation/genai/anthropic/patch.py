@@ -330,6 +330,7 @@ def _create_invocation(
         _attach_to_context=False,
     )
     invocation.attributes = attributes
+    invocation.request_service_tier = params.service_tier
     return invocation
 
 

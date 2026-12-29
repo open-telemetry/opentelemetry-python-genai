@@ -27,13 +27,13 @@ Run
 
     python agent.py
 
-Set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`` to capture
+Set ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`` to capture
 prompt and completion content on spans.
 
 Completion hooks
 ----------------
 
-Set ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` and
+Set ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` and
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH`` to use the upload hook.
 `custom_hook.py <custom_hook.py>`_ demonstrates passing a custom hook directly:
 

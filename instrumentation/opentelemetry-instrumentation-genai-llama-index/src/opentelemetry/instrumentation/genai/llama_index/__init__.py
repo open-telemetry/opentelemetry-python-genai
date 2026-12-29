@@ -22,10 +22,10 @@ Configuration
 -------------
 
 Content capture is controlled through
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT``. Supported values are
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT``. Supported values are
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, and ``SPAN_AND_EVENT``.
 Completion hook configuration is forwarded from
-``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK`` or
+``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`` or
 ``instrument(completion_hook=...)``.
 """
 

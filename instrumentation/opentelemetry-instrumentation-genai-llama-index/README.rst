@@ -69,7 +69,7 @@ Configuration
 -------------
 
 Content capture is controlled through the
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` environment variable.
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` environment variable.
 Supported values are ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, and
 ``SPAN_AND_EVENT``.
 
@@ -87,7 +87,7 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
     )
 
 Prompts and completions can also be redirected via a completion hook by
-setting ``OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK=upload`` together with
+setting ``OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK=upload`` together with
 ``OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH``, or by passing a custom hook
 directly with ``instrument(completion_hook=...)``. See
 `examples/manual/custom_hook.py <examples/manual/custom_hook.py>`_ for a

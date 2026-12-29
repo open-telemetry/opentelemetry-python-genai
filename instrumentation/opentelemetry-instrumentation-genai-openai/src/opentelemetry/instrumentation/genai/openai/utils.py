@@ -47,6 +47,9 @@ _OpenAIOmit = getattr(openai, "Omit", None)
 
 SUPPORTED_RAPI_RESPONSE_HEADERS = ("x-ms-served-model",)
 
+# semconv defines no `openai.api.type` value for the legacy Completions API.
+_COMPLETIONS_API_TYPE = "completions"
+
 
 def get_served_model(headers: Mapping[str, str] | None) -> str | None:
     """Responses API (RAPI) may include the served model in the
@@ -211,7 +214,6 @@ def create_chat_invocation(
     handler: TelemetryHandler,
     kwargs,
     client_instance,
-    capture_content: bool,
 ) -> InferenceInvocation:
     # pylint: disable=too-many-branches
 
@@ -245,24 +247,10 @@ def create_chat_invocation(
                 _openai_response_format_to_output_type(response_format)
             )
 
-    # service_tier can be passed directly or in extra_body (in SDK 1.26.0 it's via extra_body)
-    service_tier = get_value(kwargs.get("service_tier"))
-    if service_tier is None:
-        extra_body = get_value(kwargs.get("extra_body"))
-        if isinstance(extra_body, Mapping):
-            service_tier = get_value(extra_body.get("service_tier"))
-    if service_tier is not None and service_tier != "auto":
-        invocation.attributes[OpenAIAttributes.OPENAI_REQUEST_SERVICE_TIER] = (
-            service_tier
-        )
+    invocation.request_service_tier = get_request_service_tier(
+        kwargs.get("service_tier"), kwargs.get("extra_body")
+    )
 
-    if capture_content:  # optimization
-        invocation.input_messages = _prepare_input_messages(
-            kwargs.get("messages", [])
-        )
-        invocation.tool_definitions = _prepare_tool_definitions(
-            kwargs.get("tools")
-        )
     return invocation
 
 
@@ -276,6 +264,9 @@ def create_completion_invocation(
         kwargs,
         client_instance,
         GenAIAttributes.GenAiOperationNameValues.TEXT_COMPLETION.value,
+    )
+    invocation.attributes[OpenAIAttributes.OPENAI_API_TYPE] = (
+        _COMPLETIONS_API_TYPE
     )
     if invocation.should_capture_content:
         invocation.input_messages = _prompt_to_input_messages(
@@ -362,6 +353,19 @@ def get_value(v: Any):
     if value_is_set(v):
         return v
     return None
+
+
+def get_request_service_tier(
+    service_tier: object, extra_body: object
+) -> str | None:
+    # The SDK merges extra_body over the request body, so it takes precedence.
+    extra_body = get_value(extra_body)
+    if isinstance(extra_body, Mapping):
+        extra_tier = get_value(extra_body.get("service_tier"))
+        if isinstance(extra_tier, str):
+            return extra_tier
+    service_tier = get_value(service_tier)
+    return service_tier if isinstance(service_tier, str) else None
 
 
 # OpenAI accepts "wav" and "mp3" for input_audio. "audio/mp3" is not a
@@ -578,27 +582,27 @@ def _prepare_input_messages(messages) -> list[InputMessage]:
 
 
 def extract_tool_calls_new(tool_calls) -> list[ToolCallRequestPart]:
-    parts = []
+    parts: list[ToolCallRequestPart] = []
     for tool_call in tool_calls:
         call_id = get_property_value(tool_call, "id")
-
-        func_name = ""
-        arguments = None
-        func = get_property_value(tool_call, "function")
-        if func:
-            func_name = get_property_value(func, "name") or ""
-            arguments_str = get_property_value(func, "arguments")
+        is_custom = get_property_value(tool_call, "type") == "custom"
+        tool = get_property_value(
+            tool_call, "custom" if is_custom else "function"
+        )
+        name = get_property_value(tool, "name") or ""
+        if is_custom:
+            arguments = get_property_value(tool, "input")
+        else:
+            arguments = None
+            arguments_str = get_property_value(tool, "arguments")
             if arguments_str:
                 try:
                     arguments = json.loads(arguments_str)
                 except json.JSONDecodeError:
                     arguments = arguments_str
 
-        # TODO: support custom
         parts.append(
-            ToolCallRequestPart(
-                id=call_id, name=func_name, arguments=arguments
-            )
+            ToolCallRequestPart(id=call_id, name=name, arguments=arguments)
         )
     return parts
 

@@ -1,0 +1,169 @@
+interactions:
+- request:
+    body: |-
+      {
+        "contents": [
+          {
+            "parts": [
+              {
+                "text": "What is the weather in Boston?"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "functionDeclarations": [
+              {
+                "description": "Get weather for location",
+                "name": "get_weather",
+                "parameters_json_schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "location"
+                  ]
+                },
+                "response_json_schema": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
+        ],
+        "generationConfig": {}
+      }
+    headers:
+      accept:
+      - '*/*'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      x-goog-api-key:
+      - test_google_genai_api_key
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse
+  response:
+    body:
+      string: |+
+        data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"location":"Boston"},"id":"call_15169664961482246420"}}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":57,"candidatesTokenCount":16,"totalTokenCount":73,"promptTokensDetails":[{"modality":"TEXT","tokenCount":57}],"serviceTier":"standard"},"modelVersion":"gemini-3.5-flash-lite","responseId":"6C0ja6HZGezG0PEPxaiC6AQ"}
+
+        data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":57,"candidatesTokenCount":16,"totalTokenCount":73,"promptTokensDetails":[{"modality":"TEXT","tokenCount":57}],"serviceTier":"standard"},"modelVersion":"gemini-3.5-flash-lite","responseId":"6C0ja6HZGezG0PEPxaiC6AQ"}
+
+    headers:
+      Set-Cookie: test_set_cookie
+      content-type:
+      - text/event-stream
+      x-goog-api-key: test_google_genai_api_key
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "contents": [
+          {
+            "parts": [
+              {
+                "text": "What is the weather in Boston?"
+              }
+            ],
+            "role": "user"
+          },
+          {
+            "parts": [
+              {
+                "functionCall": {
+                  "id": "call_15169664961482246420",
+                  "args": {
+                    "location": "Boston"
+                  },
+                  "name": "get_weather"
+                }
+              }
+            ],
+            "role": "model"
+          },
+          {
+            "parts": [
+              {
+                "text": ""
+              }
+            ],
+            "role": "model"
+          },
+          {
+            "parts": [
+              {
+                "functionResponse": {
+                  "name": "get_weather",
+                  "response": {
+                    "result": "sunny"
+                  }
+                }
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "functionDeclarations": [
+              {
+                "description": "Get weather for location",
+                "name": "get_weather",
+                "parameters_json_schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "location"
+                  ]
+                },
+                "response_json_schema": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
+        ],
+        "generationConfig": {}
+      }
+    headers:
+      accept:
+      - '*/*'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      x-goog-api-key:
+      - test_google_genai_api_key
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse
+  response:
+    body:
+      string: |+
+        data: {"candidates":[{"content":{"parts":[{"text":"The weather"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":88,"candidatesTokenCount":2,"totalTokenCount":90,"promptTokensDetails":[{"modality":"TEXT","tokenCount":88}],"serviceTier":"standard"},"modelVersion":"gemini-3.5-flash-lite","responseId":"6y0ja5K6LOzSsNYPt8mXsQs"}
+
+        data: {"candidates":[{"content":{"parts":[{"text":" in Boston is sunny."}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":88,"candidatesTokenCount":7,"totalTokenCount":95,"promptTokensDetails":[{"modality":"TEXT","tokenCount":88}],"serviceTier":"standard"},"modelVersion":"gemini-3.5-flash-lite","responseId":"6y0ja5K6LOzSsNYPt8mXsQs"}
+
+        data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":88,"candidatesTokenCount":7,"totalTokenCount":95,"promptTokensDetails":[{"modality":"TEXT","tokenCount":88}],"serviceTier":"standard"},"modelVersion":"gemini-3.5-flash-lite","responseId":"6y0ja5K6LOzSsNYPt8mXsQs"}
+
+    headers:
+      Set-Cookie: test_set_cookie
+      content-type:
+      - text/event-stream
+      x-goog-api-key: test_google_genai_api_key
+    status:
+      code: 200
+      message: OK
+version: 1

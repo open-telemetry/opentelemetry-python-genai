@@ -64,6 +64,9 @@ interactions:
               "role": "assistant"
             }
           },
+          "serviceTier": {
+            "type": "default"
+          },
           "stopReason": "end_turn",
           "usage": {
             "inputTokens": 13,
@@ -75,7 +78,7 @@ interactions:
       Connection:
       - keep-alive
       Content-Length:
-      - '412'
+      - '445'
       Content-Type:
       - application/json
       Date:

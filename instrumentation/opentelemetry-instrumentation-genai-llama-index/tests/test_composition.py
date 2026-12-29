@@ -118,7 +118,7 @@ async def test_agent_tool_and_inference_instrumentation_compose(
     function_span = spans_by_name["invoke_agent weather-agent"]
     inference_span = spans_by_name["chat gpt-4o-mini"]
     provider_span = spans_by_name["invoke_agent provider-agent"]
-    workflow_span = spans_by_name["invoke_workflow AgentWorkflow"]
+    workflow_span = spans_by_name["invoke_workflow"]
 
     assert tool_span.context.trace_id == function_span.context.trace_id
     assert tool_span.parent is not None

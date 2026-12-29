@@ -15,6 +15,88 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add support for configuring content capture modes programmatically
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Set ``gen_ai.tool.type`` to ``function`` on ``execute_tool`` spans for
+  automatic function calling.
+  ([#1026](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1026))
+- Add support for ``google-genai`` 3.x.
+  ([#1068](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1068))
+- Record `gen_ai.request.stream = true` on streaming `interactions.get`
+  (`fetch_response`) and streaming `interactions.create(agent=...)`
+  (`invoke_agent`) spans.
+  ([#1198](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1198))
+
+### Changed
+
+- BREAKING: Emit `chat` instead of `interactions.create` as
+  `gen_ai.operation.name` (and span name prefix) for model calls to
+  `interactions.create`.
+  ([#1128](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1128))
+- Require `opentelemetry-util-genai` from the same minor release, e.g. `>=
+  1.4b0, <1.5`.
+  ([#1159](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1159))
+- Require `opentelemetry-api ~= 1.46` and migrate to the stable
+  `opentelemetry.logs` API.
+  ([#1175](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1175))
+- Emit `gen_ai.client.invoke_agent.duration` instead of
+  `gen_ai.client.operation.duration` (and stop emitting
+  `gen_ai.client.token.usage`) for remote managed-agent interactions.
+  ([#1265](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1265))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for inference operations.
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+
+### Removed
+
+- Remove ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable.
+  ``gen_ai.client.inference.operation.details`` events are now emitted by
+  default whenever the logger is enabled and can be disabled via logger
+  configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+
+### Fixed
+
+- Stop mutating global state (``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT``) during
+  instrumentation.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Rebuild captured output messages for streamed `interactions.create` spans,
+  and derive finish reasons from the interaction status for streamed and
+  non-streamed creates.
+  ([#951](https://github.com/open-telemetry/opentelemetry-python-genai/pull/951))
+- Don't sum thinking tokens across streamed chunks in
+  gen_ai.usage.output_tokens.
+  ([#1017](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1017))
+- Fix Interactions API input capture of user input steps and media content,
+  output message parts, tool definitions, and nested SDK model serialization.
+  ([#1074](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1074))
+- `interactions.create` emits one span per automatically continued call, with
+  usage and output from every continuation request, and no longer fails
+  `with_raw_response` / `with_streaming_response` calls.
+  ([#1084](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1084))
+- Fix the span being left open when the ``generate_content_stream`` call
+  raises, and no longer fail async calls when listing MCP session tools fails.
+  ([#1096](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1096))
+- Record `gen_ai.request.top_k` as an int, as the semantic conventions define,
+  instead of the float the SDK config carries.
+  ([#1154](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1154))
+- Include thinking tokens in `gen_ai.usage.output_tokens` for
+  `interactions.create`, as `generate_content` already does.
+  ([#1243](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1243))
+- Finalize Interactions stream telemetry when the caller closes
+  `stream.response` directly.
+  ([#1246](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1246))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added

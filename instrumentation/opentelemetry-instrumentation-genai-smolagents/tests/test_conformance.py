@@ -20,7 +20,7 @@ from opentelemetry.test_util_genai.conformance import (
     run_conformance,
 )
 
-from .conformance.agent import AgentScenario
+from .conformance.agent import AgentScenario, StreamedAgentScenario
 from .conformance.inference import (
     ChatScenario,
     StreamedChatScenario,
@@ -33,6 +33,7 @@ from .conformance.multimodal import MultimodalScenario
     "scenario",
     [
         pytest.param(AgentScenario()),
+        pytest.param(StreamedAgentScenario()),
         pytest.param(ChatScenario()),
         pytest.param(StreamedChatScenario()),
         pytest.param(ToolDefinitionsScenario()),

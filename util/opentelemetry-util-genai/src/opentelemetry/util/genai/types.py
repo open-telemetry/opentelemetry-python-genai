@@ -274,13 +274,16 @@ Token setters record only text, image, and audio; other modalities are ignored.
 class BlobPart(_AnyValueMapping):
     """Represents binary data sent inline to the model
 
+    ``content`` may be omitted (``None``) when an instrumentation observes an
+    inline blob without capturing its payload bytes.
+
     This model is specified as part of semconv in `GenAI messages Python models - BlobPart
     <https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/non-normative/models.py>`__.
     """
 
     mime_type: str | None
     modality: Modality | str
-    content: bytes
+    content: bytes | None = None
     type: Literal["blob"] = "blob"
 
 

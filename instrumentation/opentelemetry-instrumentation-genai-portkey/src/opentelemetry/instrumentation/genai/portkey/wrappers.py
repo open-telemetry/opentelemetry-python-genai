@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from typing import Any, cast
 
 from opentelemetry.instrumentation.genai.portkey.utils import (
+    extract_header_service_tier,
     get_property_value,
     set_usage_properties,
 )
@@ -89,6 +90,25 @@ class _PortkeyStreamMixin:
     _self_capture_content: bool
     _self_choice_buffers: list[ChoiceBuffer]
     _self_response_id: str | None
+    _self_body_service_tier_set: bool
+
+    def _init_stream_state(
+        self,
+        stream: Any,
+        invocation: InferenceInvocation,
+        capture_content: bool,
+    ) -> None:
+        self._self_invocation = invocation
+        self._self_capture_content = capture_content
+        self._self_choice_buffers = []
+        self._self_response_id = None
+        self._self_body_service_tier_set = False
+        response = getattr(stream, "response", None)
+        header_tier = extract_header_service_tier(
+            getattr(response, "headers", None)
+        )
+        if header_tier is not None:
+            invocation.response_service_tier = header_tier
 
     def _process_chunk(self, chunk: Any) -> None:
         if not self._self_response_id:
@@ -100,6 +120,14 @@ class _PortkeyStreamMixin:
             model = get_property_value(chunk, "model")
             if model:
                 self._self_invocation.response_model_name = str(model)
+
+        # Set eagerly so the per-chunk streaming timing metrics carry
+        # gen_ai.response.service_tier; body takes precedence over headers.
+        if not self._self_body_service_tier_set:
+            service_tier = get_property_value(chunk, "service_tier")
+            if service_tier:
+                self._self_invocation.response_service_tier = str(service_tier)
+                self._self_body_service_tier_set = True
 
         set_usage_properties(
             self._self_invocation, get_property_value(chunk, "usage")
@@ -209,10 +237,7 @@ class PortkeyStreamWrapper(_PortkeyStreamMixin, SyncStreamWrapper[Any]):
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation=invocation)
-        self._self_invocation = invocation
-        self._self_capture_content = capture_content
-        self._self_choice_buffers = []
-        self._self_response_id = None
+        self._init_stream_state(stream, invocation, capture_content)
 
 
 class AsyncPortkeyStreamWrapper(_PortkeyStreamMixin, AsyncStreamWrapper[Any]):
@@ -225,10 +250,7 @@ class AsyncPortkeyStreamWrapper(_PortkeyStreamMixin, AsyncStreamWrapper[Any]):
         capture_content: bool,
     ) -> None:
         super().__init__(stream, invocation=invocation)
-        self._self_invocation = invocation
-        self._self_capture_content = capture_content
-        self._self_choice_buffers = []
-        self._self_response_id = None
+        self._init_stream_state(stream, invocation, capture_content)
 
 
 __all__ = [

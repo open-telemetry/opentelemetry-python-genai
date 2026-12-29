@@ -224,7 +224,7 @@ def test_retrieval_uses_snapshotted_capture_setting(
     # Changing the environment after instrumentation must not alter the
     # invocation's content-capture decision.
     monkeypatch.setenv(
-        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT"
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", "NO_CONTENT"
     )
     _Retriever().retrieve("Where is Paris?")
     attrs = _span(span_exporter).attributes

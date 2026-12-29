@@ -4,21 +4,37 @@
 """Tests for Agent.run() instrumentation (invoke_agent spans)."""
 # pylint: disable=redefined-outer-name
 
+from __future__ import annotations
+
+import gc
 import inspect
 import json
 from collections import UserList
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
 from qwen_agent.agent import Agent
-from qwen_agent.agents import Assistant
+from qwen_agent.agents import ArticleAgent, Assistant
 from qwen_agent.llm import base as qwen_llm_base
+from qwen_agent.llm.base import ModelServiceError
+from qwen_agent.llm.function_calling import BaseFnCallModel
 from qwen_agent.llm.schema import ContentItem, FunctionCall, Message
-from qwen_agent.tools.base import BaseTool, register_tool
+from qwen_agent.tools.base import BaseTool, ToolServiceError, register_tool
 
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.qwen_agent import (
+    QwenAgentInstrumentor,
+)
 from opentelemetry.instrumentation.genai.qwen_agent.utils import (
     convert_to_input_messages,
+)
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
 )
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -26,7 +42,11 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv.attributes import (
     error_attributes as ErrorAttributes,
 )
+from opentelemetry.test_util_genai.instrumentor import instrument
+from opentelemetry.test_util_genai.metrics import collect_metric_attributes
 from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.types import AttributeValue
 
 # The tool-call cassette was recorded through the DashScope raw API
 # (``use_raw_api``); older qwen-agent versions without it emulate function
@@ -102,7 +122,9 @@ def test_agent_run(span_exporter, instrument_with_content):
 
 
 @pytest.mark.vcr()
-def test_agent_run_nonstream(span_exporter, instrument_with_content):
+def test_agent_run_nonstream(
+    span_exporter, metric_reader, instrument_with_content
+):
     """run_nonstream() calls run() internally; exactly one invoke_agent span."""
     bot = Assistant(
         llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
@@ -117,6 +139,12 @@ def test_agent_run_nonstream(span_exporter, instrument_with_content):
         span_exporter, "invoke_agent NonStreamAssistant"
     )
     assert len(agent_spans) == 1
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"NonStreamAssistant": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"NonStreamAssistant": (1, 0)}
 
 
 @pytest.mark.vcr()
@@ -143,16 +171,12 @@ def test_multi_turn_conversation(span_exporter, instrument_with_content):
     assert roles == ["user", "assistant", "user"]
 
 
-@pytest.mark.skipif(
-    not _SUPPORTS_RAW_API,
-    reason="cassette recorded via the DashScope raw API, which this"
-    " qwen-agent version does not support",
-)
-@pytest.mark.vcr()
-def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
-    """A tool-calling agent run nests execute_tool spans."""
+def _register_weather_tool(
+    nested_handler: TelemetryHandler | None = None,
+) -> str:
+    tool_name = "get_current_weather_test"
 
-    @register_tool("get_current_weather_test", allow_overwrite=True)
+    @register_tool(tool_name, allow_overwrite=True)
     class _GetCurrentWeatherTool(BaseTool):
         description = "Get the current weather for a given city."
         parameters = [
@@ -165,6 +189,11 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
         ]
 
         def call(self, params, **kwargs):
+            if nested_handler is not None:
+                with nested_handler.tool(
+                    "nested_lookup", _attach_to_context=False
+                ):
+                    pass
             if isinstance(params, str):
                 try:
                     params = json.loads(params)
@@ -177,10 +206,25 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
             )
             return f"The weather in {city} is sunny and 22 degrees Celsius."
 
+    return tool_name
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="cassette recorded via the DashScope raw API, which this"
+    " qwen-agent version does not support",
+)
+@pytest.mark.vcr()
+def test_agent_run_with_tool_call(
+    span_exporter, metric_reader, instrument_with_content
+):
+    """A tool-calling agent run nests execute_tool spans."""
+    tool_name = _register_weather_tool()
+
     bot = Assistant(
         llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
         name="WeatherAgent",
-        function_list=["get_current_weather_test"],
+        function_list=[tool_name],
     )
     list(
         bot.run(
@@ -197,20 +241,17 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
     assert len(agent_spans) == 1
     agent_span = agent_spans[0]
 
-    tool_spans = _spans_named(
-        span_exporter, "execute_tool get_current_weather_test"
-    )
+    tool_spans = _spans_named(span_exporter, f"execute_tool {tool_name}")
     # The recorded run has the model requesting the tool twice before
     # producing the final answer.
     assert len(tool_spans) == 2
     tool_span = tool_spans[0]
     tool_attrs = dict(tool_span.attributes or {})
     assert tool_attrs[GenAIAttributes.GEN_AI_OPERATION_NAME] == "execute_tool"
-    assert (
-        tool_attrs[GenAIAttributes.GEN_AI_TOOL_NAME]
-        == "get_current_weather_test"
-    )
+    assert tool_attrs[GenAIAttributes.GEN_AI_TOOL_NAME] == tool_name
     assert tool_attrs[GenAIAttributes.GEN_AI_TOOL_TYPE] == "function"
+    assert tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "WeatherAgent"
+    assert isinstance(tool_attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
     assert (
         tool_attrs[GenAIAttributes.GEN_AI_TOOL_DESCRIPTION]
         == "Get the current weather for a given city."
@@ -226,6 +267,169 @@ def test_agent_run_with_tool_call(span_exporter, instrument_with_content):
     # The tool span is nested (transitively) under the invoke_agent span.
     assert tool_span.context.trace_id == agent_span.context.trace_id
     assert tool_span.parent is not None
+
+    # WeatherAgent makes 3 LLM calls and 2 tool calls; its internal Memory
+    # sub-agent makes no model or _call_tool calls and omits the counts.
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"WeatherAgent": (1, 3)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"WeatherAgent": (1, 2)}
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="cassette recorded via the DashScope raw API, which this"
+    " qwen-agent version does not support",
+)
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_agent_run_with_tool_call")
+@pytest.mark.parametrize("nested_under_named_agent", [False, True])
+def test_unnamed_agent_run_with_tool_call_omits_agent_name(
+    nested_under_named_agent: bool,
+    sampled_spans: list[tuple[str, dict[str, AttributeValue]]],
+    span_exporter: InMemorySpanExporter,
+    sampling_tracer_provider: TracerProvider,
+    logger_provider: LoggerProvider,
+    meter_provider: MeterProvider,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    """An unnamed Assistant omits gen_ai.agent.name on spans, metrics, and nested tools."""
+    qwen_scope = "opentelemetry.instrumentation.genai.qwen_agent"
+    handler = TelemetryHandler(
+        tracer_provider=sampling_tracer_provider,
+        meter_provider=meter_provider,
+    )
+    tool_name = _register_weather_tool(nested_handler=handler)
+    with instrument(
+        QwenAgentInstrumentor(),
+        tracer_provider=sampling_tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="NO_CONTENT",
+    ):
+        bot = Assistant(
+            llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+            function_list=[tool_name],
+        )
+        assert bot.name is None
+        outer_ctx = (
+            handler.invoke_local_agent(
+                agent_name="outer", _attach_to_context=False
+            )
+            if nested_under_named_agent
+            else nullcontext()
+        )
+        with outer_ctx:
+            list(
+                bot.run(
+                    [
+                        {
+                            "role": "user",
+                            "content": (
+                                "What is the weather in Beijing right now?"
+                            ),
+                        }
+                    ]
+                )
+            )
+
+    outer_spans = _spans_named(span_exporter, "invoke_agent outer")
+    if nested_under_named_agent:
+        assert len(outer_spans) == 1
+        outer_span = outer_spans[0]
+        outer_attrs = dict(outer_span.attributes or {})
+        assert outer_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "outer"
+        assert isinstance(outer_attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str)
+        expected_parent_id: int | None = outer_span.context.span_id
+    else:
+        assert outer_spans == []
+        expected_parent_id = None
+
+    expected_span_count = 7 if nested_under_named_agent else 6
+    assert len(span_exporter.get_finished_spans()) == expected_span_count
+    assert _spans_named(span_exporter, "invoke_agent Assistant") == []
+    # Assistant also runs its internal Memory sub-agent (also unnamed).
+    agent_spans = _spans_named(span_exporter, "invoke_agent")
+    assert len(agent_spans) == 2
+    for span in agent_spans:
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in (span.attributes or {})
+    assistant_spans = [
+        span
+        for span in agent_spans
+        if (span.parent.span_id if span.parent is not None else None)
+        == expected_parent_id
+    ]
+    assert len(assistant_spans) == 1
+    agent_span = assistant_spans[0]
+
+    tool_spans = _spans_named(span_exporter, f"execute_tool {tool_name}")
+    assert len(tool_spans) == 2
+    for tool_span in tool_spans:
+        tool_attrs = dict(tool_span.attributes or {})
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in tool_attrs
+        assert tool_span.context.trace_id == agent_span.context.trace_id
+        assert tool_span.parent is not None
+
+    nested_tool_spans = _spans_named(
+        span_exporter, "execute_tool nested_lookup"
+    )
+    assert len(nested_tool_spans) == 2
+    tool_span_ids = {span.context.span_id for span in tool_spans}
+    for nested_span in nested_tool_spans:
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in (
+            nested_span.attributes or {}
+        )
+        assert nested_span.context.trace_id == agent_span.context.trace_id
+        assert nested_span.parent is not None
+        assert nested_span.parent.span_id in tool_span_ids
+
+    sampled_names = [name for name, _ in sampled_spans]
+    assert len(sampled_names) == expected_span_count
+    assert sampled_names.count("invoke_agent") == 2
+    assert sampled_names.count(f"execute_tool {tool_name}") == 2
+    assert sampled_names.count("execute_tool nested_lookup") == 2
+    for name, start_attrs in sampled_spans:
+        if name == "invoke_agent outer":
+            assert start_attrs[GenAIAttributes.GEN_AI_AGENT_NAME] == "outer"
+            assert isinstance(
+                start_attrs[GenAIAttributes.GEN_AI_AGENT_NAME], str
+            )
+        else:
+            assert GenAIAttributes.GEN_AI_AGENT_NAME not in start_attrs
+
+    metrics = collect_metric_attributes(metric_reader)
+    agent_points = metrics["gen_ai.invoke_agent.duration"]
+    qwen_agent_points = [
+        attrs for scope, attrs in agent_points if scope == qwen_scope
+    ]
+    outer_agent_points = [
+        attrs for scope, attrs in agent_points if scope != qwen_scope
+    ]
+    assert qwen_agent_points
+    for attrs in qwen_agent_points:
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in attrs
+    if nested_under_named_agent:
+        assert len(outer_agent_points) == 1
+        assert (
+            outer_agent_points[0][GenAIAttributes.GEN_AI_AGENT_NAME] == "outer"
+        )
+        assert isinstance(
+            outer_agent_points[0][GenAIAttributes.GEN_AI_AGENT_NAME], str
+        )
+    else:
+        assert outer_agent_points == []
+
+    tool_points = metrics["gen_ai.execute_tool.duration"]
+    assert len(tool_points) == 2
+    tool_attrs_by_name = {
+        attrs[GenAIAttributes.GEN_AI_TOOL_NAME]: attrs
+        for _, attrs in tool_points
+    }
+    assert set(tool_attrs_by_name) == {tool_name, "nested_lookup"}
+    for attrs in tool_attrs_by_name.values():
+        assert GenAIAttributes.GEN_AI_AGENT_NAME not in attrs
 
 
 def test_agent_run_error(span_exporter, instrument_no_content):
@@ -267,6 +471,43 @@ def test_agent_run_early_close_finalizes_span(
     agent_spans = _spans_named(span_exporter, "invoke_agent EarlyCloseBot")
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code != StatusCode.ERROR
+
+
+class _CallerError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("raise_error", [True, False])
+def test_agent_run_dropped_generator_ends_span_as_abandoned(
+    span_exporter, tracer_provider, instrument_no_content, raise_error
+):
+    agent = _StubAgent.create(name="DroppedBot", llm=_StubLLM())
+
+    def fake_run(messages, **kwargs):
+        yield [Message(role="assistant", content="chunk 1")]
+        yield [Message(role="assistant", content="chunk 2")]
+
+    tracer = tracer_provider.get_tracer("test")
+    with patch.object(_StubAgent, "_run", side_effect=fake_run):
+        with tracer.start_as_current_span("caller") as caller:
+            run_iter = agent.run([Message(role="user", content="Go")])
+            error = _CallerError("caller failed")
+            try:
+                for _ in run_iter:
+                    if raise_error:
+                        raise error
+                    break
+            except _CallerError as caught:
+                assert caught is error
+            else:
+                assert not raise_error
+            del run_iter, _
+            gc.collect()
+            assert trace.get_current_span() is caller
+
+    (span,) = _spans_named(span_exporter, "invoke_agent DroppedBot")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
 
 
 def test_agent_run_multiple_yields_single_span(
@@ -592,3 +833,365 @@ def test_agent_run_with_user_list_messages(
     assert list(output_data[0]["parts"]) == [
         {"content": "Answer from UserList", "type": "text"}
     ]
+
+
+def _agent_metric_points(
+    metric_reader, metric_name: str
+) -> dict[str, tuple[int, float]]:
+    """Return {agent_name: (count, sum)} for the given agent metric."""
+    metrics_data = metric_reader.get_metrics_data()
+    if metrics_data is None:
+        return {}
+    result: dict[str, tuple[int, float]] = {}
+    for resource_metric in metrics_data.resource_metrics:
+        for scope_metric in resource_metric.scope_metrics:
+            for metric in scope_metric.metrics:
+                if metric.name != metric_name:
+                    continue
+                assert isinstance(metric.data, Histogram)
+                for dp in metric.data.data_points:
+                    attrs = dict(dp.attributes or {})
+                    agent_name = str(
+                        attrs.get(GenAIAttributes.GEN_AI_AGENT_NAME, "")
+                    )
+                    assert agent_name not in result
+                    result[agent_name] = (dp.count, dp.sum)
+    return result
+
+
+class _ScriptedChatModel(BaseFnCallModel):
+    """Real BaseFnCallModel subclass using qwen-agent's own _chat/raw_chat routing."""
+
+    def __init__(
+        self, handler=None, *, max_retries: int = 0, use_raw_api: bool = False
+    ):
+        generate_cfg: dict[str, object] = {"max_retries": max_retries}
+        if use_raw_api:
+            generate_cfg["use_raw_api"] = True
+        super().__init__({"model": "qwen-max", "generate_cfg": generate_cfg})
+        self.model_type = "qwen_dashscope"
+        self._handler = handler
+
+    def _chat_stream(self, messages, delta_stream, generate_cfg):
+        if self._handler is not None:
+            return self._handler(messages)
+        return iter([[Message(role="assistant", content="ok")]])
+
+    def _chat_no_stream(self, messages, generate_cfg):
+        last = []
+        for chunk in self._chat_stream(messages, False, generate_cfg):
+            last = chunk
+        return last
+
+
+def test_agent_call_count_metrics_nested_agents_isolated(
+    metric_reader, instrument_no_content
+):
+    """Nested public Assistants attribute inference and tool calls to the innermost agent."""
+    child_calls = 0
+
+    def child_handler(_messages):
+        nonlocal child_calls
+        child_calls += 1
+        if child_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content='<tool_call>\n{"name": "child_echo_tool", "arguments": {}}\n</tool_call>',
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="child done")]])
+
+    @register_tool("child_echo_tool", allow_overwrite=True)
+    class _ChildEchoTool(BaseTool):
+        description = "Child echo tool"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            return "child tool ok"
+
+    child = Assistant(
+        llm=_ScriptedChatModel(handler=child_handler),
+        name="ChildCounter",
+        function_list=["child_echo_tool"],
+    )
+
+    @register_tool("delegate_to_child_tool", allow_overwrite=True)
+    class _DelegateTool(BaseTool):
+        description = "Delegates subtask to child agent"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            responses = list(
+                child.run([{"role": "user", "content": "subtask"}])
+            )
+            last_msg = responses[-1][-1]
+            return str(
+                last_msg["content"]
+                if isinstance(last_msg, dict)
+                else last_msg.content
+            )
+
+    parent_calls = 0
+
+    def parent_handler(_messages):
+        nonlocal parent_calls
+        parent_calls += 1
+        if parent_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content='<tool_call>\n{"name": "delegate_to_child_tool", "arguments": {}}\n</tool_call>',
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="parent done")]])
+
+    parent = Assistant(
+        llm=_ScriptedChatModel(handler=parent_handler),
+        name="ParentCounter",
+        function_list=["delegate_to_child_tool"],
+    )
+    list(parent.run([{"role": "user", "content": "go"}]))
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["ParentCounter"] == (1, 2)
+    assert inference_pts["ChildCounter"] == (1, 2)
+    assert tool_pts["ParentCounter"] == (1, 1)
+    assert tool_pts["ChildCounter"] == (1, 1)
+
+
+def test_agent_call_count_metrics_counts_retries(
+    metric_reader, instrument_no_content
+):
+    """Model retries inside BaseChatModel.chat() are counted in inference_calls."""
+    attempts = 0
+
+    def flaky_provider(_messages):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelServiceError(message="transient rate limit")
+        return iter([[Message(role="assistant", content="recovered")]])
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=flaky_provider, max_retries=2),
+        name="RetryCounter",
+    )
+    with patch("qwen_agent.llm.base.time.sleep"):
+        responses = list(bot.run([{"role": "user", "content": "hi"}]))
+
+    assert responses[-1][-1]["content"] == "recovered"
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"RetryCounter": (1, 2)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"RetryCounter": (1, 0)}
+
+
+@pytest.mark.skipif(
+    not _SUPPORTS_RAW_API,
+    reason="use_raw_api / raw_chat requires a newer qwen-agent version",
+)
+def test_agent_call_count_metrics_raw_api(
+    metric_reader, instrument_no_content
+):
+    """Explicit use_raw_api=True routes through BaseChatModel.raw_chat() and records counts."""
+    bot = Assistant(
+        llm=_ScriptedChatModel(use_raw_api=True),
+        name="RawApiCounter",
+    )
+    responses = list(bot.run([{"role": "user", "content": "hi"}]))
+
+    assert responses[-1][-1]["content"] == "ok"
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"RawApiCounter": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"RawApiCounter": (1, 0)}
+
+
+def test_agent_call_count_metrics_provider_failure(
+    metric_reader, instrument_no_content
+):
+    """Provider failure records attempted inference_calls and re-raises unchanged."""
+
+    def failing_provider(_messages):
+        raise ConnectionError("provider down")
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=failing_provider),
+        name="ProviderFailAgent",
+    )
+    with pytest.raises(ConnectionError, match="provider down"):
+        list(bot.run([{"role": "user", "content": "hi"}]))
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["ProviderFailAgent"] == (1, 1)
+    assert tool_pts["ProviderFailAgent"] == (1, 0)
+
+
+def test_agent_call_count_metrics_propagating_tool_failure(
+    metric_reader, instrument_no_content
+):
+    """Propagating tool failure records attempted inference and tool calls and re-raises unchanged."""
+
+    @register_tool("failing_tool_test", allow_overwrite=True)
+    class _FailingTool(BaseTool):
+        description = "Tool that raises ToolServiceError"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            raise ToolServiceError("tool backend unavailable")
+
+    def tool_call_handler(_messages):
+        return iter(
+            [
+                [
+                    Message(
+                        role="assistant",
+                        content='<tool_call>\n{"name": "failing_tool_test", "arguments": {}}\n</tool_call>',
+                    )
+                ]
+            ]
+        )
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=tool_call_handler),
+        name="ToolFailAgent",
+        function_list=["failing_tool_test"],
+    )
+    with pytest.raises(ToolServiceError, match="tool backend unavailable"):
+        list(bot.run([{"role": "user", "content": "call tool"}]))
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["ToolFailAgent"] == (1, 1)
+    assert tool_pts["ToolFailAgent"] == (1, 1)
+
+
+def test_agent_call_count_metrics_on_early_close(
+    metric_reader, instrument_no_content
+):
+    """Call counts are still recorded when a public Assistant generator is closed early."""
+
+    def multi_chunk(_messages):
+        def _gen():
+            yield [Message(role="assistant", content="first")]
+            yield [Message(role="assistant", content="second")]
+
+        return _gen()
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=multi_chunk),
+        name="EarlyCloseCounter",
+    )
+    gen = bot.run([{"role": "user", "content": "early"}])
+    next(gen)
+    gen.close()
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert inference_pts["EarlyCloseCounter"] == (1, 1)
+    assert tool_pts["EarlyCloseCounter"] == (1, 0)
+
+
+def test_agent_call_count_metrics_omitted_for_delegation_only_article_agent(
+    metric_reader, instrument_no_content
+):
+    """Delegation-only agents like ArticleAgent omit call counts while leaf agents record theirs."""
+    article_agent = ArticleAgent(
+        llm=_ScriptedChatModel(),
+        name="DelegatorArticleAgent",
+    )
+    responses = list(
+        article_agent.run([{"role": "user", "content": "Write a short note."}])
+    )
+    assert responses
+
+    inference_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    )
+    tool_pts = _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    )
+    assert "DelegatorArticleAgent" not in inference_pts
+    assert "DelegatorArticleAgent" not in tool_pts
+    # ContinueWriting is unnamed, so its counts are keyed without gen_ai.agent.name.
+    assert inference_pts == {"": (1, 1)}
+    assert tool_pts == {"": (1, 0)}
+
+
+def test_agent_call_count_metrics_ignores_tool_owned_llm(
+    metric_reader, instrument_no_content
+):
+    """Calls on a tool's own BaseChatModel are not attributed to the parent agent."""
+    tool_llm = _ScriptedChatModel()
+
+    @register_tool("helper_model_tool", allow_overwrite=True)
+    class _HelperModelTool(BaseTool):
+        description = "Calls its own BaseChatModel instance"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            list(tool_llm.chat(messages=[Message(role="user", content="aux")]))
+            return "helper ok"
+
+    parent_calls = 0
+
+    def parent_handler(_messages):
+        nonlocal parent_calls
+        parent_calls += 1
+        if parent_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content='<tool_call>\n{"name": "helper_model_tool", "arguments": {}}\n</tool_call>',
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="done")]])
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=parent_handler),
+        name="ToolOwnLlmAgent",
+        function_list=["helper_model_tool"],
+    )
+    list(bot.run([{"role": "user", "content": "go"}]))
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ToolOwnLlmAgent": (1, 2)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ToolOwnLlmAgent": (1, 1)}

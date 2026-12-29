@@ -81,6 +81,7 @@ class MessageRequestParams:
     top_p: float | None = None
     stop_sequences: Sequence[str] | None = None
     stream: bool | None = None
+    service_tier: str | None = None
     messages: Iterable[MessageParam | BetaMessageParam] | None = None
     system: str | Iterable[TextBlockParam | BetaTextBlockParam] | None = None
     tools: Iterable[ToolUnionParam | BetaToolUnionParam] | None = None
@@ -250,9 +251,19 @@ def set_invocation_response_attributes(
     invocation.thinking_tokens = tokens.thinking_tokens
     invocation.cache_write_input_tokens = tokens.cache_creation_input_tokens
     invocation.cache_read_input_tokens = tokens.cache_read_input_tokens
+    set_response_service_tier(invocation, message.usage)
 
     if capture_content:
         invocation.output_messages = get_output_messages_from_message(message)
+
+
+def set_response_service_tier(
+    invocation: InferenceInvocation, usage: Usage | BetaUsage
+) -> None:
+    # Not present on Usage in the oldest supported SDK versions.
+    service_tier = getattr(usage, "service_tier", None)
+    if isinstance(service_tier, str) and service_tier:
+        invocation.response_service_tier = service_tier
 
 
 _T = TypeVar("_T")
@@ -262,6 +273,17 @@ _UNSET_TYPES = (NotGiven, Omit)
 
 def _none_if_unset(value: _T) -> _T | None:
     return None if isinstance(value, _UNSET_TYPES) else value
+
+
+def _as_double(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except OverflowError:
+            # An integer too large for a double is not a valid sampling value;
+            # drop the attribute and leave the call itself to Anthropic.
+            return None
+    return None
 
 
 def extract_params(  # pylint: disable=too-many-locals
@@ -289,27 +311,17 @@ def extract_params(  # pylint: disable=too-many-locals
     max_tokens = _none_if_unset(max_tokens)
     model = _none_if_unset(model)
     stop_sequences = _none_if_unset(stop_sequences)
-    temperature = _none_if_unset(temperature)
+    temperature = _as_double(_none_if_unset(temperature))
     top_k = _none_if_unset(top_k)
-    top_p = _none_if_unset(top_p)
+    top_p = _as_double(_none_if_unset(top_p))
+    service_tier = _none_if_unset(service_tier)
 
     if isinstance(extra_body, Mapping):
         body = cast(Mapping[object, object], extra_body)
-        body_temperature = body.get("temperature")
-        if (
-            temperature is None
-            and isinstance(body_temperature, (int, float))
-            and not isinstance(body_temperature, bool)
-        ):
-            temperature = float(body_temperature)
-
-        body_top_p = body.get("top_p")
-        if (
-            top_p is None
-            and isinstance(body_top_p, (int, float))
-            and not isinstance(body_top_p, bool)
-        ):
-            top_p = float(body_top_p)
+        if temperature is None:
+            temperature = _as_double(body.get("temperature"))
+        if top_p is None:
+            top_p = _as_double(body.get("top_p"))
 
         body_top_k = body.get("top_k")
         if (
@@ -319,6 +331,11 @@ def extract_params(  # pylint: disable=too-many-locals
         ):
             top_k = body_top_k
 
+        # The SDK merges extra_body over the request body, so it wins.
+        body_service_tier = body.get("service_tier")
+        if isinstance(body_service_tier, str):
+            service_tier = body_service_tier
+
     return MessageRequestParams(
         model=model,
         max_tokens=max_tokens,
@@ -327,6 +344,7 @@ def extract_params(  # pylint: disable=too-many-locals
         top_k=top_k,
         stop_sequences=stop_sequences,
         stream=stream,
+        service_tier=service_tier,
         messages=messages,
         system=system,
         tools=tools,

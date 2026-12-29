@@ -1,0 +1,1 @@
+Set `openai.api.type` to `completions` on legacy Completions spans.

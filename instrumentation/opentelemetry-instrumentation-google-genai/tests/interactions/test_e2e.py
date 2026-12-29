@@ -1,6 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import io
 import json
 import os
@@ -10,6 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 import pytest
 import yaml
 from google.genai import Client
@@ -324,9 +329,10 @@ def _assert_streamed_create_span(
         span.attributes["gen_ai.usage.input_tokens"]
         == interaction.usage.total_input_tokens
     )
-    assert (
-        span.attributes["gen_ai.usage.output_tokens"]
-        == interaction.usage.total_output_tokens
+    assert span.attributes[
+        "gen_ai.usage.output_tokens"
+    ] == interaction.usage.total_output_tokens + (
+        interaction.usage.total_thought_tokens or 0
     )
     assert isinstance(span.attributes["gen_ai.response.id"], str)
     assert isinstance(span.attributes["gen_ai.response.model"], str)
@@ -382,7 +388,10 @@ def _instrument_with_content_capture(
         content_capture=mode,
         # A completion hook left configured elsewhere in the session would
         # turn content capture back on.
-        extra_env={"OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": ""},
+        extra_env={
+            "OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK": "",
+            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "",
+        },
     ):
         yield
     # The autouse fixture expects instrumentation to be active at teardown.
@@ -802,6 +811,49 @@ async def test_async_interactions_create_stream_closed_early(
     _assert_closed_early_span(otel_mocker, content_mode, received_text)
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_sync_interactions_create_stream")
+def test_sync_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = client.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_async_interactions_create_stream")
+@pytest.mark.asyncio
+async def test_async_interactions_create_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    no_content_capture: None,
+) -> None:
+    stream = await client.aio.interactions.create(
+        model=_STREAM_MODEL,
+        input="Hello, how can you help me today?",
+        stream=True,
+    )
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_closed_early_span(otel_mocker, "no_content_capture", received_text)
+
+
 # `interactions.get` — the query string differs between the two SDK module
 # layouts (2.8 sends none on a plain get, 2.9+ sends `stream=false`), so these
 # match on the path alone and assert on the recorded request where the query
@@ -848,6 +900,7 @@ def test_sync_interactions_get(
     assert span.attributes["gen_ai.response.model"] == response.model
     assert span.attributes["gen_ai.response.status"] == response.status
     assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert span.attributes["gen_ai.response.service_tier"] == "standard"
     assert "gen_ai.request.stream" not in span.attributes
     # The model output round-trips from the real parsed interaction.
     expected_output = "".join(
@@ -879,6 +932,113 @@ async def test_async_interactions_get(client, otel_mocker: OTelMocker):
     span = _fetch_span(otel_mocker)
     assert span.attributes["gen_ai.response.id"] == response.id
     assert span.attributes["gen_ai.response.status"] == response.status
+
+
+def _output_transport(
+    content: dict[str, str], stream: bool
+) -> httpx.MockTransport:
+    """Answer every request with a model output made of ``content``."""
+    interaction = {
+        "id": "interaction-1",
+        "created": "2026-09-20T19:14:31Z",
+        "updated": "2026-09-20T19:14:31Z",
+        "status": "completed",
+        "model": _STREAM_MODEL,
+        "steps": [{"type": "model_output", "content": [content]}],
+    }
+    if stream:
+        event = {
+            "event_type": "interaction.completed",
+            "interaction": interaction,
+        }
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"event: interaction.completed\ndata: {json.dumps(event)}\n\n",
+        )
+    else:
+        response = httpx.Response(200, json=interaction)
+    return httpx.MockTransport(lambda request: response)
+
+
+def _assert_no_output_messages(otel_mocker: OTelMocker) -> None:
+    [span] = otel_mocker.get_finished_spans()
+    assert "error.type" not in span.attributes
+    assert span.attributes["gen_ai.response.model"] == _STREAM_MODEL
+    assert "gen_ai.output.messages" not in span.attributes
+
+
+# The SDK before 2.9 parses a content type it doesn't know as a text block.
+_CONTENT_WITHOUT_TEXT = [{"type": "text"}, {"type": "unknown"}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
+@pytest.mark.parametrize("method", ["create", "get"])
+def test_sync_interactions_output_without_text(
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    method: str,
+    content: dict[str, str],
+    stream: bool,
+) -> None:
+    with (
+        httpx.Client(
+            transport=_output_transport(content, stream)
+        ) as transport,
+        Client(
+            api_key=_FAKE_API_KEY,
+            vertexai=False,
+            http_options=HttpOptions(httpx_client=transport),
+        ) as client,
+    ):
+        if method == "create":
+            response = client.interactions.create(
+                model=_STREAM_MODEL, input="Hello", stream=stream
+            )
+        else:
+            response = client.interactions.get("interaction-1", stream=stream)
+        if stream:
+            [event] = response
+            response = event.interaction
+
+    assert response.id == "interaction-1"
+    _assert_no_output_messages(otel_mocker)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("content", _CONTENT_WITHOUT_TEXT)
+@pytest.mark.parametrize("method", ["create", "get"])
+@pytest.mark.asyncio
+async def test_async_interactions_output_without_text(
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    method: str,
+    content: dict[str, str],
+    stream: bool,
+) -> None:
+    async with httpx.AsyncClient(
+        transport=_output_transport(content, stream)
+    ) as transport:
+        with Client(
+            api_key=_FAKE_API_KEY,
+            vertexai=False,
+            http_options=HttpOptions(httpx_async_client=transport),
+        ) as client:
+            if method == "create":
+                response = await client.aio.interactions.create(
+                    model=_STREAM_MODEL, input="Hello", stream=stream
+                )
+            else:
+                response = await client.aio.interactions.get(
+                    "interaction-1", stream=stream
+                )
+            if stream:
+                [event] = [event async for event in response]
+                response = event.interaction
+
+    assert response.id == "interaction-1"
+    _assert_no_output_messages(otel_mocker)
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -1019,7 +1179,10 @@ def test_sync_interactions_get_streaming(
     interaction = completed[0].interaction
 
     span = _fetch_span(otel_mocker)
-    assert "gen_ai.request.stream" not in span.attributes
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert isinstance(
+        span.attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM], bool
+    )
     assert span.attributes["gen_ai.response.id"] == created.id
     # Proves the real SSE completion event is recognised and applied.
     assert span.attributes["gen_ai.response.status"] == interaction.status
@@ -1045,6 +1208,317 @@ def test_sync_interactions_get_streaming(
         for part in messages[0]["parts"]
         if part["type"] == "text"
     ] == [streamed]
+
+
+def _assert_fetch_closed_early_span(
+    otel_mocker: OTelMocker, content_mode: str, received_text: str
+) -> None:
+    [span] = [
+        span
+        for span in otel_mocker.get_finished_spans()
+        if span.attributes.get("gen_ai.operation.name") == "fetch_response"
+    ]
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in span.attributes
+    # Closing before the completion event leaves no status to report.
+    assert "gen_ai.response.status" not in span.attributes
+    if content_mode == "no_content_capture":
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    [message] = get_content_attribute(
+        span.attributes, "gen_ai.output.messages"
+    )
+    assert message["parts"] == [{"type": "text", "content": received_text}]
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    stream.response.close()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_response_closed_early(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    async for event in stream:
+        if _is_text_delta(event):
+            received_text = event.delta.text
+            break
+    await stream.response.aclose()
+
+    _assert_fetch_closed_early_span(otel_mocker, content_mode, received_text)
+
+
+def _assert_failed_fetch_span(
+    otel_mocker: OTelMocker,
+    content_mode: str,
+    error_type: str,
+    events: list[Any],
+) -> None:
+    span = _fetch_span(otel_mocker)
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == error_type
+    [duration] = [
+        point
+        for metric in otel_mocker.get_metrics_data_named(
+            "gen_ai.client.operation.duration"
+        )
+        for point in metric.data.data_points
+        if point.attributes["gen_ai.operation.name"] == "fetch_response"
+    ]
+    if events[-1].event_type == "interaction.completed":
+        model = events[-1].interaction.model
+        assert span.attributes["gen_ai.response.model"] == model
+        assert span.attributes["gen_ai.response.status"] == "completed"
+        assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+        assert span.attributes["gen_ai.response.service_tier"] == "standard"
+        assert duration.attributes["gen_ai.response.model"] == model
+    else:
+        assert "gen_ai.response.status" not in span.attributes
+        assert "gen_ai.response.model" not in duration.attributes
+    if content_mode == "no_content_capture":
+        assert "gen_ai.output.messages" not in span.attributes
+        return
+    received_text = "".join(
+        event.delta.text for event in events if _is_text_delta(event)
+    )
+    assert received_text
+    [message] = get_content_attribute(
+        span.attributes, "gen_ai.output.messages"
+    )
+    assert message["parts"] == [{"type": "text", "content": received_text}]
+
+
+# 7 fails after the text delta; 9 fails after the completion event.
+_FETCH_FAIL_AFTER = [7, 9]
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize("fail_after", _FETCH_FAIL_AFTER)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_interrupted(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+    fail_after: int,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    error = ConnectionError("connection reset during stream")
+    _inject_stream_error(stream, fail_after, error)
+
+    events: list[Any] = []
+    with pytest.raises(ConnectionError) as raised:
+        for event in stream:
+            events.append(event)
+
+    assert raised.value is error
+    _assert_failed_fetch_span(
+        otel_mocker, content_mode, "ConnectionError", events
+    )
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize("fail_after", _FETCH_FAIL_AFTER)
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_interrupted(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+    fail_after: int,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    error = ConnectionError("connection reset during stream")
+    _inject_stream_error(stream, fail_after, error)
+
+    events: list[Any] = []
+    with pytest.raises(ConnectionError) as raised:
+        async for event in stream:
+            events.append(event)
+
+    assert raised.value is error
+    _assert_failed_fetch_span(
+        otel_mocker, content_mode, "ConnectionError", events
+    )
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        with client.interactions.get(created.id, stream=True) as stream:
+            for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_caller_error(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    error = ValueError("caller error")
+    events: list[Any] = []
+    with pytest.raises(ValueError, match="caller error") as raised:
+        async with await client.aio.interactions.get(
+            created.id, stream=True
+        ) as stream:
+            async for event in stream:
+                events.append(event)
+                if event.event_type == "interaction.completed":
+                    raise error
+
+    assert raised.value is error
+    _assert_failed_fetch_span(otel_mocker, content_mode, "ValueError", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+def test_sync_interactions_get_stream_abandoned_on_completion(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = client.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = client.interactions.get(created.id, stream=True)
+    events: list[Any] = []
+    for event in stream:
+        events.append(event)
+        if event.event_type == "interaction.completed":
+            break
+    del stream
+    gc.collect()
+
+    _assert_failed_fetch_span(otel_mocker, content_mode, "_OTHER", events)
+
+
+@pytest.mark.vcr(match_on=_GET_MATCH_ON)
+@pytest.mark.cassette("test_sync_interactions_get_streaming")
+@pytest.mark.parametrize(
+    "content_mode", ["capture_content", "no_content_capture"]
+)
+@pytest.mark.asyncio
+async def test_async_interactions_get_stream_abandoned_on_completion(
+    client: Client,
+    otel_mocker: OTelMocker,
+    request: pytest.FixtureRequest,
+    content_mode: str,
+) -> None:
+    request.getfixturevalue(content_mode)
+    created = await client.aio.interactions.create(
+        model=_BACKGROUND_MODEL,
+        input="Write a short guide on space exploration.",
+        background=True,
+    )
+    stream = await client.aio.interactions.get(created.id, stream=True)
+    events: list[Any] = []
+    async for event in stream:
+        events.append(event)
+        if event.event_type == "interaction.completed":
+            break
+    del stream
+    gc.collect()
+
+    _assert_failed_fetch_span(otel_mocker, content_mode, "_OTHER", events)
 
 
 @pytest.mark.vcr(match_on=_GET_MATCH_ON)
@@ -1105,6 +1579,8 @@ def test_sync_interactions_get_resumed_stream(
         if span.name == "fetch_response"
     ]
     assert len(spans) == 2
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
+    assert spans[1].attributes[GenAIAttributes.GEN_AI_REQUEST_STREAM] is True
     assert "gen_ai.request.stream_cursor" not in spans[0].attributes
     assert spans[1].attributes["gen_ai.request.stream_cursor"] == cursor
     # The cursor really reached the wire, not just our kwargs.
@@ -1424,9 +1900,10 @@ def _assert_tool_call_and_steps_spans(
             span.attributes["gen_ai.usage.input_tokens"]
             == interaction.usage.total_input_tokens
         )
-        assert (
-            span.attributes["gen_ai.usage.output_tokens"]
-            == interaction.usage.total_output_tokens
+        assert span.attributes[
+            "gen_ai.usage.output_tokens"
+        ] == interaction.usage.total_output_tokens + (
+            interaction.usage.total_thought_tokens or 0
         )
         if interaction.usage.total_cached_tokens:
             assert (
@@ -1670,6 +2147,57 @@ async def test_async_interactions_create_server_tool_dict_cycle_and_dataclass(
 
     _assert_cyclic_server_tool_span(
         otel_mocker, exc_info.value, steps, content_mode
+    )
+
+
+def test_sync_interactions_create_server_tool_output(
+    client: Client,
+    otel_mocker: OTelMocker,
+    capture_content: None,
+    vcr: Any,
+) -> None:
+    cassette = (
+        Path(__file__).parent.parent
+        / "cassettes"
+        / "interactions_server_tool_calling_conformance.yaml"
+    )
+    with vcr.use_cassette(str(cassette)):
+        client.interactions.create(
+            model="gemini-2.5-flash",
+            input="Search for OpenTelemetry.",
+            tools=[{"type": "google_search"}],
+        )
+
+    span = otel_mocker.get_span_named("chat gemini-2.5-flash")
+    assert span is not None
+    [message] = get_content_attribute(
+        span.attributes, GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    )
+    calls = [p for p in message["parts"] if p["type"] == "server_tool_call"]
+    responses = [
+        p for p in message["parts"] if p["type"] == "server_tool_call_response"
+    ]
+    assert calls == [
+        {
+            "type": "server_tool_call",
+            "id": "zpsqtr34",
+            "name": "google_search",
+            "server_tool_call": {
+                "type": "google_search",
+                "search_type": "web_search",
+                "arguments": {"queries": ["OpenTelemetry"]},
+            },
+        }
+    ]
+    [response] = responses
+    assert response["id"] == "zpsqtr34"
+    payload = response["server_tool_call_response"]
+    assert payload["type"] == "google_search"
+    assert payload["is_error"] is False
+    assert len(payload["result"]) == 5
+    assert all(
+        "OpenTelemetry" in result["search_suggestions"]
+        for result in payload["result"]
     )
 
 

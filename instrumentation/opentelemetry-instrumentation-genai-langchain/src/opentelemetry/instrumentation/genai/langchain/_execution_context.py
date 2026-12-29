@@ -46,6 +46,16 @@ _METHODS = (
         "BaseChatModel",
         "_agenerate_with_cache",
     ),
+    (
+        "langchain_core.language_models.llms",
+        "BaseLLM",
+        "_generate_helper",
+    ),
+    (
+        "langchain_core.language_models.llms",
+        "BaseLLM",
+        "_agenerate_helper",
+    ),
 )
 
 
@@ -120,9 +130,15 @@ class _ExecutionContext:
         def run_id_for(
             instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> UUID | None:
-            run_manager = parameters.bind(
-                instance, *args, **kwargs
-            ).arguments.get("run_manager")
+            arguments = parameters.bind(instance, *args, **kwargs).arguments
+            run_manager = arguments.get("run_manager")
+            if run_manager is None:
+                # BaseLLM generates every prompt of a batch in one call, so
+                # only a single prompt has a run to make current.
+                run_managers = arguments.get("run_managers") or ()
+                run_manager = (
+                    run_managers[0] if len(run_managers) == 1 else None
+                )
             return run_manager.run_id if run_manager is not None else None
 
         @wraps(original)
@@ -321,6 +337,7 @@ class _ExecutionContext:
             ("AsyncCallbackManager", _astart_run),
         ):
             for method in (
+                "on_llm_start",
                 "on_chat_model_start",
                 "on_chain_start",
                 "on_tool_start",
@@ -339,6 +356,11 @@ class _ExecutionContext:
             (
                 "langchain_core.language_models.chat_models",
                 "BaseChatModel",
+                ("stream", "astream"),
+            ),
+            (
+                "langchain_core.language_models.llms",
+                "BaseLLM",
                 ("stream", "astream"),
             ),
             (

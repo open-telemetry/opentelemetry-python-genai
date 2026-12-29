@@ -1,0 +1,1 @@
+Record the service tier as `gen_ai.request.service_tier` and `gen_ai.response.service_tier`.

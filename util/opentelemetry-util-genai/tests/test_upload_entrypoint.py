@@ -49,7 +49,7 @@ def fixture_upload_environ():
     with patch.dict(
         "os.environ",
         {
-            "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK": "upload",
+            "OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK": "upload",
             "OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH": BASE_PATH,
         },
         clear=True,

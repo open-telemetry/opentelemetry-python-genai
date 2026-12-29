@@ -1,0 +1,1 @@
+Closing a chat model stream early no longer marks the span as an error.

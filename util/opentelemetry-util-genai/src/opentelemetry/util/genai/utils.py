@@ -19,6 +19,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from opentelemetry.util.genai.environment_variables import (
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
 )
 from opentelemetry.util.genai.types import (
@@ -34,20 +35,55 @@ from opentelemetry.util.types import AnyValue
 logger = logging.getLogger(__name__)
 
 
+def _resolve_envvar(
+    name: str,
+    deprecated_name: str,
+    *,
+    log: logging.Logger = logger,
+) -> tuple[str, str] | None:
+    """Resolve an environment variable with a deprecated fallback.
+
+    Returns ``(selected_name, value)`` with whitespace stripped, or ``None`` if
+    neither variable is set to a non-empty value. Logs a deprecation warning on
+    ``log`` when falling back to ``deprecated_name``.
+    """
+    value = os.environ.get(name, "").strip()
+    if value:
+        return name, value
+    legacy = os.environ.get(deprecated_name, "").strip()
+    if not legacy:
+        return None
+    log.warning(
+        "`%s` is deprecated; use `%s` instead.",
+        deprecated_name,
+        name,
+    )
+    return deprecated_name, legacy
+
+
 def get_content_capturing_mode() -> ContentCapturingMode:
-    """Gets ContentCapturingMode from associated envvar, defaulting to NO_CONTENT if unset."""
-    envvar = os.environ.get(
-        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, ""
-    ).strip()
-    if not envvar:
+    """Gets ContentCapturingMode from associated envvar, defaulting to NO_CONTENT if unset.
+
+    Reads :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` first, falling
+    back to the deprecated
+    :envvar:`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` when unset or
+    empty.
+    """
+    resolved = _resolve_envvar(
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT,
+        OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+        log=logger,
+    )
+    if resolved is None:
         return ContentCapturingMode.NO_CONTENT
+    envvar_name, envvar = resolved
     try:
         return ContentCapturingMode[envvar.upper()]
     except KeyError:
         logger.warning(
             "%s is not a valid option for `%s` environment variable. Must be one of %s. Defaulting to `NO_CONTENT`.",
             envvar,
-            OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+            envvar_name,
             ", ".join(e.name for e in ContentCapturingMode),
         )
         return ContentCapturingMode.NO_CONTENT

@@ -155,6 +155,36 @@ def test_record_agent_call_leaves_untracked_counts_unset(
     assert outer.tool_calls == 0
 
 
+@pytest.mark.parametrize("tool_call", [False, True])
+def test_record_agent_call_skips_workflows(
+    invocation_manager: _InvocationManager,
+    tool_call: bool,
+) -> None:
+    agent_id, workflow_id, child_id = (uuid.uuid4() for _ in range(3))
+    agent = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_agent",
+        inference_calls=0,
+        tool_calls=0,
+    )
+    workflow = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_workflow",
+        inference_calls=0,
+        tool_calls=0,
+    )
+    invocation_manager.add_invocation_state(agent_id, None, agent)
+    invocation_manager.add_invocation_state(workflow_id, agent_id, workflow)
+    invocation_manager.add_invocation_state(child_id, workflow_id, None)
+
+    invocation_manager.record_agent_call(child_id, tool_call=tool_call)
+
+    assert agent.inference_calls == int(not tool_call)
+    assert agent.tool_calls == int(tool_call)
+    assert workflow.inference_calls == 0
+    assert workflow.tool_calls == 0
+
+
 def test_record_agent_call_counts_each_inference(
     invocation_manager: _InvocationManager,
 ) -> None:

@@ -81,8 +81,8 @@ Limitations
 ***********
 
 When using the Google GenAI SDK with automatic function calling enabled for ``generate_content``,
-the OpenTelemetry instrumentation creates an ``execute_tool`` span for each tool call the SDK executes,
-these spans are nested under the ``generate_content`` span.
+the OpenTelemetry instrumentation emits a separate ``generate_content`` span for each model call
+and an ``execute_tool`` span for each tool call the SDK executes.
 
 Only tool calls that the SDK executes are traced, if you disable the automatic function calling and instead
 do the function calling in your application, our instrumentation cannot trace them.
@@ -92,7 +92,7 @@ Enabling message content
 ************************
 
 Message content is not captured by default. To capture message content set the environment variable
-``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` to one of ``NO_CONTENT``, ``SPAN_AND_EVENT``, ``SPAN_ONLY``, ``EVENT_ONLY``.
+``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of ``NO_CONTENT``, ``SPAN_AND_EVENT``, ``SPAN_ONLY``, ``EVENT_ONLY``.
 This controls whether the following content is captured on spans and/or events:
 
 - Input messages to the LLM.

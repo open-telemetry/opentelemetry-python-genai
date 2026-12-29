@@ -1,0 +1,1 @@
+Streams returned by `query()` no longer support `with` when instrumented, matching the library: use `contextlib.aclosing(stream)` instead. Errors raised by the caller while reading no longer fail the span.

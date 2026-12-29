@@ -15,6 +15,62 @@ See https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/CONTR
 
 <!-- changelog start -->
 
+## Version 1.4b0 (2026-12-16)
+
+### Added
+
+- Add support for configuring content capture modes programmatically
+  ([#840](https://github.com/open-telemetry/opentelemetry-python-genai/pull/840))
+- Add support for Python 3.15.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+- Capture number of inference and tool calls on agent invocations
+  ([#1001](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1001))
+- Record `gen_ai.conversation.id` on `execute_tool` spans from callback
+  metadata or the enclosing agent or workflow context.
+  ([#1197](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1197))
+- Record `error.type = "_OTHER"` and error span status on `execute_tool` when a
+  tool completes with an error `ToolMessage` without emitting a synthetic
+  exception event.
+  ([#1200](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1200))
+
+### Changed
+
+- Workflow spans for LangGraph graphs compiled without a `name` no longer
+  record the default `"LangGraph"` as `gen_ai.agent.name`.
+  ([#1103](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1103))
+- Require `opentelemetry-util-genai` from the same minor release, e.g. `>=
+  1.4b0, <1.5`.
+  ([#1159](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1159))
+- Rename the emitted `gen_ai.provider.name` value for Mistral from `mistral_ai`
+  to `mistral` per `open-telemetry/semantic-conventions-genai#506`.
+  ([#1206](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1206))
+- Emit `gen_ai.client.inference.duration` instead of
+  `gen_ai.client.operation.duration` for inference operations.
+  ([#1267](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1267))
+
+### Removed
+
+- Remove ``OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT`` environment variable.
+  ``gen_ai.client.inference.operation.details`` events are now emitted by
+  default whenever the logger is enabled and can be disabled via logger
+  configuration, see
+  https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/examples/suppress-inference-event/README.rst
+  for examples.
+  ([#836](https://github.com/open-telemetry/opentelemetry-python-genai/pull/836))
+- Drop support for Python 3.10.
+  ([#992](https://github.com/open-telemetry/opentelemetry-python-genai/pull/992))
+
+### Fixed
+
+- Record cache and reasoning token counts for langchain-openai flex and
+  priority service tier requests.
+  ([#1004](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1004))
+- Capture token usage from llm_output and generation_info fallbacks on chat
+  ([#1163](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1163))
+- Instrument applications that install `langchain-core` without `langchain`,
+  such as LangGraph apps.
+  ([#1238](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1238))
+
 ## Version 1.3b0 (2026-10-23)
 
 ### Added
