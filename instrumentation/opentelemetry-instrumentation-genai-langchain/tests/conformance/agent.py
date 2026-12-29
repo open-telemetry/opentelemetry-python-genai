@@ -41,6 +41,7 @@ def add(a: float, b: float) -> float:
 
 class AgentScenario(Scenario):
     agent_name: str | None = None
+    streaming = False
     expected_spans = {"invoke_agent": 1, "chat": 3, "execute_tool": 2}
     expected_metrics = (
         "gen_ai.client.inference.duration",
@@ -97,14 +98,15 @@ class AgentScenario(Scenario):
                 agent = create_agent_with_filtered_tools(
                     llm, [multiply, add]
                 ).with_config({"metadata": metadata})
+                inputs = {
+                    "messages": [HumanMessage(content="What is (3 * 4) + 7?")]
+                }
                 with vcr.use_cassette("agent_conformance.yaml"):
-                    agent.invoke(
-                        {
-                            "messages": [
-                                HumanMessage(content="What is (3 * 4) + 7?")
-                            ]
-                        }
-                    )
+                    if self.streaming:
+                        for _ in agent.stream(inputs):
+                            pass
+                    else:
+                        agent.invoke(inputs)
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
@@ -123,3 +125,4 @@ class AgentScenario(Scenario):
 
 class NamedAgentScenario(AgentScenario):
     agent_name = "math_agent"
+    streaming = True
