@@ -2690,3 +2690,64 @@ def test_dict_input_with_iterator_content_not_consumed(
     assert received_content == [blocks]
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "invoke_agent iter-dict-agent"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_message_list_input_preserves_roles_and_parts(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Message and list[Message] inputs preserve roles and message parts."""
+    from agno.models.message import Message
+
+    agent = Agent(name="msg-list-agent", model=MockModel(id="mock-model"))
+    message_list = [
+        Message(role="system", content="Be brief"),
+        Message(role="user", content="Hi"),
+        Message(role="assistant", content="Hello"),
+        Message(role="user", content="Weather?"),
+    ]
+    single_message = Message(role="assistant", content="Prior turn")
+    dict_message_list = [
+        {"role": "system", "content": "Rule"},
+        {"role": "user", "content": "Question"},
+    ]
+
+    _run_dict_inputs(
+        [
+            (agent, message_list),
+            (agent, single_message),
+            (agent, dict_message_list),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    list_msgs = spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        (m["role"], [p["content"] for p in m["parts"]]) for m in list_msgs
+    ] == [
+        ("system", ["Be brief"]),
+        ("user", ["Hi"]),
+        ("assistant", ["Hello"]),
+        ("user", ["Weather?"]),
+    ]
+
+    single_msgs = spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert len(single_msgs) == 1
+    assert single_msgs[0]["role"] == "assistant"
+    assert single_msgs[0]["parts"][0]["content"] == "Prior turn"
+
+    dict_msgs = spans[2].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        (m["role"], [p["content"] for p in m["parts"]]) for m in dict_msgs
+    ] == [
+        ("system", ["Rule"]),
+        ("user", ["Question"]),
+    ]

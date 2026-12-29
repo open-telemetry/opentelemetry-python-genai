@@ -769,6 +769,64 @@ def _set_tool_invocation_output(
         )
 
 
+def _extract_input_messages(
+    input_val: Any,
+    *,
+    treat_message_dict: bool = True,
+    allow_empty_fallback: bool = False,
+) -> list[InputMessage]:
+    if input_val is None:
+        return []
+    if treat_message_dict:
+        from agno.models.message import Message
+
+        if isinstance(input_val, Message):
+            return format_model_input_messages([input_val])
+        if (
+            isinstance(input_val, Sequence)
+            and not isinstance(input_val, (str, bytes, bytearray))
+            and input_val
+        ):
+            messages_to_format: list[Message] = []
+            for item in input_val:
+                if isinstance(item, Message):
+                    messages_to_format.append(item)
+                elif isinstance(item, Mapping):
+                    try:
+                        messages_to_format.append(
+                            Message.model_validate(
+                                cast(Mapping[str, Any], item), strict=True
+                            )
+                        )
+                    except Exception:
+                        messages_to_format = []
+                        break
+                else:
+                    messages_to_format = []
+                    break
+            if messages_to_format:
+                return format_model_input_messages(messages_to_format)
+        if isinstance(input_val, Mapping):
+            try:
+                message = Message.model_validate(
+                    cast(Mapping[str, Any], input_val), strict=True
+                )
+            except Exception:
+                pass
+            else:
+                return format_model_input_messages([message])
+    content_str = _extract_input_content(
+        input_val, treat_message_dict=treat_message_dict
+    )
+    if content_str or allow_empty_fallback:
+        return [
+            InputMessage(
+                role=Role.USER.value, parts=[TextPart(content=content_str)]
+            )
+        ]
+    return []
+
+
 def _set_invocation_input(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     instance: Any,
@@ -780,16 +838,12 @@ def _set_invocation_input(
     if capture_content:
         input_val = get_argument("input", wrapped, args, kwargs)
         if input_val is not None:
-            content_str = _extract_input_content(
+            invocation.input_messages = _extract_input_messages(
                 input_val,
                 treat_message_dict=invocation.operation_name
                 != _INVOKE_WORKFLOW,
+                allow_empty_fallback=True,
             )
-            invocation.input_messages = [
-                InputMessage(
-                    role=Role.USER.value, parts=[TextPart(content=content_str)]
-                )
-            ]
 
 
 def _to_tool_executions(raw_tools: object) -> list[ToolExecution]:
@@ -956,14 +1010,7 @@ def _set_continue_invocation_input(
         get_argument("input", wrapped, args, kwargs) if is_agent else None
     )
     if input_val is not None:
-        content_str = _extract_input_content(input_val)
-        if content_str:
-            messages.append(
-                InputMessage(
-                    role=Role.USER.value,
-                    parts=[TextPart(content=content_str)],
-                )
-            )
+        messages.extend(_extract_input_messages(input_val))
 
     invocation.input_messages = messages
 
