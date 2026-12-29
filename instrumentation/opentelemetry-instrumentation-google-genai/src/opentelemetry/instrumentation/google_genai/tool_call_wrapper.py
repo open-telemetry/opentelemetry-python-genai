@@ -24,11 +24,11 @@ from opentelemetry.util.genai.utils import (
 )
 
 if TYPE_CHECKING:
-    from google.genai.types import Tool, ToolDict
+    from google.genai.types import Tool, ToolDict, ToolUnion
 
 ToolFunction = Callable[..., Any]
 ToolStartHook = Callable[[], AbstractContextManager[None]]
-ToolInput: TypeAlias = "None | ToolFunction | Tool | ToolDict | Sequence[ToolInput] | Mapping[str, ToolInput]"
+ToolInput: TypeAlias = "None | ToolFunction | Tool | ToolDict | ToolUnion | Sequence[ToolInput] | Mapping[str, ToolInput]"
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _ToolInputT = TypeVar("_ToolInputT", bound="ToolInput")
@@ -130,6 +130,15 @@ def wrapped_tool(
     *,
     on_tool_start: ToolStartHook | None = None,
 ) -> ToolDict: ...
+
+
+@overload
+def wrapped_tool(
+    tool_or_tools: ToolUnion,
+    telemetry_handler: TelemetryHandler,
+    *,
+    on_tool_start: ToolStartHook | None = None,
+) -> ToolUnion: ...
 
 
 @overload
