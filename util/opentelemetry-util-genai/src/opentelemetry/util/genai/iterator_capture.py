@@ -142,14 +142,15 @@ class _Node:
         return self.wrapped
 
 
-class _IteratorNode(_Node):
-    def __init__(self, iterator: Iterator[object], depth: int) -> None:
+class _ConsumedNode(_Node):
+    """Base for nodes that record the values an iterator yields."""
+
+    def __init__(self, iterator: object, depth: int) -> None:
         super().__init__(iterator)
         self.depth: int = depth
         self.items: list[_Node] = []
         self.started: bool = False
         self.exhausted: bool = False
-        self.wrapped = _RecordingIterator(iterator, self)
 
     @property
     def complete(self) -> bool:
@@ -159,6 +160,12 @@ class _IteratorNode(_Node):
         if not self.started:
             return unconsumed
         return [item.snapshot(unconsumed) for item in self.items]
+
+
+class _IteratorNode(_ConsumedNode):
+    def __init__(self, iterator: Iterator[object], depth: int) -> None:
+        super().__init__(iterator, depth)
+        self.wrapped = _RecordingIterator(iterator, self)
 
 
 class _RecordingIterator(_ObjectProxy):
@@ -204,23 +211,10 @@ class _RecordingIterator(_ObjectProxy):
         return captured.wrapped
 
 
-class _AsyncIteratorNode(_Node):
+class _AsyncIteratorNode(_ConsumedNode):
     def __init__(self, iterator: AsyncIterator[object], depth: int) -> None:
-        super().__init__(iterator)
-        self.depth: int = depth
-        self.items: list[_Node] = []
-        self.started: bool = False
-        self.exhausted: bool = False
+        super().__init__(iterator, depth)
         self.wrapped = _RecordingAsyncIterator(iterator, self)
-
-    @property
-    def complete(self) -> bool:
-        return self.exhausted and all(item.complete for item in self.items)
-
-    def snapshot(self, unconsumed: object) -> object:
-        if not self.started:
-            return unconsumed
-        return [item.snapshot(unconsumed) for item in self.items]
 
 
 class _RecordingAsyncIterator(_ObjectProxy):
