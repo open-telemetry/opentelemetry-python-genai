@@ -110,7 +110,7 @@ scenarios:
       - match: *chat
         expect:
           count: 1
-          # Only the file-like request body carries these.
+          # Proves the request was read back from the file-like body.
           attributes:
             gen_ai.request.max_tokens: 10
             gen_ai.request.temperature: 0.8
