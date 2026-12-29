@@ -843,7 +843,18 @@ async def test_server_address_recorded_on_every_call_path(
     asynchronous: bool,
     streaming: bool,
 ) -> None:
-    model = make_model(clients, base_url="https://proxy.example.com:8443/v1")
+    sdk = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=clients.ahttp,
+        base_url="https://async.example.com:9443/v1",
+    )
+    model = make_model(
+        clients,
+        base_url="https://proxy.example.com:8443/v1",
+        async_client=sdk.chat.completions
+        if make_model is _model
+        else sdk.completions,
+    )
     if streaming:
         if asynchronous:
             assert [chunk async for chunk in model.astream("hello")]
@@ -854,12 +865,18 @@ async def test_server_address_recorded_on_every_call_path(
 
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
     assert model_span.status.status_code == StatusCode.UNSET
+    request = clients.requests[-1]
+    assert request.url.host == (
+        "async.example.com" if asynchronous else "proxy.example.com"
+    )
     assert (
         model_span.attributes[server_attributes.SERVER_ADDRESS]
-        == "proxy.example.com"
+        == request.url.host
     )
-    assert model_span.attributes[server_attributes.SERVER_PORT] == 8443
-    assert clients.requests
+    assert (
+        model_span.attributes[server_attributes.SERVER_PORT]
+        == request.url.port
+    )
 
 
 @pytest.mark.asyncio

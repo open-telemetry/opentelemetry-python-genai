@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Any, TypeGuard, cast
 from urllib.parse import urlsplit
 
@@ -95,46 +96,38 @@ _OPENAI_MODEL_CLASSES = ("ChatOpenAI", "OpenAI")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-class _SerializedModel(dict[str, Any]):
-    # Keep endpoint data out of the mapping shared with other callbacks.
-    endpoint: tuple[str | None, int | None]
+# Callbacks get a cached serialization, which can predate instrumentation and
+# does not distinguish the clients used for synchronous and asynchronous calls.
+current_model_endpoint: ContextVar[tuple[str | None, int | None] | None] = (
+    ContextVar("otel_langchain_model_endpoint", default=None)
+)
 
 
-def wrap_model_dump(
-    wrapped: Callable[..., dict[str, Any]],
-    instance: None,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> dict[str, Any]:
-    serialized = wrapped(*args, **kwargs)
-    if (
-        not args
-        or type(args[0]).__name__ not in _OPENAI_MODEL_CLASSES
-        or not type(args[0]).__module__.startswith("langchain_openai.")
-    ):
-        return serialized
+def model_endpoint(
+    model: Any, asynchronous: bool
+) -> tuple[str | None, int | None] | None:
+    if type(model).__name__ not in _OPENAI_MODEL_CLASSES or not type(
+        model
+    ).__module__.startswith("langchain_openai."):
+        return None
 
-    # The SDK resolves OPENAI_BASE_URL at client creation. LangChain omits
-    # this value from the constructor arguments passed to callbacks.
-    model = args[0]
-    client = getattr(model, "root_client", None)
-    if client is None:
-        client = getattr(getattr(model, "client", None), "_client", None)
+    resource = getattr(
+        model, "async_client" if asynchronous else "client", None
+    )
+    client = getattr(resource, "_client", None)
     base_url = getattr(client, "base_url", None)
     if base_url is None:
-        return serialized
-
-    result = _SerializedModel(serialized)
-    result.endpoint = _parse_server_url(str(base_url))
-    return result
+        return None
+    return _parse_server_url(str(base_url))
 
 
 def resolve_server_address_and_port(
     serialized: Mapping[str, Any],
 ) -> tuple[str | None, int | None]:
     """Return the ``server.address`` and ``server.port`` of a serialized model."""
-    if isinstance(serialized, _SerializedModel):
-        return serialized.endpoint
+    endpoint = current_model_endpoint.get()
+    if endpoint is not None:
+        return endpoint
 
     kwargs: Mapping[str, Any] = serialized.get("kwargs") or {}
     for key in _ENDPOINT_KWARGS:
@@ -150,8 +143,8 @@ def _parse_server_url(url: str) -> tuple[str | None, int | None]:
         port = parsed.port
     except ValueError:
         return None, None
-    if port == _DEFAULT_PORTS.get(parsed.scheme):
-        port = None
+    if port is None:
+        port = _DEFAULT_PORTS.get(parsed.scheme)
     return parsed.hostname, port
 
 

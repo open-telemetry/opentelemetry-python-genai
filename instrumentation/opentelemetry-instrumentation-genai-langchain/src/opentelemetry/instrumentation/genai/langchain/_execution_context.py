@@ -30,7 +30,8 @@ from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
-    wrap_model_dump,
+    current_model_endpoint,
+    model_endpoint,
 )
 from opentelemetry.instrumentation.utils import unwrap
 
@@ -248,14 +249,48 @@ class _ExecutionContext:
                 library,
             )
 
+    @staticmethod
+    def _wrap_generate(original: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(original)
+        def sync(
+            wrapped: Callable[..., Any],
+            instance: Any,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            token = current_model_endpoint.set(model_endpoint(instance, False))
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                current_model_endpoint.reset(token)
+
+        @wraps(original)
+        async def asynchronous(
+            wrapped: Callable[..., Any],
+            instance: Any,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+        ) -> Any:
+            token = current_model_endpoint.set(model_endpoint(instance, True))
+            try:
+                return await wrapped(*args, **kwargs)
+            finally:
+                current_model_endpoint.reset(token)
+
+        return asynchronous if iscoroutinefunction(original) else sync
+
     def instrument(self) -> None:
-        for module in ("chat_models", "llms"):
-            self._patch(
-                f"langchain_core.language_models.{module}",
-                None,
-                "dumpd",
-                lambda _original: wrap_model_dump,
-            )
+        for module, cls in (
+            ("chat_models", "BaseChatModel"),
+            ("llms", "BaseLLM"),
+        ):
+            for method in ("generate", "agenerate"):
+                self._patch(
+                    f"langchain_core.language_models.{module}",
+                    cls,
+                    method,
+                    self._wrap_generate,
+                )
 
         for module_name, class_name, method in _METHODS:
             self._patch(module_name, class_name, method, self._wrap)

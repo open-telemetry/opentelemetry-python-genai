@@ -13,7 +13,6 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
-from langchain_core.load import dumpd
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -1696,8 +1695,9 @@ def assert_duration_metric_attributes(attributes, parent_span):
     # Older langchain-openai doesn't surface the response service tier.
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (5 if service_tier is None else 6)
+    assert len(attributes) == (6 if service_tier is None else 7)
     assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1729,8 +1729,9 @@ def assert_duration_metric_when_error(metric, parent_span):
 
 
 def assert_duration_metric_attributes_when_error(attributes, parent_span):
-    assert len(attributes) == 5
+    assert len(attributes) == 6
     assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert (
         attributes[error_attributes.ERROR_TYPE]
         == parent_span.attributes[error_attributes.ERROR_TYPE]
@@ -1764,8 +1765,9 @@ def assert_token_usage_metric(metric, parent_span):
 def assert_token_usage_metric_attributes(attributes, parent_span):
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (5 if service_tier is None else 6)
+    assert len(attributes) == (6 if service_tier is None else 7)
     assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -2390,7 +2392,7 @@ def _raise_connection_error(*args, **kwargs):
             {},
             {"OPENAI_API_BASE": "http://api-base.example.com:80/v1"},
             "api-base.example.com",
-            None,
+            80,
             id="openai-OPENAI_API_BASE",
         ),
         pytest.param(
@@ -2402,10 +2404,10 @@ def _raise_connection_error(*args, **kwargs):
             id="openai-OPENAI_BASE_URL",
         ),
         pytest.param(
-            ChatOpenAI, {}, {}, "api.openai.com", None, id="openai-default"
+            ChatOpenAI, {}, {}, "api.openai.com", 443, id="openai-default"
         ),
         pytest.param(
-            OpenAI, {}, {}, "api.openai.com", None, id="openai-text-default"
+            OpenAI, {}, {}, "api.openai.com", 443, id="openai-text-default"
         ),
         pytest.param(
             ChatAnthropic,
@@ -2420,7 +2422,7 @@ def _raise_connection_error(*args, **kwargs):
             {},
             {},
             "api.anthropic.com",
-            None,
+            443,
             id="anthropic-default",
         ),
     ],
@@ -2457,19 +2459,34 @@ def test_server_address(
 
 @pytest.mark.parametrize("model_class", [ChatOpenAI, OpenAI])
 def test_server_address_uses_initialized_client(
-    span_exporter, start_instrumentation, monkeypatch, model_class
+    span_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    monkeypatch,
+    model_class,
 ):
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com:8443/v1")
     model = model_class(model="test-model", api_key="test")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.example.com/v1")
     monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
 
+    # Invoke once before instrumentation so LangChain caches its serialization.
     with pytest.raises(ConnectionError):
         model.invoke("hi")
 
-    # Other callbacks receive the original serialized fields.
-    assert model._serialized == dumpd(model)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.example.com/v1")
+    with (
+        instrument(
+            LangChainInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+        ),
+        pytest.raises(ConnectionError),
+    ):
+        model.invoke("hi")
+
     (span,) = span_exporter.get_finished_spans()
     assert (
         span.attributes[server_attributes.SERVER_ADDRESS]

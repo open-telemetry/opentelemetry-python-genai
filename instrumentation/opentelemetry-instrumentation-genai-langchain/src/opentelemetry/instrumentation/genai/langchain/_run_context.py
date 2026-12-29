@@ -35,6 +35,10 @@ from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
 )
+from opentelemetry.instrumentation.genai.langchain.utils import (
+    current_model_endpoint,
+    model_endpoint,
+)
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
     SyncStreamWrapper,
@@ -64,6 +68,7 @@ class _RunScope:
         self.invocations = invocations
         self.context: Context | None = None
         self.on_error = on_error
+        self.endpoint: tuple[str | None, int | None] | None = None
 
     @contextmanager
     def activate(self) -> Iterator[None]:
@@ -72,6 +77,11 @@ class _RunScope:
                 _RunActivation(self, stack, _current_task())
             )
             stack.callback(_active_run.reset, token)
+            if self.endpoint is not None:
+                stack.callback(
+                    current_model_endpoint.reset,
+                    current_model_endpoint.set(self.endpoint),
+                )
             # A stream read inside an enclosing read of the same run tree
             # already has this context current.
             if self.context is not None and get_current() is not self.context:
@@ -267,6 +277,7 @@ def _wrap_stream(
         kwargs: dict[str, Any],
     ) -> Any:
         scope = _RunScope(None, invocations)
+        scope.endpoint = model_endpoint(instance, asynchronous)
         bound = parameters.bind(instance, *args, **kwargs)
 
         def start() -> Any:
