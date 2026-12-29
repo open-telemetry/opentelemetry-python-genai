@@ -42,6 +42,7 @@ def _is_agent(
 class _PromptContext:
     name: str | None
     variables: Mapping[str, object]
+    version: str | None = None
 
 
 @dataclass
