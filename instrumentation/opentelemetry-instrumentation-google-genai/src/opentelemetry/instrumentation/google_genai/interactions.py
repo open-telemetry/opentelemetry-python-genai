@@ -359,7 +359,7 @@ def _apply_usage(
         usage.total_cached_tokens for usage in hop_usages
     )
 
-    if not isinstance(invocation, RemoteAgentInvocation):
+    if isinstance(invocation, (InferenceInvocation, FetchResponseInvocation)):
         invocation.thinking_tokens = _sum_tokens(
             usage.total_thought_tokens for usage in hop_usages
         )
