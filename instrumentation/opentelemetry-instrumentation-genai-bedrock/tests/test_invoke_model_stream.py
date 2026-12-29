@@ -606,6 +606,9 @@ def test_stream_wrapper_nova_non_string_stop_reason_is_ignored(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.UNSET
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "error",
+    )
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 4
     (output_message,) = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert output_message["parts"] == ({"type": "text", "content": "Hello"},)
