@@ -1,0 +1,106 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: ollama
+instrumentation_library: opentelemetry-instrumentation-genai-ollama
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-ollama/tests/cassettes
+
+env:
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      OLLAMA_HOST: ${MOCK_SERVER_URL}/cassettes/inference_conformance
+    expected_violations: &chat_violations
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.id
+        reason: Ollama chat responses carry no response ID.
+    spans: &chat_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics: &chat_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: &chat_events
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference_streaming.py
+    env:
+      OLLAMA_HOST: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance
+    expected_violations: *chat_violations
+    spans: &streaming_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics: &streaming_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *chat_events
+
+  inference_streaming_no_content:
+    run: opentelemetry-instrument python inference_streaming.py
+    env:
+      OLLAMA_HOST: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: NO_CONTENT
+    expected_violations: *chat_violations
+    spans: *streaming_spans
+    metrics: *streaming_metrics
+    events: *chat_events
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      OLLAMA_HOST: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance
+    expected_violations: *chat_violations
+    spans: *chat_spans
+    metrics: *chat_metrics
+    events: *chat_events
+
+  embedding:
+    run: opentelemetry-instrument python embedding.py
+    env:
+      OLLAMA_HOST: ${MOCK_SERVER_URL}/cassettes/embedding_conformance
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.embeddings.dimension.count
+        reason: The dimension count is recorded only when the caller passes dimensions.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.request.encoding_formats
+        reason: Ollama's embed API does not expose an encoding format parameter.
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: embeddings
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.embeddings.duration
+      - gen_ai.client.embeddings.operation.input_tokens
+    events: []

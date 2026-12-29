@@ -1,0 +1,1 @@
+Reduce memory use of streamed chat completions when content capture is disabled.

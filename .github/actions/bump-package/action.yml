@@ -39,7 +39,7 @@ runs:
     - name: Compute resulting version
       shell: bash
       run: | # zizmor: ignore[github-env] package is a fixed dispatch choice and version comes from a trusted repository script
-        version=$(./scripts/eachdist.py version --package "${INPUTS_PACKAGE}")
+        version=$(./scripts/version_utils.py version --package "${INPUTS_PACKAGE}")
         echo "VERSION=${version}" >> "$GITHUB_ENV"
         echo "PACKAGE_NAME=${INPUTS_PACKAGE}" >> "$GITHUB_ENV"
       env:
@@ -49,7 +49,7 @@ runs:
       shell: bash
       run: .github/scripts/use-cla-approved-github-bot.sh
 
-    - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+    - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
       id: otelbot-token
       with:
         client-id: ${{ inputs.otelbot-client-id }}

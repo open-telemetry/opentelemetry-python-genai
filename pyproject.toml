@@ -79,6 +79,27 @@ members = [
   "util/opentelemetry-util-genai",
 ]
 
+# Packages the release workflows may publish.
+[tool.opentelemetry.release]
+packages = [
+  "opentelemetry-instrumentation-genai-agno",
+  "opentelemetry-instrumentation-genai-anthropic",
+  "opentelemetry-instrumentation-genai-bedrock",
+  "opentelemetry-instrumentation-genai-claude-agent-sdk",
+  "opentelemetry-instrumentation-genai-dspy",
+  "opentelemetry-instrumentation-genai-langchain",
+  "opentelemetry-instrumentation-genai-llama-index",
+  "opentelemetry-instrumentation-genai-ollama",
+  "opentelemetry-instrumentation-genai-openai",
+  "opentelemetry-instrumentation-genai-openai-agents",
+  "opentelemetry-instrumentation-genai-portkey",
+  "opentelemetry-instrumentation-genai-qwen-agent",
+  "opentelemetry-instrumentation-genai-qwenpaw",
+  "opentelemetry-instrumentation-genai-smolagents",
+  "opentelemetry-instrumentation-google-genai",
+  "opentelemetry-util-genai",
+]
+
 [tool.ruff]
 # https://docs.astral.sh/ruff/configuration/
 line-length = 79
@@ -139,6 +160,7 @@ include = [
   "instrumentation/opentelemetry-instrumentation-genai-portkey",
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw",
+  "instrumentation/opentelemetry-instrumentation-genai-smolagents",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client",
   "util/opentelemetry-util-genai",
 ]
@@ -171,6 +193,7 @@ exclude = [
   "instrumentation/opentelemetry-instrumentation-genai-qwen-agent/examples/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-qwenpaw/examples/**/*.py",
+  "instrumentation/opentelemetry-instrumentation-genai-smolagents/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/tests/**/*.py",
   "instrumentation/opentelemetry-instrumentation-genai-weaviate-client/examples/**/*.py",
   "util/opentelemetry-util-genai/tests/**/*.py",

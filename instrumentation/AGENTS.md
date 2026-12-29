@@ -235,9 +235,10 @@ Instrumentation runs on every call of the instrumented library.
   other instrumentations). Keep your own helpers private. For the instrumented library, prefer
   its public API and use internals only when there is no good public way to do it.
 - Exception: protected stream-wrapper hooks and helpers meant for subclasses (`_process_chunk`,
-  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`),
-  `_self_*` attributes, and `_attach_to_context`. They're internal to end users but part of the
-  contract between util and instrumentations.
+  `_on_stream_end`, `_on_stream_error`, `_set_stream`, `_finalize_on_close`, `_finalize_on_aclose`,
+  `_execution_context` as long as the override enters `super()`), `_self_*` attributes, and
+  `_attach_to_context`. They're internal to end users but part of the contract between util and
+  instrumentations.
 
 ## Exception handling
 
@@ -382,32 +383,31 @@ Instrumentation runs on every call of the instrumented library.
 
 ### Conformance tests
 
-Packages with substantive instrumentation ship `tests/conformance/<scenario>.py`
-scenarios and a `tests/test_conformance.py` that validates emitted telemetry
+Packages with substantive instrumentation ship conformance tests that validate emitted telemetry
 against the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai)
-via Weaver live-check. Each scenario module defines a subclass of
-`opentelemetry.test_util_genai.conformance.Scenario` that sets
-`expected_spans`, `expected_metrics`, and implements
-`run(*, tracer_provider, meter_provider, logger_provider, vcr)`.
+via Weaver live-check, on the `genai-conformance` runner from
+[semantic-conventions-conformance](https://github.com/open-telemetry/semantic-conventions-conformance).
+A package ships `tests/conformance/<scenario>.py` programs that call the library, and a
+`tests/conformance/conformance.yaml` declaring how each scenario runs, the spans, metrics, and
+events it must emit, and its expected violations. Scenarios replay the package's cassettes
+through `genai-cassette-server`. Follow the `write-conformance-tests` skill.
 
-Do not duplicate unit tests in `Scenario.validate()`. Weaver checks attribute
-names, value types, span names, metric instruments, and content schemas, and
-the base `validate()` checks `expected_spans` counts and `expected_metrics`.
-Leave exact attribute values, message payloads, metric sums, and negative
-assertions to unit tests. Override `validate()` only when Weaver cannot
-require an optional attribute or message part on its own, such as non-text
-part types, tool parts, or `gen_ai.tool.definitions`.
+Packages that still ship `tests/test_conformance.py` use the old in-process runner and are being
+moved to the yaml runner; new packages use the yaml runner.
 
-Ship a scenario for **every** semconv operation the library emits, even an
-operation currently blocked by a util-genai or semconv gap. Skipping the
-scenario hides the gap; writing it records the gap (as a declared violation
-or a skip reason) so it fails loudly once the gap is fixed. **Never** drop a
-scenario file because it would fail today.
+Don't duplicate unit tests in conformance. Weaver checks attribute names, value types, span names,
+metric instruments, and content schemas; the yaml adds span counts, span attribute values, and
+exact metric and event lists. Leave message part types and payloads, metric data-point
+attributes, type and absence checks, and span relations to unit tests.
 
-Run via `uv run tox -e py314-test-instrumentation-genai-<lib>-conformance`. The
-`*-conformance` tox envs target `tests/test_conformance.py` directly; the
-regular `*-{oldest,latest}` envs `--ignore` it so they don't need the
-OTLP/gRPC exporter or `weaver_live_check`.
+Ship a scenario for **every** semconv operation the library emits, even an operation currently
+blocked by a util-genai or semconv gap. Skipping the scenario hides the gap; writing it records
+the gap (as a declared violation or a skip reason) so it fails loudly once the gap is fixed.
+**Never** drop a scenario file because it would fail today.
+
+Run via `uv run tox -e py314-test-instrumentation-genai-<lib>-conformance`. The `*-conformance`
+tox envs collect `tests/conformance/conformance.yaml`; the regular `*-{oldest,latest}` envs don't,
+so they don't need the runner or weaver.
 
 The parallel PR-review rules live in
 [`.github/instructions/instrumentation.instructions.md`](../.github/instructions/instrumentation.instructions.md)

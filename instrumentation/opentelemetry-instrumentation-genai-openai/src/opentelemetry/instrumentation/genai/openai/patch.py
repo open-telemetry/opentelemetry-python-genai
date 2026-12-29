@@ -6,6 +6,7 @@ from __future__ import annotations
 import array
 import base64
 import inspect
+import json
 import logging
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
@@ -25,7 +26,11 @@ from opentelemetry.util.genai.invocation import (
 )
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-from ._raw_response import ParsableResponse, wrap_stream_result
+from ._raw_response import (
+    ParsableResponse,
+    RawResponseLike,
+    wrap_stream_result,
+)
 from .chat_wrappers import (
     AsyncChatStreamManagerWrapper,
     AsyncChatStreamWrapper,
@@ -36,6 +41,7 @@ from .completion_wrappers import (
     AsyncCompletionStreamWrapper,
     CompletionStreamWrapper,
 )
+from .response_extractors import is_streamed_raw_response
 from .utils import (
     _prepare_input_messages,
     _prepare_output_messages,
@@ -273,7 +279,9 @@ def embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, is_streamed_raw_response(kwargs)
+            )
         return result
 
     return traced_method
@@ -287,7 +295,9 @@ def async_embeddings_create(handler: TelemetryHandler):
             handler, kwargs, instance
         ) as invocation:
             result = await wrapped(*args, **kwargs)
-            _safe_set_embeddings_response_properties(invocation, result)
+            _safe_set_embeddings_response_properties(
+                invocation, result, is_streamed_raw_response(kwargs)
+            )
         return result
 
     return traced_method
@@ -393,7 +403,8 @@ def _set_embeddings_response_properties(
 
 def _safe_set_embeddings_response_properties(
     invocation: EmbeddingInvocation,
-    result: CreateEmbeddingResponse,
+    result: CreateEmbeddingResponse | ParsableResponse,
+    streamed_raw_response: bool,
 ) -> None:
     """Best-effort wrapper around ``_set_embeddings_response_properties``.
 
@@ -402,7 +413,15 @@ def _safe_set_embeddings_response_properties(
     rather than propagated.
     """
     try:
-        _set_embeddings_response_properties(invocation, result)
+        # with_raw_response: build only what telemetry reads (model, usage and
+        # the first vector) from the buffered body, without calling parse().
+        if isinstance(result, RawResponseLike) and not streamed_raw_response:
+            payload = json.loads(result.http_response.content)
+            payload["data"] = (payload.get("data") or [])[:1]
+            result = CreateEmbeddingResponse.model_construct(**payload)
+        _set_embeddings_response_properties(
+            invocation, cast(CreateEmbeddingResponse, result)
+        )
     except Exception:  # pylint: disable=broad-except
         _logger.debug(
             "Failed to extract embeddings response properties",
