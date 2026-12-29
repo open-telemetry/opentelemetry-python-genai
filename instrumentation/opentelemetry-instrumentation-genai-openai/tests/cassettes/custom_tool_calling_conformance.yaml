@@ -1,0 +1,161 @@
+interactions:
+- request:
+    body: |-
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use run_sql to select 42."
+          }
+        ],
+        "model": "gpt-5",
+        "tools": [
+          {
+            "type": "custom",
+            "custom": {
+              "name": "run_sql"
+            }
+          }
+        ]
+      }
+    headers:
+      content-type:
+      - application/json
+    method: POST
+    uri: https://api.openai.com/v1/chat/completions
+  response:
+    body:
+      string: |-
+        {
+          "choices": [
+            {
+              "finish_reason": "tool_calls",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "annotations": [],
+                "content": null,
+                "refusal": null,
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "custom": {
+                      "input": "SELECT 42;",
+                      "name": "run_sql"
+                    },
+                    "id": "call_HGLwVTqoN5KdF9k1uVmbdqLX",
+                    "type": "custom"
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1798478486,
+          "id": "chatcmpl-F08hSJaLmndaJukBhDlRutEGShVIu",
+          "model": "gpt-5.4-2026-03-05",
+          "object": "chat.completion",
+          "service_tier": "default",
+          "system_fingerprint": null,
+          "usage": {
+            "completion_tokens": 14,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens": 122,
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            },
+            "total_tokens": 136
+          }
+        }
+    headers:
+      content-type:
+      - application/json
+    status:
+      code: 200
+      message: OK
+- request:
+    body: |-
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use run_sql to select 42."
+          },
+          {
+            "role": "assistant",
+            "annotations": [],
+            "tool_calls": [
+              {
+                "id": "call_HGLwVTqoN5KdF9k1uVmbdqLX",
+                "custom": {
+                  "input": "SELECT 42;",
+                  "name": "run_sql"
+                },
+                "type": "custom"
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_HGLwVTqoN5KdF9k1uVmbdqLX",
+            "content": "42"
+          }
+        ],
+        "model": "gpt-5"
+      }
+    headers:
+      content-type:
+      - application/json
+    method: POST
+    uri: https://api.openai.com/v1/chat/completions
+  response:
+    body:
+      string: |-
+        {
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "annotations": [],
+                "content": "42",
+                "refusal": null,
+                "role": "assistant"
+              }
+            }
+          ],
+          "created": 1798478487,
+          "id": "chatcmpl-F08hTKmh2UBY6jHNOp2weoUOeO54D",
+          "model": "gpt-5.4-2026-03-05",
+          "object": "chat.completion",
+          "service_tier": "default",
+          "system_fingerprint": null,
+          "usage": {
+            "completion_tokens": 4,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens": 42,
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            },
+            "total_tokens": 46
+          }
+        }
+    headers:
+      content-type:
+      - application/json
+    status:
+      code: 200
+      message: OK
+version: 1

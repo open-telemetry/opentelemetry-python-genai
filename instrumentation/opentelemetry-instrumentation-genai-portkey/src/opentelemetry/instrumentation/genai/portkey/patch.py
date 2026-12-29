@@ -5,9 +5,7 @@
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING
 
 from wrapt import wrap_function_wrapper
 
@@ -26,81 +24,143 @@ from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.iterator_capture import IteratorCapture
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from typing import Protocol, TypeVar
 
-_CHAT_COMPLETE_MODULE = "portkey_ai.api_resources.apis.chat_complete"
-_GENERATION_MODULE = "portkey_ai.api_resources.apis.generation"
-_COMPLETIONS_CLASS = "Completions"
-_ASYNC_COMPLETIONS_CLASS = "AsyncCompletions"
+    from portkey_ai.api_resources.apis import (
+        chat_complete,
+        generation,
+    )
+    from portkey_ai.api_resources.streaming import AsyncStream, Stream
+    from portkey_ai.api_resources.types.chat_complete_type import (
+        ChatCompletionChunk,
+        ChatCompletions,
+    )
+    from portkey_ai.api_resources.types.generation_type import (
+        PromptCompletion,
+        PromptCompletionChunk,
+    )
+
+    _SyncCompletions = chat_complete.Completions | generation.Completions
+    _AsyncCompletions = (
+        chat_complete.AsyncCompletions | generation.AsyncCompletions
+    )
+    _CompletionsClass = type[_SyncCompletions | _AsyncCompletions]
+    _SyncCompletionResult = (
+        ChatCompletions
+        | Iterator[ChatCompletionChunk]
+        | PromptCompletion
+        | Stream[PromptCompletionChunk]
+    )
+    _AsyncCompletionResult = (
+        ChatCompletions
+        | AsyncIterator[ChatCompletionChunk]
+        | PromptCompletion
+        | AsyncStream[PromptCompletionChunk]
+    )
+
+    _CompletionsT = TypeVar(
+        "_CompletionsT", bound=_SyncCompletions | _AsyncCompletions
+    )
+    _CompletionsT_contra = TypeVar(
+        "_CompletionsT_contra",
+        bound=_SyncCompletions | _AsyncCompletions,
+        contravariant=True,
+    )
+    _ResultT = TypeVar(
+        "_ResultT",
+        bound=_SyncCompletionResult | Awaitable[_AsyncCompletionResult],
+    )
+
+    class _CompletionsWrapper(Protocol[_CompletionsT_contra, _ResultT]):
+        def __call__(
+            self,
+            wrapped: Callable[..., _ResultT],
+            instance: _CompletionsT_contra,
+            args: tuple[object, ...],
+            kwargs: dict[str, object],
+            /,
+        ) -> _ResultT: ...
+
+    _SyncCompletionsWrapper = _CompletionsWrapper[
+        _SyncCompletions, _SyncCompletionResult
+    ]
+    _AsyncCompletionsWrapper = _CompletionsWrapper[
+        _AsyncCompletions, Awaitable[_AsyncCompletionResult]
+    ]
+
+_patched_targets: list[tuple[_CompletionsClass, str]] = []
 
 
 def patch_portkey(handler: TelemetryHandler) -> None:
     """Apply patches to Portkey AI completion methods."""
-    try:
-        wrap_function_wrapper(
-            _CHAT_COMPLETE_MODULE,
-            f"{_COMPLETIONS_CLASS}.create",
-            _sync_completions_create(handler, is_prompt=False),
-        )
-        wrap_function_wrapper(
-            _CHAT_COMPLETE_MODULE,
-            f"{_ASYNC_COMPLETIONS_CLASS}.create",
-            _async_completions_create(handler, is_prompt=False),
-        )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Failed to patch Portkey chat completions: %s", exc)
+    if _patched_targets:
+        return
+
+    from portkey_ai.api_resources.apis import chat_complete, generation
+
+    applied: list[tuple[_CompletionsClass, str]] = []
+
+    def _apply(
+        cls: type[_CompletionsT],
+        method: str,
+        wrapper: _CompletionsWrapper[_CompletionsT, _ResultT],
+    ) -> None:
+        wrap_function_wrapper(cls, method, wrapper)
+        applied.append((cls, method))
 
     try:
-        wrap_function_wrapper(
-            _GENERATION_MODULE,
-            f"{_COMPLETIONS_CLASS}.create",
+        _apply(
+            chat_complete.Completions,
+            "create",
+            _sync_completions_create(handler, is_prompt=False),
+        )
+        # AsyncCompletions was added after portkey-ai 1.0.0.
+        if hasattr(chat_complete, "AsyncCompletions"):
+            _apply(
+                chat_complete.AsyncCompletions,
+                "create",
+                _async_completions_create(handler, is_prompt=False),
+            )
+        _apply(
+            generation.Completions,
+            "create",
             _sync_completions_create(handler, is_prompt=True),
         )
-        wrap_function_wrapper(
-            _GENERATION_MODULE,
-            f"{_ASYNC_COMPLETIONS_CLASS}.create",
-            _async_completions_create(handler, is_prompt=True),
-        )
-    except (ImportError, AttributeError) as exc:
-        logger.debug("Failed to patch Portkey prompt completions: %s", exc)
+        if hasattr(generation, "AsyncCompletions"):
+            _apply(
+                generation.AsyncCompletions,
+                "create",
+                _async_completions_create(handler, is_prompt=True),
+            )
+    except BaseException:
+        for cls, method in reversed(applied):
+            unwrap(cls, method)
+        raise
+    _patched_targets.extend(applied)
 
 
 def unpatch_portkey() -> None:
     """Remove patches from Portkey AI completion methods."""
-    try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            chat_complete,
-        )
-
-        unwrap(chat_complete.Completions, "create")
-        unwrap(chat_complete.AsyncCompletions, "create")
-    except (ImportError, AttributeError):
-        pass
-
-    try:
-        from portkey_ai.api_resources.apis import (  # pylint: disable=import-outside-toplevel
-            generation,
-        )
-
-        unwrap(generation.Completions, "create")
-        unwrap(generation.AsyncCompletions, "create")
-    except (ImportError, AttributeError):
-        pass
+    while _patched_targets:
+        cls, method = _patched_targets.pop()
+        unwrap(cls, method)
 
 
 def _sync_completions_create(
     handler: TelemetryHandler,
     *,
     is_prompt: bool = False,
-) -> Callable[..., Any]:
+) -> _SyncCompletionsWrapper:
     capture_content = handler.should_capture_content()
 
     def traced_method(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
+        wrapped: Callable[..., _SyncCompletionResult],
+        instance: _SyncCompletions,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> _SyncCompletionResult:
         messages_capture = IteratorCapture.from_property(
             kwargs, "messages", enabled=capture_content
         )
@@ -136,15 +196,15 @@ def _async_completions_create(
     handler: TelemetryHandler,
     *,
     is_prompt: bool = False,
-) -> Callable[..., Any]:
+) -> _AsyncCompletionsWrapper:
     capture_content = handler.should_capture_content()
 
     async def traced_method(
-        wrapped: Callable[..., Awaitable[Any]],
-        instance: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
+        wrapped: Callable[..., Awaitable[_AsyncCompletionResult]],
+        instance: _AsyncCompletions,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> _AsyncCompletionResult:
         messages_capture = IteratorCapture.from_property(
             kwargs, "messages", enabled=capture_content
         )
@@ -173,4 +233,4 @@ def _async_completions_create(
             invocation.stop()
             return result
 
-    return cast(Callable[..., Any], traced_method)
+    return traced_method

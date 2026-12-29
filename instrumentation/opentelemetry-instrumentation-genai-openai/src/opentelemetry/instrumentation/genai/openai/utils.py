@@ -47,6 +47,9 @@ _OpenAIOmit = getattr(openai, "Omit", None)
 
 SUPPORTED_RAPI_RESPONSE_HEADERS = ("x-ms-served-model",)
 
+# semconv defines no `openai.api.type` value for the legacy Completions API.
+_COMPLETIONS_API_TYPE = "completions"
+
 
 def get_served_model(headers: Mapping[str, str] | None) -> str | None:
     """Responses API (RAPI) may include the served model in the
@@ -261,6 +264,9 @@ def create_completion_invocation(
         kwargs,
         client_instance,
         GenAIAttributes.GenAiOperationNameValues.TEXT_COMPLETION.value,
+    )
+    invocation.attributes[OpenAIAttributes.OPENAI_API_TYPE] = (
+        _COMPLETIONS_API_TYPE
     )
     if invocation.should_capture_content:
         invocation.input_messages = _prompt_to_input_messages(
@@ -576,27 +582,27 @@ def _prepare_input_messages(messages) -> list[InputMessage]:
 
 
 def extract_tool_calls_new(tool_calls) -> list[ToolCallRequestPart]:
-    parts = []
+    parts: list[ToolCallRequestPart] = []
     for tool_call in tool_calls:
         call_id = get_property_value(tool_call, "id")
-
-        func_name = ""
-        arguments = None
-        func = get_property_value(tool_call, "function")
-        if func:
-            func_name = get_property_value(func, "name") or ""
-            arguments_str = get_property_value(func, "arguments")
+        is_custom = get_property_value(tool_call, "type") == "custom"
+        tool = get_property_value(
+            tool_call, "custom" if is_custom else "function"
+        )
+        name = get_property_value(tool, "name") or ""
+        if is_custom:
+            arguments = get_property_value(tool, "input")
+        else:
+            arguments = None
+            arguments_str = get_property_value(tool, "arguments")
             if arguments_str:
                 try:
                     arguments = json.loads(arguments_str)
                 except json.JSONDecodeError:
                     arguments = arguments_str
 
-        # TODO: support custom
         parts.append(
-            ToolCallRequestPart(
-                id=call_id, name=func_name, arguments=arguments
-            )
+            ToolCallRequestPart(id=call_id, name=name, arguments=arguments)
         )
     return parts
 

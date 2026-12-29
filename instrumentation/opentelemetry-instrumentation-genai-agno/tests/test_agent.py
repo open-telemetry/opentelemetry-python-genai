@@ -1222,7 +1222,7 @@ def test_workflow_continue_run_spans(
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Test that Workflow.continue_run emits a workflow span."""
+    """Check that the workflow span captures only the review answer."""
     from agno.workflow.workflow import Workflow
 
     if not hasattr(Workflow, "continue_run"):
@@ -1284,7 +1284,7 @@ def test_workflow_acontinue_run_spans(
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Test that Workflow.acontinue_run emits a workflow span."""
+    """Check that the async workflow span captures only the review answer."""
     from agno.workflow.workflow import Workflow
 
     if not hasattr(Workflow, "acontinue_run"):
