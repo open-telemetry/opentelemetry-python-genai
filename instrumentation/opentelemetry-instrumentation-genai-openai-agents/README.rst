@@ -97,6 +97,8 @@ This replaces all trace processors registered with the Agents SDK, including
 custom ones. ``uninstrument()`` restores them ahead of any processors added
 later. If the application has already removed the OpenTelemetry processor,
 ``uninstrument()`` leaves the current list unchanged.
+Do not change trace processors while ``uninstrument()`` is running.
+Concurrent changes can be lost.
 
 The workflow span name comes from the Agents SDK's own
 ``Runner.run(..., run_config=RunConfig(workflow_name=...))`` knob. Content
