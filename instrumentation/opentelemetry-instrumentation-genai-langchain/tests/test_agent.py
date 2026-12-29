@@ -606,6 +606,21 @@ async def test_native_agent_streaming_close_records_token_usage(
         await anext(stream)
         await anext(stream)
         await stream.aclose()
+        # LangGraph < 1.0 returns from aclose() while shielded node cleanup and
+        # executor callback tasks are still draining; ignore orphaned queue waits.
+        current = asyncio.current_task()
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while (
+            any(
+                task is not current
+                and not task.done()
+                and getattr(task.get_coro(), "__qualname__", None)
+                != "AsyncQueue.wait"
+                for task in asyncio.all_tasks()
+            )
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.005)
     else:
         stream = agent.stream(inputs, stream_mode="messages")
         next(stream)
