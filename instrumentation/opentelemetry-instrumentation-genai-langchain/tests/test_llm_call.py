@@ -315,7 +315,7 @@ def test_prompt_template_with_non_serializable_partial_finishes_telemetry(
     )
     assert (
         gen_ai_attributes.GEN_AI_RESPONSE_FINISH_REASONS
-        in chat_span.attributes
+        not in chat_span.attributes
     )
 
     metrics_data = metric_reader.get_metrics_data()
