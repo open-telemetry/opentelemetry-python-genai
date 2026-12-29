@@ -95,7 +95,8 @@ Or set ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT=true``.
 
 This replaces all trace processors registered with the Agents SDK, including
 custom ones. ``uninstrument()`` restores them ahead of any processors added
-later. If the application has already removed the OpenTelemetry processor,
+later. Re-registering the same instance counts toward its saved registrations.
+If the application has already removed the OpenTelemetry processor,
 ``uninstrument()`` leaves the current list unchanged.
 Do not change trace processors while ``uninstrument()`` is running.
 Concurrent changes can be lost.

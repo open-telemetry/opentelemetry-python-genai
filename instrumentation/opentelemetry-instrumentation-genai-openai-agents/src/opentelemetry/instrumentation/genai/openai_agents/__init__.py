@@ -130,20 +130,19 @@ def _remove_trace_processor(
     if len(remaining) == len(current):
         # The application has already removed our processor or replaced the list.
         return
-    if previous_processors is not None:
-        live_counts: dict[int, int] = {}
-        for live_processor in remaining:
-            key = id(live_processor)
-            live_counts[key] = live_counts.get(key, 0) + 1
-        missing: list[TracingProcessor] = []
+    if previous_processors:
+        saved_counts: dict[int, int] = {}
         for saved_processor in previous_processors:
             key = id(saved_processor)
-            count = live_counts.get(key, 0)
-            if count > 0:
-                live_counts[key] = count - 1
+            saved_counts[key] = saved_counts.get(key, 0) + 1
+        restored = list(previous_processors)
+        for live_processor in remaining:
+            key = id(live_processor)
+            if saved_counts.get(key, 0):
+                saved_counts[key] -= 1
             else:
-                missing.append(saved_processor)
-        remaining = [*missing, *remaining]
+                restored.append(live_processor)
+        remaining = restored
     set_trace_processors(remaining)
 
 
@@ -179,6 +178,7 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         When ``True``, OpenTelemetry replaces the SDK's trace processors.
         ``uninstrument()`` restores them ahead of any processors added later,
         unless the application has already removed the OpenTelemetry processor.
+        Re-registering the same instance counts toward its saved registrations.
         Do not change trace processors while ``uninstrument()`` is running.
         Concurrent changes can be lost.
 
