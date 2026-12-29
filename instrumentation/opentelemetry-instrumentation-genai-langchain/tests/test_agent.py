@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from typing import Any
 
 import langchain.agents
 import pytest
+from jsonschema import Draft7Validator
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
@@ -76,6 +78,56 @@ def test_agent_tools_before_model_filtering(
     assert unsupported["description"] == "Run a callback."
     assert "parameters" not in unsupported
     assert [t["name"] for t in chat_span.attributes[key]] == ["lookup"]
+
+
+@pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
+@pytest.mark.parametrize(
+    "constraint",
+    [{"items": None}, {"unevaluatedItems": False}],
+    ids=["invalid", "unsupported"],
+)
+def test_agent_tool_parameter_schemas(
+    agent_factory: Callable[..., Runnable],
+    constraint: dict[str, Any],
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    @tool
+    def lookup(keys: list[tuple[int, str]]) -> str:
+        """Look up entries by key."""
+        return str(keys)
+
+    @tool(
+        args_schema={
+            "type": "object",
+            "properties": {"data": {"type": "array", **constraint}},
+        }
+    )
+    def store(data: list[str]) -> str:
+        """Store entries."""
+        return str(data)
+
+    model = FakeChatModel(responses=[AIMessage(content="done")])
+    agent_factory(model, [lookup, store]).invoke(
+        {"messages": [("user", "hi")]}
+    )
+    span = finished_span(span_exporter, "invoke_agent")
+    key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
+    if content_capture == ContentCapturingMode.NO_CONTENT:
+        assert key not in span.attributes
+        return
+
+    lookup_def, store_def = json.loads(span.to_json())["attributes"][key]
+    Draft7Validator.check_schema(lookup_def["parameters"])
+    validator = Draft7Validator(lookup_def["parameters"])
+    assert validator.is_valid({"keys": [[1, "a"]]})
+    assert not validator.is_valid({"keys": [["a", 1]]})
+    assert store_def == {
+        "type": "function",
+        "name": "store",
+        "description": "Store entries.",
+    }
 
 
 def _assert_agent_tools(
