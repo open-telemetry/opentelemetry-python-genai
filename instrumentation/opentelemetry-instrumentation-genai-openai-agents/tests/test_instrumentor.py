@@ -300,8 +300,8 @@ def test_uninstrument_restores_processors_in_replace_mode() -> None:
     assert restored == tuple(baseline)
 
 
-@pytest.mark.parametrize("readded", [1, 3])
-def test_uninstrument_preserves_saved_processor_order(readded: int) -> None:
+@pytest.mark.parametrize("re-added", [1, 3])
+def test_uninstrument_preserves_saved_processor_order(re_added: int) -> None:
     baseline = _registered_processors()
     first = MagicMock(spec=agents.tracing.TracingProcessor)
     second = MagicMock(spec=agents.tracing.TracingProcessor)
@@ -312,13 +312,13 @@ def test_uninstrument_preserves_saved_processor_order(readded: int) -> None:
         instrumentor.instrument(disable_openai_trace_export=True)
         try:
             agents.tracing.add_trace_processor(added)
-            for _ in range(readded):
+            for _ in range(re_added):
                 agents.tracing.add_trace_processor(first)
         finally:
             instrumentor.uninstrument()
 
         expected = (first, first, second, added)
-        if readded == 3:
+        if re_added == 3:
             expected += (first,)
         assert _registered_processors() == expected
     finally:
