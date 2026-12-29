@@ -2641,6 +2641,26 @@ def test_dict_input_omitted_when_content_capture_disabled(
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
+def test_schema_input_with_role_preserves_payload(
+    instrument_agno_content_capture, span_exporter
+) -> None:
+    """Test schema-backed dict with role and no message parts stays user JSON."""
+    from pydantic import BaseModel
+
+    class Order(BaseModel):
+        role: str
+        order_id: int
+
+    agent = Agent(model=MockModel(id="mock-model"), input_schema=Order)
+    payload = {"role": "admin", "order_id": 42}
+    _run_dict_inputs([(agent, payload)], use_async=False, stream=False)
+
+    (span,) = span_exporter.get_finished_spans()
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    assert json.loads(message["parts"][0]["content"]) == payload
+
+
 @pytest.mark.parametrize("use_async", [False, True])
 def test_dict_input_with_iterator_content_not_consumed(
     instrument_agno_content_capture,

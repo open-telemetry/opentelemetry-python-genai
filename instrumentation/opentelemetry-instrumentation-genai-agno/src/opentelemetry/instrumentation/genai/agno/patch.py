@@ -788,7 +788,7 @@ def _extract_input_messages(
             and input_val
         ):
             messages_to_format: list[Message] = []
-            for item in input_val:
+            for item in cast(Sequence[Any], input_val):
                 if isinstance(item, Message):
                     messages_to_format.append(item)
                 elif isinstance(item, Mapping):
@@ -804,8 +804,10 @@ def _extract_input_messages(
                 else:
                     messages_to_format = []
                     break
-            if messages_to_format:
-                return format_model_input_messages(messages_to_format)
+            if messages_to_format and (
+                formatted := format_model_input_messages(messages_to_format)
+            ):
+                return formatted
         if isinstance(input_val, Mapping):
             try:
                 message = Message.model_validate(
@@ -814,7 +816,8 @@ def _extract_input_messages(
             except Exception:
                 pass
             else:
-                return format_model_input_messages([message])
+                if formatted := format_model_input_messages([message]):
+                    return formatted
     # Any Mapping reaching here already failed validation (or had detection
     # disabled), so skip repeating Message.model_validate in the fallback.
     content_str = _extract_input_content(input_val, treat_message_dict=False)
