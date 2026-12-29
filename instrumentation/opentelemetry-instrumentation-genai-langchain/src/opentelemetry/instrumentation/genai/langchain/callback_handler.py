@@ -376,10 +376,11 @@ def _record_inference_result(
     invocation.output_messages = output_messages
     # An explicit empty list prevents the util from deriving a misaligned
     # partial list from the captured messages.
-    generation_count = sum(len(group) for group in response.generations)
-    invocation.finish_reasons = (
-        finish_reasons if len(finish_reasons) == generation_count else []
-    )
+    if finish_reasons:
+        generation_count = sum(len(group) for group in response.generations)
+        invocation.finish_reasons = (
+            finish_reasons if len(finish_reasons) == generation_count else []
+        )
 
     generation_model, generation_response_id = _generation_response_fields(
         response
