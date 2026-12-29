@@ -1,0 +1,1 @@
+Record a `stop` sequence given as a single string as one entry in `gen_ai.request.stop_sequences` instead of one entry per character.

@@ -224,6 +224,27 @@ scenarios:
     events:
       - gen_ai.client.inference.operation.details
 
+  custom_tool_calling:
+    run: opentelemetry-instrument python custom_tool_calling.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/custom_tool_calling_conformance/v1
+    expected_violations:
+      - *chat_api_type
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
   responses_conversation:
     run: opentelemetry-instrument python responses_conversation.py
     env:

@@ -129,7 +129,7 @@ def test_retrieval_span_attributes(
     assert span.name == "retrieval"
     attrs = span.attributes
     assert attrs[gen_ai_attributes.GEN_AI_OPERATION_NAME] == "retrieval"
-    assert attrs[gen_ai_attributes.GEN_AI_PROVIDER_NAME] == "FakeVectorStore"
+    assert gen_ai_attributes.GEN_AI_PROVIDER_NAME not in attrs
 
     should_capture = capture_content in ("SPAN_ONLY", "SPAN_AND_EVENT")
     if should_capture:
@@ -222,7 +222,7 @@ def test_retrieval_error_span(
     assert span.name == "retrieval"
     attrs = span.attributes
     assert attrs[gen_ai_attributes.GEN_AI_OPERATION_NAME] == "retrieval"
-    assert attrs[gen_ai_attributes.GEN_AI_PROVIDER_NAME] == "FakeVectorStore"
+    assert gen_ai_attributes.GEN_AI_PROVIDER_NAME not in attrs
     assert attrs[error_attributes.ERROR_TYPE] == "RuntimeError"
 
 
