@@ -398,7 +398,7 @@ def _audio_to_part(input_audio: Any) -> MessagePart | None:
 def _document_to_part(file_obj: Any) -> MessagePart | None:
     """Build a part for a file descriptor: a reference when the file is
     hosted by OpenAI (``file_id``), a blob when it is uploaded inline
-    (``file_data``)."""
+    (``file_data``), or a URI/blob part when supplied via ``file_url``."""
     if file_obj is None:
         return None
     # The SDK carries no media type, but `filename` is what it sends for an
@@ -414,6 +414,12 @@ def _document_to_part(file_obj: Any) -> MessagePart | None:
         return FilePart(
             mime_type=mime_type, modality=Modality.DOCUMENT, file_id=file_id
         )
+    file_url = get_property_value(file_obj, "file_url")
+    if isinstance(file_url, str) and file_url:
+        part = image_from_url(file_url, modality=Modality.DOCUMENT)
+        if part is not None and part.mime_type is None:
+            part.mime_type = mime_type
+        return part
     file_data = get_property_value(file_obj, "file_data")
     if not isinstance(file_data, str) or not file_data:
         return None

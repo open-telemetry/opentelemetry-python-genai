@@ -15,7 +15,12 @@ from __future__ import annotations
 from opentelemetry.instrumentation.genai.openai.utils import (
     _content_to_parts,
 )
-from opentelemetry.util.genai.types import BlobPart, FilePart, TextPart
+from opentelemetry.util.genai.types import (
+    BlobPart,
+    FilePart,
+    TextPart,
+    UriPart,
+)
 
 
 def test_mp3_audio_uses_the_registered_mpeg_media_type():
@@ -76,6 +81,56 @@ def test_responses_input_file_by_id():
 
     assert parts == [
         FilePart(mime_type=None, modality="document", file_id="file-abc")
+    ]
+
+
+def test_responses_input_file_by_url():
+    parts = _content_to_parts(
+        [
+            {"type": "input_text", "text": "Summarize this file."},
+            {
+                "type": "input_file",
+                "file_url": "https://example.com/report.pdf",
+            },
+        ]
+    )
+
+    assert parts == [
+        TextPart(content="Summarize this file."),
+        UriPart(
+            mime_type=None,
+            modality="document",
+            uri="https://example.com/report.pdf",
+        ),
+    ]
+
+
+def test_responses_input_file_url_data_and_filename_mime():
+    parts = _content_to_parts(
+        [
+            {
+                "type": "input_file",
+                "filename": "report.pdf",
+                "file_url": "https://example.com/download",
+            },
+            {
+                "type": "input_file",
+                "file_url": "data:application/pdf;base64,JVBERi0xLjQK",
+            },
+        ]
+    )
+
+    assert parts == [
+        UriPart(
+            mime_type="application/pdf",
+            modality="document",
+            uri="https://example.com/download",
+        ),
+        BlobPart(
+            mime_type="application/pdf",
+            modality="document",
+            content=b"%PDF-1.4\n",
+        ),
     ]
 
 

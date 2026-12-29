@@ -311,6 +311,10 @@ def test_extract_input_messages_supports_image_data_url_and_file_id(
                         "image_url": "data:image/png;base64,aGVsbG8=",
                     },
                     {"type": "input_image", "file_id": "file-123"},
+                    {
+                        "type": "input_file",
+                        "file_url": "https://example.com/report.pdf",
+                    },
                 ],
             }
         ]
@@ -328,6 +332,11 @@ def test_extract_input_messages_supports_image_data_url_and_file_id(
             content=b"hello",
         ),
         FilePart(mime_type=None, modality="image", file_id="file-123"),
+        UriPart(
+            mime_type=None,
+            modality="document",
+            uri="https://example.com/report.pdf",
+        ),
     ]
 
 
