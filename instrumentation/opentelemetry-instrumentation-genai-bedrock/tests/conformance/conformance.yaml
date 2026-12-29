@@ -1,0 +1,299 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: botocore
+instrumentation_library: opentelemetry-instrumentation-genai-bedrock
+
+# Replays the recorded cassettes; each scenario names its cassette in AWS_ENDPOINT_URL_*.
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-bedrock/tests/cassettes
+
+env:
+  AWS_ACCESS_KEY_ID: test_aws_access_key_id
+  AWS_SECRET_ACCESS_KEY: test_aws_secret_access_key
+  AWS_DEFAULT_REGION: us-east-1
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_converse_with_content
+    expected_violations: &chat_gaps
+      - &chat_response_id
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.id
+        reason: The recorded Bedrock response carries no response ID.
+      - &chat_response_model
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.model
+        reason: The recorded Bedrock response does not name the model that answered.
+      - &chat_guardrail_id
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: aws.bedrock.guardrail.id
+        reason: Recorded only when the request sets a guardrail, and this one does not.
+    spans:
+      - match: &chat
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics: &chat_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: &chat_events
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference_streaming.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_converse_stream_with_content
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics: &chat_streaming_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *chat_events
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_converse_tool_call_with_content
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.response.finish_reasons: [tool_call]
+    metrics: *chat_metrics
+    events: *chat_events
+
+  invoke_model:
+    run: opentelemetry-instrument python invoke_model.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_llama_conformance
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+    metrics: *chat_metrics
+    events: *chat_events
+
+  invoke_model_file_body:
+    run: opentelemetry-instrument python invoke_model_file_body.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_llama_conformance
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          # Only the file-like request body carries these.
+          attributes:
+            gen_ai.request.max_tokens: 10
+            gen_ai.request.temperature: 0.8
+            gen_ai.request.top_p: 0.9
+            gen_ai.input.messages: {present: true}
+    metrics: *chat_metrics
+    events: *chat_events
+
+  invoke_model_streaming:
+    run: opentelemetry-instrument python invoke_model_streaming.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_stream_llama_conformance
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics: *chat_streaming_metrics
+    events: *chat_events
+
+  invoke_model_streaming_file_body:
+    run: opentelemetry-instrument python invoke_model_streaming_file_body.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_stream_llama_conformance
+    expected_violations: *chat_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          # Only the file-like request body carries the sampling parameters and prompt.
+          attributes:
+            gen_ai.request.stream: true
+            gen_ai.request.max_tokens: 10
+            gen_ai.request.temperature: 0.8
+            gen_ai.request.top_p: 0.9
+            gen_ai.input.messages: {present: true}
+    metrics: *chat_streaming_metrics
+    events: *chat_events
+
+  embedding:
+    run: opentelemetry-instrument python embedding.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_titan_embedding_conformance
+    expected_violations: &embeddings_gaps
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.response.model
+        reason: The recorded Bedrock response does not name the model that answered.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: embeddings
+          missing_attribute: gen_ai.request.encoding_formats
+        reason: Recorded only when the request sets an embedding type, and this one does not.
+    spans:
+      - match: &embeddings
+          attributes:
+            gen_ai.operation.name: embeddings
+        expect:
+          count: 1
+          attributes:
+            gen_ai.embeddings.dimension.count: 1536
+    metrics: &embeddings_metrics
+      - gen_ai.client.embeddings.duration
+      - gen_ai.client.embeddings.operation.input_tokens
+    events: []
+
+  embedding_file_body:
+    run: opentelemetry-instrument python embedding_file_body.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_embedding_request_body_is_recorded
+    expected_violations: *embeddings_gaps
+    spans:
+      - match: *embeddings
+        expect:
+          count: 1
+          attributes:
+            gen_ai.embeddings.dimension.count: 512
+    metrics: *embeddings_metrics
+    events: []
+
+  invoke_agent:
+    run: opentelemetry-instrument python invoke_agent.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_agent_conformance
+    expected_violations: &invoke_agent_gaps
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.response.finish_reasons
+        reason: The completion chunks carry no finish reason.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.input_tokens
+        reason: &agent_usage >-
+          Bedrock Agents report token usage only in trace events. This request does
+          not enable them, and the instrumentation does not read them.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.output_tokens
+        reason: *agent_usage
+    spans: &invoke_agent_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: invoke_agent
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics: &invoke_agent_metrics
+      - gen_ai.client.invoke_agent.duration
+    events: []
+
+  invoke_inline_agent:
+    run: opentelemetry-instrument python invoke_inline_agent.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_inline_agent_conformance
+    expected_violations: *invoke_agent_gaps
+    spans: *invoke_agent_spans
+    metrics: *invoke_agent_metrics
+    events: []
+
+  retrieve:
+    run: opentelemetry-instrument python retrieve.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_retrieve_conformance
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: retrieval
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.retrieval.duration
+    events: []
+
+  retrieve_and_generate:
+    run: opentelemetry-instrument python retrieve_and_generate.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_retrieve_and_generate_conformance
+    expected_violations: &retrieve_and_generate_gaps
+      - *chat_response_id
+      - *chat_response_model
+      - *chat_guardrail_id
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.usage.input_tokens
+        reason: RetrieveAndGenerate does not return token usage.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.usage.output_tokens
+        reason: RetrieveAndGenerate does not return token usage.
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+    events: *chat_events
+
+  retrieve_and_generate_streaming:
+    run: opentelemetry-instrument python retrieve_and_generate_streaming.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_retrieve_and_generate_stream_conformance
+    expected_violations: *retrieve_and_generate_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *chat_events
