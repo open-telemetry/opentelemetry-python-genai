@@ -129,13 +129,19 @@ class WorkflowScenario(Scenario):
 
     def validate(self, report: LiveCheckReport) -> None:
         super().validate(report)
-        tool_responses = [
-            part
+        span_attributes = [
+            {
+                attribute["name"]: attribute["value"]
+                for attribute in entry["span"]["attributes"]
+            }
             for entry in report["samples"]
             if "span" in entry
-            for attribute in entry["span"]["attributes"]
-            if attribute["name"] == "gen_ai.input.messages"
-            for message in attribute["value"]
+        ]
+        tool_responses = [
+            part
+            for attributes in span_attributes
+            if attributes.get("gen_ai.operation.name") == "invoke_agent"
+            for message in attributes.get("gen_ai.input.messages", [])
             for part in message["parts"]
             if part["type"] == "tool_call_response"
         ]
