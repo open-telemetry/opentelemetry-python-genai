@@ -297,6 +297,19 @@ def test_http_streaming_explicit_request(
     assert (
         span.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-stream-001"
     )
+    assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "parts": (
+                {"type": "text", "content": PROMPT},
+                {
+                    "type": "blob",
+                    "modality": "audio",
+                    "mime_type": "audio/wav",
+                },
+            ),
+        },
+    )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
