@@ -9,15 +9,19 @@ Graph topology:
   START → researcher → summariser → END
 
 Steps:
-  1. *researcher*  – gathers factual background on the user's question.
+  1. *researcher*  – retrieves context and gathers factual background.
   2. *summariser*  – condenses the researcher's output into a concise answer.
 
-OpenTelemetry LangChain instrumentation traces both LLM calls.
+OpenTelemetry LangChain instrumentation traces the retrieval call and both LLM
+calls.
 """
 
 from typing import Annotated, TypedDict
 
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
+from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.retrievers import BaseRetriever
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -67,17 +71,41 @@ class GraphState(TypedDict):
     research: str
 
 
-def build_graph(llm: ChatOpenAI):
+class InMemoryRetriever(BaseRetriever):
+    """Minimal retriever returning fixed documents with relevance scores."""
+
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun
+    ) -> list[Document]:
+        return [
+            Document(
+                id="doc-1",
+                page_content="Paris is the capital of France.",
+                metadata={"score": 0.95},
+            ),
+        ]
+
+
+def build_graph(llm: ChatOpenAI, retriever: BaseRetriever):
     """Build a StateGraph with a researcher node and a summariser node."""
 
     def researcher(state: GraphState) -> dict:
-        """Gather factual background on the last user message."""
+        """Retrieve context and gather factual background on the question."""
+        question = state["messages"][-1].content
+        # The retrieval call emits its own span. Enable content capture
+        # (OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY) to record the
+        # query and document IDs/scores on it.
+        context = "\n\n".join(
+            document.page_content for document in retriever.invoke(question)
+        )
         response = llm.invoke(
             [
                 SystemMessage(
-                    content="You are a research assistant. Provide 2-3 factual sentences."
+                    content="You are a research assistant. Use the context to provide 2-3 factual sentences."
                 ),
-                HumanMessage(content=state["messages"][-1].content),
+                HumanMessage(
+                    content=f"Context:\n{context}\n\nQuestion: {question}"
+                ),
             ]
         )
         return {
@@ -118,7 +146,7 @@ def main():
         seed=42,
     )
 
-    graph = build_graph(llm)
+    graph = build_graph(llm, InMemoryRetriever())
 
     question = "What is the capital of France?"
     print(f"Question: {question}\n")
