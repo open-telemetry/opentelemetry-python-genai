@@ -1,0 +1,52 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: qwen-agent
+instrumentation_library: opentelemetry-instrumentation-genai-qwen-agent
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-qwen-agent/tests/cassettes
+
+scenarios:
+  invoke_agent:
+    run: opentelemetry-instrument python invoke_agent.py
+    env:
+      DASHSCOPE_API_KEY: test_dashscope_api_key
+      DASHSCOPE_HTTP_URL: ${MOCK_SERVER_URL}/cassettes/invoke_agent/api/v1
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.response.finish_reasons
+        reason: Qwen Agent records finish reasons on output messages only.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.input_tokens
+        reason: The Agent.run wrapper does not aggregate input tokens across model calls.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: invoke_agent
+          missing_attribute: gen_ai.usage.output_tokens
+        reason: The Agent.run wrapper does not aggregate output tokens across model calls.
+    spans:
+      # The Assistant also runs its Memory sub-agent.
+      - match:
+          attributes:
+            gen_ai.operation.name: invoke_agent
+        expect:
+          count: 2
+      # The recording requests the weather tool twice.
+      - match:
+          attributes:
+            gen_ai.operation.name: execute_tool
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.invoke_agent.duration
+      - gen_ai.invoke_agent.inference_calls
+      - gen_ai.invoke_agent.tool_calls
+      - gen_ai.execute_tool.duration
+    events: []
