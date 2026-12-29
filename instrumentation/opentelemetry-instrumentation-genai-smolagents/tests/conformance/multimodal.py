@@ -8,20 +8,17 @@ from __future__ import annotations
 import pathlib
 import sys
 
-import pytest
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from test_utils import vllm_model
+from test_utils import fake_vllm_modules, vllm_model
 
 _IMAGE_URL = (
     "https://fastly.picsum.photos/id/237/200/300.jpg"
     "?hmac=TmmQSbShHz9CdQm0NkEjx1Dyh_Y984R9LpNrpvH2D_U"
 )
 
-# vllm_model fakes the vllm modules for the duration of the call.
-with pytest.MonkeyPatch.context() as monkeypatch:
-    model = vllm_model(monkeypatch)
+with fake_vllm_modules():
+    model = vllm_model()
     model._is_vlm = True
     model.flatten_messages_as_text = False
     model.generate(

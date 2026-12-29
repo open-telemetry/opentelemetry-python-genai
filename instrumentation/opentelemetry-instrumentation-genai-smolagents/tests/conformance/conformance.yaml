@@ -30,14 +30,14 @@ scenarios:
     events: []
 
   streamed_agent:
-    run: opentelemetry-instrument python agent.py --stream
+    run: opentelemetry-instrument python streamed_agent.py
     env: *agent_env
     spans: *agent_spans
     metrics: *agent_metrics
     events: []
 
   chat:
-    run: opentelemetry-instrument python inference.py chat
+    run: opentelemetry-instrument python chat.py
     expected_violations: &in_process_gaps
       # In-process runtimes return only generated text and listen on no socket.
       - id: genai_expected_attribute_missing
@@ -76,7 +76,7 @@ scenarios:
       - gen_ai.client.inference.operation.details
 
   streamed_chat:
-    run: opentelemetry-instrument python inference.py streamed_chat
+    run: opentelemetry-instrument python streamed_chat.py
     expected_violations: *in_process_gaps
     spans: *chat_spans
     metrics:
@@ -90,7 +90,7 @@ scenarios:
     events: *chat_events
 
   tool_definitions:
-    run: opentelemetry-instrument python inference.py tool_definitions
+    run: opentelemetry-instrument python tool_definitions.py
     expected_violations: *in_process_gaps
     spans:
       - match: *chat_match

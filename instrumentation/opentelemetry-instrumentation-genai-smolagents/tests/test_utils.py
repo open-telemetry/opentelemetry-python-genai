@@ -14,10 +14,12 @@ Agent fakes emit no ``chat`` spans.
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
-import pytest
 from PIL import Image
 from smolagents import Tool
 from smolagents.models import ChatMessage, ChatMessageStreamDelta
@@ -28,6 +30,9 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
+
+if TYPE_CHECKING:
+    import pytest
 
 CODE_FINAL_ANSWER = """
 Thought: Return the final answer.
@@ -241,8 +246,27 @@ def mlx_model(text: str = "In Paris", **model_kwargs: Any) -> Any:
     return model
 
 
+def _fake_vllm_modules() -> dict[str, ModuleType]:
+    def fake_params(**kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(**kwargs)
+
+    vllm = ModuleType("vllm")
+    sampling_params = ModuleType("vllm.sampling_params")
+    setattr(vllm, "SamplingParams", fake_params)
+    setattr(sampling_params, "StructuredOutputsParams", fake_params)
+    setattr(vllm, "sampling_params", sampling_params)
+    return {"vllm": vllm, "vllm.sampling_params": sampling_params}
+
+
+@contextmanager
+def fake_vllm_modules() -> Iterator[None]:
+    """Patch ``vllm`` modules in ``sys.modules`` for the duration of the block."""
+    with patch.dict(sys.modules, _fake_vllm_modules()):
+        yield
+
+
 def vllm_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch | None = None,
     text: str = "In Paris",
     prompt_token_ids: list[int] | None = None,
     output_token_ids: list[int] | None = None,
@@ -257,16 +281,9 @@ def vllm_model(
     """
     from smolagents.models import VLLMModel
 
-    def fake_params(**kwargs: Any) -> SimpleNamespace:
-        return SimpleNamespace(**kwargs)
-
-    vllm = ModuleType("vllm")
-    sampling_params = ModuleType("vllm.sampling_params")
-    setattr(vllm, "SamplingParams", fake_params)
-    setattr(sampling_params, "StructuredOutputsParams", fake_params)
-    setattr(vllm, "sampling_params", sampling_params)
-    monkeypatch.setitem(sys.modules, "vllm", vllm)
-    monkeypatch.setitem(sys.modules, "vllm.sampling_params", sampling_params)
+    if monkeypatch is not None:
+        for name, module in _fake_vllm_modules().items():
+            monkeypatch.setitem(sys.modules, name, module)
 
     completion = SimpleNamespace(
         prompt_token_ids=prompt_token_ids or [1, 2, 3, 4],
