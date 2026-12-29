@@ -36,6 +36,7 @@ from .extractors import (
     _total_input_tokens,
     extract_embedding_response,
     extract_invoke_model_response,
+    extract_service_tier_type,
     map_finish_reason,
 )
 
@@ -171,6 +172,11 @@ class _BedrockConverseStreamMixin:
 
         if "metadata" in chunk:
             metadata = chunk["metadata"]
+            service_tier = extract_service_tier_type(
+                metadata.get("serviceTier")
+            )
+            if service_tier:
+                self._self_invocation.response_service_tier = service_tier
             usage = metadata.get("usage", {})
             if "inputTokens" in usage:
                 self._self_input_tokens = _safe_int(usage["inputTokens"])

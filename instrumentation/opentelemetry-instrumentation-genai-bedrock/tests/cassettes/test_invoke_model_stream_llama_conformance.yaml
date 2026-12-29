@@ -92,6 +92,8 @@ interactions:
       - chunked
       X-Amzn-Bedrock-Content-Type:
       - application/json
+      X-Amzn-Bedrock-Service-Tier:
+      - default
     status:
       code: 200
       message: OK
