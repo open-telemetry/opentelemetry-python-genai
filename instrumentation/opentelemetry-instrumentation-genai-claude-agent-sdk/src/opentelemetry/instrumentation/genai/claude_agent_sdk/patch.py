@@ -49,6 +49,8 @@ from opentelemetry.util.genai.utils import decode_base64
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import (
+        ConversationResetMessage,
+        ModelUsage,
         ServerToolResultBlock,
         ServerToolUseBlock,
     )
@@ -64,6 +66,13 @@ else:
             pass
 
         class ServerToolResultBlock:
+            pass
+
+    try:  # only exists in newer SDK releases
+        from claude_agent_sdk.types import ConversationResetMessage
+    except ImportError:  # pragma: no cover - runs on the oldest supported SDK
+
+        class ConversationResetMessage:
             pass
 
 
@@ -128,7 +137,7 @@ def _input_tokens(usage: dict[str, Any]) -> int | None:
     return sum(component or 0 for component in components)
 
 
-def _model_usage_input_tokens(usage: dict[str, Any]) -> int:
+def _model_usage_input_tokens(usage: ModelUsage) -> int:
     return sum(
         usage.get(key) or 0
         for key in (
@@ -140,10 +149,10 @@ def _model_usage_input_tokens(usage: dict[str, Any]) -> int:
 
 
 def _token_totals(
-    model_usage: dict[str, Any] | None,
+    model_usage: dict[str, ModelUsage] | None,
     turn_input_tokens: int | None,
     turn_output_tokens: int | None,
-    carries_prior_totals: bool,
+    use_turn_totals: bool,
 ) -> tuple[int | None, int | None]:
     """Token totals for the whole run.
 
@@ -157,9 +166,10 @@ def _token_totals(
     them (so the first result already carries the earlier turns)", per the SDK
     types. An earlier run's baseline is never visible here, so the difference
     cannot be taken; such a run sums per-turn usage instead, which is this
-    run's own spend but excludes subagent calls.
+    run's own spend but excludes subagent calls. A conversation reset zeroes
+    ``modelUsage`` mid-run, so a run with one sums per-turn usage too.
     """
-    if model_usage and not carries_prior_totals:
+    if model_usage and not use_turn_totals:
         return (
             sum(
                 _model_usage_input_tokens(entry)
@@ -305,8 +315,8 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self._self_outputs: list[OutputMessage] = []
         self._self_turn_input_tokens: int | None = None
         self._self_turn_output_tokens: int | None = None
-        self._self_model_usage: dict[str, Any] | None = None
-        self._self_carries_prior_totals = carries_prior_totals
+        self._self_model_usage: dict[str, ModelUsage] | None = None
+        self._self_use_turn_totals = carries_prior_totals
         self._self_result_error: Error | None = None
         self._self_sdk_session_seen = False
 
@@ -322,6 +332,8 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._handle_result(chunk)
         elif isinstance(chunk, SystemMessage):
             self._handle_system(chunk)
+        elif isinstance(chunk, ConversationResetMessage):
+            self._self_use_turn_totals = True
 
     def _set_conversation_id(self, session_id: str) -> None:
         # The first SDK session id wins; the init message and the result agree.
@@ -447,7 +459,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._self_model_usage,
             self._self_turn_input_tokens,
             self._self_turn_output_tokens,
-            self._self_carries_prior_totals,
+            self._self_use_turn_totals,
         )
         if input_tokens is not None:
             self._self_invocation.input_tokens = input_tokens

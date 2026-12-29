@@ -34,6 +34,10 @@ def _reports_model_usage() -> bool:
     )
 
 
+def _reports_conversation_reset() -> bool:
+    return hasattr(sdk_types, "ConversationResetMessage")
+
+
 def prompt(text: str) -> dict[str, Any]:
     return {"type": "user", "message": {"role": "user", "content": text}}
 
@@ -307,6 +311,34 @@ def test_result_without_model_usage_falls_back_to_turn_totals(
     # The cumulative series ended on the last result, so the per-turn sums win.
     assert span.attributes["gen_ai.usage.input_tokens"] == 50
     assert span.attributes["gen_ai.usage.output_tokens"] == 90
+
+
+@pytest.mark.skipif(
+    not _reports_conversation_reset(),
+    reason="this claude-agent-sdk release does not report conversation resets",
+)
+def test_a_conversation_reset_keeps_earlier_usage(
+    span_exporter, capture
+) -> None:
+    """A reset zeroes modelUsage, so the per-turn sums cover the whole run."""
+    messages = [
+        _message(),
+        result(usage=(120, 20), model_usage=model_usage(120, 20)),
+        {
+            "type": "conversation_reset",
+            "new_conversation_id": "conversation-2",
+            "uuid": "reset-1",
+            "session_id": "session-1",
+        },
+        result(usage=(230, 42), model_usage=model_usage(230, 42)),
+    ]
+    run_prompts(
+        messages, [prompt("Read /tmp/a.txt"), prompt("Now summarize it")]
+    )
+
+    span = agent_spans(span_exporter)[0]
+    assert span.attributes["gen_ai.usage.input_tokens"] == 350
+    assert span.attributes["gen_ai.usage.output_tokens"] == 62
 
 
 def test_inputs_are_recorded_as_prompts_are_consumed(span_exporter, capture):

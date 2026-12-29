@@ -187,7 +187,7 @@ def test_a_closed_stream_ends_the_run_normally(span_exporter, capture):
 
 @pytest.mark.parametrize("close", [False, True])
 def test_the_producer_is_stopped_at_the_prompt_the_sdk_used(
-    close, span_exporter
+    close, span_exporter, capture
 ):
     """Neither path pulls a prompt the SDK never sent."""
     producer, transport, _ = _run(close=close)
