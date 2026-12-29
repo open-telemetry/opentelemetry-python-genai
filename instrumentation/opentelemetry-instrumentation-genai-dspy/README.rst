@@ -39,6 +39,11 @@ active across ``dspy.configure(callbacks=...)`` and
 ``dspy.syncify(..., in_place=False)``, does not emit a span for that call,
 though nested calls still emit their own spans.
 
+Tools named ``submit`` (the internal completion tool used by ``dspy.ReAct``)
+are excluded from ``execute_tool`` spans and ``gen_ai.tool.definitions``,
+while user tools named ``finish`` emit ``execute_tool`` spans and appear in
+``gen_ai.tool.definitions``.
+
 Message content capture is disabled by default. Set
 ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`` to one of
 ``NO_CONTENT``, ``SPAN_ONLY``, ``EVENT_ONLY``, or ``SPAN_AND_EVENT`` to record

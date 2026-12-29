@@ -20,21 +20,12 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Protocol,
-    TypeVar,
-    cast,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from wrapt import FunctionWrapper, wrap_function_wrapper
 
 from opentelemetry.instrumentation.genai.dspy.utils import (
     SENTINEL_TOOL_NAMES,
-    LMRequestProtocol,
-    _get_field,
     aggregate_provider_usage,
     apply_usage_to_invocation,
     extract_embedding_dimension,
@@ -89,8 +80,8 @@ _FINALIZE = "finalize"
 
 @dataclass(slots=True)
 class _LMResponseMetadata:
-    response: Any = None
-    usage: Any = None
+    responses: tuple[Response, ...] = ()
+    usage: Mapping[str, object] | None = None
     model: str | None = None
     response_model: str | None = None
 
@@ -113,7 +104,7 @@ if TYPE_CHECKING:
     from dspy.clients.base_lm import BaseLM
     from dspy.clients.lm import LM
     from dspy.dsp.colbertv2 import ColBERTv2
-    from dspy.lm15 import Request
+    from dspy.lm15 import Request, Response, Usage
     from dspy.predict.react import ReAct
     from dspy.primitives.prediction import Prediction
     from dspy.retrievers.embeddings import Embeddings
@@ -160,6 +151,14 @@ class _SettingsWithRM(Protocol):
     def rm(self) -> _RetrieverInstance | Callable[..., Any] | None: ...
 
 
+class _CallResultView(Protocol):
+    """Typed view of dspy.clients.call_result.CallResult (usage is bare dict)."""
+
+    responses: tuple[Response, ...]
+    usage: Mapping[str, object]
+    response_model: str | None
+
+
 _EntryT = TypeVar("_EntryT")
 
 
@@ -185,6 +184,7 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
     from dspy.clients.lm import LM
     from dspy.dsp.colbertv2 import ColBERTv2
     from dspy.dsp.utils.settings import settings as dspy_settings
+    from dspy.lm15 import Request
     from dspy.predict.react import ReAct
     from dspy.retrievers.embeddings import Embeddings
     from dspy.retrievers.retrieve import Retrieve
@@ -224,10 +224,19 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
         ) -> None:
             if not isinstance(instance, LM):
                 return
-            prompt: Request | str | None = inputs["prompt"]
+            raw_prompt: Request | str | None = inputs["prompt"]
             options: dict[str, Any] = inputs["options"]
+            req_obj: Request | None = None
+            for candidate in (options.get("request"), raw_prompt):
+                if isinstance(candidate, Request):
+                    req_obj = candidate
+                    break
             invocation = _start_lm_invocation(
-                handler, instance, prompt, options
+                handler,
+                instance,
+                req_obj,
+                raw_prompt if isinstance(raw_prompt, str) else None,
+                options,
             )
             # Isolate per-call response metadata from concurrent calls on a shared LM.
             metadata_token = _current_lm_response_metadata.set(None)
@@ -250,16 +259,21 @@ def _create_callback(handler: TelemetryHandler) -> BaseCallback:
             if entry is None:
                 return
             response_metadata = _current_lm_response_metadata.get()
-            try:
-                _finish_invocation(
-                    entry.invocation,
-                    exception,
-                    lambda: _set_lm_invocation_response(
+
+            def record_response() -> None:
+                if outputs is not None:
+                    _set_lm_invocation_response(
                         handler,
                         entry.invocation,
                         outputs,
                         response_metadata=response_metadata,
-                    ),
+                    )
+
+            try:
+                _finish_invocation(
+                    entry.invocation,
+                    exception,
+                    record_response,
                 )
             finally:
                 _current_lm_response_metadata.reset(entry.metadata_token)
@@ -467,15 +481,10 @@ def unpatch_dspy(callback: BaseCallback) -> None:
 def _start_lm_invocation(
     handler: TelemetryHandler,
     instance: LM,
-    prompt: Request | str | None,
+    req_obj: Request | None,
+    prompt: str | None,
     options: Mapping[str, Any],
 ) -> InferenceInvocation:
-    req_obj: LMRequestProtocol | None = None
-    for candidate in (options.get("request"), prompt):
-        if isinstance(candidate, LMRequestProtocol):
-            req_obj = candidate
-            break
-
     req_model = req_obj.model if req_obj is not None else None
     provider = resolve_provider(instance, model=req_model)
     request_model = resolve_request_model(instance, model=req_model)
@@ -513,10 +522,9 @@ def _start_lm_invocation(
         invocation.request_choice_count = choice_count
 
     if handler.should_capture_content():
-        bound: dict[str, object] = (
-            {"request": req_obj} if req_obj is not None else {"prompt": prompt}
+        invocation.input_messages = extract_lm_input_messages(
+            request=req_obj, prompt=prompt
         )
-        invocation.input_messages = extract_lm_input_messages(bound)
 
     return invocation
 
@@ -528,15 +536,18 @@ def _lm_finalize() -> Callable[..., Any]:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        lm = get_argument("lm", wrapped, args, kwargs)
-        result = get_argument("result", wrapped, args, kwargs)
+        lm = cast("BaseLM | None", get_argument("lm", wrapped, args, kwargs))
+        result = cast(
+            _CallResultView | None,
+            get_argument("result", wrapped, args, kwargs),
+        )
         if result is not None:
             _current_lm_response_metadata.set(
                 _LMResponseMetadata(
-                    response=getattr(result, "responses", None),
-                    usage=getattr(result, "usage", None),
-                    model=getattr(lm, "model", None),
-                    response_model=getattr(result, "response_model", None),
+                    responses=result.responses,
+                    usage=result.usage,
+                    model=lm.model if lm is not None else None,
+                    response_model=result.response_model,
                 )
             )
         return wrapped(*args, **kwargs)
@@ -544,53 +555,35 @@ def _lm_finalize() -> Callable[..., Any]:
     return traced_method
 
 
-@runtime_checkable
-class _ProviderDataResponse(Protocol):
-    """Structural protocol for DSPy 3.4+ responses carrying raw provider metadata."""
-
-    @property
-    def provider_data(self) -> object: ...
-
-
 def _extract_provider_usage(
-    response: _ProviderDataResponse,
+    response: Response,
 ) -> Mapping[str, object] | None:
     provider_data = response.provider_data
-    if not is_mapping(provider_data):
+    if provider_data is None:
         return None
     raw_usage = provider_data.get("usage")
     return raw_usage if is_mapping(raw_usage) else None
 
 
-def _extract_response_id(response: object) -> str | None:
-    resp_id = _get_field(response, "response_id") or _get_field(response, "id")
-    if resp_id:
-        return str(resp_id)
-    provider_data = _get_field(response, "provider_data")
-    if is_mapping(provider_data):
+def _extract_response_id(response: Response) -> str | None:
+    if response.id:
+        return response.id
+    provider_data = response.provider_data
+    if provider_data is not None:
         raw_id = provider_data.get("id")
         if raw_id:
             return str(raw_id)
     return None
 
 
-def _has_usage_tokens(usage: object) -> bool:
-    return (
-        _get_field(usage, "input_tokens") is not None
-        or _get_field(usage, "prompt_tokens") is not None
-        or _get_field(usage, "output_tokens") is not None
-        or _get_field(usage, "completion_tokens") is not None
-    )
-
-
 def _extract_provider_usages(
-    responses: Sequence[object],
+    responses: Sequence[Response],
 ) -> Mapping[str, object] | None:
     raw_usages: list[Mapping[str, object]] = []
     for response in responses:
-        usage = getattr(response, "usage", None)
-        if not _has_usage_tokens(usage) or not isinstance(
-            response, _ProviderDataResponse
+        if (
+            response.usage.input_tokens is None
+            and response.usage.output_tokens is None
         ):
             continue
         raw_usage = _extract_provider_usage(response)
@@ -602,113 +595,58 @@ def _extract_provider_usages(
 def _set_lm_invocation_response(
     handler: TelemetryHandler,
     invocation: InferenceInvocation,
-    result: object,
+    result: Response | list[str | dict[str, object] | None],
     response_metadata: _LMResponseMetadata | None = None,
 ) -> None:
-    invocation.finish_reasons = []
-    finish_reasons = invocation.finish_reasons
-    assert finish_reasons is not None
-
     if not isinstance(result, list):
-        model = getattr(result, "model", None)
-        if model:
-            invocation.response_model_name = str(model)
+        invocation.response_model_name = result.model
         resp_id = _extract_response_id(result)
         if resp_id:
             invocation.response_id = resp_id
 
-        provider_usage = (
-            _extract_provider_usage(result)
-            if isinstance(result, _ProviderDataResponse)
-            else None
-        )
-        if (
-            response_metadata is not None
+        provider_usage = _extract_provider_usage(result)
+        usage: Mapping[str, object] | Usage = (
+            response_metadata.usage
+            if response_metadata is not None
             and response_metadata.usage is not None
-        ):
-            apply_usage_to_invocation(
-                invocation,
-                response_metadata.usage,
-                provider_usage=provider_usage,
-            )
-        else:
-            usage_as_dict = getattr(result, "usage_as_dict", None)
-            if callable(usage_as_dict):
-                usage_dict = usage_as_dict()
-                if isinstance(usage_dict, Mapping):
-                    apply_usage_to_invocation(
-                        invocation,
-                        cast(Mapping[str, Any], usage_dict),
-                        provider_usage=provider_usage,
-                    )
-            elif hasattr(result, "usage"):
-                apply_usage_to_invocation(
-                    invocation,
-                    getattr(result, "usage"),
-                    provider_usage=provider_usage,
-                )
+            else result.usage
+        )
+        apply_usage_to_invocation(
+            invocation, usage, provider_usage=provider_usage
+        )
 
-        outputs = getattr(result, "outputs", None)
-        if isinstance(outputs, Sequence):
-            for out in cast(Sequence[object], outputs):
-                if (fr := getattr(out, "finish_reason", None)) is not None:
-                    finish_reasons.append(str(fr))
-        elif (fr := getattr(result, "finish_reason", None)) is not None:
-            finish_reasons.append(str(fr))
+        invocation.finish_reasons = [result.finish_reason]
 
         if handler.should_capture_content():
-            invocation.output_messages = extract_lm_output_messages(
-                result, finish_reasons=invocation.finish_reasons
-            )
+            invocation.output_messages = extract_lm_output_messages(result)
         return
 
     # String-prompt LM calls return a list of outputs rather than a Response.
     # Only use the response metadata captured for this invocation; never fall
     # back to shared instance.history.
+    finish_reasons: list[str] = []
     entry = response_metadata
     if entry is not None:
         resp_model = entry.response_model or entry.model
         if resp_model:
-            invocation.response_model_name = str(resp_model)
+            invocation.response_model_name = resp_model
 
-        resp_obj: object = entry.response
-        resp_seq: Sequence[object] | None = (
-            resp_obj
-            if is_sequence(resp_obj) and not is_mapping(resp_obj)
-            else None
-        )
-        provider_usage = (
-            _extract_provider_usages(resp_seq)
-            if resp_seq is not None
-            else None
-        )
-
+        provider_usage = _extract_provider_usages(entry.responses)
         if entry.usage is not None:
             apply_usage_to_invocation(
                 invocation, entry.usage, provider_usage=provider_usage
             )
 
-        if resp_seq is not None:
-            if resp_seq:
-                resp_id = _extract_response_id(resp_seq[0])
-                if resp_id:
-                    invocation.response_id = resp_id
-            for r in resp_seq:
-                fr = _get_field(r, "finish_reason")
-                if fr is None:
-                    choices = _get_field(r, "choices")
-                    if isinstance(choices, Sequence) and choices:
-                        fr = _get_field(
-                            cast(Sequence[object], choices)[0],
-                            "finish_reason",
-                        )
-                if fr is not None:
-                    finish_reasons.append(str(fr))
+        if entry.responses:
+            resp_id = _extract_response_id(entry.responses[0])
+            if resp_id:
+                invocation.response_id = resp_id
+            finish_reasons = [r.finish_reason for r in entry.responses]
 
+    invocation.finish_reasons = finish_reasons
     if handler.should_capture_content():
         invocation.output_messages = extract_lm_output_messages(
-            cast(Sequence[object], result),
-            finish_reasons=invocation.finish_reasons,
+            result, finish_reasons=finish_reasons
         )
 
 
@@ -811,7 +749,7 @@ def _react_v2_finish_reason(result: Prediction) -> str | None:
     termination_reason: object = getattr(result, "termination_reason", None)
     if termination_reason == "submit":
         return "stop"
-    if termination_reason in ("forced_submit", "parse_error"):
+    if termination_reason == "forced_submit":
         return "error"
     return termination_reason if isinstance(termination_reason, str) else None
 
@@ -1064,25 +1002,12 @@ def _record_embedding_response(
         return
 
     model: object = getattr(response, "model", None)
-    if model is None and is_mapping(response):
-        model = response.get("model")
     if isinstance(model, str) and model:
         invocation.response_model_name = model
 
     usage: object = getattr(response, "usage", None)
-    if usage is None and is_mapping(response):
-        usage = response.get("usage")
-
     if usage is not None:
-        prompt_tokens: object = getattr(usage, "prompt_tokens", None)
-        if prompt_tokens is None and is_mapping(usage):
-            prompt_tokens = usage.get("prompt_tokens")
-        if prompt_tokens is None:
-            prompt_tokens = getattr(usage, "input_tokens", None)
-            if prompt_tokens is None and is_mapping(usage):
-                prompt_tokens = usage.get("input_tokens")
-
-        tokens_int = safe_int(prompt_tokens)
+        tokens_int = safe_int(getattr(usage, "prompt_tokens", None))
         if tokens_int is not None:
             invocation.input_tokens = tokens_int
 
