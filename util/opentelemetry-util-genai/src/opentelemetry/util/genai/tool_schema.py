@@ -62,6 +62,11 @@ def _convert(schema: AnyValue) -> dict[str, AnyValue] | bool:
             "definitions",
         ) and isinstance(value, Mapping):
             result[key] = {k: _convert(v) for k, v in value.items()}
+        elif key == "dependencies" and isinstance(value, Mapping):
+            result[key] = {
+                name: dep if isinstance(dep, list) else _convert(dep)
+                for name, dep in value.items()
+            }
         elif key in ("allOf", "anyOf", "oneOf", "items") and isinstance(
             value, list
         ):

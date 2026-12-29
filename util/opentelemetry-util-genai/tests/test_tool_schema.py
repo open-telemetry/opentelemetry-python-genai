@@ -25,6 +25,20 @@ def test_tuple_conversion_preserves_tail_and_property_names() -> None:
     assert schema == original
 
 
+def test_dependencies_convert_schemas_and_preserve_property_lists() -> None:
+    pair = [{"type": "integer"}, {"type": "string"}]
+    dependencies = {
+        "start": ["end"],
+        "end": {"properties": {"point": {"prefixItems": pair}}},
+    }
+    assert to_draft7_schema({"dependencies": dependencies}) == {
+        "dependencies": {
+            "start": ["end"],
+            "end": {"properties": {"point": {"items": pair}}},
+        },
+    }
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -39,3 +53,4 @@ def test_invalid_or_unsupported_branch_omits_parameters(
     invalid: dict[str, AnyValue],
 ) -> None:
     assert to_draft7_schema({"anyOf": [invalid, {"type": "null"}]}) is None
+    assert to_draft7_schema({"dependencies": {"key": invalid}}) is None
