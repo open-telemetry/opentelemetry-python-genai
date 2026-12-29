@@ -345,13 +345,19 @@ async def test_chat_prompt_version(
     assert attrs.get("gen_ai.prompt.version") == expected_version
 
 
-def test_text_completion_prompt_version(
-    span_exporter: InMemorySpanExporter, instrument_langchain: None
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_text_completion_prompt_version(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
 ) -> None:
     prompt = PromptTemplate.from_template("Hello {name}")
     chain = prompt | FakeListLLM(responses=["Hello Ada"])
-    chain.invoke(
+    await invoke(
+        chain,
         {"name": "Ada"},
+        asynchronous,
         config={"metadata": {"prompt_name": "greet", "prompt_version": 3}},
     )
 
@@ -1778,19 +1784,25 @@ async def test_chat_error(
         error=None if streaming else error,
         stream_error=error if streaming else None,
     )
+    prompt = PromptTemplate.from_template(
+        "{message}", name="greet", metadata={"prompt_version": "v2"}
+    )
+    chain = prompt | model
     with pytest.raises(ConnectionError) as raised:
         if streaming:
             if asynchronous:
-                async for _ in model.astream("Hello"):
+                async for _ in chain.astream("Hello"):
                     pass
             else:
-                list(model.stream("Hello"))
+                list(chain.stream("Hello"))
         else:
-            await invoke(model, "Hello", asynchronous)
+            await invoke(chain, "Hello", asynchronous)
     assert raised.value is error
     span = finished_span(span_exporter, "chat test-model")
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[GenAI.GEN_AI_PROMPT_NAME] == "greet"
+    assert span.attributes["gen_ai.prompt.version"] == "v2"
 
 
 @pytest.mark.asyncio

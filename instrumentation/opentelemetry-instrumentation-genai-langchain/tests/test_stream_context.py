@@ -21,17 +21,23 @@ from langchain_core.callbacks import (
 )
 from langchain_core.callbacks.manager import CallbackManager
 from langchain_core.language_models.llms import LLM
+from langchain_core.prompt_values import PromptValue
+from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import (
     RunnableGenerator,
     RunnableLambda,
     RunnableParallel,
 )
 from langchain_openai import ChatOpenAI, OpenAI
+from tests._api import finished_span, invoke
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
+)
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
 )
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
@@ -256,6 +262,56 @@ async def test_responses_stream_restores_consumer_context(
     assert model_span.parent == root.get_span_context()
     _child(http, model_span)
     assert consumer_http.parent == root.get_span_context()
+    _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["chat", "text_completion"])
+@pytest.mark.parametrize(
+    "ending", ["complete", "provider_error", "close", "drop"]
+)
+async def test_prompt_version_on_stream_end(
+    clients, span_exporter, asynchronous: bool, operation: str, ending: str
+) -> None:
+    prompt = PromptTemplate.from_template(
+        "Hello {name}", name="greet", metadata={"prompt_version": "v2"}
+    )
+    model = _model(clients) if operation == "chat" else _llm(clients)
+
+    # Close the model stream directly, as the outer chain can defer cleanup.
+    def consume(value: PromptValue) -> None:
+        stream = model.stream(value)
+        next(stream)
+        if ending == "close":
+            stream.close()
+        elif ending != "drop":
+            list(stream)
+
+    async def aconsume(value: PromptValue) -> None:
+        stream = model.astream(value)
+        await anext(stream)
+        if ending == "close":
+            await stream.aclose()
+        elif ending != "drop":
+            async for _ in stream:
+                pass
+
+    chain = prompt | RunnableLambda(consume, afunc=aconsume)
+    if ending == "provider_error":
+        clients.stream_error = ConnectionError("stream failed")
+        with pytest.raises(ConnectionError) as raised:
+            await invoke(chain, {"name": "Ada"}, asynchronous)
+        assert raised.value is clients.stream_error
+    else:
+        await invoke(chain, {"name": "Ada"}, asynchronous)
+    if ending == "drop":
+        gc.collect()
+
+    attrs = finished_span(span_exporter, f"{operation} test-model").attributes
+    assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
+    assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "greet"
+    assert attrs["gen_ai.prompt.version"] == "v2"
     _assert_no_runs()
 
 
