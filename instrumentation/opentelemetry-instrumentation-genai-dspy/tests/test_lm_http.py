@@ -232,6 +232,71 @@ def test_http_streaming(
     )
 
 
+@pytest.mark.skipif(
+    not hasattr(dspy, "lm15") or not importlib.util.find_spec("litellm"),
+    reason="requires dspy.lm15 and litellm",
+)
+def test_http_streaming_explicit_request(
+    mock_server: MockServer,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+) -> None:
+    class RequestStreamProgram(dspy.Module):
+        def __init__(self, lm: dspy.LM) -> None:
+            super().__init__()
+            self.lm = lm
+
+        def forward(self, request: Any) -> dspy.Prediction:
+            response = self.lm(request)
+            text = "".join(
+                part.text
+                for part in response.message.parts
+                if isinstance(part, dspy.lm15.TextPart)
+            )
+            return dspy.Prediction(answer=text)
+
+    lm = make_lm(mock_server, engine="litellm", model_type="chat")
+    request = dspy.lm15.Request(
+        model=lm.model,
+        messages=[
+            dspy.lm15.Message(
+                role="user",
+                parts=[
+                    dspy.lm15.TextPart(text=PROMPT),
+                    dspy.lm15.AudioPart(
+                        data="aGVsbG8=",
+                        media_type="audio/wav",
+                    ),
+                ],
+            )
+        ],
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        stream_fn = dspy.streamify(
+            RequestStreamProgram(lm),
+            is_async_program=False,
+            async_streaming=False,
+        )
+        items = list(stream_fn(request=request))
+
+    assert len(items) > 1
+    assert isinstance(items[-1], dspy.Prediction)
+    assert items[-1].answer == STREAM_ANSWER
+    assert mock_server.requests[0]["body"].get("stream") is True
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-stream-001"
+    )
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["list", "request"])
 @pytest.mark.parametrize("model_type", MODEL_TYPES)
