@@ -48,6 +48,8 @@ Usage:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import (
     LoggerProvider,
@@ -71,6 +73,9 @@ from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
+from opentelemetry.util.genai._memory_invocation import (
+    SuppressedMemoryInvocation,
+)
 from opentelemetry.util.genai._realtime_invocation import (
     emit_realtime_session_ended_event,
     emit_realtime_session_started_event,
@@ -87,6 +92,7 @@ from opentelemetry.util.genai.invocation import (
     CLIENT_EMBEDDING_CONTEXT_KEY,
     CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
     CLIENT_INFERENCE_CONTEXT_KEY,
+    CLIENT_MEMORY_CONTEXT_KEY,
     CLIENT_RETRIEVAL_CONTEXT_KEY,
     EmbeddingData,
     EmbeddingInvocation,
@@ -96,6 +102,8 @@ from opentelemetry.util.genai.invocation import (
     InferenceData,
     InferenceInvocation,
     LocalAgentInvocation,
+    MemoryData,
+    MemoryInvocation,
     RealtimeInferenceInvocation,
     RemoteAgentInvocation,
     RetrievalData,
@@ -249,6 +257,48 @@ class TelemetryHandler:
             request_model=request_model,
             server_address=server_address,
             server_port=server_port,
+            content_capturing_mode=self._content_capturing_mode,
+            context=context,
+            _attach_to_context=_attach_to_context,
+        )
+
+    def memory(
+        self,
+        operation_name: str,
+        *,
+        store_id: str | None = None,
+        record_id: str | None = None,
+        record_count: int | None = None,
+        provider: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
+        query_text: str | None = None,
+        records: Sequence[Mapping[str, object]] | None = None,
+        context: Context | None = None,
+        _attach_to_context: bool = True,
+    ) -> MemoryInvocation:
+        """Returns a Memory invocation (`gen_ai.memory.client`). Starts span when called."""
+        invocation_cls: type[MemoryInvocation] = (
+            SuppressedMemoryInvocation
+            if isinstance(
+                get_value(CLIENT_MEMORY_CONTEXT_KEY, context=context),
+                MemoryData,
+            )
+            else MemoryInvocation
+        )
+        return invocation_cls(
+            self._tracer,
+            self._instruments,
+            self._logger,
+            operation_name,
+            store_id=store_id,
+            record_id=record_id,
+            record_count=record_count,
+            provider=provider,
+            server_address=server_address,
+            server_port=server_port,
+            query_text=query_text,
+            records=records,
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,
