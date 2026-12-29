@@ -17,9 +17,7 @@ application:
   agent name, id, description, and conversation/session id when available.
 * **Inference spans** for model calls: ``chat`` for chat models and
   ``text_completion`` for text-completion LLMs such as
-  ``langchain_openai.OpenAI``. For named prompt templates, inference spans record
-  ``gen_ai.prompt.version`` from ``prompt_version`` metadata (a string or integer)
-  or, as a fallback, the LangChain Hub commit hash (``lc_hub_commit_hash``).
+  ``langchain_openai.OpenAI``.
 * **Tool spans** for tool calls made during a run, recording
   ``gen_ai.conversation.id`` from runnable metadata (``thread_id``,
   ``session_id``, or ``conversation_id``) when provided and otherwise

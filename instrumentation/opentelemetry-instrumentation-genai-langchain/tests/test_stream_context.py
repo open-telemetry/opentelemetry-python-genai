@@ -17,25 +17,27 @@ import pytest
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     BaseCallbackHandler,
+    CallbackManager,
     CallbackManagerForLLMRun,
 )
-from langchain_core.callbacks.manager import CallbackManager
+from langchain_core.callbacks.manager import trace_as_chain_group
 from langchain_core.language_models.llms import LLM
 from langchain_core.prompt_values import PromptValue
 from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import (
+    RunnableConfig,
     RunnableGenerator,
     RunnableLambda,
     RunnableParallel,
 )
 from langchain_openai import ChatOpenAI, OpenAI
-from tests._api import finished_span, invoke
 
 from opentelemetry import context, trace
 from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -48,6 +50,7 @@ from .test_execution_context import (
     _OPENAI_SCOPE,
     _assert_cancellation,
     _child,
+    _Clients,
     _spans,
     clients,
     no_detach_errors,
@@ -126,22 +129,42 @@ def _assert_no_runs() -> None:
     assert handler._invocation_manager._invocations == {}
 
 
+@pytest.fixture
+def prompt(clients: _Clients) -> Iterator[tuple[PromptValue, RunnableConfig]]:
+    # Share the prompt context without wrapping the model's stream in a chain.
+    template = PromptTemplate.from_template(
+        "{message}", name="greet", metadata={"prompt_version": "v2"}
+    )
+    with trace_as_chain_group("chain") as callbacks:
+        config: RunnableConfig = {"callbacks": callbacks}
+        yield template.invoke("hello", config), config
+    _assert_no_runs()
+
+
+def _assert_stream_prompt(span: ReadableSpan, operation: str) -> None:
+    assert span.name == f"{operation} test-model"
+    assert span.attributes[GenAI.GEN_AI_REQUEST_STREAM] is True
+    assert span.attributes[GenAI.GEN_AI_PROMPT_NAME] == "greet"
+    assert span.attributes["gen_ai.prompt.version"] == "v2"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_chat_stream_is_lazy_and_restores_consumer_context(
-    clients, span_exporter, tracer_provider, asynchronous: bool
+    clients, prompt, span_exporter, tracer_provider, asynchronous: bool
 ) -> None:
     model = _model(clients)
-    config = {"run_id": uuid4(), "tags": ["test"]}
+    value, config = prompt
+    config.update(run_id=uuid4(), tags=["test"])
     original_config = dict(config)
     with tracer_provider.get_tracer("test").start_as_current_span(
         "request"
     ) as root:
         before = context.get_current()
         stream = (
-            model.astream("hello", config=config)
+            model.astream(value, config=config)
             if asynchronous
-            else model.stream("hello", config=config)
+            else model.stream(value, config=config)
         )
         assert isinstance(
             stream, AsyncGeneratorType if asynchronous else GeneratorType
@@ -164,12 +187,12 @@ async def test_chat_stream_is_lazy_and_restores_consumer_context(
         assert context.get_current() is before
     assert config == original_config
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    _assert_stream_prompt(model_span, "chat")
     assert _spans(span_exporter, _OPENAI_SCOPE) == []
     http, consumer_http = _spans(span_exporter, _HTTP_SCOPE)
     assert model_span.parent == root.get_span_context()
     _child(http, model_span)
     assert consumer_http.parent == root.get_span_context()
-    _assert_no_runs()
 
 
 class _RunIdRecorder(BaseCallbackHandler):
@@ -267,65 +290,15 @@ async def test_responses_stream_restores_consumer_context(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("operation", ["chat", "text_completion"])
-@pytest.mark.parametrize(
-    "ending", ["complete", "provider_error", "close", "drop"]
-)
-async def test_prompt_version_on_stream_end(
-    clients, span_exporter, asynchronous: bool, operation: str, ending: str
-) -> None:
-    prompt = PromptTemplate.from_template(
-        "Hello {name}", name="greet", metadata={"prompt_version": "v2"}
-    )
-    model = _model(clients) if operation == "chat" else _llm(clients)
-
-    # Close the model stream directly, as the outer chain can defer cleanup.
-    def consume(value: PromptValue) -> None:
-        stream = model.stream(value)
-        next(stream)
-        if ending == "close":
-            stream.close()
-        elif ending != "drop":
-            list(stream)
-
-    async def aconsume(value: PromptValue) -> None:
-        stream = model.astream(value)
-        await anext(stream)
-        if ending == "close":
-            await stream.aclose()
-        elif ending != "drop":
-            async for _ in stream:
-                pass
-
-    chain = prompt | RunnableLambda(consume, afunc=aconsume)
-    if ending == "provider_error":
-        clients.stream_error = ConnectionError("stream failed")
-        with pytest.raises(ConnectionError) as raised:
-            await invoke(chain, {"name": "Ada"}, asynchronous)
-        assert raised.value is clients.stream_error
-    else:
-        await invoke(chain, {"name": "Ada"}, asynchronous)
-    if ending == "drop":
-        gc.collect()
-
-    attrs = finished_span(span_exporter, f"{operation} test-model").attributes
-    assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
-    assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "greet"
-    assert attrs["gen_ai.prompt.version"] == "v2"
-    _assert_no_runs()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("ending", ["provider_error", "caller_error", "close"])
 async def test_chat_stream_failure_and_close(
-    clients, span_exporter, asynchronous: bool, ending: str
+    clients, prompt, span_exporter, asynchronous: bool, ending: str
 ) -> None:
     error = ConnectionError("stream failed")
     if ending == "provider_error":
         clients.stream_error = error
     model = _model(clients)
-    stream = model.astream("hello") if asynchronous else model.stream("hello")
+    stream = model.astream(*prompt) if asynchronous else model.stream(*prompt)
     before = context.get_current()
     if ending == "caller_error":
         with pytest.raises(ConnectionError) as raised:
@@ -358,6 +331,7 @@ async def test_chat_stream_failure_and_close(
             assert raised.value is error
     assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    _assert_stream_prompt(model_span, "chat")
     # A caller error inside closing() only reaches the stream as a close.
     if ending == "provider_error":
         assert model_span.status.status_code == StatusCode.ERROR
@@ -368,18 +342,26 @@ async def test_chat_stream_failure_and_close(
     else:
         assert model_span.status.status_code == StatusCode.UNSET
         assert error_attributes.ERROR_TYPE not in model_span.attributes
-    _assert_no_runs()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("caller_error", [True, False], ids=["raise", "break"])
-async def test_chat_stream_dropped_mid_iteration_ends_span(
-    clients, span_exporter, asynchronous: bool, caller_error: bool
+@pytest.mark.parametrize(
+    ("operation", "caller_error"),
+    [("chat", True), ("chat", False), ("text_completion", False)],
+    ids=["chat-raise", "chat-break", "text-break"],
+)
+async def test_stream_dropped_mid_iteration_ends_span(
+    clients,
+    prompt,
+    span_exporter,
+    asynchronous: bool,
+    operation: str,
+    caller_error: bool,
 ) -> None:
     error = ValueError("boom")
-    model = _model(clients)
-    stream = model.astream("hello") if asynchronous else model.stream("hello")
+    model = _model(clients) if operation == "chat" else _llm(clients)
+    stream = model.astream(*prompt) if asynchronous else model.stream(*prompt)
     before = context.get_current()
     with (
         pytest.raises(ValueError) if caller_error else contextlib.nullcontext()
@@ -396,12 +378,18 @@ async def test_chat_stream_dropped_mid_iteration_ends_span(
                 break
     if caller_error:
         assert raised.value is error
+    existing_tasks = asyncio.all_tasks()
     del stream
     gc.collect()
     assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    _assert_stream_prompt(model_span, operation)
     assert model_span.status.status_code == StatusCode.ERROR
     assert model_span.attributes[error_attributes.ERROR_TYPE] == "_OTHER"
+    if asynchronous:
+        # Let the event loop schedule and finish the dropped generator's cleanup.
+        await asyncio.sleep(0)
+        await asyncio.gather(*(asyncio.all_tasks() - existing_tasks))
 
 
 @pytest.mark.asyncio
@@ -410,7 +398,12 @@ async def test_chat_stream_dropped_mid_iteration_ends_span(
     "ending", ["complete", "provider_error", "caller_error", "close"]
 )
 async def test_text_completion_stream_ending(
-    clients, span_exporter, tracer_provider, asynchronous: bool, ending: str
+    clients,
+    prompt,
+    span_exporter,
+    tracer_provider,
+    asynchronous: bool,
+    ending: str,
 ) -> None:
     error = ConnectionError("stream failed")
     if ending == "provider_error":
@@ -420,7 +413,7 @@ async def test_text_completion_stream_ending(
         "request"
     ) as root:
         before = context.get_current()
-        stream = llm.astream("hello") if asynchronous else llm.stream("hello")
+        stream = llm.astream(*prompt) if asynchronous else llm.stream(*prompt)
         if ending == "complete":
             chunks = []
             if asynchronous:
@@ -466,7 +459,7 @@ async def test_text_completion_stream_ending(
         assert context.get_current() is before
 
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
-    assert model_span.name == "text_completion test-model"
+    _assert_stream_prompt(model_span, "text_completion")
     assert model_span.parent == root.get_span_context()
     (http,) = _spans(span_exporter, _HTTP_SCOPE)
     _child(http, model_span)
@@ -484,7 +477,6 @@ async def test_text_completion_stream_ending(
             model_span.attributes[error_attributes.ERROR_TYPE]
             == "ConnectionError"
         )
-    _assert_no_runs()
 
 
 @pytest.mark.asyncio
