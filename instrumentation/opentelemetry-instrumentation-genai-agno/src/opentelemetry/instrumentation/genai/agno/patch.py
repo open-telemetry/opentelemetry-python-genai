@@ -1956,15 +1956,34 @@ _DEFAULT_SCHEME_PORTS: dict[str, int] = {
 }
 
 
-def _parse_endpoint_url(raw_url: Any) -> tuple[str | None, int | None]:
+def _parse_endpoint_url(
+    raw_url: Any, *, embedding: bool = False, ollama_host: bool = False
+) -> tuple[str | None, int | None]:
     if raw_url is None or not (
         isinstance(raw_url, str) or hasattr(raw_url, "host")
     ):
         return None, None
     try:
-        parsed = urllib.parse.urlparse(str(raw_url))
+        url = str(raw_url)
+        if ollama_host and "://" not in url:
+            # Ollama uses port 11434 for a bare host, but 80 for http://host.
+            parsed = urllib.parse.urlparse("//" + url)
+            if parsed.hostname:
+                return (
+                    parsed.hostname,
+                    parsed.port if parsed.port is not None else 11434,
+                )
+            return None, None
+        parsed = urllib.parse.urlparse(url)
         if parsed.scheme in _DEFAULT_SCHEME_PORTS and parsed.hostname:
             port = safe_int(parsed.port)
+            if embedding:
+                return (
+                    parsed.hostname,
+                    port
+                    if port is not None
+                    else _DEFAULT_SCHEME_PORTS[parsed.scheme],
+                )
             if port == _DEFAULT_SCHEME_PORTS[parsed.scheme]:
                 port = None
             return parsed.hostname, port
@@ -2025,15 +2044,19 @@ def _resolve_embedder_endpoint(
     if client is not None and _extract_client_base_url(client) is None:
         # Ollama clients keep the endpoint on the httpx client they wrap.
         client = getattr(client, "_client", None)
-    return _resolve_endpoint(instance, client)
+    return _resolve_endpoint(instance, client, embedding=True)
 
 
 def _resolve_endpoint(
     instance: Model | Embedder,
     client: Any,
+    *,
+    embedding: bool = False,
 ) -> tuple[str | None, int | None]:
+    parse = functools.partial(_parse_endpoint_url, embedding=embedding)
+    ollama = embedding and type(instance).__name__ == "OllamaEmbedder"
     if client is not None:
-        addr, port = _parse_endpoint_url(_extract_client_base_url(client))
+        addr, port = parse(_extract_client_base_url(client))
         if addr is not None:
             return addr, port
 
@@ -2049,12 +2072,15 @@ def _resolve_endpoint(
     if typed_client_params is not None:
         for key in ("base_url", "azure_endpoint", "host"):
             if key in typed_client_params:
-                addr, port = _parse_endpoint_url(typed_client_params[key])
+                addr, port = parse(
+                    typed_client_params[key],
+                    ollama_host=ollama and key == "host",
+                )
                 if addr is not None:
                     return addr, port
         http_options = typed_client_params.get("http_options")
         if http_options is not None:
-            addr, port = _parse_endpoint_url(
+            addr, port = parse(
                 _extract_mapping_or_attr(http_options, "base_url")
             )
             if addr is not None:
@@ -2065,9 +2091,13 @@ def _resolve_endpoint(
             continue
         raw_url = _get_property_value(instance, key)
         if raw_url:
-            addr, port = _parse_endpoint_url(raw_url)
+            addr, port = parse(raw_url, ollama_host=ollama and key == "host")
             if addr is not None:
                 return addr, port
+
+    if embedding:
+        # An HTTP transport's base URL need not be the SDK's request endpoint.
+        return None, None
 
     http_client = _get_property_value(instance, "http_client")
     if http_client is None and typed_client_params is not None:

@@ -923,6 +923,7 @@ def test_embedder_server_address_from_client(
 def test_embedder_server_address_default_openai_endpoint(
     instrument_agno,
     span_exporter,
+    metric_reader,
     monkeypatch,
 ) -> None:
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
@@ -932,7 +933,39 @@ def test_embedder_server_address_default_openai_endpoint(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[SERVER_ADDRESS] == "api.openai.com"
+    assert span.attributes[SERVER_PORT] == 443
+    assert _duration_endpoints(metric_reader) == {("api.openai.com", 443)}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_http_transport_base_url_is_not_the_embedding_endpoint(
+    instrument_agno, span_exporter, metric_reader, monkeypatch, asynchronous
+):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    requested = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.host)
+        return httpx.Response(200, json=_EMBEDDINGS_PAYLOAD)
+
+    client_class = httpx.AsyncClient if asynchronous else httpx.Client
+    client = client_class(
+        base_url="https://unrelated.example.com",
+        transport=httpx.MockTransport(respond),
+    )
+    embedder = OpenAIEmbedder(
+        api_key="fake", client_params={"http_client": client}
+    )
+    if asynchronous:
+        asyncio.run(embedder.async_get_embedding("text"))
+    else:
+        embedder.get_embedding("text")
+
+    assert requested == ["api.openai.com"]
+    (span,) = span_exporter.get_finished_spans()
+    assert SERVER_ADDRESS not in span.attributes
     assert SERVER_PORT not in span.attributes
+    assert _duration_endpoints(metric_reader) == {(None, None)}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1029,9 +1062,21 @@ def test_gemini_embedder_server_address_from_client(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("injected", [False, True])
+@pytest.mark.parametrize(
+    ("host", "address", "port"),
+    [
+        ("https://proxy.example.com:8443", "proxy.example.com", 8443),
+        ("localhost:11450", "localhost", 11450),
+        ("localhost", "localhost", 11434),
+    ],
+)
 def test_ollama_embedder_server_address(
     instrument_agno,
     span_exporter,
+    host,
+    address,
+    port,
+    metric_reader,
     injected,
     asynchronous,
 ) -> None:
@@ -1043,7 +1088,7 @@ def test_ollama_embedder_server_address(
         return httpx.Response(200, json={"embeddings": [[0.1, 0.2]]})
 
     proxy = {
-        "host": "https://proxy.example.com:8443",
+        "host": host,
         "transport": httpx.MockTransport(_respond),
     }
     options: dict[str, Any] = {"client_kwargs": proxy}
@@ -1062,10 +1107,11 @@ def test_ollama_embedder_server_address(
     else:
         embedder.get_embedding("text")
 
-    assert requested == [("proxy.example.com", 8443)]
+    assert requested == [(address, port)]
     (span,) = span_exporter.get_finished_spans()
-    assert span.attributes[SERVER_ADDRESS] == "proxy.example.com"
-    assert span.attributes[SERVER_PORT] == 8443
+    assert span.attributes[SERVER_ADDRESS] == address
+    assert span.attributes[SERVER_PORT] == port
+    assert _duration_endpoints(metric_reader) == {(address, port)}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
