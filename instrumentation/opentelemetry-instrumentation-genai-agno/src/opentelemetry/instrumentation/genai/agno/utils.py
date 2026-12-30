@@ -55,6 +55,7 @@ else:
 
 
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
+    GenAiOperationNameValues,
     GenAiProviderNameValues,
 )
 from opentelemetry.util.genai.invocation import (
@@ -194,8 +195,8 @@ def record_token_usage(
     and id, which matters for OpenAI-compatible adapters configured with another
     provider label, fallback models sharing the ``model`` role, and parser or
     output models. Workflow results carry a ``WorkflowMetrics`` with no token
-    fields, and workflow invocations carry no ``input_tokens``, so both are left
-    alone.
+    fields. Workflow invocations share the LocalAgentInvocation type but are
+    identified by their operation name; leave their usage to child agent spans.
 
     ``baseline`` is the counters the run already reported when this span
     started. A continuation's result is cumulative for the whole run on every
@@ -211,8 +212,10 @@ def record_token_usage(
     """
     if isinstance(baseline, UnobservableUsage):
         return
-    if not isinstance(invocation, LocalAgentInvocation) or not isinstance(
-        metrics, _run_metrics_cls()
+    if (
+        invocation.operation_name
+        == GenAiOperationNameValues.INVOKE_WORKFLOW.value
+        or not isinstance(metrics, _run_metrics_cls())
     ):
         return
     candidate_models = _model_candidates(model, models)

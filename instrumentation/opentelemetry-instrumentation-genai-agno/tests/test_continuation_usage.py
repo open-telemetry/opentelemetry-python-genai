@@ -926,3 +926,32 @@ def test_gemini_overridden_provider_cache_usage(
     attrs = _agent_spans(span_exporter.get_finished_spans())[0].attributes
     assert attrs.get("gen_ai.usage.input_tokens") == 1000
     assert attrs.get("gen_ai.usage.output_tokens") == 11
+
+
+@pytest.mark.parametrize("workflow", [False, True])
+def test_run_metrics_are_only_recorded_on_agent_invocations(
+    tracer_provider, span_exporter, workflow
+) -> None:
+    from opentelemetry.instrumentation.genai.agno.utils import (
+        record_token_usage,
+    )
+    from opentelemetry.util.genai.handler import TelemetryHandler
+
+    handler = TelemetryHandler(tracer_provider=tracer_provider)
+    invocation = (
+        handler.workflow(name="workflow")
+        if workflow
+        else handler.invoke_local_agent(agent_name="agent")
+    )
+    record_token_usage(
+        invocation, _run_metrics_cls()(input_tokens=7, output_tokens=3)
+    )
+    invocation.stop()
+
+    span = span_exporter.get_finished_spans()[0]
+    if workflow:
+        assert "gen_ai.usage.input_tokens" not in span.attributes
+        assert "gen_ai.usage.output_tokens" not in span.attributes
+    else:
+        assert span.attributes["gen_ai.usage.input_tokens"] == 7
+        assert span.attributes["gen_ai.usage.output_tokens"] == 3
