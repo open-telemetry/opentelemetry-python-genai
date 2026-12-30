@@ -258,7 +258,9 @@ class _ExecutionContext:
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            token = current_model_endpoint.set(model_endpoint(instance, False))
+            token = current_model_endpoint.set(
+                model_endpoint(instance, False, kwargs)
+            )
             try:
                 return wrapped(*args, **kwargs)
             finally:
@@ -271,7 +273,9 @@ class _ExecutionContext:
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
         ) -> Any:
-            token = current_model_endpoint.set(model_endpoint(instance, True))
+            token = current_model_endpoint.set(
+                model_endpoint(instance, True, kwargs)
+            )
             try:
                 return await wrapped(*args, **kwargs)
             finally:

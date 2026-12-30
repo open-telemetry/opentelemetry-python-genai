@@ -104,7 +104,7 @@ current_model_endpoint: ContextVar[tuple[str | None, int | None] | None] = (
 
 
 def model_endpoint(
-    model: Any, asynchronous: bool
+    model: Any, asynchronous: bool, kwargs: Mapping[str, Any]
 ) -> tuple[str | None, int | None] | None:
     if not any(
         cls.__name__ in _OPENAI_MODEL_CLASSES
@@ -113,7 +113,19 @@ def model_endpoint(
     ):
         return None
 
-    if getattr(model, "use_responses_api", None) is True:
+    responses = getattr(model, "use_responses_api", None)
+    if responses is None:
+        route = getattr(model, "_use_responses_api", None)
+        # Never consume a one-shot tools iterable on behalf of instrumentation.
+        if callable(route) and isinstance(
+            kwargs.get("tools", ()), (list, tuple)
+        ):
+            try:
+                responses = route(dict(kwargs))
+            except Exception:
+                # Older versions can have a different routing signature.
+                pass
+    if responses is True:
         client = getattr(
             model, "root_async_client" if asynchronous else "root_client", None
         )

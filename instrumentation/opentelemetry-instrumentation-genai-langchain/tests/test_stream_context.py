@@ -937,3 +937,25 @@ async def test_server_address_recorded_on_unfinished_stream(
         == "proxy.example.com"
     )
     assert model_span.attributes[server_attributes.SERVER_PORT] == 8443
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_stream_endpoint_is_read_at_first_iteration(
+    clients, span_exporter, asynchronous
+):
+    model = _model(clients, base_url="https://before.example.com/v1")
+    other = _model(clients, base_url="https://after.example.com:8443/v1")
+    if asynchronous:
+        stream = model.astream("hello")
+        model.async_client = other.async_client
+        assert [chunk async for chunk in stream]
+    else:
+        stream = model.stream("hello")
+        model.client = other.client
+        assert list(stream)
+    (span,) = _spans(span_exporter, _LC_SCOPE)
+    url = clients.requests[-1].url
+    assert url.host == "after.example.com"
+    assert span.attributes[server_attributes.SERVER_ADDRESS] == url.host
+    assert span.attributes[server_attributes.SERVER_PORT] == url.port

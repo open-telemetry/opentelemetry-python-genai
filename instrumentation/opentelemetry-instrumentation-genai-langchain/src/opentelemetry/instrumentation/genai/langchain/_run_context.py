@@ -16,7 +16,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import wraps
+from functools import cache, wraps
 from inspect import BoundArguments, Signature, signature
 from typing import Any
 from uuid import UUID
@@ -68,8 +68,9 @@ class _RunScope:
         self.invocations = invocations
         self.context: Context | None = None
         self.on_error = on_error
-        self.is_model_stream = False
-        self.endpoint: tuple[str | None, int | None] | None = None
+        self.endpoint: (
+            Callable[[], tuple[str | None, int | None] | None] | None
+        ) = None
 
     @contextmanager
     def activate(self) -> Iterator[None]:
@@ -78,10 +79,10 @@ class _RunScope:
                 _RunActivation(self, stack, _current_task())
             )
             stack.callback(_active_run.reset, token)
-            if self.is_model_stream:
+            if self.endpoint is not None:
                 stack.callback(
                     current_model_endpoint.reset,
-                    current_model_endpoint.set(self.endpoint),
+                    current_model_endpoint.set(self.endpoint()),
                 )
             # A stream read inside an enclosing read of the same run tree
             # already has this context current.
@@ -279,9 +280,13 @@ def _wrap_stream(
         kwargs: dict[str, Any],
     ) -> Any:
         scope = _RunScope(None, invocations)
-        scope.is_model_stream = is_model_stream
         if is_model_stream:
-            scope.endpoint = model_endpoint(instance, asynchronous)
+            # LangChain chooses the client on the first read, not at stream creation.
+            @cache
+            def endpoint() -> tuple[str | None, int | None] | None:
+                return model_endpoint(instance, asynchronous, kwargs)
+
+            scope.endpoint = endpoint
         bound = parameters.bind(instance, *args, **kwargs)
 
         def start() -> Any:

@@ -2518,14 +2518,19 @@ def test_server_address_omitted_for_invalid_url():
     assert resolve_server_address_and_port(serialized) == (None, None)
 
 
+@pytest.mark.skipif(
+    "use_responses_api" not in ChatOpenAI.model_fields,
+    reason="Responses API unavailable",
+)
+@pytest.mark.parametrize("explicit", [True, None])
 def test_responses_endpoint_uses_root_client(
-    span_exporter, start_instrumentation, monkeypatch
+    span_exporter, start_instrumentation, monkeypatch, explicit
 ):
     model = ChatOpenAI(
         model="test-model",
         api_key="test",
         base_url="https://responses.example.com:8443/v1",
-        use_responses_api=True,
+        use_responses_api=explicit,
     )
     other = ChatOpenAI(
         model="test-model",
@@ -2535,7 +2540,7 @@ def test_responses_endpoint_uses_root_client(
     model.client = other.client
     monkeypatch.setattr(ChatOpenAI, "_generate", _raise_connection_error)
     with pytest.raises(ConnectionError):
-        model.invoke("hi")
+        model.invoke("hi", previous_response_id="resp_123")
     (span,) = span_exporter.get_finished_spans()
     assert (
         span.attributes[server_attributes.SERVER_ADDRESS]
