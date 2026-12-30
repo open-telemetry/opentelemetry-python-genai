@@ -18,15 +18,6 @@ scenarios:
     run: opentelemetry-instrument python inference.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
-    expected_violations:
-      - &chat_api_type
-        id: genai_expected_attribute_missing
-        context:
-          operation: chat
-          missing_attribute: openai.api.type
-        reason: >-
-          openai.api.type is only recorded on Responses API spans, not on
-          Chat Completions or legacy Completions spans.
     spans:
       - match:
           attributes:
@@ -49,8 +40,6 @@ scenarios:
     run: opentelemetry-instrument python inference_streaming.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_completion_streaming/v1
-    expected_violations:
-      - *chat_api_type
     spans:
       - match:
           attributes:
@@ -95,8 +84,6 @@ scenarios:
     run: opentelemetry-instrument python chat_completions_multimodal.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/chat_completions_multimodal_conformance/v1
-    expected_violations:
-      - *chat_api_type
     spans:
       - match:
           attributes:
@@ -135,8 +122,6 @@ scenarios:
     run: opentelemetry-instrument python chat_completions_structured_output.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_structured_output_with_content/v1
-    expected_violations:
-      - *chat_api_type
     spans:
       - match:
           attributes:
@@ -207,8 +192,6 @@ scenarios:
     run: opentelemetry-instrument python tool_calling.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
-    expected_violations:
-      - *chat_api_type
     spans:
       - match:
           attributes:
@@ -228,8 +211,6 @@ scenarios:
     run: opentelemetry-instrument python custom_tool_calling.py
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/custom_tool_calling_conformance/v1
-    expected_violations:
-      - *chat_api_type
     spans:
       - match:
           attributes:
