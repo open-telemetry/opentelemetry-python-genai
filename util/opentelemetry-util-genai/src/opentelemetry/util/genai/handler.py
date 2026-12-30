@@ -278,7 +278,36 @@ class TelemetryHandler:
         context: Context | None = None,
         _attach_to_context: bool = True,
     ) -> MemoryInvocation:
-        """Returns a Memory invocation (`gen_ai.memory.client`). Starts span when called."""
+        """Returns a Memory invocation (`gen_ai.memory.client`). Starts span when called.
+
+        Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-memory-spans.md
+
+        Optional attributes (``store_id``, ``record_id``, ``record_count``, ``provider``,
+        ``server_address``, ``server_port``) are set only when provided (non-``None``).
+
+        Content capture behavior for ``query_text`` and ``records``:
+        - ``NO_CONTENT``: neither ``query_text`` nor ``records`` is captured.
+        - ``SPAN_ONLY`` / ``SPAN_AND_EVENT``: ``query_text`` and ``records`` are recorded on the
+          span when the span is recording.
+        - ``EVENT_ONLY``: drops both ``query_text`` and ``records`` without emitting a content
+          event (memory spans do not emit content events).
+
+        Args:
+            operation_name: The memory operation name (e.g., ``create_memory_store``,
+                ``delete_memory_store``, ``search_memory``, ``create_memory``,
+                ``update_memory``, ``upsert_memory``, ``delete_memory``).
+            store_id: Optional memory store identifier (``gen_ai.memory.store.id``).
+            record_id: Optional memory record identifier (``gen_ai.memory.record.id``).
+            record_count: Optional number of memory records (``gen_ai.memory.record.count``).
+            provider: Optional provider name (``gen_ai.provider.name``).
+            server_address: Optional server address (``server.address``).
+            server_port: Optional server port (``server.port``).
+            query_text: Optional query text (``gen_ai.memory.query.text``), captured only in
+                span content modes.
+            records: Optional sequence of ``MemoryRecord`` items (``gen_ai.memory.records``),
+                captured only in span content modes.
+            context: An optional OpenTelemetry Context to parent the span.
+        """
         invocation_cls: type[MemoryInvocation] = (
             SuppressedMemoryInvocation
             if isinstance(

@@ -41,18 +41,6 @@ _GEN_AI_MEMORY_RECORD_COUNT: Final = "gen_ai.memory.record.count"
 _GEN_AI_MEMORY_QUERY_TEXT: Final = "gen_ai.memory.query.text"
 _GEN_AI_MEMORY_RECORDS: Final = "gen_ai.memory.records"
 
-VALID_MEMORY_OPERATION_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "create_memory_store",
-        "delete_memory_store",
-        "search_memory",
-        "create_memory",
-        "update_memory",
-        "upsert_memory",
-        "delete_memory",
-    }
-)
-
 
 @dataclass
 class MemoryData(ContextData):
@@ -72,6 +60,31 @@ class MemoryInvocation(GenAIInvocation):
     """Represents a single GenAI memory client invocation (`gen_ai.memory.client`).
 
     Use ``handler.memory(operation_name, ...)`` rather than constructing this directly.
+
+    Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-memory-spans.md
+
+    Semantic convention attributes for memory spans:
+    - ``gen_ai.operation.name``: Operation name (Required; e.g., ``create_memory_store``,
+      ``delete_memory_store``, ``search_memory``, ``create_memory``, ``update_memory``,
+      ``upsert_memory``, ``delete_memory``).
+    - ``error.type``: Error type if the operation failed (Conditionally Required).
+    - ``gen_ai.memory.store.id``: Memory store identifier (set only when ``store_id`` is provided).
+    - ``gen_ai.memory.record.id``: Memory record identifier (set only when ``record_id`` is provided).
+    - ``gen_ai.memory.record.count``: Number of memory records (set only when ``record_count`` is provided).
+    - ``gen_ai.provider.name``: Provider name (set only when ``provider`` is provided).
+    - ``server.address``: Server address (set only when ``server_address`` is provided).
+    - ``server.port``: Server port (set only when ``server_port`` is provided).
+    - ``gen_ai.memory.query.text``: Query text (Opt-In, set on recording spans only when
+      ``query_text`` is provided and span content capture is enabled).
+    - ``gen_ai.memory.records``: Memory records (Opt-In, set on recording spans only when
+      ``records`` is provided and span content capture is enabled).
+
+    Content capturing modes:
+    - ``NO_CONTENT``: Neither ``gen_ai.memory.query.text`` nor ``gen_ai.memory.records`` is captured.
+    - ``SPAN_ONLY`` / ``SPAN_AND_EVENT``: ``query_text`` and ``records`` are recorded as span
+      attributes when the span is recording.
+    - ``EVENT_ONLY``: Drops both ``query_text`` and ``records`` without emitting a content event
+      (memory spans do not emit content events).
     """
 
     _exception_event_name = "gen_ai.client.operation.exception"
@@ -195,21 +208,9 @@ class MemoryInvocation(GenAIInvocation):
 
     def _enrich_from_context(self, data: MemoryData) -> None:
         """Enrich invocation attributes from context data published by inner invocations."""
-        query_text = self._data.query_text
-        records = self._data.records
-
-        self._merge_context_data(self._data, data)
-
-        if data.capture_content:
-            self._data.query_text = (
-                query_text if query_text is not None else data.query_text
-            )
-            self._data.records = (
-                records if records is not None else data.records
-            )
-        else:
-            self._data.query_text = query_text
-            self._data.records = records
+        self._merge_content_context_data(
+            self._data, data, ("query_text", "records")
+        )
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {
@@ -324,14 +325,9 @@ class SuppressedMemoryInvocation(MemoryInvocation):
         data.merge(self._data, overwrite=True)
 
     def _finish(self, error: Error | None = None) -> None:
-        if self._finished:
-            return
-        self._finished = True
-        ctx_data = get_value(
-            CLIENT_MEMORY_CONTEXT_KEY, context=self._span_context
+        self._finish_suppressed_with_context(
+            CLIENT_MEMORY_CONTEXT_KEY, MemoryData, self.publish_to_context
         )
-        if isinstance(ctx_data, MemoryData):
-            self.publish_to_context(ctx_data)
 
     def _apply_finish(self, error: Error | None = None) -> None:
         pass

@@ -322,14 +322,11 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
         data.merge(self._data, overwrite=True)
 
     def _finish(self, error: Error | None = None) -> None:
-        if self._finished:
-            return
-        self._finished = True
-        ctx_data = get_value(
-            CLIENT_EMBEDDING_CONTEXT_KEY, context=self._span_context
+        self._finish_suppressed_with_context(
+            CLIENT_EMBEDDING_CONTEXT_KEY,
+            EmbeddingData,
+            self.publish_to_context,
         )
-        if isinstance(ctx_data, EmbeddingData):
-            self.publish_to_context(ctx_data)
 
     def _apply_finish(self, error: Error | None = None) -> None:
         pass

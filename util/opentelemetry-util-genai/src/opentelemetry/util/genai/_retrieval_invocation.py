@@ -200,25 +200,11 @@ class RetrievalInvocation(GenAIInvocation):
         Outer (root) attributes take precedence over inner values. Inner
         invocations never override content capture fields unless explicitly enabled.
         """
-        retrieval_query_text = self._data.retrieval_query_text
-        retrieval_documents = self._data.retrieval_documents
-
-        self._merge_context_data(self._data, data)
-
-        if data.capture_content:
-            self._data.retrieval_query_text = (
-                retrieval_query_text
-                if retrieval_query_text is not None
-                else data.retrieval_query_text
-            )
-            self._data.retrieval_documents = (
-                retrieval_documents
-                if retrieval_documents is not None
-                else data.retrieval_documents
-            )
-        else:
-            self._data.retrieval_query_text = retrieval_query_text
-            self._data.retrieval_documents = retrieval_documents
+        self._merge_content_context_data(
+            self._data,
+            data,
+            ("retrieval_query_text", "retrieval_documents"),
+        )
 
     def _get_duration_histogram(self) -> Histogram:
         return self._instruments.retrieval_duration
@@ -353,14 +339,11 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         data.merge(self._data, overwrite=True)
 
     def _finish(self, error: Error | None = None) -> None:
-        if self._finished:
-            return
-        self._finished = True
-        ctx_data = get_value(
-            CLIENT_RETRIEVAL_CONTEXT_KEY, context=self._span_context
+        self._finish_suppressed_with_context(
+            CLIENT_RETRIEVAL_CONTEXT_KEY,
+            RetrievalData,
+            self.publish_to_context,
         )
-        if isinstance(ctx_data, RetrievalData):
-            self.publish_to_context(ctx_data)
 
     def _apply_finish(self, error: Error | None = None) -> None:
         pass

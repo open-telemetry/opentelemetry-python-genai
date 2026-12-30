@@ -26,12 +26,21 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai._memory_invocation import (
-    VALID_MEMORY_OPERATION_NAMES,
     SuppressedMemoryInvocation,
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import MemoryInvocation
 from opentelemetry.util.genai.types import ContentCapturingMode, MemoryRecord
+
+_EXPECTED_MEMORY_OPERATIONS = (
+    "create_memory_store",
+    "delete_memory_store",
+    "search_memory",
+    "create_memory",
+    "update_memory",
+    "upsert_memory",
+    "delete_memory",
+)
 
 
 class TelemetryHandlerMemoryTest(unittest.TestCase):
@@ -61,7 +70,7 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         self.log_exporter.clear()
 
     def test_all_valid_memory_operations(self) -> None:
-        for op in sorted(VALID_MEMORY_OPERATION_NAMES):
+        for op in sorted(_EXPECTED_MEMORY_OPERATIONS):
             with self.subTest(operation_name=op):
                 self.span_exporter.clear()
                 inv = self.handler.memory(op, store_id="store-1")

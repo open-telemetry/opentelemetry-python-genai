@@ -450,6 +450,43 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
 
+    def _merge_content_context_data(
+        self,
+        target: ContextData,
+        source: ContextData,
+        content_fields: tuple[str, ...],
+    ) -> None:
+        """Merge context data with outer precedence and content-capture gating.
+
+        Outer (root) attributes and content fields take precedence over inner
+        values. Inner content fields are only adopted when ``source.capture_content``
+        is enabled and the outer field is ``None``.
+        """
+        saved_content = {
+            field_name: getattr(target, field_name)
+            for field_name in content_fields
+        }
+        self._merge_context_data(target, source)
+        for field_name, outer_value in saved_content.items():
+            if source.capture_content and outer_value is None:
+                setattr(target, field_name, getattr(source, field_name))
+            else:
+                setattr(target, field_name, outer_value)
+
+    def _finish_suppressed_with_context(
+        self,
+        context_key: str,
+        data_type: type[_ContextDataT],
+        publish: Callable[[_ContextDataT], None],
+    ) -> None:
+        """Finalize a suppressed invocation once by publishing to active context."""
+        if self._finished:
+            return
+        self._finished = True
+        ctx_data = get_value(context_key, context=self._span_context)
+        if isinstance(ctx_data, data_type):
+            publish(ctx_data)
+
     def _record_token_metrics(
         self, attributes: dict[str, AttributeValue]
     ) -> None:
