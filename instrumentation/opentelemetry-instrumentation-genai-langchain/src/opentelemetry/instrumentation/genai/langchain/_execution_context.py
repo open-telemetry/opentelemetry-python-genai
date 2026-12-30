@@ -438,6 +438,8 @@ class _ExecutionContext:
                     method,
                     partial(
                         _wrap_stream,
+                        is_model_stream=class_name
+                        in ("BaseChatModel", "BaseLLM"),
                         invocations=self._invocations,
                         asynchronous=asynchronous,
                     ),

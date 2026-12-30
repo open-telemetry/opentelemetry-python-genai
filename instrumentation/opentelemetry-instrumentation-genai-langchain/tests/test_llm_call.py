@@ -10,6 +10,7 @@ from typing import Optional
 import botocore.session
 import pytest
 from langchain_anthropic import ChatAnthropic
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
@@ -2457,7 +2458,11 @@ def test_server_address(
     assert span.attributes.get(server_attributes.SERVER_PORT) == port
 
 
-@pytest.mark.parametrize("model_class", [ChatOpenAI, OpenAI])
+class CustomChatOpenAI(ChatOpenAI):
+    pass
+
+
+@pytest.mark.parametrize("model_class", [ChatOpenAI, OpenAI, CustomChatOpenAI])
 def test_server_address_uses_initialized_client(
     span_exporter,
     tracer_provider,
@@ -2511,3 +2516,69 @@ def test_server_address_omitted_for_invalid_url():
     serialized = {"kwargs": {"openai_api_base": "http://localhost:not-a-port"}}
 
     assert resolve_server_address_and_port(serialized) == (None, None)
+
+
+def test_responses_endpoint_uses_root_client(
+    span_exporter, start_instrumentation, monkeypatch
+):
+    model = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        base_url="https://responses.example.com:8443/v1",
+        use_responses_api=True,
+    )
+    other = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        base_url="https://chat.example.com:9443/v1",
+    )
+    model.client = other.client
+    monkeypatch.setattr(ChatOpenAI, "_generate", _raise_connection_error)
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS]
+        == "responses.example.com"
+    )
+    assert span.attributes[server_attributes.SERVER_PORT] == 8443
+
+
+def test_inner_model_stream_does_not_inherit_outer_endpoint(
+    span_exporter, start_instrumentation, monkeypatch
+):
+    def fake_stream(*args, **kwargs):
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="hi", response_metadata={"stop_reason": "end_turn"}
+            )
+        )
+
+    monkeypatch.setattr(ChatAnthropic, "_stream", fake_stream)
+    inner = ChatAnthropic(
+        model="test-model", api_key="test", require_finish_signal=False
+    )
+
+    class NestedCall(BaseCallbackHandler):
+        raise_error = True
+
+        def on_chat_model_start(self, *args, **kwargs):
+            list(inner.stream("hi"))
+
+    outer = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        base_url="https://outer.example.com/v1",
+    )
+    monkeypatch.setattr(ChatOpenAI, "_generate", _raise_connection_error)
+    with pytest.raises(ConnectionError):
+        outer.invoke("hi", config={"callbacks": [NestedCall()]})
+    inner_span, outer_span = span_exporter.get_finished_spans()
+    assert (
+        inner_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "api.anthropic.com"
+    )
+    assert (
+        outer_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "outer.example.com"
+    )

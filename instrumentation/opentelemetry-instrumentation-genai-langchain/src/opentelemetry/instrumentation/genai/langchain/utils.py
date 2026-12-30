@@ -106,15 +106,22 @@ current_model_endpoint: ContextVar[tuple[str | None, int | None] | None] = (
 def model_endpoint(
     model: Any, asynchronous: bool
 ) -> tuple[str | None, int | None] | None:
-    if type(model).__name__ not in _OPENAI_MODEL_CLASSES or not type(
-        model
-    ).__module__.startswith("langchain_openai."):
+    if not any(
+        cls.__name__ in _OPENAI_MODEL_CLASSES
+        and cls.__module__.startswith("langchain_openai.")
+        for cls in type(model).__mro__
+    ):
         return None
 
-    resource = getattr(
-        model, "async_client" if asynchronous else "client", None
-    )
-    client = getattr(resource, "_client", None)
+    if getattr(model, "use_responses_api", None) is True:
+        client = getattr(
+            model, "root_async_client" if asynchronous else "root_client", None
+        )
+    else:
+        resource = getattr(
+            model, "async_client" if asynchronous else "client", None
+        )
+        client = getattr(resource, "_client", None)
     base_url = getattr(client, "base_url", None)
     if base_url is None:
         return None

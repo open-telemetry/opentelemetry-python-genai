@@ -68,6 +68,7 @@ class _RunScope:
         self.invocations = invocations
         self.context: Context | None = None
         self.on_error = on_error
+        self.is_model_stream = False
         self.endpoint: tuple[str | None, int | None] | None = None
 
     @contextmanager
@@ -77,7 +78,7 @@ class _RunScope:
                 _RunActivation(self, stack, _current_task())
             )
             stack.callback(_active_run.reset, token)
-            if self.endpoint is not None:
+            if self.is_model_stream:
                 stack.callback(
                     current_model_endpoint.reset,
                     current_model_endpoint.set(self.endpoint),
@@ -265,6 +266,7 @@ def _signature(original: Callable[..., Any]) -> Signature:
 def _wrap_stream(
     original: Callable[..., Any],
     invocations: _InvocationManager,
+    is_model_stream: bool,
     asynchronous: bool,
 ) -> Callable[..., Any]:
     parameters = _signature(original)
@@ -277,7 +279,9 @@ def _wrap_stream(
         kwargs: dict[str, Any],
     ) -> Any:
         scope = _RunScope(None, invocations)
-        scope.endpoint = model_endpoint(instance, asynchronous)
+        scope.is_model_stream = is_model_stream
+        if is_model_stream:
+            scope.endpoint = model_endpoint(instance, asynchronous)
         bound = parameters.bind(instance, *args, **kwargs)
 
         def start() -> Any:
