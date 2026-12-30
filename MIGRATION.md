@@ -53,7 +53,6 @@ instruments the following, which produced no spans before:
 | `client.completions.create` | `text_completion <model>` |
 | `client.responses.create` | `chat <model>` with `openai.api.type = responses` |
 | `client.chat.completions.parse()` | `chat <model>` with `gen_ai.output.type = json` |
-| `client.chat.completions.stream()` | `chat <model>` with `gen_ai.request.stream = true` |
 
 ### Content capture
 
@@ -72,9 +71,10 @@ It accepts `NO_CONTENT` (the default), `SPAN_ONLY`, `EVENT_ONLY` and
 and uses `NO_CONTENT`. To get content on spans, set
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`.
 
-If you used the experimental mode, remove `OTEL_SEMCONV_STABILITY_OPT_IN`. It has
-no effect in `genai-openai`. The values are the same, and the messages on spans
-are now lists of objects instead of JSON strings.
+If you used the experimental mode, remove `gen_ai_latest_experimental` from
+`OTEL_SEMCONV_STABILITY_OPT_IN`; unset the variable only if no other opt-ins
+remain. `genai-openai` ignores this flag. The content capture values are the
+same, and messages on spans are now lists of objects instead of JSON strings.
 
 For chat completions, `gen_ai.system_instructions` is no longer set. System
 prompts appear as `system` messages in `gen_ai.input.messages`. For the Responses
