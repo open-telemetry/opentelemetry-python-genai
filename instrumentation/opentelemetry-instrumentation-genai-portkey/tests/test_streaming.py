@@ -99,6 +99,21 @@ class _MockAsyncStream(AsyncIterator[SimpleNamespace]):
         await self.close()
 
 
+def _text_chunk(content: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="stream-chunk-1",
+        model="gpt-4o",
+        choices=[
+            SimpleNamespace(
+                index=0,
+                delta=SimpleNamespace(role="assistant", content=content),
+                finish_reason=None,
+            )
+        ],
+        usage=None,
+    )
+
+
 def _setup_mock_stream(client: Portkey, stream_obj: _MockSyncStream) -> None:
     if hasattr(client.chat.completions, "openai_client"):
         client.chat.completions.openai_client = MagicMock()
@@ -214,9 +229,18 @@ def test_sync_chat_streaming_basic(
     not _has_async_portkey,
     reason="AsyncPortkey not available in this version of portkey-ai",
 )
+@pytest.mark.parametrize(
+    "provider,api_type",
+    [("openai", "chat_completions"), ("anthropic", None)],
+)
 @pytest.mark.asyncio
 async def test_async_chat_streaming_basic(
-    tracer_provider, logger_provider, meter_provider, span_exporter
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    provider,
+    api_type,
 ):
     with instrument(
         PortkeyInstrumentor(),
@@ -225,7 +249,7 @@ async def test_async_chat_streaming_basic(
         meter_provider=meter_provider,
         content_capture="SPAN_ONLY",
     ):
-        ap = AsyncPortkey(api_key="test_pk", provider="anthropic")
+        ap = AsyncPortkey(api_key="test_pk", provider=provider)
 
         chunk1 = SimpleNamespace(
             id="async-stream-1",
@@ -270,6 +294,9 @@ async def test_async_chat_streaming_basic(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes.get(OpenAIAttributes.OPENAI_API_TYPE) == api_type
+        )
         assert span.name == "chat claude-3-5-sonnet"
         assert (
             span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
@@ -291,6 +318,85 @@ async def test_async_chat_streaming_basic(
             GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
         )
         assert output_messages[0]["parts"][0]["content"] == "Async streaming."
+
+
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+def test_sync_streaming_early_close(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        p = Portkey(api_key="test_pk", provider="openai")
+        stream_obj = _MockSyncStream(
+            [_text_chunk("Hello "), _text_chunk("world!")]
+        )
+        _setup_mock_stream(p, stream_obj)
+
+        stream = p.chat.completions.create(
+            messages=[{"role": "user", "content": "Hi"}],
+            model="gpt-4o",
+            stream=True,
+        )
+        next(stream)
+        stream.close()
+
+        assert stream_obj.closed
+        (span,) = span_exporter.get_finished_spans()
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey,
+    reason="AsyncPortkey not available in this version of portkey-ai",
+)
+@pytest.mark.parametrize("content_capture", ["NO_CONTENT", "SPAN_ONLY"])
+@pytest.mark.asyncio
+async def test_async_streaming_early_close(
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    content_capture,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        ap = AsyncPortkey(api_key="test_pk", provider="openai")
+        stream_obj = _MockAsyncStream(
+            [_text_chunk("Hello "), _text_chunk("world!")]
+        )
+        _setup_async_mock_stream(ap, stream_obj)
+
+        stream = await ap.chat.completions.create(
+            messages=[{"role": "user", "content": "Hi"}],
+            model="gpt-4o",
+            stream=True,
+        )
+        await anext(stream)
+        await stream.close()
+
+        assert stream_obj.closed
+        (span,) = span_exporter.get_finished_spans()
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
 
 
 def test_sync_streaming_caller_error_in_context_manager(

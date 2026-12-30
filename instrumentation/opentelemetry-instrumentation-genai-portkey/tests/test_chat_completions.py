@@ -339,9 +339,18 @@ def test_sync_chat_completions_basic(
     not _has_async_portkey,
     reason="AsyncPortkey not available in this version of portkey-ai",
 )
+@pytest.mark.parametrize(
+    "provider,api_type",
+    [("openai", "chat_completions"), ("anthropic", None)],
+)
 @pytest.mark.asyncio
 async def test_async_chat_completions_basic(
-    tracer_provider, logger_provider, meter_provider, span_exporter
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+    provider,
+    api_type,
 ):
     with instrument(
         PortkeyInstrumentor(),
@@ -351,7 +360,7 @@ async def test_async_chat_completions_basic(
     ):
         ap = AsyncPortkey(
             api_key="test_pk",
-            provider="anthropic",
+            provider=provider,
             base_url="https://custom.portkey.ai:8443/v1",
         )
         mock_resp = _create_mock_chat_completion(
@@ -373,10 +382,13 @@ async def test_async_chat_completions_basic(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes.get(OpenAIAttributes.OPENAI_API_TYPE) == api_type
+        )
         assert span.name == "chat claude-3-5-sonnet-20241022"
         assert (
             span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
-            == "anthropic"
+            == provider
         )
         assert (
             span.attributes.get(server_attributes.SERVER_ADDRESS)
@@ -498,6 +510,10 @@ def test_sync_chat_completions_tools(
         spans = span_exporter.get_finished_spans()
         assert len(spans) == 1
         span = spans[0]
+        assert (
+            span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+            == "chat_completions"
+        )
 
         tool_defs = span.attributes.get(
             GenAIAttributes.GEN_AI_TOOL_DEFINITIONS
