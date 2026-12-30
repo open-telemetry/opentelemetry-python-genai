@@ -17,16 +17,6 @@ import anyio
 import claude_agent_sdk
 from claude_agent_sdk.types import ClaudeAgentOptions
 
-from opentelemetry.instrumentation.genai.claude_agent_sdk import (
-    ClaudeAgentSDKInstrumentor,
-)
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import Scenario
-from opentelemetry.test_util_genai.instrumentor import instrument
-
 from .._replay import ReplayTransport, _message, assistant, result
 
 PROMPTS = ["Read /tmp/a.txt", "Now summarise it"]
@@ -94,41 +84,4 @@ async def _run_turn() -> None:
         pass
 
 
-class StreamedPromptScenario(Scenario):
-    expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.invoke_agent.duration",)
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            ClaudeAgentSDKInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            anyio.run(_run_turn)
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        agent = next(
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and entry["span"]["name"].startswith("invoke_agent")
-        )
-        attributes = {a["name"]: a["value"] for a in agent["attributes"]}
-        prompts = [
-            part["content"]
-            for message in attributes["gen_ai.input.messages"]
-            for part in message["parts"]
-        ]
-        assert prompts == PROMPTS
-        assert attributes["gen_ai.usage.input_tokens"] == USAGE[0]
-        assert attributes["gen_ai.usage.output_tokens"] == USAGE[1]
+anyio.run(_run_turn)

@@ -233,6 +233,7 @@ def test_invoke_agent_sync_with_content(
     agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     with _stub_agent_eventstream(
         agent_client,
@@ -289,6 +290,7 @@ def test_invoke_agent_sync_with_content(
     assert len(output_msgs) == 1
     assert output_msgs[0]["role"] == "assistant"
     assert output_msgs[0]["parts"][0]["content"] == "Hello from agent!"
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 def test_invoke_agent_sync_no_content(
@@ -508,6 +510,7 @@ def test_invoke_inline_agent_sync_with_content(
     agent_client,
     instrument_with_content,
     span_exporter,
+    metric_reader,
 ) -> None:
     with _stub_agent_eventstream(
         agent_client,
@@ -629,6 +632,7 @@ def test_invoke_inline_agent_sync_with_content(
             "city": {"type": "string"},
         },
     }
+    _assert_agent_streaming_metrics(metric_reader)
 
 
 def test_invoke_inline_agent_sync_no_content(
@@ -1166,8 +1170,8 @@ def _assert_agent_streaming_metrics(
             assert GenAIAttributes.GEN_AI_REQUEST_STREAM not in (
                 point.attributes or {}
             )
-    assert "gen_ai.client.operation.time_to_first_chunk" not in metric_names
-    assert "gen_ai.client.operation.time_per_output_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_to_first_chunk" not in metric_names
+    assert "gen_ai.client.inference.time_per_output_chunk" not in metric_names
 
 
 # --- Async invoke_agent and retrieve tests ---

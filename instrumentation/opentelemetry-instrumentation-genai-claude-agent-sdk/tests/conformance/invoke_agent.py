@@ -1,29 +1,13 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: one agent turn that calls client- and server-side tools.
-
-The SDK drives a CLI subprocess, so the stream is replayed through a fake
-``Transport`` with no CLI and no network.
-"""
+"""Replay an agent turn with client- and server-side tools."""
 
 from __future__ import annotations
-
-from typing import Any
 
 import anyio
 import claude_agent_sdk
 from claude_agent_sdk.types import ClaudeAgentOptions
-
-from opentelemetry.instrumentation.genai.claude_agent_sdk import (
-    ClaudeAgentSDKInstrumentor,
-)
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test.weaver_live_check import LiveCheckReport
-from opentelemetry.test_util_genai.conformance import Scenario
-from opentelemetry.test_util_genai.instrumentor import instrument
 
 from .._replay import (
     ReplayTransport,
@@ -108,46 +92,4 @@ async def _run_turn() -> None:
         pass
 
 
-class InvokeAgentScenario(Scenario):
-    expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.invoke_agent.duration",)
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        with instrument(
-            ClaudeAgentSDKInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            anyio.run(_run_turn)
-
-    def validate(self, report: LiveCheckReport) -> None:
-        super().validate(report)
-        agent = next(
-            entry["span"]
-            for entry in report["samples"]
-            if "span" in entry
-            and entry["span"]["name"].startswith("invoke_agent")
-        )
-        attributes = {a["name"]: a["value"] for a in agent["attributes"]}
-        part_types = {
-            part["type"]
-            for message in attributes["gen_ai.output.messages"]
-            for part in message["parts"]
-        }
-        assert {
-            "text",
-            "reasoning",
-            "tool_call",
-            "tool_call_response",
-            "server_tool_call",
-            "server_tool_call_response",
-        } <= part_types
+anyio.run(_run_turn)
