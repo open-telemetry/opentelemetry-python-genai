@@ -33,6 +33,11 @@ The class keeps its name, `OpenAIInstrumentor`. The instrumentation scope name
 follows the import path, so queries that filter on the old scope name need the
 new one.
 
+The schema URL changes from `https://opentelemetry.io/schemas/1.30.0` (or
+`https://opentelemetry.io/schemas/1.37.0` with
+`OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental`) to
+`https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev`.
+
 ### Behavior changes
 
 | Area | Before | After |
@@ -97,6 +102,9 @@ and on the event with `EVENT_ONLY` or `SPAN_AND_EVENT`.
 
 The class keeps its name, `OpenAIAgentsInstrumentor`. The instrumentation scope
 name follows the import path.
+
+The schema URL changes from `https://opentelemetry.io/schemas/1.28.0` to
+`https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev`.
 
 ### Install and instrument genai-openai too
 
