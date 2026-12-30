@@ -1172,6 +1172,41 @@ def test_stream_wrapper_anthropic_tool_calls_no_content(
     assert not wrapper._self_text_blocks
 
 
+def test_invoke_model_with_response_stream_max_completion_tokens(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+    invoke_params = {
+        "modelId": "openai.gpt-oss-20b-1:0",
+        "body": json.dumps(
+            {
+                "messages": [{"role": "user", "content": "Hello!"}],
+                "max_completion_tokens": 50,
+            }
+        ),
+    }
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={
+            "contentType": "application/json",
+            "body": [{"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}],
+        },
+        expected_params=invoke_params,
+    )
+
+    with stubber:
+        response = bedrock_client.invoke_model_with_response_stream(
+            **invoke_params
+        )
+        assert len(list(response["body"])) == 1
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+
+
 def test_invoke_model_with_response_stream_end_to_end_stubber(
     bedrock_client,
     instrument_with_content,
