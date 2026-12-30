@@ -56,14 +56,20 @@ from wrapt import (
 from opentelemetry.context import attach, detach, get_current
 from opentelemetry.instrumentation.genai.agno.stream import (
     AgnoAgentStreamWrapper,
+    AgnoAsyncToolStreamWrapper,
     AgnoModelStreamWrapper,
     AgnoOuterSyncStreamWrapper,
+    AgnoSyncToolStreamWrapper,
     AgnoWorkflowStreamWrapper,
     AsyncAgnoAgentStreamWrapper,
     AsyncAgnoModelStreamWrapper,
     AsyncAgnoOuterStreamWrapper,
     AsyncAgnoWorkflowStreamWrapper,
+    activate_agent_scope,
+    get_active_agent_invocation,
     get_active_model_stream_invocation,
+    record_agent_inference_call,
+    record_agent_tool_call,
     record_model_stream_usage,
     register_model_delegate_stream,
 )
@@ -105,10 +111,6 @@ from opentelemetry.util.genai.invocation import (
     RetrievalInvocation,
     ToolInvocation,
     WorkflowInvocation,
-)
-from opentelemetry.util.genai.stream import (
-    AsyncToolStreamWrapper,
-    SyncToolStreamWrapper,
 )
 from opentelemetry.util.genai.types import (
     Error,
@@ -1040,6 +1042,8 @@ def _start_agent_invocation(
         conversation_id=conversation_id,
         _attach_to_context=False,
     )
+    invocation.inference_calls = 0
+    invocation.tool_calls = 0
     description = getattr(instance, "description", None)
     if description:
         invocation.agent_description = str(description)
@@ -1072,6 +1076,7 @@ def _start_tool_invocation(
         tool_type="function",
         _attach_to_context=False,
     )
+    record_agent_tool_call()
     if tool_call_id:
         invocation.tool_call_id = str(tool_call_id)
     if tool_desc:
@@ -1102,7 +1107,7 @@ def _agent_run(
             wrapped=wrapped,
             is_continue=is_continue,
         )
-        with invocation.activate():
+        with invocation.activate(), activate_agent_scope(invocation):
             result = wrapped(*args, **kwargs)
             if isinstance(result, Iterator):
                 return AgnoAgentStreamWrapper(
@@ -1175,7 +1180,7 @@ def _agent_arun(
                     wrapped=wrapped,
                     is_continue=is_continue,
                 )
-                with invocation.activate():
+                with invocation.activate(), activate_agent_scope(invocation):
                     awaitable = cast(Awaitable[object], result)
                     response: object = await awaitable
                     if isinstance(response, AsyncIterator):
@@ -1220,11 +1225,13 @@ def _handle_tool_result(
     tool_res = result.result
     wrapped_stream: Any = None
     if isinstance(tool_res, AsyncIterator):
-        wrapped_stream = AsyncToolStreamWrapper(
+        wrapped_stream = AgnoAsyncToolStreamWrapper(
             cast(Any, tool_res), invocation
         )
     elif isinstance(tool_res, Iterator):
-        wrapped_stream = SyncToolStreamWrapper(cast(Any, tool_res), invocation)
+        wrapped_stream = AgnoSyncToolStreamWrapper(
+            cast(Any, tool_res), invocation
+        )
 
     if wrapped_stream is not None:
         result.result = wrapped_stream
@@ -1246,7 +1253,7 @@ def _tool_call_execute(
         kwargs: dict[str, Any],
     ) -> FunctionExecutionResult:
         invocation = _start_tool_invocation(handler, instance)
-        with invocation.activate():
+        with invocation.activate(), activate_agent_scope(None):
             result = wrapped(*args, **kwargs)
         return _handle_tool_result(invocation, instance, result)
 
@@ -1263,7 +1270,7 @@ def _tool_call_aexecute(
         kwargs: dict[str, Any],
     ) -> FunctionExecutionResult:
         invocation = _start_tool_invocation(handler, instance)
-        with invocation.activate():
+        with invocation.activate(), activate_agent_scope(None):
             result = await wrapped(*args, **kwargs)
         return _handle_tool_result(invocation, instance, result)
 
@@ -1322,7 +1329,7 @@ def _workflow_run(
             wrapped=wrapped,
             is_continue=is_continue,
         )
-        with invocation.activate():
+        with invocation.activate(), activate_agent_scope(None):
             result = wrapped(*args, **kwargs)
             if isinstance(result, Iterator):
                 return AgnoWorkflowStreamWrapper(
@@ -1447,7 +1454,7 @@ def _workflow_arun(
                 )
                 discard_on_exit = True
                 try:
-                    with invocation.activate():
+                    with invocation.activate(), activate_agent_scope(None):
                         awaitable = cast(Awaitable[object], result)
                         response: object = await awaitable
                         if isinstance(response, AsyncIterator):
@@ -1559,7 +1566,7 @@ def _workflow_aexecute(
             handler, instance, wrapped, args, kwargs, capture_content
         )
         try:
-            with invocation:
+            with invocation, activate_agent_scope(None):
                 result = await wrapped(*args, **kwargs)
                 _set_invocation_output(invocation, result, capture_content)
             return result
@@ -1590,7 +1597,7 @@ def _workflow_aexecute_stream(
             handler, instance, wrapped, args, kwargs, capture_content
         )
         try:
-            with invocation.activate():
+            with invocation.activate(), activate_agent_scope(None):
                 result = wrapped(*args, **kwargs)
                 if isinstance(result, AsyncIterator):
                     return AsyncAgnoWorkflowStreamWrapper(
@@ -1657,7 +1664,7 @@ def _workflow_aexecute_workflow_agent(
             _ACTIVE_WORKFLOW_RUN_IDS.add(run_id)
 
         try:
-            with invocation.activate():
+            with invocation.activate(), activate_agent_scope(None):
                 result = wrapped(*args, **kwargs)
         except BaseException:
             _release_run_id(run_id)
@@ -1677,7 +1684,7 @@ def _workflow_aexecute_workflow_agent(
             async def _await_result() -> object:
                 discard_on_exit = True
                 try:
-                    with invocation.activate():
+                    with invocation.activate(), activate_agent_scope(None):
                         awaitable = cast(Awaitable[object], result)
                         response: object = await awaitable
                         if isinstance(response, AsyncIterator):
@@ -1787,9 +1794,12 @@ def _knowledge_search(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        with _start_retrieval_invocation(
-            handler, instance, args, kwargs, wrapped=wrapped
-        ) as invocation:
+        with (
+            _start_retrieval_invocation(
+                handler, instance, args, kwargs, wrapped=wrapped
+            ) as invocation,
+            activate_agent_scope(None),
+        ):
             result = wrapped(*args, **kwargs)
             if invocation.should_capture_content and result is not None:
                 invocation.documents = [
@@ -1809,9 +1819,12 @@ def _knowledge_asearch(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        with _start_retrieval_invocation(
-            handler, instance, args, kwargs, wrapped=wrapped
-        ) as invocation:
+        with (
+            _start_retrieval_invocation(
+                handler, instance, args, kwargs, wrapped=wrapped
+            ) as invocation,
+            activate_agent_scope(None),
+        ):
             result = await wrapped(*args, **kwargs)
             if invocation.should_capture_content and result is not None:
                 invocation.documents = [
@@ -2047,6 +2060,7 @@ def _start_model_inference(
     wrapped: Callable[..., Any],
     *,
     is_async: bool = False,
+    agent_invocation: LocalAgentInvocation | None = None,
 ) -> tuple[
     InferenceInvocation,
     Message | None,
@@ -2092,6 +2106,7 @@ def _start_model_inference(
         conversation_id=str(session_id) if session_id is not None else None,
         _attach_to_context=False,
     )
+    record_agent_inference_call(agent_invocation)
     if api_type := resolve_openai_api_type(instance, provider):
         invocation.attributes[OPENAI_API_TYPE] = api_type
 
@@ -2153,9 +2168,14 @@ def _model_process_response(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation, assistant_message, _ = _start_model_inference(
-            handler, instance, args, kwargs, wrapped=wrapped
+            handler,
+            instance,
+            args,
+            kwargs,
+            wrapped=wrapped,
+            agent_invocation=get_active_agent_invocation(),
         )
-        with invocation:
+        with invocation, activate_agent_scope(None):
             token = _CURRENT_MODEL_INVOCATION.set((instance, invocation))
             try:
                 result = wrapped(*args, **kwargs)
@@ -2181,9 +2201,15 @@ def _model_aprocess_response(
         kwargs: dict[str, Any],
     ) -> Any:
         invocation, assistant_message, _ = _start_model_inference(
-            handler, instance, args, kwargs, wrapped=wrapped, is_async=True
+            handler,
+            instance,
+            args,
+            kwargs,
+            wrapped=wrapped,
+            is_async=True,
+            agent_invocation=get_active_agent_invocation(),
         )
-        with invocation:
+        with invocation, activate_agent_scope(None):
             token = _CURRENT_MODEL_INVOCATION.set((instance, invocation))
             try:
                 result = await wrapped(*args, **kwargs)
@@ -2209,6 +2235,7 @@ def _wrap_model_response_stream(
     is_async: bool,
     wrapper_cls: type[AgnoModelStreamWrapper | AsyncAgnoModelStreamWrapper],
 ) -> Any:
+    owner_agent = get_active_agent_invocation()
     assistant_message = cast(
         "Message | None",
         get_argument("assistant_message", wrapped, args, kwargs),
@@ -2226,11 +2253,13 @@ def _wrap_model_response_stream(
             kwargs,
             wrapped=wrapped,
             is_async=is_async,
+            agent_invocation=owner_agent,
         )
         return invocation
 
     try:
-        stream = wrapped(*args, **kwargs)
+        with activate_agent_scope(None):
+            stream = wrapped(*args, **kwargs)
     except BaseException as error:
         invocation = _start()
         invocation.fail(error)

@@ -12,6 +12,7 @@ import uuid
 from typing import Any
 from unittest import mock
 
+import httpx
 import langchain.agents
 import pytest
 from langchain_core.documents import Document
@@ -45,6 +46,7 @@ from langchain_core.runnables import (
     RunnableLambda,
     RunnableParallel,
 )
+from langchain_openai import ChatOpenAI
 from tests._api import (
     FakeChatModel,
     FakeRetriever,
@@ -1781,6 +1783,58 @@ async def test_chat_request_service_tier(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["invoke", "stream"])
+@pytest.mark.parametrize("stop", ["END", ["END"]], ids=["string", "list"])
+async def test_chat_request_stop_sequences(
+    stop: str | list[str],
+    stream: bool,
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stop"] == stop
+        message = {"role": "assistant", "content": "hello"}
+        payload = {
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "delta" if stream else "message": message,
+                }
+            ],
+        }
+        if not stream:
+            return httpx.Response(200, json=payload)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n",
+        )
+
+    transport = httpx.MockTransport(respond)
+    with httpx.Client(transport=transport) as client:
+        async with httpx.AsyncClient(transport=transport) as async_client:
+            model = ChatOpenAI(
+                model="test-model",
+                api_key="test",
+                http_client=client,
+                http_async_client=async_client,
+                stop=stop,
+            )
+            if stream and asynchronous:
+                assert [chunk async for chunk in model.astream("Hello")]
+            elif stream:
+                assert list(model.stream("Hello"))
+            else:
+                await invoke(model, "Hello", asynchronous)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_REQUEST_STOP_SEQUENCES] == ("END",)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("metadata", "llm_output", "expected"),
     [
@@ -1938,9 +1992,7 @@ async def test_retriever_invocation(
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
     assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "retrieval"
-    assert attrs.get(GenAI.GEN_AI_PROVIDER_NAME) == metadata.get(
-        "ls_vector_store_provider"
-    )
+    assert GenAI.GEN_AI_PROVIDER_NAME not in attrs
     assert attrs.get(GenAI.GEN_AI_REQUEST_MODEL) == metadata.get(
         "ls_embedding_model"
     )
