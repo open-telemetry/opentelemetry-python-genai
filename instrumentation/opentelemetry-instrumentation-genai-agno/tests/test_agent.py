@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 from types import SimpleNamespace
@@ -3269,3 +3270,489 @@ def test_continue_run_structured_input_omitted_when_capture_disabled(
     assert len(spans) == 3
     for span in spans[1:]:
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+def test_message_mapping_with_extra_metadata_preserves_roles(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Test content-bearing Message dicts with extra keys keep roles and list structure."""
+    agent = Agent(name="meta-msg-agent", model=MockModel(id="mock-model"))
+    single_meta = {
+        "role": "assistant",
+        "name": "bot",
+        "content": "Hello",
+        "custom_tag": "x",
+    }
+    list_meta = [
+        {
+            "role": "user",
+            "name": "alice",
+            "content": "Hi",
+            "trace_id": "t1",
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "content": "Hello",
+            "custom_tag": "x",
+        },
+    ]
+    non_message_role = {"role": "tool", "order_id": 42}
+
+    _run_dict_inputs(
+        [
+            (agent, single_meta),
+            (agent, list_meta),
+            (agent, non_message_role),
+        ],
+        use_async=False,
+        stream=False,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": ({"type": "text", "content": "Hello"},),
+        },
+    )
+    assert spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": ({"type": "text", "content": "Hi"},),
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": ({"type": "text", "content": "Hello"},),
+        },
+    )
+    (fallback_msg,) = spans[2].attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
+    assert fallback_msg["role"] == "user"
+    assert json.loads(fallback_msg["parts"][0]["content"]) == non_message_role
+
+
+def _build_error_path_inputs() -> tuple[Any, list[Any], tuple[Any, ...]]:
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    req = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_err_resumed",
+                tool_name="lookup",
+                result="done",
+            )
+        )
+    ]
+    structured_input = [
+        Message(role="system", name="sys", content="Be brief"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking",
+            content="Follow up",
+        ),
+    ]
+    expected_tail = (
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be brief"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking"},
+                {"type": "text", "content": "Follow up"},
+            ),
+        },
+    )
+    return req, structured_input, expected_tail
+
+
+def _patch_dispatch_target(
+    *, use_async: bool, use_continuation: bool, stream: bool, side_effect: Any
+) -> Any:
+    try:
+        import agno.agent._run  # noqa: F401
+
+        if use_continuation:
+            target = (
+                "agno.agent._run.acontinue_run_dispatch"
+                if use_async
+                else "agno.agent._run.continue_run_dispatch"
+            )
+        else:
+            target = (
+                "agno.agent._run.arun_dispatch"
+                if use_async
+                else "agno.agent._run.run_dispatch"
+            )
+        return patch(target, side_effect=side_effect)
+    except (ImportError, AttributeError):
+        if use_continuation:
+            attr = (
+                ("_acontinue_run_stream" if stream else "_acontinue_run")
+                if use_async
+                else ("_continue_run_stream" if stream else "_continue_run")
+            )
+        else:
+            attr = (
+                ("_arun_stream" if stream else "_arun")
+                if use_async
+                else ("_run_stream" if stream else "_run")
+            )
+        return patch.object(Agent, attr, side_effect=side_effect)
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_provider_error_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test provider errors keep exception behavior and structured input telemetry."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="err-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-err-structured",
+    )
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with (
+                _patch_dispatch_target(
+                    use_async=True,
+                    use_continuation=use_continuation,
+                    stream=False,
+                    side_effect=RuntimeError("provider boom"),
+                ),
+                pytest.raises(RuntimeError, match="provider boom"),
+            ):
+                if use_continuation:
+                    await agent.acontinue_run(
+                        run_res, requirements=req, input=structured_input
+                    )
+                else:
+                    await agent.arun(structured_input)
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with (
+            _patch_dispatch_target(
+                use_async=False,
+                use_continuation=use_continuation,
+                stream=False,
+                side_effect=RuntimeError("provider boom"),
+            ),
+            pytest.raises(RuntimeError, match="provider boom"),
+        ):
+            if use_continuation:
+                agent.continue_run(
+                    run_res, requirements=req, input=structured_input
+                )
+            else:
+                agent.run(structured_input)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    assert target_span.attributes.get("error.type") == "RuntimeError"
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_stream_error_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test stream errors keep exception behavior and structured input telemetry."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="stream-err-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-stream-err-structured",
+    )
+
+    def _failing_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield "chunk 1"
+        raise ConnectionError("stream boom")
+
+    async def _failing_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield "chunk 1"
+        raise ConnectionError("stream boom")
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with (
+                _patch_dispatch_target(
+                    use_async=True,
+                    use_continuation=use_continuation,
+                    stream=True,
+                    side_effect=_failing_astream,
+                ),
+                pytest.raises(ConnectionError, match="stream boom"),
+            ):
+                stream = (
+                    agent.acontinue_run(
+                        run_res,
+                        requirements=req,
+                        input=structured_input,
+                        stream=True,
+                    )
+                    if use_continuation
+                    else agent.arun(structured_input, stream=True)
+                )
+                async for _ in stream:
+                    pass
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with (
+            _patch_dispatch_target(
+                use_async=False,
+                use_continuation=use_continuation,
+                stream=True,
+                side_effect=_failing_stream,
+            ),
+            pytest.raises(ConnectionError, match="stream boom"),
+        ):
+            stream = (
+                agent.continue_run(
+                    run_res,
+                    requirements=req,
+                    input=structured_input,
+                    stream=True,
+                )
+                if use_continuation
+                else agent.run(structured_input, stream=True)
+            )
+            for _ in stream:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    assert target_span.attributes.get("error.type") == "ConnectionError"
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_early_stream_close_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test early stream close preserves structured input telemetry for run/continue_run."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="stream-close-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-stream-close-structured",
+    )
+
+    def _two_chunk_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    async def _two_chunk_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with patch(
+                "agno.models.base.Model.aresponse_stream",
+                side_effect=_two_chunk_astream,
+            ):
+                stream = (
+                    agent.acontinue_run(
+                        run_res,
+                        requirements=req,
+                        input=structured_input,
+                        stream=True,
+                    )
+                    if use_continuation
+                    else agent.arun(structured_input, stream=True)
+                )
+                async with contextlib.aclosing(stream):
+                    async for _ in stream:
+                        break
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with patch(
+            "agno.models.base.Model.response_stream",
+            side_effect=_two_chunk_stream,
+        ):
+            stream = (
+                agent.continue_run(
+                    run_res,
+                    requirements=req,
+                    input=structured_input,
+                    stream=True,
+                )
+                if use_continuation
+                else agent.run(structured_input, stream=True)
+            )
+            with contextlib.closing(stream):
+                for _ in stream:
+                    break
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )

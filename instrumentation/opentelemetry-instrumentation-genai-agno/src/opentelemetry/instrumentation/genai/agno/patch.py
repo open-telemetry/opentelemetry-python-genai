@@ -692,16 +692,36 @@ _EMBEDDER_METHOD_FACTORIES: tuple[
 )
 
 
+def _has_message_payload(message: Message) -> bool:
+    if (
+        message.content is not None
+        or message.tool_calls
+        or message.reasoning_content
+        or message.audio
+        or message.images
+        or message.videos
+        or message.files
+        or message.audio_output
+        or message.image_output
+        or message.video_output
+        or message.file_output
+    ):
+        return True
+    if message.role == "tool" and message.tool_call_id is not None:
+        return True
+    return False
+
+
 def _validate_message_mapping(
-    mapping: Mapping[str, Any], message_cls: type[Any]
-) -> Any | None:
+    mapping: Mapping[str, Any], message_cls: type[Message]
+) -> Message | None:
     try:
         # strict=True avoids coercing/consuming iterator-valued list fields
         # before Agno processes the input.
         message = message_cls.model_validate(mapping, strict=True)
     except Exception:
         return None
-    if getattr(message, "model_extra", None):
+    if message.model_extra and not _has_message_payload(message):
         return None
     return message
 
