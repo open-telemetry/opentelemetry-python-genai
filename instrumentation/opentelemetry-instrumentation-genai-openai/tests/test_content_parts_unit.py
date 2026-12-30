@@ -134,6 +134,61 @@ def test_responses_input_file_url_data_and_filename_mime():
     ]
 
 
+def test_malformed_data_file_url_is_skipped():
+    parts = _content_to_parts(
+        [
+            {
+                "type": "input_file",
+                "filename": "spec.pdf",
+                "file_url": "data:application/pdf;base64,$$$$abcd!!!!",
+            },
+            {"type": "text", "text": "still captured"},
+        ]
+    )
+
+    assert parts == [TextPart(content="still captured")]
+
+
+def test_data_file_url_keeps_inline_media_type_over_filename():
+    parts = _content_to_parts(
+        [
+            {
+                "type": "input_file",
+                "filename": "report.txt",
+                "file_url": "data:application/pdf;base64,JVBERi0xLjQK",
+            }
+        ]
+    )
+
+    assert parts == [
+        BlobPart(
+            mime_type="application/pdf",
+            modality="document",
+            content=b"%PDF-1.4\n",
+        )
+    ]
+
+
+def test_typeless_data_file_url_falls_back_to_filename_mime():
+    parts = _content_to_parts(
+        [
+            {
+                "type": "input_file",
+                "filename": "spec.pdf",
+                "file_url": "data:;base64,JVBERi0xLjQK",
+            }
+        ]
+    )
+
+    assert parts == [
+        BlobPart(
+            mime_type="application/pdf",
+            modality="document",
+            content=b"%PDF-1.4\n",
+        )
+    ]
+
+
 def test_responses_input_file_inline_data():
     parts = _content_to_parts(
         [

@@ -1,2 +1,1 @@
-Support ``file_url`` (including ``data:`` URLs) when extracting OpenAI ``file`` and ``input_file`` content parts
-([#1436](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1436))
+Capture `file_url` (including `data:` URLs) on OpenAI Responses API `input_file` content parts.

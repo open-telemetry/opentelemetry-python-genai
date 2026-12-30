@@ -311,10 +311,6 @@ def test_extract_input_messages_supports_image_data_url_and_file_id(
                         "image_url": "data:image/png;base64,aGVsbG8=",
                     },
                     {"type": "input_image", "file_id": "file-123"},
-                    {
-                        "type": "input_file",
-                        "file_url": "https://example.com/report.pdf",
-                    },
                 ],
             }
         ]
@@ -332,6 +328,25 @@ def test_extract_input_messages_supports_image_data_url_and_file_id(
             content=b"hello",
         ),
         FilePart(mime_type=None, modality="image", file_id="file-123"),
+    ]
+
+
+def test_extract_input_messages_supports_input_file_url(loaded_module):
+    messages = loaded_module.get_input_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_url": "https://example.com/report.pdf",
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert messages[0].parts == [
         UriPart(
             mime_type=None,
             modality="document",
