@@ -214,6 +214,7 @@ class _RecordingIterator(_ObjectProxy):
 class _AsyncIteratorNode(_ConsumedNode):
     def __init__(self, iterator: AsyncIterator[object], depth: int) -> None:
         super().__init__(iterator, depth)
+        self.source: AsyncIterator[object] = iterator
         self.wrapped = _RecordingAsyncIterator(iterator, self)
 
 
@@ -302,9 +303,12 @@ class _AsyncIterableNode(_Node):
 
     def iterate(self) -> _RecordingAsyncIterator:
         """Wrap the iterator the iterable hands out, once per iteration."""
-        # A fresh node per ``__aiter__`` call: re-iterables keep yielding after
-        # one pass. The last pass is the one the snapshot reports.
-        self.iterator = _AsyncIteratorNode(aiter(self.source), self.depth)
+        # A fresh node per iterator: re-iterables keep yielding after one pass,
+        # and the last pass is the one the snapshot reports. A source that
+        # returns the same iterator again resumes it, so its node is kept.
+        iterator = aiter(self.source)
+        if self.iterator is None or self.iterator.source is not iterator:
+            self.iterator = _AsyncIteratorNode(iterator, self.depth)
         return cast("_RecordingAsyncIterator", self.iterator.wrapped)
 
 

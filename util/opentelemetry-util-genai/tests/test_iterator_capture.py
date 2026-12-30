@@ -603,6 +603,29 @@ def test_async_iterable_is_captured() -> None:
     asyncio.run(run())
 
 
+def test_async_iterable_resuming_the_same_iterator_keeps_items() -> None:
+    async def values():
+        yield "first"
+        yield "second"
+
+    class Resumable:
+        def __init__(self) -> None:
+            self.iterator = values()
+
+        def __aiter__(self):
+            return self.iterator
+
+    async def read(wrapped) -> None:
+        assert await anext(aiter(wrapped)) == "first"
+        assert [item async for item in wrapped] == ["second"]
+
+    capture = IteratorCapture(Resumable())
+    asyncio.run(read(capture.wrapped))
+
+    assert capture.snapshot() == ["first", "second"]
+    assert capture.complete
+
+
 def test_disabled_async_iterable_is_passed_through() -> None:
     source = _AsyncIterableOnly([1])
     capture = IteratorCapture(source, enabled=False)

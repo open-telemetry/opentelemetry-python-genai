@@ -384,10 +384,36 @@ def test_inputs_are_recorded_as_prompts_are_consumed(span_exporter, capture):
     not _reports_model_usage(),
     reason="this claude-agent-sdk release does not report modelUsage",
 )
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"resume": "session-1"}, id="resume"),
+        pytest.param(
+            {"continue_conversation": True}, id="continue-conversation"
+        ),
+        pytest.param(
+            {"extra_args": {"resume": "session-1"}},
+            id="extra-args-resume",
+        ),
+        pytest.param(
+            {"extra_args": {"resume": None}}, id="extra-args-resume-none"
+        ),
+        pytest.param(
+            {"extra_args": {"continue": None}}, id="extra-args-continue"
+        ),
+        pytest.param(
+            {"extra_args": {"resume=session-1": None}},
+            id="extra-args-resume-key",
+        ),
+        pytest.param(
+            {"extra_args": {"from-pr": "1"}}, id="extra-args-from-pr"
+        ),
+    ],
+)
 def test_resumed_run_does_not_inherit_earlier_totals(
-    span_exporter, capture
+    span_exporter, capture, options
 ) -> None:
-    """A resumed session's modelUsage carries the earlier runs' totals."""
+    """A resumed or continued session's modelUsage carries earlier totals."""
     messages = [
         _message(),
         assistant(
@@ -410,49 +436,11 @@ def test_resumed_run_does_not_inherit_earlier_totals(
     run_prompts(
         messages,
         [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
-        options=ClaudeAgentOptions(resume="session-1"),
+        options=ClaudeAgentOptions(**options),
     )
 
     span = agent_spans(span_exporter)[0]
     # The earlier runs' totals must not leak into this span.
-    assert span.attributes["gen_ai.usage.input_tokens"] == 50
-    assert span.attributes["gen_ai.usage.output_tokens"] == 90
-
-
-@pytest.mark.skipif(
-    not _reports_model_usage(),
-    reason="this claude-agent-sdk release does not report modelUsage",
-)
-def test_continued_run_does_not_inherit_earlier_totals(
-    span_exporter, capture
-) -> None:
-    """``continue_conversation`` picks up the previous session's totals too."""
-    messages = [
-        _message(),
-        assistant(
-            [{"type": "text", "text": "First."}], stop_reason="end_turn"
-        ),
-        result(
-            usage=(20, 38),
-            stop_reason="end_turn",
-            model_usage=model_usage(10000, 800),
-        ),
-        assistant(
-            [{"type": "text", "text": "Second."}], stop_reason="end_turn"
-        ),
-        result(
-            usage=(30, 52),
-            stop_reason="end_turn",
-            model_usage=model_usage(10300, 890),
-        ),
-    ]
-    run_prompts(
-        messages,
-        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
-        options=ClaudeAgentOptions(continue_conversation=True),
-    )
-
-    span = agent_spans(span_exporter)[0]
     assert span.attributes["gen_ai.usage.input_tokens"] == 50
     assert span.attributes["gen_ai.usage.output_tokens"] == 90
 
@@ -517,54 +505,6 @@ def test_prompt_image_blocks_keep_their_order(span_exporter, capture) -> None:
         },
         {"type": "text", "content": "After."},
     ]
-
-
-@pytest.mark.skipif(
-    not _reports_model_usage(),
-    reason="this claude-agent-sdk release does not report modelUsage",
-)
-@pytest.mark.parametrize(
-    "extra_args",
-    [
-        {"resume": "session-1"},
-        {"resume": None},
-        {"continue": None},
-        {"resume=session-1": None},
-        {"from-pr": "1"},
-    ],
-)
-def test_resume_flags_in_extra_args_do_not_inherit_totals(
-    span_exporter, capture, extra_args
-) -> None:
-    """A session resumed through extra_args continues earlier totals too."""
-    messages = [
-        _message(),
-        assistant(
-            [{"type": "text", "text": "First."}], stop_reason="end_turn"
-        ),
-        result(
-            usage=(20, 38),
-            stop_reason="end_turn",
-            model_usage=model_usage(10000, 800),
-        ),
-        assistant(
-            [{"type": "text", "text": "Second."}], stop_reason="end_turn"
-        ),
-        result(
-            usage=(30, 52),
-            stop_reason="end_turn",
-            model_usage=model_usage(10300, 890),
-        ),
-    ]
-    run_prompts(
-        messages,
-        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
-        options=ClaudeAgentOptions(extra_args=extra_args),
-    )
-
-    span = agent_spans(span_exporter)[0]
-    assert span.attributes["gen_ai.usage.input_tokens"] == 50
-    assert span.attributes["gen_ai.usage.output_tokens"] == 90
 
 
 def test_second_turn_failure_keeps_first_turn(span_exporter, capture) -> None:
