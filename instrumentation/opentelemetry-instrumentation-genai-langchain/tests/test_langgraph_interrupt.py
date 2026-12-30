@@ -208,7 +208,7 @@ async def test_parent_command_without_parent_fails_workflow_span(
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes["error.type"] == "ParentCommand"
+    assert span.attributes["error.type"] == "langgraph.errors.ParentCommand"
 
 
 def test_real_tool_error_still_fails_tool_span(
