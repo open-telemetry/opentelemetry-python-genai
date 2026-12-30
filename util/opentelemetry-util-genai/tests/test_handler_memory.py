@@ -30,7 +30,7 @@ from opentelemetry.util.genai._memory_invocation import (
 )
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import MemoryInvocation
-from opentelemetry.util.genai.types import ContentCapturingMode
+from opentelemetry.util.genai.types import ContentCapturingMode, MemoryRecord
 
 
 class TelemetryHandlerMemoryTest(unittest.TestCase):
@@ -79,9 +79,15 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
                     span.attributes["gen_ai.memory.store.id"], "store-1"
                 )
 
-    def test_invalid_operation_name_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            self.handler.memory("invalid_op")
+    def test_unrecognized_operation_name_does_not_raise(self) -> None:
+        with self.handler.memory("invalid_op", store_id="store-1") as inv:
+            self.assertIsInstance(inv, MemoryInvocation)
+
+        spans = self.span_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(
+            spans[0].attributes[GenAI.GEN_AI_OPERATION_NAME], "invalid_op"
+        )
 
     def test_memory_attributes_and_omits_none(self) -> None:
         with self.handler.memory(
@@ -118,7 +124,14 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         self.assertNotIn(GenAI.GEN_AI_PROVIDER_NAME, minimal_attrs)
 
     def test_content_capture_gating(self) -> None:
-        records = [{"id": "rec-1", "memory": "likes coffee"}]
+        records = [
+            MemoryRecord(
+                id="rec-1",
+                content="likes coffee",
+                metadata={"source": "chat"},
+                score=0.95,
+            )
+        ]
         with patch(
             "opentelemetry.util.genai.handler.get_content_capturing_mode",
             return_value=ContentCapturingMode.SPAN_ONLY,
@@ -138,7 +151,19 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         self.assertEqual(
             attrs["gen_ai.memory.query.text"], "coffee preferences"
         )
-        self.assertIn("gen_ai.memory.records", attrs)
+        serialized = attrs["gen_ai.memory.records"]
+        self.assertEqual(len(serialized), 1)
+        self.assertEqual(
+            dict(serialized[0]),
+            {
+                "id": "rec-1",
+                "content": "likes coffee",
+                "metadata": {"source": "chat"},
+                "score": 0.95,
+            },
+        )
+        self.assertIsInstance(serialized[0]["id"], str)
+        self.assertIsInstance(serialized[0]["score"], float)
 
         self.span_exporter.clear()
         with patch(
@@ -182,13 +207,25 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         self.assertIn("gen_ai.client.operation.exception", event_names)
 
         metrics_data = self.metric_reader.get_metrics_data()
-        metric_names = [
-            metric.name
+        duration_metrics = [
+            metric
             for rm in metrics_data.resource_metrics
             for sm in rm.scope_metrics
             for metric in sm.metrics
+            if metric.name == "gen_ai.client.operation.duration"
         ]
-        self.assertIn("gen_ai.client.operation.duration", metric_names)
+        self.assertEqual(len(duration_metrics), 1)
+        data_points = list(duration_metrics[0].data.data_points)
+        self.assertEqual(len(data_points), 1)
+        self.assertEqual(data_points[0].count, 1)
+        self.assertEqual(
+            dict(data_points[0].attributes),
+            {
+                GenAI.GEN_AI_OPERATION_NAME: "create_memory",
+                GenAI.GEN_AI_PROVIDER_NAME: "mem0",
+                error_attributes.ERROR_TYPE: "RuntimeError",
+            },
+        )
 
     def test_nested_memory_invocation_is_suppressed(self) -> None:
         with self.handler.memory(
@@ -208,3 +245,109 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
             spans[0].attributes["gen_ai.memory.store.id"], "outer-store"
         )
         self.assertEqual(spans[0].attributes["gen_ai.memory.record.count"], 5)
+
+    def test_nested_memory_content_gating_and_precedence(self) -> None:
+        inner_records = [MemoryRecord(id="inner-1", content="inner memory")]
+        outer_records = [MemoryRecord(id="outer-1", content="outer memory")]
+
+        # 1. Context capture_content=True + SPAN_ONLY publishes inner query/records.
+        with patch(
+            "opentelemetry.util.genai.handler.get_content_capturing_mode",
+            return_value=ContentCapturingMode.SPAN_ONLY,
+        ):
+            handler_span = TelemetryHandler(
+                tracer_provider=self.tracer_provider,
+                meter_provider=self.meter_provider,
+            )
+            with handler_span.memory("search_memory", store_id="outer-store"):
+                with handler_span.memory(
+                    "search_memory",
+                    query_text="inner query",
+                    records=inner_records,
+                ) as inner:
+                    self.assertIsInstance(inner, SuppressedMemoryInvocation)
+                    self.assertTrue(inner._capture_content_to_context)
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        self.assertEqual(attrs["gen_ai.memory.query.text"], "inner query")
+        self.assertEqual(
+            [dict(r) for r in attrs["gen_ai.memory.records"]],
+            [{"id": "inner-1", "content": "inner memory"}],
+        )
+
+        # 2. Inner NO_CONTENT suppresses publication to context even if outer is SPAN_ONLY.
+        self.span_exporter.clear()
+        with patch(
+            "opentelemetry.util.genai.handler.get_content_capturing_mode",
+            return_value=ContentCapturingMode.SPAN_ONLY,
+        ):
+            handler_outer_span = TelemetryHandler(
+                tracer_provider=self.tracer_provider,
+                meter_provider=self.meter_provider,
+            )
+        with patch(
+            "opentelemetry.util.genai.handler.get_content_capturing_mode",
+            return_value=ContentCapturingMode.NO_CONTENT,
+        ):
+            handler_inner_none = TelemetryHandler(
+                tracer_provider=self.tracer_provider,
+                meter_provider=self.meter_provider,
+            )
+        with handler_outer_span.memory(
+            "search_memory", store_id="outer-store"
+        ):
+            with handler_inner_none.memory(
+                "search_memory",
+                query_text="secret query",
+                records=inner_records,
+            ) as inner2:
+                self.assertIsInstance(inner2, SuppressedMemoryInvocation)
+                self.assertFalse(inner2._capture_content_to_context)
+
+        attrs_suppressed = self.span_exporter.get_finished_spans()[
+            0
+        ].attributes
+        self.assertNotIn("gen_ai.memory.query.text", attrs_suppressed)
+        self.assertNotIn("gen_ai.memory.records", attrs_suppressed)
+
+        # 3. Outer NO_CONTENT + inner SPAN_ONLY does not emit content on outer span.
+        self.span_exporter.clear()
+        with handler_inner_none.memory(
+            "search_memory", store_id="outer-store"
+        ):
+            with handler_outer_span.memory(
+                "search_memory",
+                query_text="inner query",
+                records=inner_records,
+            ) as inner3:
+                self.assertIsInstance(inner3, SuppressedMemoryInvocation)
+                self.assertFalse(inner3._capture_content_to_context)
+
+        attrs_outer_none = self.span_exporter.get_finished_spans()[
+            0
+        ].attributes
+        self.assertNotIn("gen_ai.memory.query.text", attrs_outer_none)
+        self.assertNotIn("gen_ai.memory.records", attrs_outer_none)
+
+        # 4. Outer-content precedence: outer query/records are preserved over inner.
+        self.span_exporter.clear()
+        with handler_outer_span.memory(
+            "search_memory",
+            store_id="outer-store",
+            query_text="outer query",
+            records=outer_records,
+        ) as outer4:
+            with handler_outer_span.memory(
+                "search_memory",
+                query_text="inner query",
+                records=inner_records,
+            ):
+                pass
+        self.assertEqual(outer4.query_text, "outer query")
+
+        attrs_prec = self.span_exporter.get_finished_spans()[0].attributes
+        self.assertEqual(attrs_prec["gen_ai.memory.query.text"], "outer query")
+        self.assertEqual(
+            [dict(r) for r in attrs_prec["gen_ai.memory.records"]],
+            [{"id": "outer-1", "content": "outer memory"}],
+        )

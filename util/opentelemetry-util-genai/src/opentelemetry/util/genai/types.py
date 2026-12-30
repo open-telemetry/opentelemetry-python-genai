@@ -465,6 +465,22 @@ class RetrievalDocument(_AnyValueMapping):
     score: float | None = None
 
 
+@dataclass()
+class MemoryRecord(_AnyValueMapping):
+    """Represents a single memory record stored in or retrieved from a memory store.
+
+    Mirrors the `GenAI memory Python model - MemoryRecord
+    <https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/non-normative/models.py>`__.
+    """
+
+    _SANITIZE: ClassVar[frozenset[str]] = frozenset({"content", "metadata"})
+
+    content: Any = None
+    id: str | None = None
+    metadata: Mapping[str, Any] | None = None
+    score: float | None = None
+
+
 # Callback an instrumentor may supply to derive the error.type attribute from a
 # provider exception.
 # Returns None to fall back to the exception's fully qualified type name.

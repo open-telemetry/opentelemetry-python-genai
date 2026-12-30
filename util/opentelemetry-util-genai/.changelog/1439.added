@@ -1,0 +1,1 @@
+Add `TelemetryHandler.memory()`, `MemoryInvocation`, and `MemoryRecord` to `opentelemetry-util-genai` for GenAI memory operation telemetry.

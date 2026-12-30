@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -24,6 +24,7 @@ from opentelemetry.util.genai._invocation import (
 from opentelemetry.util.genai.completion_hook import (
     _NoOpCompletionHook,
 )
+from opentelemetry.util.genai.types import MemoryRecord
 from opentelemetry.util.genai.utils import (
     ContentCapturingMode,
     object_to_any_value,
@@ -64,7 +65,7 @@ class MemoryData(ContextData):
     server_address: str | None = None
     server_port: int | None = None
     query_text: str | None = None
-    records: Sequence[Mapping[str, object]] | None = None
+    records: Sequence[MemoryRecord] | None = None
 
 
 class MemoryInvocation(GenAIInvocation):
@@ -89,18 +90,13 @@ class MemoryInvocation(GenAIInvocation):
         server_address: str | None = None,
         server_port: int | None = None,
         query_text: str | None = None,
-        records: Sequence[Mapping[str, object]] | None = None,
+        records: Sequence[MemoryRecord] | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         start_span: bool = True,
         context: Context | None = None,
         _attach_to_context: bool = True,
     ) -> None:
         """Use handler.memory() instead of calling this directly."""
-        if operation_name not in VALID_MEMORY_OPERATION_NAMES:
-            raise ValueError(
-                f"Invalid memory operation_name {operation_name!r}; "
-                f"expected one of {sorted(VALID_MEMORY_OPERATION_NAMES)}"
-            )
         start_attributes: dict[str, AttributeValue] = {
             k: v
             for k, v in (
@@ -138,7 +134,9 @@ class MemoryInvocation(GenAIInvocation):
             attributes=self._data.attributes,
             metric_attributes=self._data.metric_attributes,
             context_key=CLIENT_MEMORY_CONTEXT_KEY,
-            dataclass_class_object=MemoryData,
+            dataclass_class_object=lambda: MemoryData(
+                capture_content=self.should_capture_content
+            ),
         )
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
@@ -188,11 +186,11 @@ class MemoryInvocation(GenAIInvocation):
         self._data.query_text = value
 
     @property
-    def records(self) -> Sequence[Mapping[str, object]] | None:
+    def records(self) -> Sequence[MemoryRecord] | None:
         return self._data.records
 
     @records.setter
-    def records(self, value: Sequence[Mapping[str, object]] | None) -> None:
+    def records(self, value: Sequence[MemoryRecord] | None) -> None:
         self._data.records = value
 
     def _enrich_from_context(self, data: MemoryData) -> None:
@@ -292,7 +290,7 @@ class SuppressedMemoryInvocation(MemoryInvocation):
         server_address: str | None = None,
         server_port: int | None = None,
         query_text: str | None = None,
-        records: Sequence[Mapping[str, object]] | None = None,
+        records: Sequence[MemoryRecord] | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,

@@ -48,7 +48,7 @@ Usage:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import (
@@ -115,6 +115,7 @@ from opentelemetry.util.genai.invocation import (
 from opentelemetry.util.genai.types import (
     ContentCapturingMode,
     ErrorTypeResolver,
+    MemoryRecord,
 )
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
@@ -273,7 +274,7 @@ class TelemetryHandler:
         server_address: str | None = None,
         server_port: int | None = None,
         query_text: str | None = None,
-        records: Sequence[Mapping[str, object]] | None = None,
+        records: Sequence[MemoryRecord] | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
     ) -> MemoryInvocation:
