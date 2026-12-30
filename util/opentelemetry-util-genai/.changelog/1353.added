@@ -1,0 +1,1 @@
+Add `response_cached` to `InferenceInvocation` and `EmbeddingInvocation` to report full-response cache hits with `gen_ai.response.cached`.
