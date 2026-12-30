@@ -1,0 +1,1 @@
+Capture `gen_ai.response.id` from Anthropic `message_start` chunks on `InvokeModelWithResponseStream` spans.
