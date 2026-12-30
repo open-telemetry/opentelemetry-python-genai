@@ -148,7 +148,7 @@ class MemoryInvocation(GenAIInvocation):
             metric_attributes=self._data.metric_attributes,
             context_key=CLIENT_MEMORY_CONTEXT_KEY,
             dataclass_class_object=lambda: MemoryData(
-                capture_content=self.should_capture_content
+                capture_content=self._should_capture_content_on_span
             ),
         )
         self._data.attributes = self.attributes
@@ -312,13 +312,20 @@ class SuppressedMemoryInvocation(MemoryInvocation):
             context=context,
             _attach_to_context=_attach_to_context,
         )
+        self._capture_content_to_context = (
+            self._capture_content_to_context
+            and self._should_capture_content_on_span
+        )
 
     def publish_to_context(self, data: MemoryData) -> None:
         """Publish invocation attributes to the active memory context."""
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
 
-        if not self._capture_content_to_context:
+        if (
+            not self._capture_content_to_context
+            or not self._should_capture_content_on_span
+        ):
             self._data.query_text = None
             self._data.records = None
 

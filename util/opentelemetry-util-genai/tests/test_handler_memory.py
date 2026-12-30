@@ -362,6 +362,52 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
             [{"id": "outer-1", "content": "outer memory"}],
         )
 
+        # 5. Outer SPAN_ONLY + inner EVENT_ONLY does not leak inner content to outer span.
+        self.span_exporter.clear()
+        with patch(
+            "opentelemetry.util.genai.handler.get_content_capturing_mode",
+            return_value=ContentCapturingMode.EVENT_ONLY,
+        ):
+            handler_inner_event = TelemetryHandler(
+                tracer_provider=self.tracer_provider,
+                meter_provider=self.meter_provider,
+            )
+        with handler_outer_span.memory(
+            "search_memory", store_id="outer-store"
+        ):
+            with handler_inner_event.memory(
+                "search_memory",
+                query_text="secret event-only query",
+                records=inner_records,
+            ) as inner5:
+                self.assertIsInstance(inner5, SuppressedMemoryInvocation)
+                self.assertFalse(inner5._capture_content_to_context)
+
+        attrs_event_inner = self.span_exporter.get_finished_spans()[
+            0
+        ].attributes
+        self.assertNotIn("gen_ai.memory.query.text", attrs_event_inner)
+        self.assertNotIn("gen_ai.memory.records", attrs_event_inner)
+
+        # 6. Outer EVENT_ONLY + inner SPAN_ONLY does not emit content on outer span.
+        self.span_exporter.clear()
+        with handler_inner_event.memory(
+            "search_memory", store_id="outer-store"
+        ):
+            with handler_outer_span.memory(
+                "search_memory",
+                query_text="inner span-only query",
+                records=inner_records,
+            ) as inner6:
+                self.assertIsInstance(inner6, SuppressedMemoryInvocation)
+                self.assertFalse(inner6._capture_content_to_context)
+
+        attrs_event_outer = self.span_exporter.get_finished_spans()[
+            0
+        ].attributes
+        self.assertNotIn("gen_ai.memory.query.text", attrs_event_outer)
+        self.assertNotIn("gen_ai.memory.records", attrs_event_outer)
+
     def test_non_list_record_sequence_serializes_as_array(self) -> None:
         records = UserList([MemoryRecord(id="rec-1", content="likes coffee")])
         with patch(
