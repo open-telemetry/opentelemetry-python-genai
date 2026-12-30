@@ -16,6 +16,7 @@ except ImportError:
     import httpx as _http_lib
 from anthropic import NotGiven, Omit
 from anthropic.types import MessageDeltaUsage
+from anthropic.types.beta import BetaUsage
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -68,7 +69,6 @@ if TYPE_CHECKING:
         BetaThinkingConfigParam,
         BetaToolChoiceParam,
         BetaToolUnionParam,
-        BetaUsage,
     )
 
 
@@ -96,6 +96,15 @@ class UsageTokens:
     cache_read_input_tokens: int | None = None
 
 
+_HAS_USAGE_ITERATIONS = "iterations" in BetaUsage.__annotations__
+
+
+def _add_tokens(total: int | None, count: int | None) -> int | None:
+    if count is None:
+        return total
+    return count if total is None else total + count
+
+
 def extract_usage_tokens(
     usage: Usage | BetaUsage | MessageDeltaUsage | None,
 ) -> UsageTokens:
@@ -109,18 +118,25 @@ def extract_usage_tokens(
     cache_creation_input_tokens = usage.cache_creation_input_tokens
     cache_read_input_tokens = usage.cache_read_input_tokens
 
-    if (
-        input_tokens is None
-        and cache_creation_input_tokens is None
-        and cache_read_input_tokens is None
-    ):
-        total_input_tokens = None
-    else:
-        total_input_tokens = (
-            (input_tokens or 0)
-            + (cache_creation_input_tokens or 0)
-            + (cache_read_input_tokens or 0)
-        )
+    # Top-level usage includes message iterations but excludes compactions.
+    if _HAS_USAGE_ITERATIONS and isinstance(usage, BetaUsage):
+        for iteration in usage.iterations or ():
+            if iteration.type != "compaction":
+                continue
+            input_tokens = _add_tokens(input_tokens, iteration.input_tokens)
+            output_tokens = _add_tokens(output_tokens, iteration.output_tokens)
+            cache_creation_input_tokens = _add_tokens(
+                cache_creation_input_tokens,
+                iteration.cache_creation_input_tokens,
+            )
+            cache_read_input_tokens = _add_tokens(
+                cache_read_input_tokens, iteration.cache_read_input_tokens
+            )
+
+    total_input_tokens = _add_tokens(
+        _add_tokens(input_tokens, cache_creation_input_tokens),
+        cache_read_input_tokens,
+    )
 
     return UsageTokens(
         input_tokens=total_input_tokens,
