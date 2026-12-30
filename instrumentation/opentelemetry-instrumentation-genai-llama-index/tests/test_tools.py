@@ -105,10 +105,9 @@ def _assert_tool_result_error(
             for metric in sm.metrics
             if metric.name == "gen_ai.execute_tool.duration"
         )
+        (point,) = tool_metric.data.data_points
         assert (
-            tool_metric.data.data_points[0].attributes[
-                ErrorAttributes.ERROR_TYPE
-            ]
+            point.attributes[ErrorAttributes.ERROR_TYPE]
             == ErrorAttributes.ErrorTypeValues.OTHER.value
         )
 
@@ -164,16 +163,26 @@ async def test_unknown_tool_output_marks_tool_span_as_error(
 
 
 @pytest.mark.asyncio
-async def test_tool_output_is_error_without_exception_preserves_raw_output(
+@pytest.mark.parametrize(
+    ("raw_output", "expected_result"),
+    [
+        ({"error": "service_unavailable"}, {"error": "service_unavailable"}),
+        (None, "Service unavailable"),
+    ],
+)
+async def test_tool_output_is_error_without_exception(
+    raw_output: dict[str, str] | None,
+    expected_result: dict[str, str] | str,
     span_exporter,
     log_exporter,
+    metric_reader,
     instrument_content_capture: ContentCapturingMode,
 ) -> None:
-    def _fetch_weather(city: str) -> dict[str, str]:
+    def _fetch_weather(city: str) -> dict[str, str] | None:
         """Fetch weather."""
-        return {"error": "service_unavailable"}
+        return raw_output
 
-    async def amake_error_output(raw: Any) -> ToolOutput:
+    async def amake_error_output(raw: dict[str, str] | None) -> ToolOutput:
         return ToolOutput(
             content="Service unavailable",
             tool_name="get_weather",
@@ -220,7 +229,8 @@ async def test_tool_output_is_error_without_exception_preserves_raw_output(
         log_exporter,
         "get_weather",
         instrument_content_capture,
-        expected_result={"error": "service_unavailable"},
+        expected_result=expected_result,
+        metric_reader=metric_reader,
     )
 
 

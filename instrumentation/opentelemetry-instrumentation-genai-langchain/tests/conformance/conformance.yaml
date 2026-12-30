@@ -1,0 +1,323 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: langchain
+instrumentation_library: opentelemetry-instrumentation-genai-langchain
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-langchain/tests/cassettes
+
+env:
+  OPENAI_API_KEY: test_openai_api_key
+  ANTHROPIC_API_KEY: test_anthropic_api_key
+  # Only the LangChain spans are under test.
+  ANTHROPIC_OPEN_TELEMETRY: "false"
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
+    expected_violations: &openai_gaps
+      - &chat_address
+        id: genai_expected_attribute_missing
+        context: {operation: chat, missing_attribute: server.address}
+        reason: "LangChain does not record the chat endpoint (#1372)."
+      - &chat_api_type
+        id: genai_expected_attribute_missing
+        context: {operation: chat, missing_attribute: openai.api.type}
+        reason: "LangChain does not record the OpenAI API type (#1366)."
+    spans:
+      - match: &chat
+          attributes: {gen_ai.operation.name: chat}
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.service_tier: auto
+            gen_ai.response.service_tier: default
+    metrics: &inference_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: &inference_events
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference.py --stream
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
+    expected_violations:
+      - *chat_address
+      - *chat_api_type
+      - id: genai_expected_attribute_missing
+        context: {operation: chat, missing_attribute: gen_ai.response.id}
+        reason: LangChain does not expose the chat response ID when streaming.
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+            gen_ai.request.service_tier: auto
+            gen_ai.response.service_tier: default
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *inference_events
+
+  text_completion:
+    run: opentelemetry-instrument python text_completion.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_text_completion/v1
+    expected_violations:
+      - &completion_address
+        id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: server.address}
+        reason: "LangChain does not record the completion endpoint (#1372)."
+      - &completion_api_type
+        id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: openai.api.type}
+        reason: LangChain does not record the legacy OpenAI API type.
+      - &completion_id
+        id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: gen_ai.response.id}
+        reason: LangChain does not expose the completion ID.
+    spans:
+      - match: &completion
+          attributes: {gen_ai.operation.name: text_completion}
+        expect:
+          count: 1
+    metrics: *inference_metrics
+    events: *inference_events
+
+  text_completion_streaming:
+    run: opentelemetry-instrument python text_completion.py --stream
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_text_completion_stream/v1
+    expected_violations:
+      - *completion_address
+      - *completion_api_type
+      - *completion_id
+      - id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: gen_ai.response.model}
+        reason: &completion_stream LangChain forwards only text and finish reason from completion chunks.
+      - id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: gen_ai.usage.input_tokens}
+        reason: *completion_stream
+      - id: genai_expected_attribute_missing
+        context: {operation: text_completion, missing_attribute: gen_ai.usage.output_tokens}
+        reason: *completion_stream
+    spans:
+      - match: *completion
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *inference_events
+
+  openai_multimodal:
+    run: opentelemetry-instrument python multimodal.py openai
+    env: &openai_image
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_openai_multimodal_image_llm_call/v1
+    expected_violations: *openai_gaps
+    spans: &one_chat
+      - match: *chat
+        expect:
+          count: 1
+    metrics: *inference_metrics
+    events: *inference_events
+
+  openai_standard_block:
+    run: opentelemetry-instrument python multimodal.py openai_standard
+    env: *openai_image
+    expected_violations: *openai_gaps
+    spans: *one_chat
+    metrics: *inference_metrics
+    events: *inference_events
+
+  openai_responses_input_image:
+    run: opentelemetry-instrument python multimodal.py openai_responses
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_openai_responses_input_image_llm_call/v1
+    expected_violations: *openai_gaps
+    spans: *one_chat
+    metrics: *inference_metrics
+    events: *inference_events
+
+  anthropic_multimodal:
+    run: opentelemetry-instrument python multimodal.py anthropic
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_multimodal_image_llm_call
+    expected_violations:
+      - *chat_address
+    spans: *one_chat
+    metrics: *inference_metrics
+    events: *inference_events
+
+  anthropic_file_ref:
+    run: opentelemetry-instrument python multimodal.py anthropic_file
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_file_ref_image_llm_call
+    expected_violations:
+      - *chat_address
+    spans: *one_chat
+    metrics: *inference_metrics
+    events: *inference_events
+
+  agent:
+    run: opentelemetry-instrument python agent.py
+    env: &agent_env
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/agent_conformance/v1
+    expected_violations: &agent_gaps
+      - *chat_address
+      - *chat_api_type
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.response.finish_reasons}
+        reason: The agent callback does not expose a finish reason.
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.usage.input_tokens}
+        reason: &agent_usage "LangChain does not aggregate token usage on the agent span (#1373)."
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.usage.output_tokens}
+        reason: *agent_usage
+    spans:
+      - match: &invoke_agent
+          attributes: {gen_ai.operation.name: invoke_agent}
+        expect:
+          count: 1
+          attributes:
+            gen_ai.agent.name: {present: false}
+      - &agent_chats
+        match: *chat
+        expect:
+          count: 3
+      - &agent_tools
+        match: &tool
+          attributes: {gen_ai.operation.name: execute_tool}
+        expect:
+          count: 2
+          attributes:
+            gen_ai.tool.name: {distinct: 2}
+    metrics: &agent_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.invoke_agent.duration
+      - gen_ai.execute_tool.duration
+      - gen_ai.invoke_agent.inference_calls
+      - gen_ai.invoke_agent.tool_calls
+    events: *inference_events
+
+  named_agent:
+    run: opentelemetry-instrument python agent.py math_agent
+    env: *agent_env
+    expected_violations: *agent_gaps
+    spans:
+      - match: *invoke_agent
+        expect:
+          count: 1
+          attributes:
+            gen_ai.agent.name: math_agent
+      - *agent_chats
+      - *agent_tools
+    metrics: *agent_metrics
+    events: *inference_events
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 2
+      - match: *tool
+        expect:
+          count: 2
+          attributes:
+            gen_ai.tool.name: get_current_weather
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.execute_tool.duration
+    events: *inference_events
+
+  tool_result_error:
+    run: opentelemetry-instrument python tool_result_error.py
+    spans:
+      - match: *tool
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.name: get_forecast
+            gen_ai.tool.call.result: Forecast is not available for Seattle
+            error.type: _OTHER
+    metrics:
+      - gen_ai.execute_tool.duration
+    events: []
+
+  workflow:
+    run: opentelemetry-instrument python workflow.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/workflow_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - match:
+          attributes: {gen_ai.operation.name: invoke_workflow}
+        expect:
+          count: 1
+      - match: *chat
+        expect:
+          count: 2
+      - match:
+          attributes: {gen_ai.operation.name: chat, gen_ai.prompt.name: summary}
+        expect:
+          count: 1
+          attributes: {gen_ai.prompt.version: v1}
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.invoke_agent.duration
+    events: *inference_events
+
+  retrieval:
+    run: opentelemetry-instrument python retrieval.py
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context: {operation: retrieval, missing_attribute: server.address}
+        reason: The retriever runs in memory.
+      - id: genai_expected_attribute_missing
+        context: {operation: retrieval, missing_attribute: gen_ai.retrieval.top_k}
+        reason: The retriever returns a fixed set of documents without a top-k limit.
+    spans:
+      - match:
+          attributes: {gen_ai.operation.name: retrieval}
+        expect:
+          count: 1
+    metrics:
+      - gen_ai.retrieval.duration
+    events: []
