@@ -87,6 +87,7 @@ __all__ = [
     "is_anthropic_async_stream",
     "is_anthropic_stream",
     "normalize_finish_reason",
+    "stream_block_state_input",
     "stream_block_state_to_part",
     "update_stream_block_state",
 ]
@@ -457,6 +458,7 @@ def create_stream_block_state(
     if (
         content_block.type == "tool_use"
         or content_block.type == "server_tool_use"
+        or content_block.type == "mcp_tool_use"
     ):
         return StreamBlockState(
             type=content_block.type,
@@ -476,17 +478,24 @@ def update_stream_block_state(
         state.input_json_parts.append(delta.partial_json)
 
 
+def stream_block_state_input(
+    state: StreamBlockState,
+) -> str | dict[str, object] | None:
+    """Return the tool input, or the raw string when it isn't valid JSON."""
+    if not state.input_json_parts:
+        return state.tool_input
+    input_json = "".join(state.input_json_parts)
+    try:
+        return json.loads(input_json)
+    except ValueError:
+        return input_json
+
+
 def stream_block_state_to_part(state: StreamBlockState) -> MessagePart | None:
     if state.type not in ("tool_use", "server_tool_use"):
         return None
 
-    arguments: str | dict[str, object] | None = state.tool_input
-    if state.input_json_parts:
-        input_json = "".join(state.input_json_parts)
-        try:
-            arguments = json.loads(input_json)
-        except ValueError:
-            arguments = input_json
+    arguments = stream_block_state_input(state)
 
     if state.type == "server_tool_use":
         return ServerToolCallPart(

@@ -38,7 +38,12 @@ from opentelemetry.util.genai.stream import (
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
 )
-from opentelemetry.util.genai.types import MessagePart, OutputMessage
+from opentelemetry.util.genai.types import (
+    MessagePart,
+    OutputMessage,
+    ServerToolCallPart,
+    ToolCallRequestPart,
+)
 
 from .messages_extractors import (
     get_input_messages,
@@ -51,6 +56,7 @@ from .utils import (
     StreamBlockState,
     _convert_content_block_to_part,
     create_stream_block_state,
+    stream_block_state_input,
     stream_block_state_to_part,
     update_stream_block_state,
 )
@@ -333,6 +339,32 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 is not None
             ):
                 self._self_invocation.output_messages = output_messages
+        self._restore_malformed_tool_inputs()
+
+    def _restore_malformed_tool_inputs(self) -> None:
+        """Record what the model sent instead of a partially parsed input."""
+        if not self._self_malformed_tool_inputs:
+            return
+        inputs = {
+            state.tool_id: stream_block_state_input(state)
+            for index, state in self._self_block_states.items()
+            if index in self._self_malformed_tool_inputs
+        }
+        for message in self._self_invocation.output_messages:
+            for part in message.parts:
+                if (
+                    not isinstance(
+                        part, (ToolCallRequestPart, ServerToolCallPart)
+                    )
+                    or part.id not in inputs
+                ):
+                    continue
+                if isinstance(part, ToolCallRequestPart):
+                    part.arguments = inputs[part.id]
+                elif part.server_tool_call["type"] == "mcp_tool_use":
+                    part.server_tool_call["arguments"] = inputs[part.id]
+                else:
+                    part.server_tool_call["input"] = inputs[part.id]
 
     def _stop(self) -> None:
         if self._self_message_telemetry_finalized:
@@ -437,8 +469,8 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 if tool_input_index is not None and isinstance(
                     exc, ValueError
                 ):
-                    # The model can stream invalid JSON as tool input. Skip
-                    # the rest of that input; the SDK version is supported.
+                    # The model can stream invalid JSON as tool input; the SDK
+                    # version is supported. The raw input is recorded instead.
                     self._self_malformed_tool_inputs.add(tool_input_index)
                     return
                 self._self_beta_accumulation_disabled = True
@@ -500,7 +532,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 isinstance(index, int)
                 and content_block is not None
                 and getattr(content_block, "type", None)
-                in ("tool_use", "server_tool_use")
+                in ("tool_use", "server_tool_use", "mcp_tool_use")
             ):
                 self._self_block_states[index] = create_stream_block_state(
                     content_block
