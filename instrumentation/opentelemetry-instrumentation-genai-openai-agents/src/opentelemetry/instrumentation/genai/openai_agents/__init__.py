@@ -46,9 +46,10 @@ import inspect
 import logging
 import os
 from collections.abc import Callable, Collection
-from typing import Any
+from typing import Any, cast
 
 from agents import Runner
+from agents.lifecycle import RunHooksBase
 from agents.tracing import (
     TracingProcessor,
     add_trace_processor,
@@ -235,7 +236,15 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         bound = inspect.signature(wrapped).bind(*args, **kwargs)
         processor = self._processor
         hooks = bound.arguments.get("hooks")
-        if processor is not None and not isinstance(hooks, GenAIRunHooks):
+        # Anything that is not a RunHooks is passed through unchanged so that
+        # the SDK can reject it as it would without instrumentation.
+        if (
+            processor is not None
+            and (
+                hooks is None or isinstance(cast(object, hooks), RunHooksBase)
+            )
+            and not isinstance(hooks, GenAIRunHooks)
+        ):
             bound.arguments["hooks"] = GenAIRunHooks(hooks, processor)
         return wrapped(*bound.args, **bound.kwargs)
 

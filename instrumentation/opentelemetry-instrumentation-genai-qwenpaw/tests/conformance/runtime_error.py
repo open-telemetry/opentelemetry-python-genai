@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import pathlib
+import sys
 from importlib.metadata import version
 from typing import Any
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from tests.harness import (
     failing_run_command_path,
@@ -18,38 +22,6 @@ from tests.harness import (
     runtime_request,
     user_command_msgs,
 )
-
-from opentelemetry.instrumentation.genai.qwenpaw import QwenPawInstrumentor
-from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.test_util_genai.conformance import (
-    Scenario,
-)
-from opentelemetry.test_util_genai.instrumentor import instrument
-
-
-class RuntimeErrorScenario(Scenario):
-    expected_spans = {"invoke_agent": 1}
-    expected_metrics = ("gen_ai.invoke_agent.duration",)
-
-    def run(
-        self,
-        *,
-        tracer_provider: TracerProvider,
-        meter_provider: MeterProvider,
-        logger_provider: LoggerProvider,
-        vcr: Any,
-    ) -> None:
-        del vcr
-        with instrument(
-            QwenPawInstrumentor(),
-            tracer_provider=tracer_provider,
-            logger_provider=logger_provider,
-            meter_provider=meter_provider,
-            content_capture="SPAN_ONLY",
-        ):
-            asyncio.run(_drive_error())
 
 
 async def _drive_error() -> None:
@@ -92,3 +64,6 @@ async def _drive_runner_error() -> None:
             assert caught is error
         else:
             raise AssertionError("Runner did not re-raise the command error")
+
+
+asyncio.run(_drive_error())

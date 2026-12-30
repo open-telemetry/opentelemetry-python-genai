@@ -115,6 +115,7 @@ def create_mock_interaction(
     mock_model_step = unittest.mock.MagicMock()
     mock_model_step.type = "model_output"
     mock_model_part = unittest.mock.MagicMock()
+    mock_model_part.type = "text"
     mock_model_part.text = output_text
     mock_model_step.content = [mock_model_part]
 

@@ -1,0 +1,1 @@
+Omit `gen_ai.provider.name` from LangChain retrieval spans.
