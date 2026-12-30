@@ -20,13 +20,14 @@ from langchain_core.tools import BaseTool, StructuredTool, Tool, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
 from pydantic import BaseModel
+from pydantic.v1 import BaseModel as BaseModelV1
 from tests._api import (
     FakeChatModel,
     FakeRetriever,
-    create_agent_with_filtered_tools,
     finished_span,
 )
 from tests._api import invoke as _invoke
+from tests.conformance.agent import create_agent_with_filtered_tools
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan
@@ -84,6 +85,10 @@ def test_agent_tools_before_model_filtering(
     assert [t["name"] for t in chat_span.attributes[key]] == ["lookup", "echo"]
 
 
+class _StoreArgsV1(BaseModelV1):
+    data: list[str]
+
+
 class _RecursiveArgs(BaseModel):
     data: list[_RecursiveArgs]
 
@@ -106,11 +111,12 @@ def _array_args(constraint: dict[str, AnyValue]) -> dict[str, AnyValue]:
         ),
         pytest.param(_array_args({"$ref": "#"}), id="reference"),
         pytest.param(_RecursiveArgs, id="recursive"),
+        pytest.param(_StoreArgsV1, id="pydantic-v1"),
     ],
 )
 def test_agent_tool_parameter_schemas(
     agent_factory: Callable[..., Runnable],
-    args_schema: dict[str, AnyValue] | type[BaseModel],
+    args_schema: type[BaseModel | BaseModelV1] | dict[str, AnyValue],
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
@@ -140,6 +146,11 @@ def test_agent_tool_parameter_schemas(
     validator = Draft7Validator(lookup_def["parameters"])
     assert validator.is_valid({"keys": [[1, "a"]]})
     assert not validator.is_valid({"keys": [["a", 1]]})
+    if args_schema is _StoreArgsV1:
+        data = store_def["parameters"]["properties"]["data"]
+        assert data["type"] == "array"
+        assert data["items"] == {"type": "string"}
+        return
     assert store_def == {
         "type": "function",
         "name": "store",

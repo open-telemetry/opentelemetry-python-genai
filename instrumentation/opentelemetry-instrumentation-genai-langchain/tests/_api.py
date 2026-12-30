@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any, TypeVar
 
 from langchain_core.callbacks import (
@@ -13,7 +13,6 @@ from langchain_core.callbacks import (
     CallbackManagerForRetrieverRun,
 )
 from langchain_core.documents import Document
-from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
@@ -25,7 +24,6 @@ from langchain_core.outputs import (
 )
 from langchain_core.retrievers import BaseRetriever
 from langchain_core.runnables import Runnable, RunnableConfig
-from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from opentelemetry.sdk.trace import ReadableSpan
@@ -39,39 +37,6 @@ from opentelemetry.trace import StatusCode
 
 _Input = TypeVar("_Input")
 _Output = TypeVar("_Output")
-
-
-def create_agent_with_filtered_tools(
-    model: BaseChatModel, visible_tools: list[BaseTool]
-) -> Runnable:
-    """Keep a custom tool and a tool without a JSON schema local to the agent."""
-    from langchain.agents import create_agent
-    from langchain.agents.middleware import (
-        ModelRequest,
-        ModelResponse,
-        wrap_model_call,
-    )
-    from langchain_openai import custom_tool
-
-    @custom_tool
-    def buy(item: str) -> str:
-        """Buy an item."""
-        return item
-
-    @tool
-    def run(callback: Callable[[], str]) -> str:
-        """Run a callback."""
-        return callback()
-
-    @wrap_model_call
-    def filter_tools(
-        request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
-    ) -> ModelResponse:
-        return handler(request.override(tools=visible_tools))
-
-    return create_agent(
-        model, [*visible_tools, buy, run], middleware=[filter_tools]
-    )
 
 
 class FakeChatModel(FakeMessagesListChatModel):
