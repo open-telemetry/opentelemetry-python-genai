@@ -3,7 +3,7 @@
 
 """Metric-recording tests for the Anthropic instrumentation."""
 
-import json
+from collections.abc import Iterator
 
 import pytest
 
@@ -23,7 +23,7 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 
-from ._sse_transport import MODEL as _STREAM_MODEL
+from ._sse_transport import MESSAGE_START, READ_ERRORS, sse, sse_response
 
 MODEL = "claude-sonnet-5-5"
 MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
@@ -108,10 +108,6 @@ _requires_iterations = pytest.mark.skipif(
 )
 
 
-def _beta_sse(event: str, data: dict) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-
-
 _ORDINARY_USAGE = {
     "input_tokens": 10,
     "output_tokens": 20,
@@ -138,10 +134,10 @@ def _single_compaction_usage() -> dict:
     }
 
 
-def _beta_stream_body(usage: dict, repeats: int = 2) -> bytes:
-    """Stream whose two ``message_delta`` events both repeat the same
+def _beta_stream_chunks(usage: dict, repeats: int = 2) -> list[bytes]:
+    """Chunks for a stream whose ``message_delta`` events repeat the same
     cumulative ``usage``; ``repeats`` sets how many times it is sent."""
-    chunk = _beta_sse(
+    chunk = sse(
         "message_delta",
         {
             "type": "message_delta",
@@ -149,36 +145,23 @@ def _beta_stream_body(usage: dict, repeats: int = 2) -> bytes:
             "usage": usage,
         },
     )
-    return b"".join(
-        [
-            _beta_sse(
-                "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_1",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": _STREAM_MODEL,
-                        "content": [],
-                        "stop_reason": None,
-                        "stop_sequence": None,
-                        "usage": {"input_tokens": 1, "output_tokens": 0},
-                    },
-                },
-            ),
-            _beta_sse(
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                },
-            ),
-            *[chunk] * repeats,
-            _beta_sse("message_stop", {"type": "message_stop"}),
-        ]
-    )
+    return [
+        MESSAGE_START,
+        sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+        ),
+        *[chunk] * repeats,
+        sse("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def _beta_stream_body(usage: dict, repeats: int = 2) -> bytes:
+    return b"".join(_beta_stream_chunks(usage, repeats))
 
 
 def _beta_stream_transport(body: bytes, client_cls):
@@ -478,6 +461,66 @@ async def test_async_beta_create_stream_counts_compactions_once(
 
     assert [event.type for event in events].count("message_delta") == 2
     (span,) = span_exporter.get_finished_spans()
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 42,
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens"): 24,
+            (
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                "cache_read.input_tokens",
+            ): 8,
+            (_CACHE_WRITE, "cache_write.input_tokens"): 17,
+        },
+    )
+
+
+@_requires_iterations
+@pytest.mark.parametrize(
+    "read_error", [False, True], ids=["close", "read-error"]
+)
+def test_sync_beta_create_stream_interrupted_after_compaction_usage(
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_no_content: AnthropicInstrumentor,
+    read_error: bool,
+) -> None:
+    """Keep usage already received, even if the stream never reaches message_stop."""
+
+    class Body(_http_lib.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            chunks = _beta_stream_chunks(_single_compaction_usage(), repeats=1)
+            yield from chunks[:-1]  # Stop just before message_stop.
+            if read_error:
+                raise ConnectionError("connection dropped")
+            yield chunks[-1]
+
+    transport = _http_lib.MockTransport(lambda _: sse_response(Body()))
+    with Anthropic(
+        api_key="test_anthropic_api_key",
+        max_retries=0,
+        http_client=_http_lib.Client(transport=transport),
+    ) as client:
+        with client.beta.messages.create(
+            model=MODEL, messages=MESSAGES, max_tokens=8192, stream=True
+        ) as stream:
+            events = iter(stream)
+            for event in events:
+                if event.type == "message_delta":
+                    break
+            else:
+                pytest.fail("missing compaction usage delta")
+            if read_error:
+                with pytest.raises(READ_ERRORS):
+                    next(events)
+
+    (span,) = span_exporter.get_finished_spans()
+    if read_error:
+        assert "error.type" in span.attributes
     _assert_usage(
         span,
         metric_reader,
