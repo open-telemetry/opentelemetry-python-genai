@@ -839,6 +839,7 @@ async def test_composite_stream_attaches_each_context_once(
 async def test_server_address_recorded_on_every_call_path(
     clients,
     span_exporter,
+    metric_reader,
     make_model: Any,
     asynchronous: bool,
     streaming: bool,
@@ -877,6 +878,24 @@ async def test_server_address_recorded_on_every_call_path(
         model_span.attributes[server_attributes.SERVER_PORT]
         == request.url.port
     )
+
+    points = [
+        point
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        if scope.scope.name == _LC_SCOPE
+        for metric in scope.metrics
+        for point in metric.data.data_points
+    ]
+    assert points
+    for point in points:
+        assert (
+            point.attributes[server_attributes.SERVER_ADDRESS]
+            == request.url.host
+        )
+        assert (
+            point.attributes[server_attributes.SERVER_PORT] == request.url.port
+        )
 
 
 @pytest.mark.asyncio

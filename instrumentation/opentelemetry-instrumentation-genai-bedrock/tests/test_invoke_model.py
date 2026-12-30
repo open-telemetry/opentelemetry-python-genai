@@ -589,6 +589,7 @@ def test_file_like_body_attributes_are_recorded(
         )
     else:
         input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert len(input_messages) == 1
         assert input_messages[0]["parts"][0]["content"] == "hello"
         assert span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS] == (
             {"content": "You are a helpful assistant.", "type": "text"},
@@ -617,6 +618,7 @@ def test_file_like_body_attributes_are_recorded_stream(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.8
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.9
     input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert len(input_messages) == 1
     assert input_messages[0]["parts"][0]["content"] == "Say this is a test"
 
 

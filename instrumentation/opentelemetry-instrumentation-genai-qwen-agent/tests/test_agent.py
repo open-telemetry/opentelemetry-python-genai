@@ -31,7 +31,7 @@ from opentelemetry.instrumentation.genai.qwen_agent.utils import (
 )
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -848,16 +848,14 @@ def _agent_metric_points(
             for metric in scope_metric.metrics:
                 if metric.name != metric_name:
                     continue
+                assert isinstance(metric.data, Histogram)
                 for dp in metric.data.data_points:
                     attrs = dict(dp.attributes or {})
                     agent_name = str(
                         attrs.get(GenAIAttributes.GEN_AI_AGENT_NAME, "")
                     )
-                    prev_count, prev_sum = result.get(agent_name, (0, 0.0))
-                    result[agent_name] = (
-                        prev_count + dp.count,
-                        prev_sum + dp.sum,
-                    )
+                    assert agent_name not in result
+                    result[agent_name] = (dp.count, dp.sum)
     return result
 
 
