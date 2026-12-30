@@ -39,7 +39,7 @@ The schema URL changes from `https://opentelemetry.io/schemas/1.30.0` (or
 
 | Area | Before | After |
 | --- | --- | --- |
-| Server address | Not set on `chat` spans | `server.address` and `server.port` are set on `chat` spans. `server.port` is left out when the port is 443, so calls to the default OpenAI HTTPS endpoint have `server.address` only. |
+| Server address | Not set on `chat` spans | `server.address` is set on `chat` spans, and `server.port` too, except for port 443. |
 | `error.type` value | `InternalServerError` | `openai.InternalServerError`. The value is prefixed with the module name. |
 | Streaming spans | No `gen_ai.response.finish_reasons` | `gen_ai.response.finish_reasons`, `gen_ai.request.stream` and `gen_ai.response.time_to_first_chunk` |
 
@@ -77,10 +77,9 @@ no effect in `genai-openai`. The values are the same, and the messages on spans
 are now lists of objects instead of JSON strings.
 
 For chat completions, `gen_ai.system_instructions` is no longer set. System
-prompts appear as messages with the role `system` inside `gen_ai.input.messages`.
-For the Responses API, `genai-openai` still records `instructions=` in
-`gen_ai.system_instructions`: on the span with `SPAN_ONLY` or `SPAN_AND_EVENT`,
-and on the event with `EVENT_ONLY` or `SPAN_AND_EVENT`.
+prompts appear as `system` messages in `gen_ai.input.messages`. For the Responses
+API, `genai-openai` still records `instructions=` in `gen_ai.system_instructions`,
+on spans or events depending on the capture mode.
 
 ## OpenAI Agents
 
@@ -117,10 +116,10 @@ With both new packages, each model call is recorded once, by `genai-openai`.
 | --- | --- |
 | Span `Agent workflow`, or the `RunConfig.workflow_name` when you set one | Span `invoke_workflow`, or `invoke_workflow <workflow_name>` when you set one. Both have `gen_ai.agent.invocation.root = true`. |
 | `server.address` and `server.port` on agents spans | Not set on agents spans. |
-| `gen_ai.agent.name` on agent, tool and `chat` spans | On `invoke_agent`, and on `invoke_workflow` when you set `RunConfig.workflow_name` (the value is the workflow name). On `execute_tool` from 1.5b0. |
+| `gen_ai.agent.name` on agent, tool and `chat` spans | On `invoke_agent`, and on `invoke_workflow` when you set `RunConfig.workflow_name`. From 1.5b0, also on `execute_tool`. |
 
-From 1.5b0, `execute_tool` spans also record `gen_ai.agent.name`, and
-`gen_ai.tool.call.id` when you use `openai-agents` 0.28.0 or newer.
+From 1.5b0, `execute_tool` spans also record `gen_ai.tool.call.id` when you use
+`openai-agents` 0.28.0 or newer.
 
 ### Content capture
 
