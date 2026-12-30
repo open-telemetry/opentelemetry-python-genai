@@ -13,21 +13,23 @@ conventions, and example queries for them, are in the
 [GenAI semantic conventions migration guide](https://github.com/open-telemetry/semantic-conventions-genai/pull/572).
 This guide does not repeat them.
 
-The changes below were observed by running the same program against the old and
-new packages. See [How these changes were checked](#how-these-changes-were-checked).
-
 > [!NOTE]
-> The GenAI semantic conventions are in development, so names can change again
-> between releases.
+> The GenAI semantic conventions are in development, and these libraries are in
+> beta, so names and APIs can change between releases.
 
 ## OpenAI
 
 ### Packages and imports
 
-| Before | After |
-| --- | --- |
-| `opentelemetry-instrumentation-openai-v2` | `opentelemetry-instrumentation-genai-openai` |
-| `opentelemetry.instrumentation.openai_v2` | `opentelemetry.instrumentation.genai.openai` |
+Replace `opentelemetry-instrumentation-openai-v2` with
+`opentelemetry-instrumentation-genai-openai`, and change the import:
+
+```python
+# before
+from opentelemetry.instrumentation.openai_v2 import OpenAIInstrumentor
+# after
+from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
+```
 
 The class keeps its name, `OpenAIInstrumentor`. The instrumentation scope name
 follows the import path, so queries that filter on the old scope name need the
@@ -42,12 +44,9 @@ The schema URL changes from `https://opentelemetry.io/schemas/1.30.0` (or
 
 | Area | Before | After |
 | --- | --- | --- |
-| Provider on spans | `gen_ai.system` | `gen_ai.provider.name`. The value for OpenAI is `openai` in both. |
 | Server address | Not set on `chat` spans | `server.address` and `server.port` are set on `chat` spans. `server.port` is left out when the port is 443, so calls to the default OpenAI HTTPS endpoint have `server.address` only. |
 | `error.type` value | `InternalServerError` | `openai.InternalServerError`. The value is prefixed with the module name. |
-| Response format | `gen_ai.openai.request.response_format` | `gen_ai.output.type` |
 | Streaming spans | No `gen_ai.response.finish_reasons` | `gen_ai.response.finish_reasons`, `gen_ai.request.stream` and `gen_ai.response.time_to_first_chunk` |
-| Log events | `gen_ai.system.message`, `gen_ai.user.message`, `gen_ai.assistant.message`, `gen_ai.tool.message` and `gen_ai.choice` | `gen_ai.client.inference.operation.details`, one per model call. It is emitted even when content capture is off, and then holds metadata only. |
 
 For OpenAI-compatible hosts such as Ollama, both versions set the provider to
 `openai`. Only the new version sets `server.address` and `server.port`, so use
@@ -65,25 +64,17 @@ instruments the following, which produced no spans before:
 | `client.chat.completions.parse()` | `chat <model>` with `gen_ai.output.type = json` |
 | `client.chat.completions.stream()` | `chat <model>` with `gen_ai.request.stream = true` |
 
-
 ### Content capture
 
 Content capture is off by default in `genai-openai`. `openai-v2` never put
-content on spans. It emitted the message events above on every call, with empty
-bodies unless `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` was exactly
-`true`.
+content on spans. It put content in log events, and only when
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` was `true`.
 
-In `genai-openai`, the variable accepts `NO_CONTENT` (the default), `SPAN_ONLY`,
-`EVENT_ONLY` and `SPAN_AND_EVENT`. Any other value, including `true` and
-`false`, logs a warning and uses `NO_CONTENT`. To get content on spans, set
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`.
-
-In the next release (`opentelemetry-util-genai` 1.5b0, not released at the time
-of writing), the variable is renamed to `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`
-and `OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK` becomes
-`OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`. The old names keep working as
-fallbacks and log a deprecation warning.
-
+`genai-openai` is configured with `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`.
+It accepts `NO_CONTENT` (the default), `SPAN_ONLY`, `EVENT_ONLY` and
+`SPAN_AND_EVENT`. Any other value, including `true` and `false`, logs a warning
+and uses `NO_CONTENT`. To get content on spans, set
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`.
 
 For chat completions, `gen_ai.system_instructions` is no longer set. System
 prompts appear as messages with the role `system` inside `gen_ai.input.messages`.
@@ -95,10 +86,15 @@ and on the event with `EVENT_ONLY` or `SPAN_AND_EVENT`.
 
 ### Packages and imports
 
-| Before | After |
-| --- | --- |
-| `opentelemetry-instrumentation-openai-agents-v2` | `opentelemetry-instrumentation-genai-openai-agents` |
-| `opentelemetry.instrumentation.openai_agents` | `opentelemetry.instrumentation.genai.openai_agents` |
+Replace `opentelemetry-instrumentation-openai-agents-v2` with
+`opentelemetry-instrumentation-genai-openai-agents`, and change the import:
+
+```python
+# before
+from opentelemetry.instrumentation.openai_agents import OpenAIAgentsInstrumentor
+# after
+from opentelemetry.instrumentation.genai.openai_agents import OpenAIAgentsInstrumentor
+```
 
 The class keeps its name, `OpenAIAgentsInstrumentor`. The instrumentation scope
 name follows the import path.
@@ -137,11 +133,10 @@ results by default (`SPAN_AND_EVENT`). `genai-openai-agents` defaults to
 
 | | Before | After |
 | --- | --- | --- |
-| Environment variable | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` |
 | Accepted values | `true` (same as `SPAN_AND_EVENT`), `false`, `SPAN_ONLY`, `SPAN_AND_EVENT`, `NO_CONTENT` | `NO_CONTENT`, `SPAN_ONLY`, `EVENT_ONLY`, `SPAN_AND_EVENT` |
 | Default | `SPAN_AND_EVENT` | `NO_CONTENT` |
 
-The rename in 1.5b0 is described in the OpenAI section above.
+The variable is `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`, as in the OpenAI section above.
 
 With `SPAN_ONLY`, values that used to be JSON strings are now structured values:
 
@@ -156,23 +151,3 @@ Input and output messages are set on the `chat` spans from `genai-openai`, not o
 the `invoke_agent` span. Tool arguments and results stay on the `execute_tool`
 span. `gen_ai.system_instructions` is no longer set when the agent uses chat
 completions. Instructions appear as a `system` message in `gen_ai.input.messages`.
-
-## How these changes were checked
-
-The same program ran against each stack, against a local fake OpenAI server: a
-direct chat completion, a chat completion with request options, streaming with and
-without usage, an async call, embeddings, a legacy completion, a Responses API
-call, a failing call, image and audio input, the `parse()` and `stream()` helpers,
-and an agent run with one tool call. Chat calls also ran against a local Ollama
-server (`llama3.1:8b`). Spans, metrics and log records were read from in-memory
-exporters.
-
-- Before: `openai-v2` 2.3b0 and `openai-agents-v2` 0.1.0.
-- After: `genai-openai` 1.4b0 and `genai-openai-agents` 1.4b0.
-- Both: `opentelemetry-util-genai` 1.4b0, `openai` 3.76.1, `openai-agents` 0.30.0,
-  Python 3.14. The span and metric names also matched on Python 3.13.
-- The old stack needed `wrapt` below 2.
-- The renamed content variable and `gen_ai.tool.call.id` were checked against the
-  `main` branch (1.5b0.dev).
-
-These checks did not use the real OpenAI API or Azure OpenAI.
