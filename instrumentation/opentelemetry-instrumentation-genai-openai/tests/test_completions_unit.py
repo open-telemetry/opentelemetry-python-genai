@@ -893,6 +893,10 @@ async def test_chat_custom_tool_calls(
     kwargs = {
         "model": DEFAULT_MODEL,
         "messages": messages,
+        "tools": [
+            {"type": "function", "function": {"name": "lookup"}},
+            {"type": "custom", "custom": {"name": "code_exec"}},
+        ],
         "stream": streaming,
     }
     if asynchronous:
@@ -927,11 +931,17 @@ async def test_chat_custom_tool_calls(
     (span,) = span_exporter.get_finished_spans()
     inputs = GenAIAttributes.GEN_AI_INPUT_MESSAGES
     outputs = GenAIAttributes.GEN_AI_OUTPUT_MESSAGES
+    definitions = GenAIAttributes.GEN_AI_TOOL_DEFINITIONS
     if content_mode[1] == "no_content":
         assert inputs not in span.attributes
         assert outputs not in span.attributes
+        assert definitions not in span.attributes
         return
 
+    assert span.attributes[definitions] == (
+        {"type": "function", "name": "lookup"},
+        {"type": "custom", "name": "code_exec"},
+    )
     (part,) = span.attributes[inputs][0]["parts"]
     assert part == {
         "type": "tool_call",
