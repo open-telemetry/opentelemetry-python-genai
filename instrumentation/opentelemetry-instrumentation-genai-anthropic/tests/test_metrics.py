@@ -3,6 +3,8 @@
 
 """Metric-recording tests for the Anthropic instrumentation."""
 
+import json
+
 import pytest
 
 try:
@@ -21,7 +23,7 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 
-from ._sse_transport import CHUNKS, sse
+from ._sse_transport import MODEL as _STREAM_MODEL
 
 MODEL = "claude-sonnet-5-5"
 MESSAGES = [{"role": "user", "content": "Say hello in one word."}]
@@ -106,6 +108,120 @@ _requires_iterations = pytest.mark.skipif(
 )
 
 
+def _beta_sse(event: str, data: dict) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+_ORDINARY_USAGE = {
+    "input_tokens": 10,
+    "output_tokens": 20,
+    "cache_creation_input_tokens": 15,
+    "cache_read_input_tokens": 5,
+}
+_COMPACTION_ITERATION = {
+    "type": "compaction",
+    "input_tokens": 7,
+    "output_tokens": 4,
+    "cache_creation_input_tokens": 2,
+    "cache_read_input_tokens": 3,
+}
+
+
+def _single_compaction_usage() -> dict:
+    """Top-level usage plus one compaction iteration and its message row."""
+    return {
+        **_ORDINARY_USAGE,
+        "iterations": [
+            _COMPACTION_ITERATION,
+            {**_ORDINARY_USAGE, "type": "message"},
+        ],
+    }
+
+
+def _beta_stream_body(usage: dict, repeats: int = 2) -> bytes:
+    """Stream whose two ``message_delta`` events both repeat the same
+    cumulative ``usage``; ``repeats`` sets how many times it is sent."""
+    chunk = _beta_sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": usage,
+        },
+    )
+    return b"".join(
+        [
+            _beta_sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": _STREAM_MODEL,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                    },
+                },
+            ),
+            _beta_sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            *[chunk] * repeats,
+            _beta_sse("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
+def _beta_stream_transport(body: bytes, client_cls):
+    return client_cls(
+        transport=_http_lib.MockTransport(
+            lambda _: _http_lib.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=body,
+            )
+        )
+    )
+
+
+def _assert_usage(
+    span,
+    metric_reader,
+    expected: dict[tuple[str, str], int],
+    absent: tuple[str, ...] = (),
+) -> None:
+    """Assert exact span attributes and usage metric points.
+
+    ``expected`` maps ``(attribute, metric suffix)`` to the total.
+    """
+    metrics = _metrics_by_name(metric_reader)
+    for attribute in absent:
+        assert attribute not in span.attributes
+    for (attribute, suffix), total in expected.items():
+        value = span.attributes[attribute]
+        assert type(value) is int
+        assert value == total, attribute
+        metric = metrics[f"gen_ai.client.inference.usage.{suffix}"]
+        (point,) = metric.data.data_points
+        assert type(point.value) is int
+        assert point.value == total, metric.name
+    if absent:
+        assert not {
+            name
+            for name in metrics
+            if name.startswith("gen_ai.client.inference.usage.cache_")
+        }
+
+
 @_requires_iterations
 def test_beta_compaction_without_cache_fields(
     span_exporter: InMemorySpanExporter,
@@ -160,48 +276,86 @@ def test_beta_compaction_without_cache_fields(
 
 @_requires_iterations
 @pytest.mark.asyncio()
+async def test_async_beta_compaction_without_cache_fields(
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_no_content: AnthropicInstrumentor,
+) -> None:
+    usage = {
+        "input_tokens": 23000,
+        "output_tokens": 1000,
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 180000,
+                "output_tokens": 3500,
+            },
+            {"type": "message", "input_tokens": 23000, "output_tokens": 1000},
+        ],
+    }
+    body = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": [{"type": "text", "text": "Hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": usage,
+    }
+    transport = _http_lib.MockTransport(
+        lambda _: _http_lib.Response(200, json=body)
+    )
+    async with AsyncAnthropic(
+        api_key="test_anthropic_api_key",
+        http_client=_http_lib.AsyncClient(transport=transport),
+    ) as client:
+        message = await client.beta.messages.create(
+            model=MODEL, messages=MESSAGES, max_tokens=8192
+        )
+
+    assert message.id == "msg_1"
+    (span,) = span_exporter.get_finished_spans()
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 203000,
+            (
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS,
+                "output_tokens",
+            ): 4500,
+        },
+        absent=(
+            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+            _CACHE_WRITE,
+        ),
+    )
+
+
+@_requires_iterations
+@pytest.mark.asyncio()
 async def test_beta_stream_counts_compactions_once(
     span_exporter: InMemorySpanExporter,
     metric_reader: InMemoryMetricReader,
     instrument_no_content: AnthropicInstrumentor,
 ) -> None:
-    ordinary = {
-        "input_tokens": 10,
-        "output_tokens": 20,
-        "cache_creation_input_tokens": 15,
-        "cache_read_input_tokens": 5,
-    }
-    compact = {
-        "type": "compaction",
-        "input_tokens": 7,
-        "output_tokens": 4,
-        "cache_creation_input_tokens": 2,
-        "cache_read_input_tokens": 3,
-    }
-    delta = sse(
-        "message_delta",
+    body = _beta_stream_body(
         {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-            "usage": {
-                **ordinary,
-                "iterations": [
-                    compact,
-                    {**compact, "input_tokens": 9},
-                    {"type": "message", **ordinary},
-                ],
-            },
-        },
-    )
-    body = b"".join([*CHUNKS[:-2], delta, delta, CHUNKS[-1]])
-    transport = _http_lib.MockTransport(
-        lambda _: _http_lib.Response(
-            200, headers={"content-type": "text/event-stream"}, content=body
-        )
+            **_ORDINARY_USAGE,
+            "iterations": [
+                _COMPACTION_ITERATION,
+                {**_COMPACTION_ITERATION, "input_tokens": 9},
+                {**_ORDINARY_USAGE, "type": "message"},
+            ],
+        }
     )
     async with AsyncAnthropic(
         api_key="test_anthropic_api_key",
-        http_client=_http_lib.AsyncClient(transport=transport),
+        http_client=_beta_stream_transport(body, _http_lib.AsyncClient),
     ) as client:
         async with client.beta.messages.stream(
             model=MODEL, messages=MESSAGES, max_tokens=8192
@@ -209,20 +363,134 @@ async def test_beta_stream_counts_compactions_once(
             await stream.get_final_message()
 
     (span,) = span_exporter.get_finished_spans()
-    metrics = _metrics_by_name(metric_reader)
-    for key, suffix, expected in (
-        (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, "input_tokens", 56),
-        (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens", 28),
-        (
-            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
-            "cache_read.input_tokens",
-            11,
-        ),
-        (_CACHE_WRITE, "cache_write.input_tokens", 19),
-    ):
-        assert type(span.attributes[key]) is int
-        assert span.attributes[key] == expected
-        metric = metrics[f"gen_ai.client.inference.usage.{suffix}"]
-        (point,) = metric.data.data_points
-        assert type(point.value) is int
-        assert point.value == expected
+    # Top-level usage already includes the ``message`` iteration but not the
+    # compactions: 30 + (7 + 2 + 3) + (9 + 2 + 3) = 56.
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 56,
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens"): 28,
+            (
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                "cache_read.input_tokens",
+            ): 11,
+            (_CACHE_WRITE, "cache_write.input_tokens"): 19,
+        },
+    )
+
+
+@_requires_iterations
+def test_sync_beta_stream_counts_compactions_once(
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_no_content: AnthropicInstrumentor,
+) -> None:
+    """Sync ``beta.messages.stream`` and ``get_final_message`` reach the
+    extractor through the SDK snapshot, a different path from raw events."""
+    body = _beta_stream_body(_single_compaction_usage())
+    with Anthropic(
+        api_key="test_anthropic_api_key",
+        http_client=_beta_stream_transport(body, _http_lib.Client),
+    ) as client:
+        with client.beta.messages.stream(
+            model=MODEL, messages=MESSAGES, max_tokens=8192
+        ) as stream:
+            final = stream.get_final_message()
+
+    assert final.id == "msg_1"
+    (span,) = span_exporter.get_finished_spans()
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 42,
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens"): 24,
+            (
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                "cache_read.input_tokens",
+            ): 8,
+            (_CACHE_WRITE, "cache_write.input_tokens"): 17,
+        },
+    )
+
+
+@_requires_iterations
+def test_sync_beta_create_stream_counts_compactions_once(
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_no_content: AnthropicInstrumentor,
+) -> None:
+    """Raw ``create(stream=True)`` events drive the SDK accumulation path, not
+    the ``messages.stream`` helper's snapshot."""
+    body = _beta_stream_body(_single_compaction_usage())
+    with Anthropic(
+        api_key="test_anthropic_api_key",
+        http_client=_beta_stream_transport(body, _http_lib.Client),
+    ) as client:
+        with client.beta.messages.create(
+            model=MODEL, messages=MESSAGES, max_tokens=8192, stream=True
+        ) as stream:
+            events = list(stream)
+
+    assert [event.type for event in events].count("message_delta") == 2
+    (span,) = span_exporter.get_finished_spans()
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 42,
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens"): 24,
+            (
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                "cache_read.input_tokens",
+            ): 8,
+            (_CACHE_WRITE, "cache_write.input_tokens"): 17,
+        },
+    )
+
+
+@_requires_iterations
+@pytest.mark.asyncio()
+async def test_async_beta_create_stream_counts_compactions_once(
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    instrument_no_content: AnthropicInstrumentor,
+) -> None:
+    body = _beta_stream_body(_single_compaction_usage())
+    async with AsyncAnthropic(
+        api_key="test_anthropic_api_key",
+        http_client=_beta_stream_transport(body, _http_lib.AsyncClient),
+    ) as client:
+        async with await client.beta.messages.create(
+            model=MODEL, messages=MESSAGES, max_tokens=8192, stream=True
+        ) as stream:
+            events = [event async for event in stream]
+
+    assert [event.type for event in events].count("message_delta") == 2
+    (span,) = span_exporter.get_finished_spans()
+    _assert_usage(
+        span,
+        metric_reader,
+        {
+            (
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS,
+                "input_tokens",
+            ): 42,
+            (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens"): 24,
+            (
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                "cache_read.input_tokens",
+            ): 8,
+            (_CACHE_WRITE, "cache_write.input_tokens"): 17,
+        },
+    )
