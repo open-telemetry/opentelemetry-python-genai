@@ -13,6 +13,7 @@ from langchain_core.tools import tool
 
 pytest.importorskip("langgraph")
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import ParentCommand
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
@@ -189,6 +190,25 @@ async def test_parent_command_does_not_fail_agent_span(
     assert graph.get_state(config).values == {"answer": "handed off"}
     # Older LangGraph releases report the handing-off agent twice.
     _assert_spans_not_failed(span_exporter, "invoke_agent helper", 1, 2)
+
+
+@pytest.mark.asyncio
+@_MODES
+async def test_parent_command_without_parent_fails_workflow_span(
+    mode: str, span_exporter, instrument_langchain
+) -> None:
+    def hand_off(_: _State) -> Command:
+        return Command(graph=Command.PARENT, update={"answer": "handed off"})
+
+    graph = _single_node_graph(hand_off)
+
+    with pytest.raises(ParentCommand):
+        await _run(graph, {"answer": ""}, mode, {})
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "invoke_workflow LangGraph"
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "ParentCommand"
 
 
 def test_real_tool_error_still_fails_tool_span(

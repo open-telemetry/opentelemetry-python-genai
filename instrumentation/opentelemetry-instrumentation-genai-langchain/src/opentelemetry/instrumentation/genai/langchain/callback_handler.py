@@ -431,18 +431,23 @@ def _apply_token_details(
     return token_details
 
 
-def _control_flow_errors() -> tuple[type[BaseException], ...]:
-    """LangGraph signals that reach the error callbacks but are not failures."""
+def _control_flow_errors() -> tuple[
+    tuple[type[BaseException], ...], tuple[type[BaseException], ...]
+]:
+    """LangGraph signals that reach the error callbacks but are not failures.
+
+    Returns all of them, and the handoff to a parent graph on its own.
+    """
     try:
-        from langgraph.errors import GraphBubbleUp
+        from langgraph.errors import GraphBubbleUp, ParentCommand
     except ImportError:  # LangGraph is optional
-        return ()
+        return (), ()
     # interrupt() and Command(graph=Command.PARENT) travel as exceptions.
     # So does a drained run (GraphDrained), which can be resumed.
-    return (GraphBubbleUp,)
+    return (GraphBubbleUp,), (ParentCommand,)
 
 
-_CONTROL_FLOW_ERRORS = _control_flow_errors()
+_CONTROL_FLOW_ERRORS, _PARENT_COMMAND_ERRORS = _control_flow_errors()
 
 
 class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
@@ -656,7 +661,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             self._invocation_manager.delete_invocation_state(run_id)
             return
 
-        if isinstance(error, _CONTROL_FLOW_ERRORS):
+        # With no parent run, nothing takes the handoff and the call fails.
+        unhandled_handoff = parent_run_id is None and isinstance(
+            error, _PARENT_COMMAND_ERRORS
+        )
+        if isinstance(error, _CONTROL_FLOW_ERRORS) and not unhandled_handoff:
             invocation.stop()
         else:
             invocation.fail(error)
