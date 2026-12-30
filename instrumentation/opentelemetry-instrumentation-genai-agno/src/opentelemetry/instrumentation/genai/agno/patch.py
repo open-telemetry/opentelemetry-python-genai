@@ -1959,7 +1959,7 @@ _DEFAULT_SCHEME_PORTS: dict[str, int] = {
 
 
 def _parse_endpoint_url(
-    raw_url: Any, *, embedding: bool = False, ollama_host: bool = False
+    raw_url: Any, *, ollama_host: bool = False
 ) -> tuple[str | None, int | None]:
     if raw_url is None or not (
         isinstance(raw_url, str) or hasattr(raw_url, "host")
@@ -1979,13 +1979,6 @@ def _parse_endpoint_url(
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme in _DEFAULT_SCHEME_PORTS and parsed.hostname:
             port = safe_int(parsed.port)
-            if embedding:
-                return (
-                    parsed.hostname,
-                    port
-                    if port is not None
-                    else _DEFAULT_SCHEME_PORTS[parsed.scheme],
-                )
             if port == _DEFAULT_SCHEME_PORTS[parsed.scheme]:
                 port = None
             return parsed.hostname, port
@@ -2055,8 +2048,10 @@ def _resolve_endpoint(
     *,
     embedding: bool = False,
 ) -> tuple[str | None, int | None]:
-    parse = functools.partial(_parse_endpoint_url, embedding=embedding)
-    ollama = embedding and type(instance).__name__ == "OllamaEmbedder"
+    parse = _parse_endpoint_url
+    ollama = embedding and any(
+        cls.__name__ == "OllamaEmbedder" for cls in type(instance).__mro__
+    )
     if client is not None:
         addr, port = parse(_extract_client_base_url(client))
         if addr is not None:

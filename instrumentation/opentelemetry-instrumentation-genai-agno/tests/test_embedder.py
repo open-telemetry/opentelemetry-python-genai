@@ -920,21 +920,24 @@ def test_embedder_server_address_from_client(
     assert _duration_endpoints(metric_reader) == set(expected)
 
 
+@pytest.mark.parametrize("base_url", [None, "https://api.openai.com:443/v1"])
 def test_embedder_server_address_default_openai_endpoint(
+    base_url,
     instrument_agno,
     span_exporter,
     metric_reader,
     monkeypatch,
 ) -> None:
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    embedder = OpenAIEmbedder(openai_client=_openai_client())
+    client = _openai_client(base_url=base_url)
+    embedder = OpenAIEmbedder(openai_client=client)
 
     embedder.get_embedding("text")
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[SERVER_ADDRESS] == "api.openai.com"
-    assert span.attributes[SERVER_PORT] == 443
-    assert _duration_endpoints(metric_reader) == {("api.openai.com", 443)}
+    assert SERVER_PORT not in span.attributes
+    assert _duration_endpoints(metric_reader) == {("api.openai.com", None)}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1098,7 +1101,11 @@ def test_ollama_embedder_server_address(
             "ollama_client": ollama.Client(**proxy),
             "async_client": ollama.AsyncClient(**proxy),
         }
-    embedder = OllamaEmbedder(
+
+    class CustomOllamaEmbedder(OllamaEmbedder):
+        pass
+
+    embedder = CustomOllamaEmbedder(
         host="https://unused.example.com", dimensions=2, **options
     )
 
