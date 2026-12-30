@@ -1785,6 +1785,36 @@ async def test_chat_request_service_tier(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["invoke", "stream"])
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        ({"max_output_tokens": 123}, 123),
+        ({"max_tokens": 50, "max_output_tokens": 123}, 50),
+        ({"max_completion_tokens": 75, "max_output_tokens": 123}, 75),
+    ],
+)
+async def test_chat_request_max_output_tokens(
+    bound: dict[str, int],
+    expected: int,
+    stream: bool,
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="hello")]).bind(**bound)
+    if stream and asynchronous:
+        assert [chunk async for chunk in model.astream("Hello")]
+    elif stream:
+        assert list(model.stream("Hello"))
+    else:
+        await invoke(model, "Hello", asynchronous)
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_REQUEST_MAX_TOKENS] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["invoke", "stream"])
 @pytest.mark.parametrize("stop", ["END", ["END"]], ids=["string", "list"])
 async def test_chat_request_stop_sequences(
     stop: str | list[str],

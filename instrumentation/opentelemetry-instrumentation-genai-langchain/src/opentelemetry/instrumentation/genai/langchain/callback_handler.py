@@ -779,11 +779,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             seed = params.get("seed")
             request_service_tier = _request_service_tier(params)
             temperature = params.get("temperature")
-            max_tokens = (
-                params.get("max_completion_tokens")
-                if params.get("max_completion_tokens") is not None
-                else params.get("max_tokens")
-            )
+            max_tokens = params.get("max_completion_tokens")
+            if max_tokens is None:
+                max_tokens = params.get("max_tokens")
+            if max_tokens is None:
+                max_tokens = params.get("max_output_tokens")
 
         provider = normalize_provider(metadata) or "unknown"
         if metadata is not None:
