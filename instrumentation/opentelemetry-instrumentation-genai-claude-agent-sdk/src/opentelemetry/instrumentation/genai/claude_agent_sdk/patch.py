@@ -192,7 +192,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._set_conversation_id(session_id)
 
     def _handle_assistant(self, chunk: AssistantMessage) -> None:
-        message_id = getattr(chunk, "message_id", None)
+        message_id = chunk.message_id if _ASSISTANT_HAS_MESSAGE_ID else None
         if isinstance(message_id, str) and message_id:
             self._self_message_ids.add(message_id)
         else:
