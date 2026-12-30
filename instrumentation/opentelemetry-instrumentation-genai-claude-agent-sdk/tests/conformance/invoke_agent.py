@@ -15,6 +15,7 @@ from .._replay import (
     assistant,
     result,
     tool_result,
+    with_message_id,
 )
 
 STREAM = [
@@ -82,12 +83,22 @@ STREAM = [
 ]
 
 
+def _replay_stream() -> list[dict[str, object]]:
+    ids = iter(("msg-1", "msg-2", "msg-3", "msg-4"))
+    return [
+        with_message_id(item, next(ids))
+        if item.get("type") == "assistant"
+        else item
+        for item in STREAM
+    ]
+
+
 async def _run_turn() -> None:
     options = ClaudeAgentOptions(model="claude-sonnet-4-5")
     async for _ in claude_agent_sdk.query(
         prompt="Read /tmp/a.txt and summarise it",
         options=options,
-        transport=ReplayTransport(STREAM),
+        transport=ReplayTransport(_replay_stream()),
     ):
         pass
 

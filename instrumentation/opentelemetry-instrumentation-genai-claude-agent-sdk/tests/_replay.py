@@ -64,6 +64,18 @@ def assistant(
     }
 
 
+def with_message_id(
+    payload: dict[str, Any], message_id: str | None
+) -> dict[str, Any]:
+    """Return a copy of an assistant replay payload with an updated message id."""
+    updated = {**payload, "message": dict(payload["message"])}
+    if message_id is None:
+        updated["message"].pop("id", None)
+    else:
+        updated["message"]["id"] = message_id
+    return updated
+
+
 def tool_result(
     tool_use_id: str,
     content: str = "hello",

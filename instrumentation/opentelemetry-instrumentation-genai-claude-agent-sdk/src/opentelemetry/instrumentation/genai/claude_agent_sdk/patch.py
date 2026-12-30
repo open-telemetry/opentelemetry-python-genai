@@ -143,6 +143,11 @@ def _native_tracing_enabled(options: ClaudeAgentOptions | None) -> bool:
     )
 
 
+_ASSISTANT_HAS_MESSAGE_ID = "message_id" in getattr(
+    AssistantMessage, "__dataclass_fields__", {}
+)
+
+
 class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
     def __init__(
         self,
@@ -155,6 +160,9 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self._self_result_usage: dict[str, Any] | None = None
         self._self_result_error: Error | None = None
         self._self_sdk_session_seen = False
+        self._self_tool_call_ids: set[str] = set()
+        self._self_message_ids: set[str] = set()
+        self._self_missing_message_id = False
 
     def _process_chunk(self, chunk: Message) -> None:
         # Sub-agent messages are skipped until sub-agents get their own spans.
@@ -184,6 +192,11 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._set_conversation_id(session_id)
 
     def _handle_assistant(self, chunk: AssistantMessage) -> None:
+        message_id = getattr(chunk, "message_id", None)
+        if isinstance(message_id, str) and message_id:
+            self._self_message_ids.add(message_id)
+        else:
+            self._self_missing_message_id = True
         parts: list[MessagePart] = []
         for block in chunk.content:
             if isinstance(block, TextBlock) and block.text:
@@ -193,6 +206,8 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
                 if self._self_invocation.should_capture_content:
                     parts.append(ReasoningPart(content=block.thinking))
             elif isinstance(block, ToolUseBlock):
+                if block.id:
+                    self._self_tool_call_ids.add(block.id)
                 if self._self_invocation.should_capture_content:
                     parts.append(
                         ToolCallRequestPart(
@@ -283,9 +298,15 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._self_invocation.output_messages = self._self_outputs
             self._self_outputs = []
 
+    def _apply_call_counts(self) -> None:
+        self._self_invocation.tool_calls = len(self._self_tool_call_ids)
+        if _ASSISTANT_HAS_MESSAGE_ID and not self._self_missing_message_id:
+            self._self_invocation.inference_calls = len(self._self_message_ids)
+
     def _on_stream_end(self) -> None:
         self._apply_usage()
         self._apply_output()
+        self._apply_call_counts()
         if self._self_result_error is not None:
             self._self_invocation.fail(self._self_result_error)
         else:
@@ -294,6 +315,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
     def _on_stream_error(self, error: BaseException) -> None:
         self._apply_usage()
         self._apply_output()
+        self._apply_call_counts()
         self._self_invocation.fail(error)
 
 
