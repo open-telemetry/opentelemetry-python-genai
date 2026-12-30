@@ -148,6 +148,12 @@ def _model_usage_input_tokens(usage: ModelUsage) -> int:
     )
 
 
+def _add_tokens(total: int | None, tokens: int | None) -> int | None:
+    if tokens is None:
+        return total
+    return (total or 0) + tokens
+
+
 def _token_totals(
     model_usage: dict[str, ModelUsage] | None,
     turn_input_tokens: int | None,
@@ -167,7 +173,8 @@ def _token_totals(
     types. An earlier run's baseline is never visible here, so the difference
     cannot be taken; such a run sums per-turn usage instead, which is this
     run's own spend but excludes subagent calls. A conversation reset zeroes
-    ``modelUsage`` mid-run, so a run with one sums per-turn usage too.
+    ``modelUsage`` mid-run, so the caller takes these totals once per
+    conversation and adds them up.
     """
     if model_usage and not use_turn_totals:
         return (
@@ -317,6 +324,9 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         self._self_turn_output_tokens: int | None = None
         self._self_model_usage: dict[str, ModelUsage] | None = None
         self._self_use_turn_totals = carries_prior_totals
+        # Totals of the conversations a reset has already closed.
+        self._self_closed_input_tokens: int | None = None
+        self._self_closed_output_tokens: int | None = None
         self._self_result_error: Error | None = None
         self._self_sdk_session_seen = False
 
@@ -333,7 +343,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
         elif isinstance(chunk, SystemMessage):
             self._handle_system(chunk)
         elif isinstance(chunk, ConversationResetMessage):
-            self._self_use_turn_totals = True
+            self._close_conversation()
 
     def _set_conversation_id(self, session_id: str) -> None:
         # The first SDK session id wins; the init message and the result agree.
@@ -454,13 +464,33 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
                 message=error_type, type=error_type
             )
 
-    def _apply_usage(self) -> None:
+    def _run_totals(self) -> tuple[int | None, int | None]:
+        """Closed conversations plus the current one."""
         input_tokens, output_tokens = _token_totals(
             self._self_model_usage,
             self._self_turn_input_tokens,
             self._self_turn_output_tokens,
             self._self_use_turn_totals,
         )
+        return (
+            _add_tokens(self._self_closed_input_tokens, input_tokens),
+            _add_tokens(self._self_closed_output_tokens, output_tokens),
+        )
+
+    def _close_conversation(self) -> None:
+        """Keep the totals so far; a reset starts ``modelUsage`` from zero."""
+        (
+            self._self_closed_input_tokens,
+            self._self_closed_output_tokens,
+        ) = self._run_totals()
+        self._self_turn_input_tokens = None
+        self._self_turn_output_tokens = None
+        self._self_model_usage = None
+        # Totals inherited from a resumed session are zeroed as well.
+        self._self_use_turn_totals = False
+
+    def _apply_usage(self) -> None:
+        input_tokens, output_tokens = self._run_totals()
         if input_tokens is not None:
             self._self_invocation.input_tokens = input_tokens
         if output_tokens is not None:

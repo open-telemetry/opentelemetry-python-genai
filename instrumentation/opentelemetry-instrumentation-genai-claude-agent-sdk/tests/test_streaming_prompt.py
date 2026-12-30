@@ -317,28 +317,42 @@ def test_result_without_model_usage_falls_back_to_turn_totals(
     not _reports_conversation_reset(),
     reason="this claude-agent-sdk release does not report conversation resets",
 )
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param(None, (850, 122), id="new-session"),
+        pytest.param(
+            ClaudeAgentOptions(resume="session-1"),
+            (470, 82),
+            id="resumed-session",
+        ),
+    ],
+)
 def test_a_conversation_reset_keeps_earlier_usage(
-    span_exporter, capture
+    span_exporter, capture, options, expected
 ) -> None:
-    """A reset zeroes modelUsage, so the per-turn sums cover the whole run."""
+    """A reset zeroes modelUsage; the closed and current totals add up."""
     messages = [
         _message(),
-        result(usage=(120, 20), model_usage=model_usage(120, 20)),
+        result(usage=(120, 20), model_usage=model_usage(500, 60)),
         {
             "type": "conversation_reset",
             "new_conversation_id": "conversation-2",
             "uuid": "reset-1",
             "session_id": "session-1",
         },
-        result(usage=(230, 42), model_usage=model_usage(230, 42)),
+        result(usage=(100, 12), model_usage=model_usage(150, 22)),
+        result(usage=(130, 30), model_usage=model_usage(350, 62)),
     ]
     run_prompts(
-        messages, [prompt("Read /tmp/a.txt"), prompt("Now summarize it")]
+        messages,
+        [prompt("Read /tmp/a.txt"), prompt("Now summarize it")],
+        options=options,
     )
 
     span = agent_spans(span_exporter)[0]
-    assert span.attributes["gen_ai.usage.input_tokens"] == 350
-    assert span.attributes["gen_ai.usage.output_tokens"] == 62
+    assert span.attributes["gen_ai.usage.input_tokens"] == expected[0]
+    assert span.attributes["gen_ai.usage.output_tokens"] == expected[1]
 
 
 def test_inputs_are_recorded_as_prompts_are_consumed(span_exporter, capture):
