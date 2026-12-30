@@ -475,9 +475,9 @@ class MemoryRecord(_AnyValueMapping):
 
     _SANITIZE: ClassVar[frozenset[str]] = frozenset({"content", "metadata"})
 
-    content: Any = None
+    content: AnyValue = None
     id: str | None = None
-    metadata: Mapping[str, Any] | None = None
+    metadata: Mapping[str, AnyValue] | None = None
     score: float | None = None
 
 

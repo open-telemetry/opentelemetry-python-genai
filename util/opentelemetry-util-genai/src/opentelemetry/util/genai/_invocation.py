@@ -10,13 +10,14 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import Token
 from dataclasses import dataclass, field, fields
 from types import TracebackType
-from typing import Any, ClassVar, Final, Self, TypeAlias, cast
+from typing import Any, ClassVar, Final, Self, TypeAlias, TypeVar, cast
 
 from opentelemetry.context import (
     Context,
     attach,
     detach,
     get_current,
+    get_value,
     set_value,
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
@@ -65,6 +66,7 @@ _GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 ContextToken: TypeAlias = Token[Context]
+_ContextDataT = TypeVar("_ContextDataT", bound="ContextData")
 
 __all__ = [
     "_GEN_AI_RESPONSE_CACHED",
@@ -397,6 +399,31 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
     def _get_attributes(self) -> dict[str, AttributeValue]:  # pylint: disable=no-self-use
         """Return typed attributes for span/event recording."""
         return {}
+
+    def _get_content_attributes_for_span(self) -> dict[str, AttributeValue]:  # pylint: disable=no-self-use
+        """Return span-only content attributes for this invocation."""
+        return {}
+
+    def _apply_finish_with_context(
+        self,
+        data: _ContextDataT,
+        enrich: Callable[[_ContextDataT], None],
+        error: Error | None = None,
+    ) -> None:
+        """Finalize an invocation that enriches its typed data from context."""
+        if error is not None:
+            self._apply_error_attributes(error)
+        if self._context_key is not None:
+            ctx_data = get_value(self._context_key, context=self._span_context)
+            if isinstance(ctx_data, type(data)):
+                enrich(ctx_data)
+        data.attributes = self.attributes
+        data.metric_attributes = self.metric_attributes
+        attributes = self._get_attributes()
+        attributes.update(self._get_content_attributes_for_span())
+        attributes.update(self.attributes)
+        self.span.set_attributes(attributes)
+        self._record_client_metrics()
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         """Return low-cardinality attributes for metric recording."""

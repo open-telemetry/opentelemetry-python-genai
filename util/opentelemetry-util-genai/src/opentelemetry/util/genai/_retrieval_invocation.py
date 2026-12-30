@@ -289,20 +289,9 @@ class RetrievalInvocation(GenAIInvocation):
         return {k: v for k, v in optional_attrs if v is not None}
 
     def _apply_finish(self, error: Error | None = None) -> None:
-        if error is not None:
-            self._apply_error_attributes(error)
-        ctx_data = get_value(
-            CLIENT_RETRIEVAL_CONTEXT_KEY, context=self._span_context
+        self._apply_finish_with_context(
+            self._data, self._enrich_from_context, error
         )
-        if isinstance(ctx_data, RetrievalData):
-            self._enrich_from_context(ctx_data)
-        self._data.attributes = self.attributes
-        self._data.metric_attributes = self.metric_attributes
-        attributes = self._get_attributes()
-        attributes.update(self._get_content_attributes_for_span())
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
-        self._record_client_metrics()
 
 
 class SuppressedRetrievalInvocation(RetrievalInvocation):

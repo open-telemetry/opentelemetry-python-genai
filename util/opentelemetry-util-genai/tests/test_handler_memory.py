@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from collections import UserList
 from unittest.mock import patch
 
 from opentelemetry.sdk.logs import LoggerProvider
@@ -350,4 +351,25 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         self.assertEqual(
             [dict(r) for r in attrs_prec["gen_ai.memory.records"]],
             [{"id": "outer-1", "content": "outer memory"}],
+        )
+
+    def test_non_list_record_sequence_serializes_as_array(self) -> None:
+        records = UserList([MemoryRecord(id="rec-1", content="likes coffee")])
+        with patch(
+            "opentelemetry.util.genai.handler.get_content_capturing_mode",
+            return_value=ContentCapturingMode.SPAN_ONLY,
+        ):
+            handler = TelemetryHandler(
+                tracer_provider=self.tracer_provider,
+                meter_provider=self.meter_provider,
+            )
+            inv = handler.memory("search_memory", records=records)
+            inv.stop()
+
+        attrs = self.span_exporter.get_finished_spans()[0].attributes
+        serialized = attrs["gen_ai.memory.records"]
+        self.assertIsInstance(serialized, tuple)
+        self.assertEqual(
+            [dict(r) for r in serialized],
+            [{"id": "rec-1", "content": "likes coffee"}],
         )
