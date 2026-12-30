@@ -62,6 +62,8 @@ scenarios:
           count: 1
           attributes:
             gen_ai.request.stream: true
+            gen_ai.prompt.name: capital_chat
+            gen_ai.prompt.version: v1
             gen_ai.request.service_tier: auto
             gen_ai.response.service_tier: default
     metrics:
@@ -122,6 +124,8 @@ scenarios:
           count: 1
           attributes:
             gen_ai.request.stream: true
+            gen_ai.prompt.name: capital_text
+            gen_ai.prompt.version: v2
     metrics:
       - gen_ai.client.inference.duration
       - gen_ai.client.inference.operation.input_tokens
