@@ -67,11 +67,15 @@ from opentelemetry.trace import StatusCode
 
 from ._malformed_tool_input import (
     MALFORMED_RESPONSE,
+    MALFORMED_SERVER_TOOLS_RESPONSE,
+    MALFORMED_THEN_CUT_RESPONSE,
     MALFORMED_THEN_MCP_RESPONSE,
     MALFORMED_TOOL_INPUT_REQUEST,
     NEXT_RESPONSE,
     NULL_DELTA_RESPONSE,
+    assert_arguments_recorded,
     assert_malformed_and_next_recorded,
+    assert_malformed_server_tools_recorded,
     assert_mcp_block_recorded,
     client_serving,
     requires_mcp_blocks,
@@ -5008,3 +5012,29 @@ def test_sync_messages_create_null_delta_reaches_the_caller(
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == MESSAGE_ID
     assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@requires_mcp_blocks
+def test_sync_messages_create_malformed_server_tool_input_is_recorded_raw(
+    span_exporter, instrument_with_content, monkeypatch
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    client = client_serving(MALFORMED_SERVER_TOOLS_RESPONSE)
+    list(client.beta.messages.create(**MALFORMED_TOOL_INPUT_REQUEST))
+
+    assert_malformed_server_tools_recorded(span_exporter)
+
+
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+def test_sync_messages_create_malformed_tool_input_in_cut_off_response(
+    span_exporter, instrument_with_content, monkeypatch, beta
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    client = client_serving(MALFORMED_THEN_CUT_RESPONSE)
+    api = client.beta.messages if beta else client.messages
+    list(api.create(**MALFORMED_TOOL_INPUT_REQUEST))
+
+    assert_arguments_recorded(
+        span_exporter,
+        {"malformed": '{"note": "a",}', "cut": '{"note": '},
+    )

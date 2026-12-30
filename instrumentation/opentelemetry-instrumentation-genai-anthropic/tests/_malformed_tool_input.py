@@ -113,6 +113,24 @@ MALFORMED_THEN_MCP_RESPONSE = _response(
         server_name="notes",
     ),
 )
+MALFORMED_SERVER_TOOLS_RESPONSE = _response(
+    7,
+    _tool_use(
+        0,
+        "mcp",
+        '{"note": "a"',
+        ",}",
+        type="mcp_tool_use",
+        server_name="notes",
+    ),
+    _tool_use(1, "web_search", '{"query": "a"', ",}", type="server_tool_use"),
+)
+# Ends inside the second block, before the message has a stop reason.
+MALFORMED_THEN_CUT_RESPONSE = [
+    MESSAGE_START,
+    *_tool_use(0, "malformed", '{"note": "a"', ",}"),
+    *_tool_use(1, "cut", '{"note": ')[:-1],
+]
 NULL_DELTA_RESPONSE = _response(
     7,
     [
@@ -169,7 +187,7 @@ def _assert_recorded(
     span: ReadableSpan,
     with_content: bool,
     output_tokens: int,
-    arguments: dict[str, dict[str, str]],
+    arguments: dict[str, dict[str, str] | str],
 ) -> None:
     assert span.attributes is not None
     assert span.attributes[GenAI.GEN_AI_RESPONSE_ID] == MESSAGE_ID
@@ -198,7 +216,10 @@ def assert_malformed_and_next_recorded(
         malformed,
         with_content,
         7,
-        {"malformed": {"note": "a"}, "sibling": {"note": "b"}},
+        {
+            "malformed": '{"note": "a",}, "extra": 1}',
+            "sibling": {"note": "b"},
+        },
     )
     _assert_recorded(following, with_content, 5, {"next": {"note": "c"}})
 
@@ -210,10 +231,44 @@ def assert_mcp_block_recorded(span_exporter: InMemorySpanExporter) -> None:
         span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
     )
     malformed, mcp = message["parts"]
-    assert malformed["arguments"] == {"note": "a"}
+    assert malformed["arguments"] == '{"note": "a",}'
     assert mcp["name"] == "mcp"
     assert mcp["server_tool_call"] == {
         "type": "mcp_tool_use",
         "server_name": "notes",
         "arguments": {"note": "b"},
     }
+
+
+def assert_malformed_server_tools_recorded(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    (message,) = get_content_attribute(
+        span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
+    )
+    mcp, web_search = message["parts"]
+    assert mcp["server_tool_call"] == {
+        "type": "mcp_tool_use",
+        "server_name": "notes",
+        "arguments": '{"note": "a",}',
+    }
+    assert web_search["server_tool_call"] == {
+        "type": "web_search",
+        "input": '{"query": "a",}',
+    }
+
+
+def assert_arguments_recorded(
+    span_exporter: InMemorySpanExporter,
+    arguments: dict[str, dict[str, str] | str],
+) -> None:
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    (message,) = get_content_attribute(
+        span.attributes, GenAI.GEN_AI_OUTPUT_MESSAGES
+    )
+    assert {
+        part["name"]: part["arguments"] for part in message["parts"]
+    } == arguments
