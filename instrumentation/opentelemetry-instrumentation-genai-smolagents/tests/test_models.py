@@ -51,6 +51,7 @@ from .test_utils import (
     GetWeatherTool,
     attr,
     data_point_attributes,
+    fake_vllm_modules,
     metrics_by_name,
     mlx_model,
     parse_messages,
@@ -63,6 +64,12 @@ IMAGE_URL = (
     "https://fastly.picsum.photos/id/237/200/300.jpg"
     "?hmac=TmmQSbShHz9CdQm0NkEjx1Dyh_Y984R9LpNrpvH2D_U"
 )
+
+
+@pytest.fixture
+def fake_vllm() -> Generator[None, None, None]:
+    with fake_vllm_modules():
+        yield
 
 
 def test_transformers_generate_records_the_response(
@@ -134,14 +141,14 @@ def test_transformers_generate_records_the_response(
 def test_other_runtimes_record_the_response(
     instrument_with_content,
     span_exporter,
-    monkeypatch: pytest.MonkeyPatch,
+    fake_vllm,
     runtime: str,
     provider: str,
     request_model: str,
     input_tokens: int,
     output_tokens: int,
 ) -> None:
-    model = mlx_model() if runtime == "mlx" else vllm_model(monkeypatch)
+    model = mlx_model() if runtime == "mlx" else vllm_model()
 
     output = model.generate(messages=MESSAGES)
     assert output.content == "In Paris"
@@ -516,11 +523,11 @@ def test_max_tokens_covers_both_spellings(
 
 
 def test_output_type_recorded_for_a_structured_request(
-    instrument_with_content, span_exporter, monkeypatch: pytest.MonkeyPatch
+    instrument_with_content, span_exporter, fake_vllm
 ) -> None:
     # VLLMModel is the only instrumented runtime that accepts a
     # response_format; TransformersModel and MLXModel raise before generating.
-    model = vllm_model(monkeypatch)
+    model = vllm_model()
 
     model.generate(
         messages=MESSAGES,
@@ -1007,9 +1014,9 @@ def test_generate_stream_with_tuple_messages(
 
 
 def test_vllm_multimodal_generate_records_image_uri_part(
-    instrument_with_content, span_exporter, monkeypatch
+    instrument_with_content, span_exporter, fake_vllm
 ) -> None:
-    model = vllm_model(monkeypatch)
+    model = vllm_model()
     model._is_vlm = True
     model.flatten_messages_as_text = False
     model.generate(

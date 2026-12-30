@@ -17,7 +17,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import patch
 
 from PIL import Image
@@ -30,9 +30,6 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
-
-if TYPE_CHECKING:
-    import pytest
 
 CODE_FINAL_ANSWER = """
 Thought: Return the final answer.
@@ -266,7 +263,6 @@ def fake_vllm_modules() -> Iterator[None]:
 
 
 def vllm_model(
-    monkeypatch: pytest.MonkeyPatch | None = None,
     text: str = "In Paris",
     prompt_token_ids: list[int] | None = None,
     output_token_ids: list[int] | None = None,
@@ -276,14 +272,10 @@ def vllm_model(
 
     ``VLLMModel.generate`` imports ``SamplingParams`` and
     ``StructuredOutputsParams`` from ``vllm`` when it runs, and no test env
-    installs vllm, so both modules are faked for the duration of the test.
+    installs vllm, so callers patch both modules via ``fake_vllm_modules``.
     Everything the wrapper reads still comes from the real ``generate``.
     """
     from smolagents.models import VLLMModel
-
-    if monkeypatch is not None:
-        for name, module in _fake_vllm_modules().items():
-            monkeypatch.setitem(sys.modules, name, module)
 
     completion = SimpleNamespace(
         prompt_token_ids=prompt_token_ids or [1, 2, 3, 4],
