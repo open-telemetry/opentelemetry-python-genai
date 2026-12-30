@@ -9,6 +9,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool, tool
 from langchain_openai import ChatOpenAI
+from langgraph.prebuilt import create_react_agent
 
 
 def create_agent_with_filtered_tools(
@@ -60,6 +61,7 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("name", nargs="?")
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--react", action="store_true")
     args = parser.parse_args()
 
     model = ChatOpenAI(
@@ -73,9 +75,10 @@ if __name__ == "__main__":
     if args.name:
         metadata["agent_name"] = args.name
 
-    agent = create_agent_with_filtered_tools(
-        model, [multiply, add]
-    ).with_config({"metadata": metadata})
+    factory = (
+        create_react_agent if args.react else create_agent_with_filtered_tools
+    )
+    agent = factory(model, [multiply, add]).with_config({"metadata": metadata})
     inputs = {"messages": [HumanMessage(content="What is (3 * 4) + 7?")]}
     if args.stream:
         list(agent.stream(inputs))
