@@ -692,6 +692,20 @@ _EMBEDDER_METHOD_FACTORIES: tuple[
 )
 
 
+def _validate_message_mapping(
+    mapping: Mapping[str, Any], message_cls: type[Any]
+) -> Any | None:
+    try:
+        # strict=True avoids coercing/consuming iterator-valued list fields
+        # before Agno processes the input.
+        message = message_cls.model_validate(mapping, strict=True)
+    except Exception:
+        return None
+    if getattr(message, "model_extra", None):
+        return None
+    return message
+
+
 def _extract_input_content(
     input_val: Any,
     *,
@@ -704,15 +718,9 @@ def _extract_input_content(
         if treat_message_dict:
             from agno.models.message import Message
 
-            try:
-                # strict=True avoids coercing/consuming iterator-valued list
-                # fields before Agno processes the input.
-                message = Message.model_validate(typed_mapping, strict=True)
-            except Exception:
-                pass
-            else:
-                if message.content is not None:
-                    return format_content(message.content)
+            message = _validate_message_mapping(typed_mapping, Message)
+            if message is not None and message.content is not None:
+                return format_content(message.content)
         return format_content(typed_mapping)
     content = _get_property_value(input_val, "content")
     if content is not None:
@@ -772,12 +780,13 @@ def _set_tool_invocation_output(
 def _extract_input_messages(
     input_val: Any,
     *,
+    allow_messages: bool = True,
     treat_message_dict: bool = True,
     allow_empty_fallback: bool = False,
 ) -> list[InputMessage]:
     if input_val is None:
         return []
-    if treat_message_dict:
+    if allow_messages:
         from agno.models.message import Message
 
         if isinstance(input_val, Message):
@@ -791,16 +800,17 @@ def _extract_input_messages(
             for item in cast(Sequence[Any], input_val):
                 if isinstance(item, Message):
                     messages_to_format.append(item)
-                elif isinstance(item, Mapping):
-                    try:
-                        messages_to_format.append(
-                            Message.model_validate(
-                                cast(Mapping[str, Any], item), strict=True
-                            )
+                elif (
+                    treat_message_dict
+                    and isinstance(item, Mapping)
+                    and (
+                        validated := _validate_message_mapping(
+                            cast(Mapping[str, Any], item), Message
                         )
-                    except Exception:
-                        messages_to_format = []
-                        break
+                    )
+                    is not None
+                ):
+                    messages_to_format.append(validated)
                 else:
                     messages_to_format = []
                     break
@@ -808,16 +818,18 @@ def _extract_input_messages(
                 formatted := format_model_input_messages(messages_to_format)
             ):
                 return formatted
-        if isinstance(input_val, Mapping):
-            try:
-                message = Message.model_validate(
-                    cast(Mapping[str, Any], input_val), strict=True
+        if (
+            treat_message_dict
+            and isinstance(input_val, Mapping)
+            and (
+                validated := _validate_message_mapping(
+                    cast(Mapping[str, Any], input_val), Message
                 )
-            except Exception:
-                pass
-            else:
-                if formatted := format_model_input_messages([message]):
-                    return formatted
+            )
+            is not None
+        ):
+            if formatted := format_model_input_messages([validated]):
+                return formatted
     # Any Mapping reaching here already failed validation (or had detection
     # disabled), so skip repeating Message.model_validate in the fallback.
     content_str = _extract_input_content(input_val, treat_message_dict=False)
@@ -828,6 +840,17 @@ def _extract_input_messages(
             )
         ]
     return []
+
+
+def _message_extraction_flags(
+    invocation: LocalAgentInvocation | WorkflowInvocation,
+    instance: Any,
+) -> tuple[bool, bool]:
+    allow_messages = invocation.operation_name != _INVOKE_WORKFLOW
+    treat_message_dict = (
+        allow_messages and getattr(instance, "input_schema", None) is None
+    )
+    return allow_messages, treat_message_dict
 
 
 def _set_invocation_input(
@@ -841,10 +864,13 @@ def _set_invocation_input(
     if capture_content:
         input_val = get_argument("input", wrapped, args, kwargs)
         if input_val is not None:
+            allow_messages, treat_message_dict = _message_extraction_flags(
+                invocation, instance
+            )
             invocation.input_messages = _extract_input_messages(
                 input_val,
-                treat_message_dict=invocation.operation_name
-                != _INVOKE_WORKFLOW,
+                allow_messages=allow_messages,
+                treat_message_dict=treat_message_dict,
                 allow_empty_fallback=True,
             )
 
@@ -942,6 +968,7 @@ def _extract_resumed_tools(run_response: object) -> list[object]:
 
 def _set_continue_invocation_input(
     invocation: LocalAgentInvocation | WorkflowInvocation,
+    instance: Any,
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
@@ -950,9 +977,11 @@ def _set_continue_invocation_input(
     if not capture_content:
         return
     messages: list[InputMessage] = []
-    is_agent = invocation.operation_name != _INVOKE_WORKFLOW
+    allow_messages, treat_message_dict = _message_extraction_flags(
+        invocation, instance
+    )
 
-    if is_agent:
+    if allow_messages:
         # In Agno agents, tool results can be passed as:
         # - updated_tools: list of ToolExecution objects or dicts
         # - requirements: list of RunRequirement objects containing tool_execution
@@ -1010,14 +1039,22 @@ def _set_continue_invocation_input(
             )
 
     input_val = (
-        get_argument("input", wrapped, args, kwargs) if is_agent else None
+        get_argument("input", wrapped, args, kwargs)
+        if allow_messages
+        else None
     )
     if input_val is not None:
-        messages.extend(_extract_input_messages(input_val))
+        messages.extend(
+            _extract_input_messages(
+                input_val,
+                allow_messages=allow_messages,
+                treat_message_dict=treat_message_dict,
+            )
+        )
 
     invocation.input_messages = messages
 
-    if is_agent:
+    if allow_messages:
         instructions_val = get_argument(
             "additional_instructions", wrapped, args, kwargs
         )
@@ -1092,7 +1129,7 @@ def _start_agent_invocation(
 
     if is_continue:
         _set_continue_invocation_input(
-            invocation, wrapped, args, kwargs, capture_content
+            invocation, instance, wrapped, args, kwargs, capture_content
         )
     else:
         _set_invocation_input(
@@ -1337,7 +1374,7 @@ def _start_workflow_invocation(
     )
     if is_continue:
         _set_continue_invocation_input(
-            invocation, wrapped, args, kwargs, capture_content
+            invocation, instance, wrapped, args, kwargs, capture_content
         )
     else:
         _set_invocation_input(
