@@ -22,6 +22,7 @@ Replace `opentelemetry-instrumentation-openai-v2` with
 ```python
 # before
 from opentelemetry.instrumentation.openai_v2 import OpenAIInstrumentor
+
 # after
 from opentelemetry.instrumentation.genai.openai import OpenAIInstrumentor
 ```
@@ -90,9 +91,14 @@ Replace `opentelemetry-instrumentation-openai-agents-v2` with
 
 ```python
 # before
-from opentelemetry.instrumentation.openai_agents import OpenAIAgentsInstrumentor
+from opentelemetry.instrumentation.openai_agents import (
+    OpenAIAgentsInstrumentor,
+)
+
 # after
-from opentelemetry.instrumentation.genai.openai_agents import OpenAIAgentsInstrumentor
+from opentelemetry.instrumentation.genai.openai_agents import (
+    OpenAIAgentsInstrumentor,
+)
 ```
 
 The class keeps its name, `OpenAIAgentsInstrumentor`. The instrumentation scope
