@@ -936,8 +936,8 @@ def test_embedder_server_address_default_openai_endpoint(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[SERVER_ADDRESS] == "api.openai.com"
-    assert SERVER_PORT not in span.attributes
-    assert _duration_endpoints(metric_reader) == {("api.openai.com", None)}
+    assert span.attributes[SERVER_PORT] == 443
+    assert _duration_endpoints(metric_reader) == {("api.openai.com", 443)}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
