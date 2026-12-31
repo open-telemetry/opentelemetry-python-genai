@@ -76,6 +76,7 @@ class _Clients:
         self.http = http
         self.ahttp = ahttp
         self.requests: list[httpx.Request] = []
+        self.truncate_response = False
         self.stream_error: BaseException | None = None
         self.stream_waiting: asyncio.Event | None = None
         self.openai = OpenAI(api_key="test", http_client=http, max_retries=0)
@@ -127,7 +128,9 @@ async def clients(
     class ResponsesApiStream(ResponseStream):
         def __iter__(self) -> Iterator[bytes]:
             response = {
-                "id": "resp-test",
+                "id": "resp_test"
+                if client_set.truncate_response
+                else "resp-test",
                 "object": "response",
                 "created_at": 1,
                 "model": "test-model",
@@ -161,6 +164,8 @@ async def clients(
             )
             if client_set.stream_error is not None:
                 raise client_set.stream_error
+            if client_set.truncate_response:
+                return
             yield sse_event(
                 "response.completed",
                 response={

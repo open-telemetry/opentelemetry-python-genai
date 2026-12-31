@@ -223,9 +223,15 @@ async def test_stream_reads_config_on_first_advancement(
     not _RESPONSES_API, reason="langchain-openai predates the Responses API"
 )
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("truncated", [False, True])
 async def test_responses_stream_restores_consumer_context(
-    clients, span_exporter, tracer_provider, asynchronous: bool
+    clients,
+    span_exporter,
+    tracer_provider,
+    asynchronous: bool,
+    truncated: bool,
 ) -> None:
+    clients.truncate_response = truncated
     model = _model(clients, use_responses_api=True)
     with tracer_provider.get_tracer("test").start_as_current_span(
         "request"

@@ -372,13 +372,18 @@ def _generation_response_fields(
 
 
 def _openai_api_type(response: LLMResult) -> str:
-    # Only Responses API results keep the API's `object` field in their metadata.
     for generations in response.generations:
         for generation in generations:
-            if (
-                isinstance(generation, ChatGeneration)
-                and generation.message.response_metadata.get("object")
-                == "response"
+            if not isinstance(generation, ChatGeneration):
+                continue
+            metadata = generation.message.response_metadata
+            # A stream can end after response.created, before the terminal
+            # event supplies the object type.
+            response_id = metadata.get("id")
+            if metadata.get("object") == "response" or (
+                "object" not in metadata
+                and isinstance(response_id, str)
+                and response_id.startswith("resp_")
             ):
                 return OpenaiApiTypeValues.RESPONSES.value
     return OpenaiApiTypeValues.CHAT_COMPLETIONS.value
