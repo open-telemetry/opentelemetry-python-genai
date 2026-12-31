@@ -9,6 +9,7 @@ Run with: dotenv run -- python custom_hook.py
 """
 
 import os
+from typing import Protocol, cast
 
 import ollama
 
@@ -23,12 +24,14 @@ from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.genai.ollama import OllamaInstrumentor
+from opentelemetry.logs import LogRecord
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import Span
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     InputMessage,
@@ -52,22 +55,22 @@ class PrintCompletionHook(CompletionHook):
         outputs: list[OutputMessage],
         system_instruction: list[MessagePart],
         tool_definitions: list[ToolDefinition] | None = None,
-        span=None,
-        log_record=None,
+        span: Span | None = None,
+        log_record: LogRecord | None = None,
     ) -> None:
         print(f"[hook] inputs: {inputs}")
         print(f"[hook] outputs: {outputs}")
 
 
-trace.set_tracer_provider(TracerProvider())
-trace.get_tracer_provider().add_span_processor(
-    BatchSpanProcessor(OTLPSpanExporter())
-)
+tracer_provider = TracerProvider()
+tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(tracer_provider)
 
-logs.set_logger_provider(LoggerProvider())
-logs.get_logger_provider().add_log_record_processor(
+logger_provider = LoggerProvider()
+logger_provider.add_log_record_processor(
     BatchLogRecordProcessor(OTLPLogExporter())
 )
+logs.set_logger_provider(logger_provider)
 
 metrics.set_meter_provider(
     MeterProvider(
@@ -80,8 +83,17 @@ metrics.set_meter_provider(
 OllamaInstrumentor().instrument(completion_hook=PrintCompletionHook())
 
 
+class _ChatClient(Protocol):
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> ollama.ChatResponse: ...
+
+
 def main():
-    response = ollama.chat(
+    response = cast(_ChatClient, ollama).chat(
         model=os.getenv("CHAT_MODEL", "qwen2.5:0.5b"),
         messages=[
             {
