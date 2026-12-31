@@ -49,8 +49,6 @@ from opentelemetry.util.genai._invocation import (
     GenAIInvocation,
 )
 from opentelemetry.util.genai._memory_invocation import (
-    CLIENT_MEMORY_CONTEXT_KEY,
-    MemoryData,
     MemoryInvocation,
 )
 from opentelemetry.util.genai._realtime_invocation import (
@@ -70,7 +68,6 @@ __all__ = [
     "CLIENT_EMBEDDING_CONTEXT_KEY",
     "CLIENT_FETCH_RESPONSE_CONTEXT_KEY",
     "CLIENT_INFERENCE_CONTEXT_KEY",
-    "CLIENT_MEMORY_CONTEXT_KEY",
     "CLIENT_RETRIEVAL_CONTEXT_KEY",
     "AgentInvocation",
     "ContextData",
@@ -84,7 +81,6 @@ __all__ = [
     "InferenceData",
     "InferenceInvocation",
     "LocalAgentInvocation",
-    "MemoryData",
     "MemoryInvocation",
     "RealtimeInferenceInvocation",
     "RemoteAgentInvocation",

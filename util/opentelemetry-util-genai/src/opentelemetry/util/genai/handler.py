@@ -71,9 +71,6 @@ from opentelemetry.util.genai._inference_invocation import (
     SuppressedInferenceInvocation,
 )
 from opentelemetry.util.genai._instruments import _Instruments
-from opentelemetry.util.genai._memory_invocation import (
-    SuppressedMemoryInvocation,
-)
 from opentelemetry.util.genai._realtime_invocation import (
     emit_realtime_session_ended_event,
     emit_realtime_session_started_event,
@@ -90,7 +87,6 @@ from opentelemetry.util.genai.invocation import (
     CLIENT_EMBEDDING_CONTEXT_KEY,
     CLIENT_FETCH_RESPONSE_CONTEXT_KEY,
     CLIENT_INFERENCE_CONTEXT_KEY,
-    CLIENT_MEMORY_CONTEXT_KEY,
     CLIENT_RETRIEVAL_CONTEXT_KEY,
     EmbeddingData,
     EmbeddingInvocation,
@@ -100,7 +96,6 @@ from opentelemetry.util.genai.invocation import (
     InferenceData,
     InferenceInvocation,
     LocalAgentInvocation,
-    MemoryData,
     MemoryInvocation,
     RealtimeInferenceInvocation,
     RemoteAgentInvocation,
@@ -299,15 +294,7 @@ class TelemetryHandler:
             server_port: Optional server port (``server.port``).
             context: An optional OpenTelemetry Context to parent the span.
         """
-        invocation_cls: type[MemoryInvocation] = (
-            SuppressedMemoryInvocation
-            if isinstance(
-                get_value(CLIENT_MEMORY_CONTEXT_KEY, context=context),
-                MemoryData,
-            )
-            else MemoryInvocation
-        )
-        return invocation_cls(
+        return MemoryInvocation(
             self._tracer,
             self._instruments,
             self._logger,

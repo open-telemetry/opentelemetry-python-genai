@@ -5,7 +5,6 @@ import unittest
 from collections import UserList
 from unittest.mock import patch
 
-from opentelemetry.context import get_value
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
@@ -27,15 +26,8 @@ from opentelemetry.semconv.attributes import (
     server_attributes,
 )
 from opentelemetry.trace import SpanKind, StatusCode
-from opentelemetry.util.genai._memory_invocation import (
-    SuppressedMemoryInvocation,
-)
 from opentelemetry.util.genai.handler import TelemetryHandler
-from opentelemetry.util.genai.invocation import (
-    CLIENT_MEMORY_CONTEXT_KEY,
-    MemoryData,
-    MemoryInvocation,
-)
+from opentelemetry.util.genai.invocation import MemoryInvocation
 from opentelemetry.util.genai.types import ContentCapturingMode, MemoryRecord
 
 _EXPECTED_MEMORY_OPERATIONS = (
@@ -315,184 +307,114 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
             },
         )
 
-    def test_nested_memory_invocation_is_suppressed(self) -> None:
+    def test_nested_memory_invocations_are_not_suppressed(self) -> None:
         with self.handler.memory(
-            "search_memory", store_id="outer-store"
+            "upsert_memory", store_id="outer-store", provider="mem0"
         ) as outer:
-            with self.handler.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                inner.record_count = 5
-
-        self.assertEqual(outer.record_count, 5)
+            self.assertIsInstance(outer, MemoryInvocation)
+            with self.handler.memory(
+                "search_memory", store_id="outer-store", provider="mem0"
+            ) as search_inv:
+                self.assertIsInstance(search_inv, MemoryInvocation)
+                search_inv.record_count = 3
+            with self.handler.memory(
+                "create_memory",
+                store_id="outer-store",
+                record_id="rec-new",
+                provider="mem0",
+            ) as create_inv:
+                self.assertIsInstance(create_inv, MemoryInvocation)
+                create_inv.record_count = 1
+            outer.record_count = 1
 
         spans = self.span_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 1)
+        self.assertEqual(len(spans), 3)
+        search_span, create_span, upsert_span = spans
+
+        self.assertEqual(search_span.name, "search_memory")
         self.assertEqual(
-            spans[0].attributes["gen_ai.memory.store.id"], "outer-store"
+            search_span.attributes["gen_ai.operation.name"], "search_memory"
         )
-        self.assertEqual(spans[0].attributes["gen_ai.memory.record.count"], 5)
-
-    def test_suppressed_memory_content_capture_disallowed_by_default(
-        self,
-    ) -> None:
-        handler = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        with handler.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            self.assertIsInstance(data, MemoryData)
-            assert isinstance(data, MemoryData)
-            self.assertFalse(data.capture_content)
-
-            with handler.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertFalse(inner.should_capture_content)
-                inner.query_text = "inner query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
-
-            self.assertIsNone(data.query_text)
-            self.assertIsNone(data.records)
-
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertNotIn("gen_ai.memory.query.text", attrs)
-        self.assertNotIn("gen_ai.memory.records", attrs)
-
-    def test_suppressed_memory_content_capture_enabled_when_configured(
-        self,
-    ) -> None:
-        handler = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        with handler.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
-
-            with handler.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertTrue(inner.should_capture_content)
-                inner.query_text = "inner query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
-
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertEqual(attrs["gen_ai.memory.query.text"], "inner query")
         self.assertEqual(
-            [dict(r) for r in attrs["gen_ai.memory.records"]],
-            [{"id": "inner-1", "content": "inner memory"}],
+            search_span.attributes["gen_ai.memory.record.count"], 3
+        )
+        self.assertEqual(
+            search_span.parent.span_id, upsert_span.context.span_id
         )
 
-    def test_suppressed_memory_content_capture_disallowed_when_inner_no_content(
-        self,
-    ) -> None:
-        handler_outer = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        handler_inner = self._make_handler(ContentCapturingMode.NO_CONTENT)
-        with handler_outer.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
+        self.assertEqual(create_span.name, "create_memory")
+        self.assertEqual(
+            create_span.attributes["gen_ai.operation.name"], "create_memory"
+        )
+        self.assertEqual(
+            create_span.attributes["gen_ai.memory.record.id"], "rec-new"
+        )
+        self.assertEqual(
+            create_span.attributes["gen_ai.memory.record.count"], 1
+        )
+        self.assertEqual(
+            create_span.parent.span_id, upsert_span.context.span_id
+        )
 
-            with handler_inner.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertFalse(inner.should_capture_content)
-                inner.query_text = "secret query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
+        self.assertEqual(upsert_span.name, "upsert_memory")
+        self.assertEqual(
+            upsert_span.attributes["gen_ai.operation.name"], "upsert_memory"
+        )
+        self.assertEqual(
+            upsert_span.attributes["gen_ai.memory.record.count"], 1
+        )
+        self.assertNotIn("gen_ai.memory.record.id", upsert_span.attributes)
 
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertNotIn("gen_ai.memory.query.text", attrs)
-        self.assertNotIn("gen_ai.memory.records", attrs)
+        metrics_data = self.metric_reader.get_metrics_data()
+        duration_metrics = [
+            metric
+            for rm in metrics_data.resource_metrics
+            for sm in rm.scope_metrics
+            for metric in sm.metrics
+            if metric.name == "gen_ai.client.operation.duration"
+        ]
+        self.assertEqual(len(duration_metrics), 1)
+        recorded_ops = {
+            dict(dp.attributes)[GenAI.GEN_AI_OPERATION_NAME]: dp.count
+            for dp in duration_metrics[0].data.data_points
+        }
+        self.assertEqual(
+            recorded_ops,
+            {"search_memory": 1, "create_memory": 1, "upsert_memory": 1},
+        )
 
-    def test_suppressed_memory_content_capture_disallowed_when_outer_no_content(
-        self,
-    ) -> None:
-        handler_outer = self._make_handler(ContentCapturingMode.NO_CONTENT)
-        handler_inner = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        with handler_outer.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
-
-            with handler_inner.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertTrue(inner.should_capture_content)
-                inner.query_text = "inner query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
-
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertNotIn("gen_ai.memory.query.text", attrs)
-        self.assertNotIn("gen_ai.memory.records", attrs)
-
-    def test_suppressed_memory_outer_content_precedence(self) -> None:
+    def test_nested_memory_content_capture_is_independent(self) -> None:
         handler = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        with handler.memory("search_memory", store_id="outer-store") as outer:
+        with handler.memory("upsert_memory", store_id="outer-store") as outer:
             outer.query_text = "outer query"
             outer.records = [
                 MemoryRecord(id="outer-1", content="outer memory")
             ]
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
-
-            with handler.memory("search_memory") as inner:
+            with handler.memory(
+                "search_memory", store_id="outer-store"
+            ) as inner:
                 inner.query_text = "inner query"
                 inner.records = [
                     MemoryRecord(id="inner-1", content="inner memory")
                 ]
 
-        self.assertEqual(outer.query_text, "outer query")
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertEqual(attrs["gen_ai.memory.query.text"], "outer query")
+        spans = self.span_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        inner_span, outer_span = spans
         self.assertEqual(
-            [dict(r) for r in attrs["gen_ai.memory.records"]],
+            inner_span.attributes["gen_ai.memory.query.text"], "inner query"
+        )
+        self.assertEqual(
+            [dict(r) for r in inner_span.attributes["gen_ai.memory.records"]],
+            [{"id": "inner-1", "content": "inner memory"}],
+        )
+        self.assertEqual(
+            outer_span.attributes["gen_ai.memory.query.text"], "outer query"
+        )
+        self.assertEqual(
+            [dict(r) for r in outer_span.attributes["gen_ai.memory.records"]],
             [{"id": "outer-1", "content": "outer memory"}],
         )
-
-    def test_suppressed_memory_content_capture_disallowed_when_inner_event_only(
-        self,
-    ) -> None:
-        handler_outer = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        handler_inner = self._make_handler(ContentCapturingMode.EVENT_ONLY)
-        with handler_outer.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
-
-            with handler_inner.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertFalse(inner.should_capture_content)
-                inner.query_text = "secret event-only query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
-
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertNotIn("gen_ai.memory.query.text", attrs)
-        self.assertNotIn("gen_ai.memory.records", attrs)
-
-    def test_suppressed_memory_content_capture_disallowed_when_outer_event_only(
-        self,
-    ) -> None:
-        handler_outer = self._make_handler(ContentCapturingMode.EVENT_ONLY)
-        handler_inner = self._make_handler(ContentCapturingMode.SPAN_ONLY)
-        with handler_outer.memory("search_memory", store_id="outer-store"):
-            data = get_value(CLIENT_MEMORY_CONTEXT_KEY)
-            assert isinstance(data, MemoryData)
-            data.capture_content = True
-
-            with handler_inner.memory("search_memory") as inner:
-                self.assertIsInstance(inner, SuppressedMemoryInvocation)
-                self.assertTrue(inner.should_capture_content)
-                inner.query_text = "inner span-only query"
-                inner.records = [
-                    MemoryRecord(id="inner-1", content="inner memory")
-                ]
-
-        attrs = self.span_exporter.get_finished_spans()[0].attributes
-        self.assertNotIn("gen_ai.memory.query.text", attrs)
-        self.assertNotIn("gen_ai.memory.records", attrs)
 
     def test_non_list_record_sequence_serializes_as_array(self) -> None:
         records = UserList([MemoryRecord(id="rec-1", content="likes coffee")])

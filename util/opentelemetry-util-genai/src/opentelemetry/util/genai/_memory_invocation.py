@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import ClassVar, Final
+from dataclasses import dataclass, field
+from typing import Final
 
-from opentelemetry.context import Context, get_value
+from opentelemetry.context import Context
 from opentelemetry.logs import Logger
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
@@ -16,10 +16,8 @@ from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._instruments import _Instruments
 from opentelemetry.util.genai._invocation import (
-    ContextData,
     Error,
     GenAIInvocation,
-    _resolve_suppressed_content_and_hook,
     _serialize_scored_mappings,
 )
 from opentelemetry.util.genai.completion_hook import (
@@ -29,10 +27,6 @@ from opentelemetry.util.genai.types import MemoryRecord
 from opentelemetry.util.genai.utils import ContentCapturingMode
 from opentelemetry.util.types import AttributeValue
 
-CLIENT_MEMORY_CONTEXT_KEY: Final[str] = (
-    "opentelemetry.genai.client.memory.context"
-)
-
 _GEN_AI_MEMORY_STORE_ID: Final = "gen_ai.memory.store.id"
 _GEN_AI_MEMORY_RECORD_ID: Final = "gen_ai.memory.record.id"
 _GEN_AI_MEMORY_RECORD_COUNT: Final = "gen_ai.memory.record.count"
@@ -41,12 +35,8 @@ _GEN_AI_MEMORY_RECORDS: Final = "gen_ai.memory.records"
 
 
 @dataclass
-class MemoryData(ContextData):
-    """Typed data passed from inner memory invocations to the outer invocation."""
-
-    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"query_text", "records"}
-    )
+class MemoryData:
+    """Typed data container for a memory invocation."""
 
     store_id: str | None = None
     record_id: str | None = None
@@ -56,6 +46,12 @@ class MemoryData(ContextData):
     server_port: int | None = None
     query_text: str | None = None
     records: Sequence[MemoryRecord] | None = None
+    attributes: dict[str, AttributeValue] = field(
+        default_factory=dict[str, AttributeValue]
+    )
+    metric_attributes: dict[str, AttributeValue] = field(
+        default_factory=dict[str, AttributeValue]
+    )
 
 
 class MemoryInvocation(GenAIInvocation):
@@ -142,8 +138,6 @@ class MemoryInvocation(GenAIInvocation):
             _attach_to_context=_attach_to_context,
             attributes=self._data.attributes,
             metric_attributes=self._data.metric_attributes,
-            context_key=CLIENT_MEMORY_CONTEXT_KEY,
-            dataclass_class_object=MemoryData,
         )
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
@@ -205,10 +199,6 @@ class MemoryInvocation(GenAIInvocation):
         """Return True when memory content should be captured on the span."""
         return self._should_capture_content_on_span
 
-    def _enrich_from_context(self, data: MemoryData) -> None:
-        """Enrich invocation attributes from context data published by inner invocations."""
-        self._merge_context_data(self._data, data)
-
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {
             GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
@@ -257,74 +247,13 @@ class MemoryInvocation(GenAIInvocation):
         return {k: v for k, v in optional_attrs if v is not None}
 
     def _apply_finish(self, error: Error | None = None) -> None:
-        self._apply_finish_with_context(
-            self._data, self._enrich_from_context, error
-        )
-
-
-class SuppressedMemoryInvocation(MemoryInvocation):
-    """Represents a memory invocation running inside an active memory context."""
-
-    def __init__(
-        self,
-        tracer: Tracer,
-        instruments: _Instruments,
-        logger: Logger,
-        operation_name: str,
-        *,
-        store_id: str | None = None,
-        record_id: str | None = None,
-        provider: str | None = None,
-        server_address: str | None = None,
-        server_port: int | None = None,
-        content_capturing_mode: ContentCapturingMode | None = None,
-        context: Context | None = None,
-        _attach_to_context: bool = True,
-    ) -> None:
-        ctx_data = get_value(CLIENT_MEMORY_CONTEXT_KEY, context=context)
-        (
-            self._capture_content_to_context,
-            _upload_completion,
-            effective_content_mode,
-            _,
-        ) = _resolve_suppressed_content_and_hook(
-            ctx_data, content_capturing_mode, None
-        )
-        super().__init__(
-            tracer,
-            instruments,
-            logger,
-            operation_name,
-            store_id=store_id,
-            record_id=record_id,
-            provider=provider,
-            server_address=server_address,
-            server_port=server_port,
-            content_capturing_mode=effective_content_mode,
-            start_span=False,
-            context=context,
-            _attach_to_context=_attach_to_context,
-        )
-        self._capture_content_to_context = (
-            self._capture_content_to_context
-            and self._should_capture_content_on_span
-        )
-
-    def publish_to_context(self, data: MemoryData) -> None:
-        """Publish invocation attributes to the active memory context."""
+        if error is not None:
+            self._apply_error_attributes(error)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-
-        if not self._capture_content_to_context:
-            self._data.query_text = None
-            self._data.records = None
-
-        data.merge(self._data, overwrite=True)
-
-    def _finish(self, error: Error | None = None) -> None:
-        self._finish_suppressed_with_context(
-            MemoryData, self.publish_to_context
-        )
-
-    def _apply_finish(self, error: Error | None = None) -> None:
-        pass
+        if self.span.is_recording():
+            attributes = self._get_attributes()
+            attributes.update(self._get_content_attributes_for_span())
+            attributes.update(self.attributes)
+            self.span.set_attributes(attributes)
+        self._record_client_metrics()
