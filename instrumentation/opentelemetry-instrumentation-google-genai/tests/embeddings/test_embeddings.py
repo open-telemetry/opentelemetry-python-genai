@@ -6,12 +6,19 @@ import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import google.genai
+
+try:
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 from google.genai._api_client import BaseApiClient
 from google.genai.models import AsyncModels, Models
 from google.genai.types import (
     ContentEmbedding,
     ContentEmbeddingStatistics,
     EmbedContentResponse,
+    HttpOptions,
     UsageMetadata,
 )
 
@@ -263,3 +270,119 @@ class TestEmbeddings(TestCase):
         self.assertEqual(
             spans[0].attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS], 9
         )
+
+
+def _predict_body(*token_counts):
+    """A Vertex AI ``:predict`` body; ``None`` omits that item's statistics."""
+    predictions = []
+    for token_count in token_counts:
+        embedding = {"values": [0.1, 0.2, 0.3]}
+        if token_count is not None:
+            embedding["statistics"] = {
+                "token_count": token_count,
+                "truncated": False,
+            }
+        predictions.append({"embeddings": embedding})
+    return {"predictions": predictions}
+
+
+class TestVertexPredictEmbeddings(TestCase):
+    def _vertex_client(self, body):
+        self._lazy_init()
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json=body)
+        )
+        return google.genai.Client(
+            vertexai=True,
+            project=self._project,
+            location=self._location,
+            credentials=self._credentials,
+            http_options=HttpOptions(
+                client_args={"transport": transport},
+                async_client_args={"transport": transport},
+            ),
+        )
+
+    def _input_tokens(self):
+        (span,) = self.otel.get_finished_spans()
+        return span.attributes.get(GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS)
+
+    def test_sync_sums_token_counts(self):
+        client = self._vertex_client(_predict_body(4, 6))
+
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha", "beta"]
+        )
+
+        input_tokens = self._input_tokens()
+        self.assertEqual(input_tokens, 10)
+        self.assertIsInstance(input_tokens, int)
+
+    def test_async_sums_token_counts(self):
+        client = self._vertex_client(_predict_body(4, 6))
+
+        asyncio.run(
+            client.aio.models.embed_content(
+                model="text-embedding-005", contents=["alpha", "beta"]
+            )
+        )
+
+        self.assertEqual(self._input_tokens(), 10)
+
+    def test_partial_token_counts_are_not_reported(self):
+        client = self._vertex_client(_predict_body(4, None))
+
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha", "beta"]
+        )
+
+        self.assertIsNone(self._input_tokens())
+
+    def test_usage_metadata_takes_precedence(self):
+        body = _predict_body(4, 6)
+        body["usageMetadata"] = {"promptTokenCount": 7}
+        client = self._vertex_client(body)
+
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha", "beta"]
+        )
+
+        self.assertEqual(self._input_tokens(), 7)
+
+    def _embed_with_usage_metadata(self, usage_metadata):
+        body = _predict_body(4, 6)
+        body["usageMetadata"] = usage_metadata
+        client = self._vertex_client(body)
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha", "beta"]
+        )
+
+    def test_empty_usage_metadata_keeps_the_sum(self):
+        self._embed_with_usage_metadata({})
+
+        self.assertEqual(self._input_tokens(), 10)
+
+    def test_null_prompt_token_count_keeps_the_sum(self):
+        self._embed_with_usage_metadata({"promptTokenCount": None})
+
+        self.assertEqual(self._input_tokens(), 10)
+
+    def test_statistics_without_a_count_are_not_reported(self):
+        body = _predict_body(4, 6)
+        del body["predictions"][1]["embeddings"]["statistics"]["token_count"]
+        client = self._vertex_client(body)
+
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha", "beta"]
+        )
+
+        self.assertIsNone(self._input_tokens())
+
+    def test_no_predictions_reports_no_tokens(self):
+        client = self._vertex_client(_predict_body())
+
+        client.models.embed_content(
+            model="text-embedding-005", contents=["alpha"]
+        )
+
+        self.assertIsNone(self._input_tokens())

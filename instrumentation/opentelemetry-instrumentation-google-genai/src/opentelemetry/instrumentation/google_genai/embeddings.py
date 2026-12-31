@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, cast
 
 from google.genai.models import AsyncModels, Models
 from google.genai.types import EmbedContentResponse
@@ -81,6 +81,21 @@ def _set_co_filename(wrapped: object) -> None:
     )
 
 
+def _sum_token_counts(response: EmbedContentResponse) -> int | None:
+    """Total the per-embedding counts Vertex AI ``:predict`` models return.
+
+    Returns ``None`` unless every embedding has a count, to avoid a partial
+    total.
+    """
+    token_counts: list[float] = []
+    for embedding in response.embeddings or []:
+        statistics = embedding.statistics
+        if statistics is None or statistics.token_count is None:
+            return None
+        token_counts.append(statistics.token_count)
+    return int(sum(token_counts)) if token_counts else None
+
+
 def _apply_embedding_response_attributes(
     response: EmbedContentResponse,
     invocation: EmbeddingInvocation,
@@ -89,6 +104,10 @@ def _apply_embedding_response_attributes(
         first_embedding = response.embeddings[0]
         if first_embedding.values:
             invocation.dimension_count = len(first_embedding.values)
+
+    # Set first so that usageMetadata, when present, takes precedence.
+    if (token_count := _sum_token_counts(response)) is not None:
+        invocation.input_tokens = token_count
 
     if _HAS_EMBED_USAGE_METADATA:
         usage_metadata = response.usage_metadata
@@ -106,9 +125,11 @@ def _apply_embedding_response_attributes(
             body_dict = json.loads(raw_body)
             raw_usage_metadata = body_dict.get("usageMetadata")
             if isinstance(raw_usage_metadata, dict):
-                invocation.input_tokens = raw_usage_metadata.get(
-                    "promptTokenCount"
+                prompt_tokens = cast(
+                    "int | None", raw_usage_metadata.get("promptTokenCount")
                 )
+                if prompt_tokens is not None:
+                    invocation.input_tokens = prompt_tokens
         except Exception:
             _logger.debug(
                 "Could not parse usageMetadata from the raw embedding "
