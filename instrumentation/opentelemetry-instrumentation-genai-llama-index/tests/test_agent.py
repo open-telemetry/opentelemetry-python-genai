@@ -2574,3 +2574,63 @@ async def test_streaming_failures_and_cancellation_count_inference_once(
         "stream-cancelled": [0],
         "stream-after-failures": [0],
     }
+
+
+@pytest.mark.asyncio
+async def test_agent_step_direct_function_tool_counted(
+    span_exporter, metric_reader, instrument_llama_index
+) -> None:
+    """Direct FunctionTool calls from an agent step match execute_tool spans."""
+    nested_tool = FunctionTool.from_defaults(
+        lambda x: f"inner:{x}", name="inner_tool"
+    )
+    direct_tool = FunctionTool.from_defaults(
+        lambda x: f"outer:{nested_tool(x).raw_output}", name="direct_tool"
+    )
+
+    class _DirectToolAgent(FunctionAgent):
+        async def take_step(self, ctx, llm_input, tools, memory):
+            await direct_tool.acall(x="ok")
+            return await super().take_step(ctx, llm_input, tools, memory)
+
+    agent = _DirectToolAgent(
+        name="direct-tool-agent",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda *_args, **_kwargs: ChatMessage(
+                role="assistant", content="Done."
+            ),
+        ),
+        streaming=False,
+    )
+    await agent.run(user_msg="Run direct tool")
+
+    workflow_agent = _DirectToolAgent(
+        name="workflow-direct-tool-agent",
+        description="Calls a tool directly in take_step.",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda *_args, **_kwargs: ChatMessage(
+                role="assistant", content="Done."
+            ),
+        ),
+        streaming=False,
+    )
+    await AgentWorkflow(
+        agents=[workflow_agent], root_agent="workflow-direct-tool-agent"
+    ).run(user_msg="Run direct tool in workflow")
+
+    assert len(_spans_named(span_exporter, "execute_tool direct_tool")) == 2
+    assert len(_spans_named(span_exporter, "execute_tool inner_tool")) == 2
+
+    inferences, tools = _agent_call_counts(metric_reader)
+    assert inferences == {
+        "direct-tool-agent": [1],
+        "workflow-direct-tool-agent": [1],
+    }
+    # Each agent counts its direct_tool execute_tool span once; nested inner_tool
+    # runs inside direct_tool's execute_tool boundary and is not double-counted.
+    assert tools == {
+        "direct-tool-agent": [1],
+        "workflow-direct-tool-agent": [1],
+    }

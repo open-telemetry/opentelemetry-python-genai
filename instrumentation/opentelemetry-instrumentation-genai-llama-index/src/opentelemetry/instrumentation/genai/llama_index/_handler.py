@@ -979,6 +979,43 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             refs.append(ref)
             self._active_llm_streams[owner] = refs
 
+    def _find_owning_agent_locked(
+        self,
+        parent_span_id: str | None,
+        workflow_run_id: str | None,
+        *,
+        stop_at_llm: bool = False,
+    ) -> LocalAgentInvocation | None:
+        """Walk open spans to find the owning agent, stopping at boundaries.
+
+        Must be called while holding ``self.lock``.
+        """
+        current_id = parent_span_id
+        visited: set[str] = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            node = self.open_spans.get(current_id)
+            if node is None:
+                return None
+            if node._invocation is None:
+                if stop_at_llm and node._is_llm:
+                    return None
+                current_id = node.parent_id
+                continue
+            if getattr(
+                node._invocation, "operation_name", None
+            ) == "invoke_workflow" or (
+                WorkflowInvocation is not LocalAgentInvocation
+                and isinstance(node._invocation, WorkflowInvocation)
+            ):
+                return node.workflow_invocation_for_run_id(workflow_run_id)
+            if isinstance(node._invocation, LocalAgentInvocation):
+                return node._invocation
+            # Stop at tool or retrieval boundaries so calls made inside a
+            # tool or retriever are not attributed to an outer agent.
+            return None
+        return None
+
     def _record_agent_inference_call(
         self,
         parent_span_id: str | None,
@@ -986,30 +1023,9 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
     ) -> LocalAgentInvocation | None:
         """Count a top-level LLM call against its owning agent invocation."""
         with self.lock:
-            current_id = parent_span_id
-            visited: set[str] = set()
-            owner: LocalAgentInvocation | None = None
-            while current_id and current_id not in visited:
-                visited.add(current_id)
-                node = self.open_spans.get(current_id)
-                if node is None:
-                    return None
-                if node._invocation is None:
-                    if node._is_llm:
-                        return None
-                    current_id = node.parent_id
-                    continue
-                if isinstance(node._invocation, LocalAgentInvocation):
-                    owner = node._invocation
-                    break
-                if isinstance(node._invocation, WorkflowInvocation):
-                    owner = node.workflow_invocation_for_run_id(
-                        workflow_run_id
-                    )
-                    break
-                # Stop at tool or retrieval boundaries so inference calls made
-                # inside a tool or retriever are not attributed to an outer agent.
-                return None
+            owner = self._find_owning_agent_locked(
+                parent_span_id, workflow_run_id, stop_at_llm=True
+            )
             if owner is None or self._has_running_llm_stream(owner):
                 return None
             if owner.inference_calls is not None:
@@ -1047,6 +1063,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         workflow_run_id: str | None = None
         workflow_agent: BaseWorkflowAgent | None = None
         workflow_agent_invocation: LocalAgentInvocation | None = None
+        tool_owner: LocalAgentInvocation | None = None
         workflow_handoff = False
         workflow_tool_token: (
             Token[tuple[str, ToolInvocation] | None] | None
@@ -1234,10 +1251,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 ),
                 _attach_to_context=False,
             )
-            if active_invocation is not None:
-                with self.lock:
-                    if active_invocation.tool_calls is not None:
-                        active_invocation.tool_calls += 1
+            tool_owner = active_invocation
             workflow_tool_token = _ACTIVE_WORKFLOW_TOOL.set(
                 (tool_call.tool_name, tool_invocation)
             )
@@ -1328,6 +1342,19 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     invocation=None,
                 )
             return None
+
+        if isinstance(invocation, ToolInvocation):
+            run_id = (
+                tags.get("llamaindex.run_id") if tags is not None else None
+            )
+            with self.lock:
+                owner = (
+                    tool_owner
+                    if tool_owner is not None
+                    else self._find_owning_agent_locked(parent_span_id, run_id)
+                )
+                if owner is not None and owner.tool_calls is not None:
+                    owner.tool_calls += 1
 
         adapter = _LlamaIndexInvocation(
             id_=id_,
