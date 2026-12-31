@@ -33,6 +33,11 @@ if "--schema" in sys.argv:
     llm = ChatOpenAI(model="gpt-4o-mini").with_structured_output(
         Capital, method="json_schema"
     )
+elif "--responses" in sys.argv:
+    llm = ChatOpenAI(model="gpt-4o-mini", use_responses_api=True).bind(
+        response_format={"type": "json_object"},
+        extra_body={"text": {"format": {"type": "text"}}},
+    )
 elif "--json" in sys.argv:
     llm = llm.bind(response_format={"type": "json_object"})
     messages = [

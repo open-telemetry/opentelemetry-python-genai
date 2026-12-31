@@ -61,6 +61,20 @@ scenarios:
     metrics: *inference_metrics
     events: *inference_events
 
+  responses_text_override:
+    run: opentelemetry-instrument python inference.py --responses
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_text_override_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.output.type: text
+    metrics: *inference_metrics
+    events: *inference_events
+
   inference_streaming:
     run: opentelemetry-instrument python inference.py --stream
     env:

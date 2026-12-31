@@ -1802,13 +1802,6 @@ async def test_chat_request_service_tier(
         ),
         ({"response_format": {"type": "text"}}, "text"),
         ({"extra_body": {"response_format": {"type": "json_object"}}}, "json"),
-        (
-            {
-                "response_format": {"type": "json_object"},
-                "extra_body": {"response_format": {"type": "text"}},
-            },
-            "text",
-        ),
         ({}, None),
     ],
 )
@@ -1824,30 +1817,72 @@ def test_chat_output_type(
     assert attrs.get(GenAI.GEN_AI_OUTPUT_TYPE) == expected
 
 
+def test_chat_completions_output_type_override(
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        assert json.loads(request.content)["response_format"] == {
+            "type": "text"
+        }
+        message = {"role": "assistant", "content": "Paris"}
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [
+                    {"index": 0, "message": message, "finish_reason": "stop"}
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(
+            model="test-model", api_key="test", http_client=client
+        )
+        model.invoke(
+            "Return JSON",
+            response_format={"type": "json_object"},
+            extra_body={"response_format": {"type": "text"}},
+        )
+    assert (
+        finished_chat(span_exporter).attributes[GenAI.GEN_AI_OUTPUT_TYPE]
+        == "text"
+    )
+
+
 @pytest.mark.skipif(
     "use_responses_api" not in ChatOpenAI.model_fields,
     reason="Requires Responses API support",
 )
 @pytest.mark.parametrize(
-    ("responses", "params"),
+    ("options", "params", "expected"),
     [
-        (False, {}),
-        (True, {}),
-        (None, {"previous_response_id": "resp_123"}),
-        (None, {"tools": [{"type": "web_search"}]}),
+        (
+            {"use_responses_api": False, "output_version": "responses/v1"},
+            {},
+            "json",
+        ),
+        ({"use_responses_api": True}, {}, "text"),
+        ({"output_version": "responses/v1"}, {}, "text"),
+        ({"use_previous_response_id": True}, {}, "text"),
+        ({}, {"previous_response_id": "resp_123"}, "text"),
+        ({}, {"tools": [{"type": "web_search"}]}, "text"),
     ],
 )
 def test_chat_output_type_override(
-    responses: bool | None,
+    options: dict[str, object],
     params: dict[str, object],
+    expected: str,
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        if responses is not False:
+        if expected == "text":
             assert request.url.path == "/v1/responses"
-            assert body["text"]["format"]["type"] == "text"
+            assert body["text"]["format"] == {"type": "text"}
         else:
             assert request.url.path == "/v1/chat/completions"
             assert body["response_format"]["type"] == "json_object"
@@ -1857,10 +1892,7 @@ def test_chat_output_type_override(
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         model = ChatOpenAI(
-            model="test-model",
-            api_key="test",
-            http_client=client,
-            use_responses_api=responses,
+            model="test-model", api_key="test", http_client=client, **options
         )
         with pytest.raises(BadRequestError):
             model.invoke(
@@ -1870,9 +1902,7 @@ def test_chat_output_type_override(
                 **params,
             )
     attrs = finished_span(span_exporter, "chat test-model").attributes
-    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == (
-        "json" if responses is False else "text"
-    )
+    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == expected
 
 
 @pytest.mark.asyncio
