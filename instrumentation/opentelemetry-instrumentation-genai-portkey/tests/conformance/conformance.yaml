@@ -5,7 +5,6 @@ runner: genai-conformance
 instrumented_library: portkey-ai
 instrumentation_library: opentelemetry-instrumentation-genai-portkey
 
-# The SDK does not read PORTKEY_BASE_URL, so each scenario passes it as base_url.
 server:
   run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-portkey/tests/cassettes
 
@@ -18,7 +17,7 @@ scenarios:
   inference:
     run: opentelemetry-instrument python inference.py
     env:
-      PORTKEY_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
     spans:
       - match:
           attributes:
@@ -41,7 +40,7 @@ scenarios:
   inference_streaming:
     run: opentelemetry-instrument python inference_streaming.py
     env:
-      PORTKEY_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
     spans:
       - match:
           attributes:
@@ -66,7 +65,7 @@ scenarios:
   tool_calling:
     run: opentelemetry-instrument python tool_calling.py
     env:
-      PORTKEY_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
     spans:
       - match:
           attributes:

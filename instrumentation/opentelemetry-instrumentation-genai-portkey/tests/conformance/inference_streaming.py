@@ -6,7 +6,6 @@ import os
 from portkey_ai import Portkey
 
 client = Portkey(
-    base_url=os.environ["PORTKEY_BASE_URL"],
     provider="google",
     Authorization=os.environ["GEMINI_API_KEY"],
 )
