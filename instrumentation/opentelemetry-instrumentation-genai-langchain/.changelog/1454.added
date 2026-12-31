@@ -1,0 +1,1 @@
+Record `gen_ai.output.type` as `json` on LangChain chat spans when the request specifies JSON output.

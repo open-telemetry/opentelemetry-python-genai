@@ -23,6 +23,12 @@ messages = [
     SystemMessage(content="You are a helpful assistant!"),
     HumanMessage(content="What is the capital of France?"),
 ]
+if "--json" in sys.argv:
+    llm = llm.bind(response_format={"type": "json_object"})
+    messages = [
+        HumanMessage(content="Return the capital of France as a JSON object.")
+    ]
+
 if stream:
     list(llm.stream(messages))
 else:

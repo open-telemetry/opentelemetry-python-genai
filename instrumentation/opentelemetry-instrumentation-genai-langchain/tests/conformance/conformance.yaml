@@ -46,6 +46,20 @@ scenarios:
     events: &inference_events
       - gen_ai.client.inference.operation.details
 
+  structured_output:
+    run: opentelemetry-instrument python inference.py --json
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/structured_output_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.output.type: json
+    metrics: *inference_metrics
+    events: *inference_events
+
   inference_streaming:
     run: opentelemetry-instrument python inference.py --stream
     env:

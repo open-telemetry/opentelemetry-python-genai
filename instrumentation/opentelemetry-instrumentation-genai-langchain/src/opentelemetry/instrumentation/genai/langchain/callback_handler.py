@@ -18,6 +18,7 @@ from langchain_core.outputs import (
     GenerationChunk,
     LLMResult,
 )
+from langchain_core.utils.pydantic import is_basemodel_subclass
 
 from opentelemetry.instrumentation.genai.langchain.agent_context import (
     claim_agent,
@@ -53,6 +54,9 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     response_fields_from_generation,
     response_id_fallback_from_generation,
     to_input_messages,
+)
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
+    GenAiOutputTypeValues,
 )
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -192,6 +196,19 @@ def _extract_prompt_context(
 def _service_tier(source: Mapping[str, Any] | None) -> str | None:
     tier = source.get("service_tier") if source else None
     return tier if isinstance(tier, str) and tier else None
+
+
+def _request_output_type(params: Mapping[str, object]) -> str | None:
+    extra_body = params.get("extra_body")
+    if isinstance(extra_body, Mapping) and "response_format" in extra_body:
+        params = cast(Mapping[str, object], extra_body)
+    match params.get("response_format"):
+        case {"type": "json_object" | "json_schema"}:
+            return GenAiOutputTypeValues.JSON.value
+        case type() as schema if is_basemodel_subclass(schema):
+            return GenAiOutputTypeValues.JSON.value
+        case _:
+            return None
 
 
 def _request_service_tier(params: Mapping[str, Any]) -> str | None:
@@ -821,6 +838,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation.temperature = temperature
         llm_invocation.max_tokens = max_tokens
         if params is not None:
+            if operation_name != OperationName.TEXT_COMPLETION:
+                llm_invocation.output_type = _request_output_type(params)
             tools = params.get("tools") or params.get("functions")
             if tools:
                 tool_definitions = prepare_tool_definitions(tools)
