@@ -1,0 +1,1 @@
+Preserve custom tool names and free-form inputs when capturing OpenAI Chat Completions request history and non-streaming responses.

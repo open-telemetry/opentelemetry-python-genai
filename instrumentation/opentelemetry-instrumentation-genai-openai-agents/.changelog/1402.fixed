@@ -1,0 +1,1 @@
+Fix invalid ``hooks`` passed to ``Runner`` failing with an ``AttributeError`` instead of the SDK's ``TypeError`` when instrumented.

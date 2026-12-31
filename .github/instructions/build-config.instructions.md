@@ -21,8 +21,10 @@ these, not just the first:
 - `[testenv] deps`: the factor-conditional `-r …/tests/requirements.<factor>.txt` lines plus
   `{[testenv]test_deps}` / `{[testenv]pytest_deps}`. Requirements install here, **not** in
   `commands_pre`.
-- `[testenv] commands`: the pytest line (which must `--ignore` `tests/test_conformance.py`) and the
-  separate `-conformance` pytest line.
+- `[testenv] deps`: the `<lib>-conformance` deps also include
+  `-r {toxinidir}/dev-requirements-conformance-runner.txt`.
+- `[testenv] commands`: the pytest line and the separate `-conformance` line running
+  `pytest …/tests/conformance/conformance.yaml`.
 - `[testenv:typecheck] deps`: `{toxinidir}/instrumentation/<pkg>[instruments]`.
 
 The uv workspace picks up new packages via the `instrumentation/*` glob in root `pyproject.toml`,

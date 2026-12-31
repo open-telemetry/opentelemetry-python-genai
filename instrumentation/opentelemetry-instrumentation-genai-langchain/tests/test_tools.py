@@ -654,8 +654,9 @@ async def test_tool_handle_tool_error_result_sets_error_status_and_keeps_result(
         for metric in sm.metrics
         if metric.name == "gen_ai.execute_tool.duration"
     )
+    (point,) = tool_metric.data.data_points
     assert (
-        tool_metric.data.data_points[0].attributes[error_attributes.ERROR_TYPE]
+        point.attributes[error_attributes.ERROR_TYPE]
         == error_attributes.ErrorTypeValues.OTHER.value
     )
     assert [
