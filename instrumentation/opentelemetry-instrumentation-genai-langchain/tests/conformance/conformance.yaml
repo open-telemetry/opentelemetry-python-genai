@@ -52,7 +52,8 @@ scenarios:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/structured_output_conformance/v1
     expected_violations: *openai_gaps
     spans:
-      - match: *chat
+      - &json_chat
+        match: *chat
         expect:
           count: 1
           attributes:
@@ -297,7 +298,8 @@ scenarios:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/workflow_conformance/v1
     expected_violations: *openai_gaps
     spans:
-      - match:
+      - &workflow
+        match:
           attributes: {gen_ai.operation.name: invoke_workflow}
         expect:
           count: 1
@@ -305,12 +307,24 @@ scenarios:
         expect:
           count: 2
     metrics:
+      &workflow_metrics
       - gen_ai.client.inference.duration
       - gen_ai.client.inference.operation.input_tokens
       - gen_ai.client.inference.operation.output_tokens
       - gen_ai.client.inference.usage.input_tokens
       - gen_ai.client.inference.usage.output_tokens
       - gen_ai.invoke_agent.duration
+    events: *inference_events
+
+  structured_output_schema:
+    run: opentelemetry-instrument python inference.py --schema
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/structured_output_schema_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - *json_chat
+      - *workflow
+    metrics: *workflow_metrics
     events: *inference_events
 
   retrieval:

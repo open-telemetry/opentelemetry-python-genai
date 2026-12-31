@@ -198,11 +198,58 @@ def _service_tier(source: Mapping[str, Any] | None) -> str | None:
     return tier if isinstance(tier, str) and tier else None
 
 
-def _request_output_type(params: Mapping[str, object]) -> str | None:
+def _uses_responses_api(params: Mapping[str, object]) -> bool:
+    # ChatOpenAI can select Responses automatically for API-specific options
+    # or built-in tools. Never consume a tools iterator in the callback.
+    if not {
+        "text",
+        "previous_response_id",
+        "reasoning",
+        "include",
+        "context_management",
+        "truncation",
+    }.isdisjoint(params):
+        return True
+    tools = params.get("tools")
+    return isinstance(tools, (list, tuple)) and any(
+        isinstance(tool, Mapping)
+        and cast(Mapping[str, object], tool).get("type", "function")
+        != "function"
+        for tool in cast(Sequence[object], tools)
+    )
+
+
+def _request_output_type(
+    params: Mapping[str, object], use_responses_api: bool | None
+) -> str | None:
+    response_format = params.get("response_format")
     extra_body = params.get("extra_body")
-    if isinstance(extra_body, Mapping) and "response_format" in extra_body:
-        params = cast(Mapping[str, object], extra_body)
-    match params.get("response_format"):
+    overrides: Mapping[str, object] = (
+        cast(Mapping[str, object], extra_body)
+        if isinstance(extra_body, Mapping)
+        else {}
+    )
+
+    # LangChain converts response_format to text.format before the OpenAI
+    # SDK applies extra_body. Only the selected endpoint's field can override it.
+    if use_responses_api is None:
+        use_responses_api = (
+            _uses_responses_api(params) if overrides else "text" in params
+        )
+    if use_responses_api:
+        if "text" in overrides or response_format is None:
+            text = overrides.get("text", params.get("text"))
+            response_format = (
+                cast(Mapping[str, object], text).get("format")
+                if isinstance(text, Mapping)
+                else None
+            )
+    else:
+        response_format = overrides.get("response_format", response_format)
+
+    match response_format:
+        case {"type": "text"}:
+            return GenAiOutputTypeValues.TEXT.value
         case {"type": "json_object" | "json_schema"}:
             return GenAiOutputTypeValues.JSON.value
         case type() as schema if is_basemodel_subclass(schema):
@@ -776,6 +823,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         temperature = None
         max_tokens = None
         request_service_tier = None
+        serialized_kwargs: dict[str, Any] = serialized.get("kwargs") or {}
 
         if params is not None:
             request_choice_count = params.get("n")
@@ -787,9 +835,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
             if stop_sequences is None:
                 stop_sequences = params.get("stop_sequences")
             if stop_sequences is None:
-                serialized_kwargs: dict[str, Any] = (
-                    serialized.get("kwargs") or {}
-                )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
             if isinstance(stop_sequences, str):
                 stop_sequences = [stop_sequences]
@@ -839,7 +884,9 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation.max_tokens = max_tokens
         if params is not None:
             if operation_name != OperationName.TEXT_COMPLETION:
-                llm_invocation.output_type = _request_output_type(params)
+                llm_invocation.output_type = _request_output_type(
+                    params, serialized_kwargs.get("use_responses_api")
+                )
             tools = params.get("tools") or params.get("functions")
             if tools:
                 tool_definitions = prepare_tool_definitions(tools)
