@@ -205,11 +205,7 @@ def _assert_usage(
         }
 
 
-@_requires_iterations
-def test_beta_compaction_without_cache_fields(
-    span_exporter: InMemorySpanExporter,
-    instrument_no_content: AnthropicInstrumentor,
-) -> None:
+def _no_cache_compaction_transport() -> _http_lib.MockTransport:
     usage = {
         "input_tokens": 23000,
         "output_tokens": 1000,
@@ -232,9 +228,17 @@ def test_beta_compaction_without_cache_fields(
         "stop_sequence": None,
         "usage": usage,
     }
-    transport = _http_lib.MockTransport(
+    return _http_lib.MockTransport(
         lambda _: _http_lib.Response(200, json=body)
     )
+
+
+@_requires_iterations
+def test_beta_compaction_without_cache_fields(
+    span_exporter: InMemorySpanExporter,
+    instrument_no_content: AnthropicInstrumentor,
+) -> None:
+    transport = _no_cache_compaction_transport()
     with Anthropic(
         api_key="test_anthropic_api_key",
         http_client=_http_lib.Client(transport=transport),
@@ -264,31 +268,7 @@ async def test_async_beta_compaction_without_cache_fields(
     metric_reader: InMemoryMetricReader,
     instrument_no_content: AnthropicInstrumentor,
 ) -> None:
-    usage = {
-        "input_tokens": 23000,
-        "output_tokens": 1000,
-        "iterations": [
-            {
-                "type": "compaction",
-                "input_tokens": 180000,
-                "output_tokens": 3500,
-            },
-            {"type": "message", "input_tokens": 23000, "output_tokens": 1000},
-        ],
-    }
-    body = {
-        "id": "msg_1",
-        "type": "message",
-        "role": "assistant",
-        "model": MODEL,
-        "content": [{"type": "text", "text": "Hi"}],
-        "stop_reason": "end_turn",
-        "stop_sequence": None,
-        "usage": usage,
-    }
-    transport = _http_lib.MockTransport(
-        lambda _: _http_lib.Response(200, json=body)
-    )
+    transport = _no_cache_compaction_transport()
     async with AsyncAnthropic(
         api_key="test_anthropic_api_key",
         http_client=_http_lib.AsyncClient(transport=transport),
