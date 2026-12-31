@@ -1002,7 +1002,10 @@ def _assert_call_counts(
     tool_calls: int,
 ) -> None:
     points = _metric_points(metric_reader)
-    if inference_calls is None:
+    has_message_id = "message_id" in getattr(
+        sdk_types.AssistantMessage, "__dataclass_fields__", {}
+    )
+    if inference_calls is None or not has_message_id:
         assert "gen_ai.invoke_agent.inference_calls" not in points
     else:
         assert [
