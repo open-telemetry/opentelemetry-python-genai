@@ -20,15 +20,13 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
+    _serialize_scored_mappings,
 )
 from opentelemetry.util.genai.completion_hook import (
     _NoOpCompletionHook,
 )
 from opentelemetry.util.genai.types import MemoryRecord
-from opentelemetry.util.genai.utils import (
-    ContentCapturingMode,
-    object_to_any_value,
-)
+from opentelemetry.util.genai.utils import ContentCapturingMode
 from opentelemetry.util.types import AttributeValue
 
 CLIENT_MEMORY_CONTEXT_KEY: Final[str] = (
@@ -247,19 +245,11 @@ class MemoryInvocation(GenAIInvocation):
             or not self._should_capture_content_on_span
         ):
             return {}
-        records: list[AttributeValue] | None = None
-        if self._data.records is not None:
-            records = []
-            for record in self._data.records:
-                if (
-                    record.score is not None
-                    and object_to_any_value(record.score) is None
-                ):
-                    records.append(
-                        {key: record[key] for key in record if key != "score"}
-                    )
-                else:
-                    records.append(record)
+        records: list[AttributeValue] | None = (
+            _serialize_scored_mappings(self._data.records)
+            if self._data.records is not None
+            else None
+        )
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (_GEN_AI_MEMORY_QUERY_TEXT, self._data.query_text),
             (_GEN_AI_MEMORY_RECORDS, records),

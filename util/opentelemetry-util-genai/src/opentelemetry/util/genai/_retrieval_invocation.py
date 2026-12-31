@@ -21,15 +21,13 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
     _resolve_suppressed_content_and_hook,
+    _serialize_scored_mappings,
 )
 from opentelemetry.util.genai.completion_hook import (
     _NoOpCompletionHook,
 )
 from opentelemetry.util.genai.types import RetrievalDocument
-from opentelemetry.util.genai.utils import (
-    ContentCapturingMode,
-    object_to_any_value,
-)
+from opentelemetry.util.genai.utils import ContentCapturingMode
 from opentelemetry.util.types import AttributeValue
 
 CLIENT_RETRIEVAL_CONTEXT_KEY: Final[str] = (
@@ -240,28 +238,11 @@ class RetrievalInvocation(GenAIInvocation):
             or not self._should_capture_content_on_span
         ):
             return {}
-        documents: list[AttributeValue] | None = None
-        if self._data.retrieval_documents is not None:
-            documents = []
-            for document in self._data.retrieval_documents:
-                if isinstance(document, RetrievalDocument):
-                    if (
-                        document.score is not None
-                        and object_to_any_value(document.score) is None
-                    ):
-                        documents.append(
-                            {
-                                key: document[key]
-                                for key in document
-                                if key != "score"
-                            }
-                        )
-                    else:
-                        documents.append(document)
-                else:
-                    converted = object_to_any_value(document)
-                    if converted is not None:
-                        documents.append(converted)
+        documents: list[AttributeValue] | None = (
+            _serialize_scored_mappings(self._data.retrieval_documents)
+            if self._data.retrieval_documents is not None
+            else None
+        )
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (
                 GenAI.GEN_AI_RETRIEVAL_QUERY_TEXT,
