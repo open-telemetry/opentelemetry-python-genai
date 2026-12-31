@@ -48,8 +48,6 @@ Usage:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import (
     LoggerProvider,
@@ -115,7 +113,6 @@ from opentelemetry.util.genai.invocation import (
 from opentelemetry.util.genai.types import (
     ContentCapturingMode,
     ErrorTypeResolver,
-    MemoryRecord,
 )
 from opentelemetry.util.genai.utils import get_content_capturing_mode
 from opentelemetry.util.genai.version import __version__
@@ -269,21 +266,20 @@ class TelemetryHandler:
         *,
         store_id: str | None = None,
         record_id: str | None = None,
-        record_count: int | None = None,
         provider: str | None = None,
         server_address: str | None = None,
         server_port: int | None = None,
-        query_text: str | None = None,
-        records: Sequence[MemoryRecord] | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
     ) -> MemoryInvocation:
         """Returns a Memory invocation (`gen_ai.memory.client`). Starts span when called.
 
-        Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-memory-spans.md
+        Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-memory.md
 
-        Optional attributes (``store_id``, ``record_id``, ``record_count``, ``provider``,
-        ``server_address``, ``server_port``) are set only when provided (non-``None``).
+        Optional attributes (``store_id``, ``record_id``, ``provider``, ``server_address``,
+        ``server_port``) are set on start only when provided (non-``None``). Post-call
+        attributes (``record_count``, ``query_text``, ``records``) can be set on the
+        returned ``MemoryInvocation``.
 
         Content capture behavior for ``query_text`` and ``records``:
         - ``NO_CONTENT``: neither ``query_text`` nor ``records`` is captured.
@@ -298,14 +294,9 @@ class TelemetryHandler:
                 ``update_memory``, ``upsert_memory``, ``delete_memory``).
             store_id: Optional memory store identifier (``gen_ai.memory.store.id``).
             record_id: Optional memory record identifier (``gen_ai.memory.record.id``).
-            record_count: Optional number of memory records (``gen_ai.memory.record.count``).
             provider: Optional provider name (``gen_ai.provider.name``).
             server_address: Optional server address (``server.address``).
             server_port: Optional server port (``server.port``).
-            query_text: Optional query text (``gen_ai.memory.query.text``), captured only in
-                span content modes.
-            records: Optional sequence of ``MemoryRecord`` items (``gen_ai.memory.records``),
-                captured only in span content modes.
             context: An optional OpenTelemetry Context to parent the span.
         """
         invocation_cls: type[MemoryInvocation] = (
@@ -323,12 +314,9 @@ class TelemetryHandler:
             operation_name,
             store_id=store_id,
             record_id=record_id,
-            record_count=record_count,
             provider=provider,
             server_address=server_address,
             server_port=server_port,
-            query_text=query_text,
-            records=records,
             content_capturing_mode=self._content_capturing_mode,
             context=context,
             _attach_to_context=_attach_to_context,

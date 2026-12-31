@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import ClassVar, Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -41,6 +41,10 @@ _GEN_AI_RETRIEVAL_TOP_K: Final = "gen_ai.retrieval.top_k"
 @dataclass
 class RetrievalData(ContextData):
     """Typed data passed from inner retrieval invocations to the outer invocation."""
+
+    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"retrieval_query_text", "retrieval_documents"}
+    )
 
     data_source_id: str | None = None
     provider_name: str | None = None
@@ -200,11 +204,7 @@ class RetrievalInvocation(GenAIInvocation):
         Outer (root) attributes take precedence over inner values. Inner
         invocations never override content capture fields unless explicitly enabled.
         """
-        self._merge_content_context_data(
-            self._data,
-            data,
-            ("retrieval_query_text", "retrieval_documents"),
-        )
+        self._merge_context_data(self._data, data)
 
     def _get_duration_histogram(self) -> Histogram:
         return self._instruments.retrieval_duration
@@ -340,7 +340,6 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
 
     def _finish(self, error: Error | None = None) -> None:
         self._finish_suppressed_with_context(
-            CLIENT_RETRIEVAL_CONTEXT_KEY,
             RetrievalData,
             self.publish_to_context,
         )

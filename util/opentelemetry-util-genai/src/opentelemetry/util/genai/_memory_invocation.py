@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import ClassVar, Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -46,6 +46,10 @@ _GEN_AI_MEMORY_RECORDS: Final = "gen_ai.memory.records"
 class MemoryData(ContextData):
     """Typed data passed from inner memory invocations to the outer invocation."""
 
+    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"query_text", "records"}
+    )
+
     store_id: str | None = None
     record_id: str | None = None
     record_count: int | None = None
@@ -61,7 +65,7 @@ class MemoryInvocation(GenAIInvocation):
 
     Use ``handler.memory(operation_name, ...)`` rather than constructing this directly.
 
-    Reference: https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-memory-spans.md
+    Reference: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-memory.md
 
     Semantic convention attributes for memory spans:
     - ``gen_ai.operation.name``: Operation name (Required; e.g., ``create_memory_store``,
@@ -98,12 +102,9 @@ class MemoryInvocation(GenAIInvocation):
         *,
         store_id: str | None = None,
         record_id: str | None = None,
-        record_count: int | None = None,
         provider: str | None = None,
         server_address: str | None = None,
         server_port: int | None = None,
-        query_text: str | None = None,
-        records: Sequence[MemoryRecord] | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         start_span: bool = True,
         context: Context | None = None,
@@ -124,12 +125,9 @@ class MemoryInvocation(GenAIInvocation):
         self._data: MemoryData = MemoryData(
             store_id=store_id,
             record_id=record_id,
-            record_count=record_count,
             provider_name=provider,
             server_address=server_address,
             server_port=server_port,
-            query_text=query_text,
-            records=records,
         )
         super().__init__(
             tracer,
@@ -147,9 +145,7 @@ class MemoryInvocation(GenAIInvocation):
             attributes=self._data.attributes,
             metric_attributes=self._data.metric_attributes,
             context_key=CLIENT_MEMORY_CONTEXT_KEY,
-            dataclass_class_object=lambda: MemoryData(
-                capture_content=self._should_capture_content_on_span
-            ),
+            dataclass_class_object=MemoryData,
         )
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
@@ -206,11 +202,14 @@ class MemoryInvocation(GenAIInvocation):
     def records(self, value: Sequence[MemoryRecord] | None) -> None:
         self._data.records = value
 
+    @property
+    def should_capture_content(self) -> bool:
+        """Return True when memory content should be captured on the span."""
+        return self._should_capture_content_on_span
+
     def _enrich_from_context(self, data: MemoryData) -> None:
         """Enrich invocation attributes from context data published by inner invocations."""
-        self._merge_content_context_data(
-            self._data, data, ("query_text", "records")
-        )
+        self._merge_context_data(self._data, data)
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {
@@ -248,12 +247,22 @@ class MemoryInvocation(GenAIInvocation):
             or not self._should_capture_content_on_span
         ):
             return {}
-        converted_records: AttributeValue | None = None
+        records: list[AttributeValue] | None = None
         if self._data.records is not None:
-            converted_records = object_to_any_value(list(self._data.records))
+            records = []
+            for record in self._data.records:
+                if (
+                    record.score is not None
+                    and object_to_any_value(record.score) is None
+                ):
+                    records.append(
+                        {key: record[key] for key in record if key != "score"}
+                    )
+                else:
+                    records.append(record)
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (_GEN_AI_MEMORY_QUERY_TEXT, self._data.query_text),
-            (_GEN_AI_MEMORY_RECORDS, converted_records),
+            (_GEN_AI_MEMORY_RECORDS, records),
         )
         return {k: v for k, v in optional_attrs if v is not None}
 
@@ -275,12 +284,9 @@ class SuppressedMemoryInvocation(MemoryInvocation):
         *,
         store_id: str | None = None,
         record_id: str | None = None,
-        record_count: int | None = None,
         provider: str | None = None,
         server_address: str | None = None,
         server_port: int | None = None,
-        query_text: str | None = None,
-        records: Sequence[MemoryRecord] | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
         context: Context | None = None,
         _attach_to_context: bool = True,
@@ -301,12 +307,9 @@ class SuppressedMemoryInvocation(MemoryInvocation):
             operation_name,
             store_id=store_id,
             record_id=record_id,
-            record_count=record_count,
             provider=provider,
             server_address=server_address,
             server_port=server_port,
-            query_text=query_text,
-            records=records,
             content_capturing_mode=effective_content_mode,
             start_span=False,
             context=context,
@@ -322,10 +325,7 @@ class SuppressedMemoryInvocation(MemoryInvocation):
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
 
-        if (
-            not self._capture_content_to_context
-            or not self._should_capture_content_on_span
-        ):
+        if not self._capture_content_to_context:
             self._data.query_text = None
             self._data.records = None
 
@@ -333,7 +333,7 @@ class SuppressedMemoryInvocation(MemoryInvocation):
 
     def _finish(self, error: Error | None = None) -> None:
         self._finish_suppressed_with_context(
-            CLIENT_MEMORY_CONTEXT_KEY, MemoryData, self.publish_to_context
+            MemoryData, self.publish_to_context
         )
 
     def _apply_finish(self, error: Error | None = None) -> None:

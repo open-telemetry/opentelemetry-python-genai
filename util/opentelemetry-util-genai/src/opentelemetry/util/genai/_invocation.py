@@ -84,6 +84,8 @@ __all__ = [
 class ContextData:
     """Base class for invocation context data containers."""
 
+    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset()
+
     capture_content: bool = False
     upload_completion: bool = False
     attributes: dict[str, AttributeValue] = field(
@@ -109,6 +111,12 @@ class ContextData:
                 "metric_attributes",
                 "capture_content",
                 "upload_completion",
+            ):
+                continue
+            if (
+                not overwrite
+                and not other.capture_content
+                and f.name in self._CONTENT_FIELDS
             ):
                 continue
             val = getattr(other, f.name)
@@ -404,6 +412,12 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         """Return span-only content attributes for this invocation."""
         return {}
 
+    def _finalize_span_attributes(
+        self, attributes: dict[str, AttributeValue]
+    ) -> dict[str, AttributeValue]:
+        """Hook for subclasses to post-process span attributes before recording."""
+        return attributes
+
     def _apply_finish_with_context(
         self,
         data: _ContextDataT,
@@ -422,6 +436,7 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         attributes = self._get_attributes()
         attributes.update(self._get_content_attributes_for_span())
         attributes.update(self.attributes)
+        attributes = self._finalize_span_attributes(attributes)
         self.span.set_attributes(attributes)
         self._record_client_metrics()
 
@@ -450,32 +465,8 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
 
-    def _merge_content_context_data(
-        self,
-        target: ContextData,
-        source: ContextData,
-        content_fields: tuple[str, ...],
-    ) -> None:
-        """Merge context data with outer precedence and content-capture gating.
-
-        Outer (root) attributes and content fields take precedence over inner
-        values. Inner content fields are only adopted when ``source.capture_content``
-        is enabled and the outer field is ``None``.
-        """
-        saved_content = {
-            field_name: getattr(target, field_name)
-            for field_name in content_fields
-        }
-        self._merge_context_data(target, source)
-        for field_name, outer_value in saved_content.items():
-            if source.capture_content and outer_value is None:
-                setattr(target, field_name, getattr(source, field_name))
-            else:
-                setattr(target, field_name, outer_value)
-
     def _finish_suppressed_with_context(
         self,
-        context_key: str,
         data_type: type[_ContextDataT],
         publish: Callable[[_ContextDataT], None],
     ) -> None:
@@ -483,7 +474,9 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         if self._finished:
             return
         self._finished = True
-        ctx_data = get_value(context_key, context=self._span_context)
+        if self._context_key is None:
+            return
+        ctx_data = get_value(self._context_key, context=self._span_context)
         if isinstance(ctx_data, data_type):
             publish(ctx_data)
 
