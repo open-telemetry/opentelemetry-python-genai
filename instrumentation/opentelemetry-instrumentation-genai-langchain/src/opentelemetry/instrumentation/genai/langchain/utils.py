@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from io import IOBase
 from typing import Any, TypeGuard, cast
 
 from langchain_core.messages import (
@@ -25,6 +26,7 @@ from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.util.genai.iterator_capture import IteratorCapture
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -342,11 +344,22 @@ def _message_parts(message: BaseMessage) -> list[MessagePart]:
     return _content_to_parts(message.content)
 
 
+def _has_file_content(message: MessageLikeRepresentation) -> bool:
+    # LangChain coerces iterable content to a list, even for open files.
+    if isinstance(message, dict):
+        return isinstance(message.get("content"), IOBase)
+    return (
+        isinstance(message, (tuple, list))
+        and len(message) == 2
+        and isinstance(message[1], IOBase)
+    )
+
+
 def _normalize_messages(
     messages: Iterable[MessageLikeRepresentation],
 ) -> list[BaseMessage]:
     """Convert entries to ``BaseMessage`` s, skipping unconvertible ones."""
-    materialized = list(messages)
+    materialized = [msg for msg in messages if not _has_file_content(msg)]
     try:
         return convert_to_messages(materialized)
     except Exception:  # pylint: disable=broad-except
@@ -514,6 +527,26 @@ def make_input_message(data: Any) -> list[InputMessage]:
     return []
 
 
+def _is_non_assistant_message(message: MessageLikeRepresentation) -> bool:
+    """Recognize non-output turns without converting their contents."""
+    if isinstance(message, BaseMessage):
+        return not isinstance(message, AIMessage)
+    if isinstance(message, dict):
+        role = message.get("role", message.get("type"))
+    elif isinstance(message, (tuple, list)) and len(message) == 2:
+        role = message[0]
+    else:
+        return False
+    return isinstance(role, str) and role in (
+        "user",
+        "human",
+        "system",
+        "developer",
+        "tool",
+        "function",
+    )
+
+
 def make_last_output_message(data: Any) -> list[OutputMessage]:
     """Extract only the last AI message as the output.
 
@@ -527,19 +560,24 @@ def make_last_output_message(data: Any) -> list[OutputMessage]:
     Called only when content capture is enabled
     (``TelemetryHandler.should_capture_content()``).
     """
-    messages = _output_messages_field(data)
+    messages = _messages_field(data)
     if messages is None:
         return []
     if not isinstance(messages, Sequence):
         messages = list(messages)
     for message in reversed(messages):
+        if _is_non_assistant_message(message):
+            continue
+        # Do not consume a lazy answer or report a stale one in its place.
+        if not IteratorCapture(message).complete:
+            return []
         output = to_output_messages([message])
         if output:
             return output
     return []
 
 
-def _output_messages_field(
+def _messages_field(
     data: Any,
 ) -> Iterable[MessageLikeRepresentation] | None:
     """Return ``data['messages']`` when it is a non-string iterable."""
