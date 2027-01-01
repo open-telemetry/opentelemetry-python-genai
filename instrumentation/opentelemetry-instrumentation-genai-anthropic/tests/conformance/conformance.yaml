@@ -1,0 +1,173 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: anthropic
+instrumentation_library: opentelemetry-instrumentation-genai-anthropic
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-anthropic/tests/cassettes
+
+env:
+  ANTHROPIC_API_KEY: test_anthropic_api_key
+  # Disable the SDK's built-in tracing so only this instrumentation emits spans.
+  ANTHROPIC_OPEN_TELEMETRY: "false"
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance
+    spans:
+      - match: &chat
+          attributes: {gen_ai.operation.name: chat}
+        expect:
+          count: 1
+          attributes:
+            gen_ai.response.finish_reasons: [stop]
+            gen_ai.request.service_tier: auto
+            gen_ai.response.service_tier: standard
+    metrics: &metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: &events
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference.py --stream
+    env: &stream_env
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_sync_messages_create_streaming_iteration
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+            gen_ai.response.finish_reasons: [stop]
+            gen_ai.request.service_tier: auto
+            gen_ai.response.service_tier: standard
+    metrics: &stream_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *events
+
+  inference_raw_response:
+    run: opentelemetry-instrument python inference.py --raw
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_sync_messages_create_with_raw_response
+    spans: &one_chat
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.response.finish_reasons: [stop]
+    metrics: *metrics
+    events: *events
+
+  inference_raw_response_streaming:
+    run: opentelemetry-instrument python inference.py --raw --stream
+    env: *stream_env
+    spans: &stream_chat
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+            gen_ai.response.finish_reasons: [stop]
+    metrics: *stream_metrics
+    events: *events
+
+  inference_beta:
+    run: opentelemetry-instrument python inference.py --beta
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_beta_conformance
+    spans: *one_chat
+    metrics: *metrics
+    events: *events
+
+  inference_beta_streaming:
+    run: opentelemetry-instrument python inference.py --beta --stream
+    env: *stream_env
+    spans: *stream_chat
+    metrics: *stream_metrics
+    events: *events
+
+  inference_beta_raw_response:
+    run: opentelemetry-instrument python inference.py --beta --raw
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_sync_messages_beta_create_with_raw_response
+    spans: *one_chat
+    metrics: *metrics
+    events: *events
+
+  inference_beta_raw_response_streaming:
+    run: opentelemetry-instrument python inference.py --beta --raw --stream
+    env: *stream_env
+    spans: *stream_chat
+    metrics: *stream_metrics
+    events: *events
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance
+    spans: &tool_chat
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.response.finish_reasons: [tool_call]
+    metrics: *metrics
+    events: *events
+
+  tool_calling_beta:
+    run: opentelemetry-instrument python tool_calling.py --beta
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/tool_calling_beta_conformance
+    spans: *tool_chat
+    metrics: *metrics
+    events: *events
+
+  server_tool_calling:
+    run: opentelemetry-instrument python server_tool_calling.py
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/server_tool_calling_conformance
+    spans: &limited_chat
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.response.finish_reasons: [length]
+    metrics: &server_tool_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+    events: *events
+
+  server_tool_calling_beta:
+    run: opentelemetry-instrument python server_tool_calling.py --beta
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_beta_server_tool_calling_conformance
+    spans: *limited_chat
+    metrics: *server_tool_metrics
+    events: *events
+
+  multimodal:
+    run: opentelemetry-instrument python multimodal.py
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_multimodal_image_llm_call
+    spans: *limited_chat
+    metrics: *metrics
+    events: *events
