@@ -1,0 +1,1 @@
+Skip the empty text part that streamed chat completions from OpenAI-compatible servers such as vLLM added before a tool call in `gen_ai.output.messages`.
