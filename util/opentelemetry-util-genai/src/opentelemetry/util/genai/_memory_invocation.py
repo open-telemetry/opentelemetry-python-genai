@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from typing import Final
 
 from opentelemetry.context import Context
@@ -32,26 +31,6 @@ _GEN_AI_MEMORY_RECORD_ID: Final = "gen_ai.memory.record.id"
 _GEN_AI_MEMORY_RECORD_COUNT: Final = "gen_ai.memory.record.count"
 _GEN_AI_MEMORY_QUERY_TEXT: Final = "gen_ai.memory.query.text"
 _GEN_AI_MEMORY_RECORDS: Final = "gen_ai.memory.records"
-
-
-@dataclass
-class MemoryData:
-    """Typed data container for a memory invocation."""
-
-    store_id: str | None = None
-    record_id: str | None = None
-    record_count: int | None = None
-    provider_name: str | None = None
-    server_address: str | None = None
-    server_port: int | None = None
-    query_text: str | None = None
-    records: Sequence[MemoryRecord] | None = None
-    attributes: dict[str, AttributeValue] = field(
-        default_factory=dict[str, AttributeValue]
-    )
-    metric_attributes: dict[str, AttributeValue] = field(
-        default_factory=dict[str, AttributeValue]
-    )
 
 
 class MemoryInvocation(GenAIInvocation):
@@ -100,7 +79,6 @@ class MemoryInvocation(GenAIInvocation):
         server_address: str | None = None,
         server_port: int | None = None,
         content_capturing_mode: ContentCapturingMode | None = None,
-        start_span: bool = True,
         context: Context | None = None,
         _attach_to_context: bool = True,
     ) -> None:
@@ -116,13 +94,14 @@ class MemoryInvocation(GenAIInvocation):
             )
             if v is not None
         }
-        self._data: MemoryData = MemoryData(
-            store_id=store_id,
-            record_id=record_id,
-            provider_name=provider,
-            server_address=server_address,
-            server_port=server_port,
-        )
+        self.store_id: str | None = store_id
+        self.record_id: str | None = record_id
+        self.record_count: int | None = None
+        self.provider: str | None = provider
+        self.server_address: str | None = server_address
+        self.server_port: int | None = server_port
+        self.query_text: str | None = None
+        self.records: Sequence[MemoryRecord] | None = None
         super().__init__(
             tracer,
             instruments,
@@ -133,99 +112,44 @@ class MemoryInvocation(GenAIInvocation):
             span_kind=SpanKind.CLIENT,
             start_attributes=start_attributes,
             content_capturing_mode=content_capturing_mode,
-            start_span=start_span,
             context=context,
             _attach_to_context=_attach_to_context,
-            attributes=self._data.attributes,
-            metric_attributes=self._data.metric_attributes,
         )
-        self._data.attributes = self.attributes
-        self._data.metric_attributes = self.metric_attributes
-
-    @property
-    def store_id(self) -> str | None:
-        return self._data.store_id
-
-    @store_id.setter
-    def store_id(self, value: str | None) -> None:
-        self._data.store_id = value
-
-    @property
-    def record_id(self) -> str | None:
-        return self._data.record_id
-
-    @record_id.setter
-    def record_id(self, value: str | None) -> None:
-        self._data.record_id = value
-
-    @property
-    def record_count(self) -> int | None:
-        return self._data.record_count
-
-    @record_count.setter
-    def record_count(self, value: int | None) -> None:
-        self._data.record_count = value
-
-    @property
-    def provider(self) -> str | None:
-        return self._data.provider_name
-
-    @property
-    def server_address(self) -> str | None:
-        return self._data.server_address
-
-    @property
-    def server_port(self) -> int | None:
-        return self._data.server_port
-
-    @property
-    def query_text(self) -> str | None:
-        return self._data.query_text
-
-    @query_text.setter
-    def query_text(self, value: str | None) -> None:
-        self._data.query_text = value
-
-    @property
-    def records(self) -> Sequence[MemoryRecord] | None:
-        return self._data.records
-
-    @records.setter
-    def records(self, value: Sequence[MemoryRecord] | None) -> None:
-        self._data.records = value
 
     @property
     def should_capture_content(self) -> bool:
         """Return True when memory content should be captured on the span."""
-        return self._should_capture_content_on_span
+        return (
+            self._should_capture_content_on_span and self.span.is_recording()
+        )
 
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         attrs: dict[str, AttributeValue] = {
             GenAI.GEN_AI_OPERATION_NAME: self._operation_name,
         }
-        if self._data.provider_name is not None:
-            attrs[GenAI.GEN_AI_PROVIDER_NAME] = self._data.provider_name
-        if self._data.server_address is not None:
-            attrs[server_attributes.SERVER_ADDRESS] = self._data.server_address
-        if self._data.server_port is not None:
-            attrs[server_attributes.SERVER_PORT] = self._data.server_port
+        if self.provider is not None:
+            attrs[GenAI.GEN_AI_PROVIDER_NAME] = self.provider
+        if self.server_address is not None:
+            attrs[server_attributes.SERVER_ADDRESS] = self.server_address
+        if self.server_port is not None:
+            attrs[server_attributes.SERVER_PORT] = self.server_port
         attrs.update(self.metric_attributes)
         return attrs
 
     def _get_attributes(self) -> dict[str, AttributeValue]:
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
             (GenAI.GEN_AI_OPERATION_NAME, self._operation_name),
-            (_GEN_AI_MEMORY_STORE_ID, self._data.store_id),
-            (_GEN_AI_MEMORY_RECORD_ID, self._data.record_id),
+            (_GEN_AI_MEMORY_STORE_ID, self.store_id),
+            (_GEN_AI_MEMORY_RECORD_ID, self.record_id),
             (
                 _GEN_AI_MEMORY_RECORD_COUNT,
-                int(self._data.record_count)
-                if self._data.record_count is not None
+                int(self.record_count)
+                if self.record_count is not None
                 else None,
             ),
-            (GenAI.GEN_AI_PROVIDER_NAME, self._data.provider_name),
-            (server_attributes.SERVER_ADDRESS, self._data.server_address),
-            (server_attributes.SERVER_PORT, self._data.server_port),
+            (GenAI.GEN_AI_PROVIDER_NAME, self.provider),
+            (server_attributes.SERVER_ADDRESS, self.server_address),
+            (server_attributes.SERVER_PORT, self.server_port),
         )
         return {k: v for k, v in optional_attrs if v is not None}
 
@@ -236,12 +160,12 @@ class MemoryInvocation(GenAIInvocation):
         ):
             return {}
         records: list[AttributeValue] | None = (
-            _serialize_scored_mappings(self._data.records)
-            if self._data.records is not None
+            _serialize_scored_mappings(self.records)
+            if self.records is not None
             else None
         )
         optional_attrs: tuple[tuple[str, AttributeValue | None], ...] = (
-            (_GEN_AI_MEMORY_QUERY_TEXT, self._data.query_text),
+            (_GEN_AI_MEMORY_QUERY_TEXT, self.query_text),
             (_GEN_AI_MEMORY_RECORDS, records),
         )
         return {k: v for k, v in optional_attrs if v is not None}
@@ -249,8 +173,6 @@ class MemoryInvocation(GenAIInvocation):
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
-        self._data.attributes = self.attributes
-        self._data.metric_attributes = self.metric_attributes
         if self.span.is_recording():
             attributes = self._get_attributes()
             attributes.update(self._get_content_attributes_for_span())

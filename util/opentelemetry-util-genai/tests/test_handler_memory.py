@@ -223,6 +223,7 @@ class TelemetryHandlerMemoryTest(unittest.TestCase):
         )
         with handler.memory("search_memory", provider="mem0") as inv:
             self.assertFalse(inv.span.is_recording())
+            self.assertFalse(inv.should_capture_content)
             inv.query_text = "coffee preferences"
             inv.records = [MemoryRecord(id="rec-1", content="likes coffee")]
 

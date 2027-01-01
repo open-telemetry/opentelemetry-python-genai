@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from opentelemetry.context import Context
+from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
 from opentelemetry.metrics import Histogram
 from opentelemetry.semconv._incubating.attributes import (
@@ -262,17 +262,22 @@ class EmbeddingInvocation(GenAIInvocation):
             key: value for key, value in optional_attrs if value is not None
         }
 
-    def _finalize_span_attributes(
-        self, attributes: dict[str, AttributeValue]
-    ) -> dict[str, AttributeValue]:
-        if self._data.response_cached:
-            return _strip_cached_usage_attributes(attributes)
-        return attributes
-
     def _apply_finish(self, error: Error | None = None) -> None:
-        self._apply_finish_with_context(
-            self._data, self._enrich_from_context, error
+        if error is not None:
+            self._apply_error_attributes(error)
+        ctx_data = get_value(
+            CLIENT_EMBEDDING_CONTEXT_KEY, context=self._span_context
         )
+        if isinstance(ctx_data, EmbeddingData):
+            self._enrich_from_context(ctx_data)
+        self._data.attributes = self.attributes
+        self._data.metric_attributes = self.metric_attributes
+        attributes = self._get_attributes()
+        attributes.update(self.attributes)
+        if self._data.response_cached:
+            attributes = _strip_cached_usage_attributes(attributes)
+        self.span.set_attributes(attributes)
+        self._record_client_metrics()
 
 
 class SuppressedEmbeddingInvocation(EmbeddingInvocation):
@@ -317,10 +322,14 @@ class SuppressedEmbeddingInvocation(EmbeddingInvocation):
         data.merge(self._data, overwrite=True)
 
     def _finish(self, error: Error | None = None) -> None:
-        self._finish_suppressed_with_context(
-            EmbeddingData,
-            self.publish_to_context,
+        if self._finished:
+            return
+        self._finished = True
+        ctx_data = get_value(
+            CLIENT_EMBEDDING_CONTEXT_KEY, context=self._span_context
         )
+        if isinstance(ctx_data, EmbeddingData):
+            self.publish_to_context(ctx_data)
 
     def _apply_finish(self, error: Error | None = None) -> None:
         pass

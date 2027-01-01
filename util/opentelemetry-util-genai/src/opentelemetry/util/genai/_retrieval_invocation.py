@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Final
+from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
@@ -39,10 +39,6 @@ _GEN_AI_RETRIEVAL_TOP_K: Final = "gen_ai.retrieval.top_k"
 @dataclass
 class RetrievalData(ContextData):
     """Typed data passed from inner retrieval invocations to the outer invocation."""
-
-    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"retrieval_query_text", "retrieval_documents"}
-    )
 
     data_source_id: str | None = None
     provider_name: str | None = None
@@ -202,7 +198,25 @@ class RetrievalInvocation(GenAIInvocation):
         Outer (root) attributes take precedence over inner values. Inner
         invocations never override content capture fields unless explicitly enabled.
         """
+        retrieval_query_text = self._data.retrieval_query_text
+        retrieval_documents = self._data.retrieval_documents
+
         self._merge_context_data(self._data, data)
+
+        if data.capture_content:
+            self._data.retrieval_query_text = (
+                retrieval_query_text
+                if retrieval_query_text is not None
+                else data.retrieval_query_text
+            )
+            self._data.retrieval_documents = (
+                retrieval_documents
+                if retrieval_documents is not None
+                else data.retrieval_documents
+            )
+        else:
+            self._data.retrieval_query_text = retrieval_query_text
+            self._data.retrieval_documents = retrieval_documents
 
     def _get_duration_histogram(self) -> Histogram:
         return self._instruments.retrieval_duration
@@ -256,9 +270,20 @@ class RetrievalInvocation(GenAIInvocation):
         return {k: v for k, v in optional_attrs if v is not None}
 
     def _apply_finish(self, error: Error | None = None) -> None:
-        self._apply_finish_with_context(
-            self._data, self._enrich_from_context, error
+        if error is not None:
+            self._apply_error_attributes(error)
+        ctx_data = get_value(
+            CLIENT_RETRIEVAL_CONTEXT_KEY, context=self._span_context
         )
+        if isinstance(ctx_data, RetrievalData):
+            self._enrich_from_context(ctx_data)
+        self._data.attributes = self.attributes
+        self._data.metric_attributes = self.metric_attributes
+        attributes = self._get_attributes()
+        attributes.update(self._get_content_attributes_for_span())
+        attributes.update(self.attributes)
+        self.span.set_attributes(attributes)
+        self._record_client_metrics()
 
 
 class SuppressedRetrievalInvocation(RetrievalInvocation):
@@ -320,10 +345,14 @@ class SuppressedRetrievalInvocation(RetrievalInvocation):
         data.merge(self._data, overwrite=True)
 
     def _finish(self, error: Error | None = None) -> None:
-        self._finish_suppressed_with_context(
-            RetrievalData,
-            self.publish_to_context,
+        if self._finished:
+            return
+        self._finished = True
+        ctx_data = get_value(
+            CLIENT_RETRIEVAL_CONTEXT_KEY, context=self._span_context
         )
+        if isinstance(ctx_data, RetrievalData):
+            self.publish_to_context(ctx_data)
 
     def _apply_finish(self, error: Error | None = None) -> None:
         pass

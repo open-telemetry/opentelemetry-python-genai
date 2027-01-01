@@ -10,14 +10,13 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import Token
 from dataclasses import dataclass, field, fields
 from types import TracebackType
-from typing import Any, ClassVar, Final, Self, TypeAlias, TypeVar, cast
+from typing import Any, ClassVar, Final, Self, TypeAlias, cast
 
 from opentelemetry.context import (
     Context,
     attach,
     detach,
     get_current,
-    get_value,
     set_value,
 )
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
@@ -67,7 +66,6 @@ _GEN_AI_RESPONSE_CACHED: Final = "gen_ai.response.cached"
 
 
 ContextToken: TypeAlias = Token[Context]
-_ContextDataT = TypeVar("_ContextDataT", bound="ContextData")
 
 __all__ = [
     "_GEN_AI_RESPONSE_CACHED",
@@ -112,8 +110,6 @@ def _serialize_scored_mappings(
 class ContextData:
     """Base class for invocation context data containers."""
 
-    _CONTENT_FIELDS: ClassVar[frozenset[str]] = frozenset()
-
     capture_content: bool = False
     upload_completion: bool = False
     attributes: dict[str, AttributeValue] = field(
@@ -139,12 +135,6 @@ class ContextData:
                 "metric_attributes",
                 "capture_content",
                 "upload_completion",
-            ):
-                continue
-            if (
-                not overwrite
-                and not other.capture_content
-                and f.name in self._CONTENT_FIELDS
             ):
                 continue
             val = getattr(other, f.name)
@@ -436,39 +426,6 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         """Return typed attributes for span/event recording."""
         return {}
 
-    def _get_content_attributes_for_span(self) -> dict[str, AttributeValue]:  # pylint: disable=no-self-use
-        """Return span-only content attributes for this invocation."""
-        return {}
-
-    def _finalize_span_attributes(
-        self, attributes: dict[str, AttributeValue]
-    ) -> dict[str, AttributeValue]:
-        """Hook for subclasses to post-process span attributes before recording."""
-        return attributes
-
-    def _apply_finish_with_context(
-        self,
-        data: _ContextDataT,
-        enrich: Callable[[_ContextDataT], None],
-        error: Error | None = None,
-    ) -> None:
-        """Finalize an invocation that enriches its typed data from context."""
-        if error is not None:
-            self._apply_error_attributes(error)
-        if self._context_key is not None:
-            ctx_data = get_value(self._context_key, context=self._span_context)
-            if isinstance(ctx_data, type(data)):
-                enrich(ctx_data)
-        data.attributes = self.attributes
-        data.metric_attributes = self.metric_attributes
-        if self.span.is_recording():
-            attributes = self._get_attributes()
-            attributes.update(self._get_content_attributes_for_span())
-            attributes.update(self.attributes)
-            attributes = self._finalize_span_attributes(attributes)
-            self.span.set_attributes(attributes)
-        self._record_client_metrics()
-
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         """Return low-cardinality attributes for metric recording."""
         return self.metric_attributes
@@ -493,21 +450,6 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
             self.attributes.pop(k, None)
         for k in outer_typed_metric_attrs:
             self.metric_attributes.pop(k, None)
-
-    def _finish_suppressed_with_context(
-        self,
-        data_type: type[_ContextDataT],
-        publish: Callable[[_ContextDataT], None],
-    ) -> None:
-        """Finalize a suppressed invocation once by publishing to active context."""
-        if self._finished:
-            return
-        self._finished = True
-        if self._context_key is None:
-            return
-        ctx_data = get_value(self._context_key, context=self._span_context)
-        if isinstance(ctx_data, data_type):
-            publish(ctx_data)
 
     def _record_token_metrics(
         self, attributes: dict[str, AttributeValue]
