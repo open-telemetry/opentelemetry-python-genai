@@ -6,6 +6,11 @@ and tools with OpenTelemetry GenAI semantic conventions.
 
 Recorded operations:
 
+- ``invoke_workflow`` for ``Crew`` and ``Flow`` runs started with ``kickoff``,
+  ``kickoff_async``, ``akickoff`` or the ``kickoff_for_each`` variants (one
+  span per input). A crew run inside a flow step records its own
+  ``invoke_workflow`` span under the flow's. The workflow name is the crew or
+  flow ``name``, when set.
 - ``invoke_agent`` for ``Agent.execute_task``, ``Agent.aexecute_task``,
   ``Agent.kickoff``, ``Agent.kickoff_async`` and ``Agent.akickoff``. This
   covers agents run by a ``Crew``.
@@ -86,7 +91,8 @@ takes precedence over the environment variable:
 Limitations
 -----------
 
-- ``Crew`` and ``Flow`` runs do not record ``invoke_workflow`` spans yet.
+- ``Flow.resume`` / ``resume_async`` record no ``invoke_workflow`` span. A run
+  restored from a checkpoint is recorded like a new run.
 - Agents configured with ``a2a`` and the LangGraph / OpenAI Agents adapters are
   not instrumented.
 - ``gen_ai.tool.call.id`` is not recorded for tools run by agents with
