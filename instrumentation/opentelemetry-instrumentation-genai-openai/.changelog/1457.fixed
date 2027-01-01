@@ -1,0 +1,1 @@
+Fix `TypeError` raised into the caller's stream when streamed tool calls have no `index`, as sent by Gemini's OpenAI-compatible API.
