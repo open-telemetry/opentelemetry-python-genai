@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 from openai import AsyncStream, Stream
 from openai.types import Completion, CompletionUsage
@@ -44,11 +45,12 @@ class _CompletionStreamMixin:
         self._self_usage = None
 
     def _process_chunk(self, chunk: Completion) -> None:
-        if not isinstance(chunk, Completion):
+        raw_chunk = cast(object, chunk)
+        if not isinstance(raw_chunk, Completion):
             # raw-response stream can be parsed into a caller-defined chunk type.
             _logger.debug(
                 "Skipping telemetry for unrecognized completion chunk type %s",
-                type(chunk).__name__,
+                type(raw_chunk).__name__,
             )
             return
 
@@ -69,8 +71,9 @@ class _CompletionStreamMixin:
                 buffers.append(ChoiceBuffer(index))
             buffer = buffers[choice.index]
             # Typed as always set, but null in every chunk before the last.
-            if choice.finish_reason is not None:
-                buffer.finish_reason = choice.finish_reason
+            finish_reason = cast("str | None", choice.finish_reason)
+            if finish_reason is not None:
+                buffer.finish_reason = finish_reason
             if self._self_capture_content:
                 buffer.append_text_content(choice.text)
 
