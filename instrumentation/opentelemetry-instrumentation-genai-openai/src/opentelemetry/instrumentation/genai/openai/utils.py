@@ -28,6 +28,7 @@ from opentelemetry.util.genai.types import (
     FilePart,
     FinishReason,
     FunctionToolDefinition,
+    GenericToolDefinition,
     InputMessage,
     MessagePart,
     Modality,
@@ -623,6 +624,13 @@ def _prepare_tool_definitions(tools) -> list[ToolDefinition] | None:
                         description=get_property_value(func, "description"),
                         parameters=get_property_value(func, "parameters"),
                     )
+                )
+        elif tool_type == "custom":
+            custom = get_property_value(tool, "custom")
+            name = get_property_value(custom, "name")
+            if isinstance(name, str) and name:
+                definitions.append(
+                    GenericToolDefinition(type="custom", name=name)
                 )
     return definitions
 
