@@ -12,10 +12,6 @@ from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger, LogRecord, SeverityNumber
 from opentelemetry.metrics import Counter, Histogram
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import (
     SpanKind,
     Tracer,
@@ -33,6 +29,10 @@ from opentelemetry.util.genai._invocation import (
     _strip_cached_usage_attributes,
     get_content_attributes,
 )
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
+)
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
     ContentCapturingMode,
@@ -46,14 +46,8 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.types import AttributeValue
 
-_GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID: Final = (
-    "gen_ai.request.previous_response.id"
-)
-_GEN_AI_CONVERSATION_COMPACTED: Final = "gen_ai.conversation.compacted"
-_GEN_AI_PROMPT_VERSION: Final = "gen_ai.prompt.version"
 _GEN_AI_REQUEST_SERVICE_TIER: Final = "gen_ai.request.service_tier"
 _GEN_AI_RESPONSE_SERVICE_TIER: Final = "gen_ai.response.service_tier"
-_GEN_AI_TOKEN_MODALITY: Final = "gen_ai.token.modality"
 
 
 CLIENT_INFERENCE_CONTEXT_KEY: Final[str] = (
@@ -512,11 +506,11 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 self.data.request_choice_count,
             ),
             (
-                _GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID,
+                GenAI.GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID,
                 self.data.request_previous_response_id,
             ),
             (
-                _GEN_AI_CONVERSATION_COMPACTED,
+                GenAI.GEN_AI_CONVERSATION_COMPACTED,
                 True if self.data.conversation_compacted else None,
             ),
             (
@@ -524,7 +518,7 @@ class InferenceInvocation(_BaseInferenceInvocation):
                 self.data.prompt_name,
             ),
             (
-                _GEN_AI_PROMPT_VERSION,
+                GenAI.GEN_AI_PROMPT_VERSION,
                 self.data.prompt_version,
             ),
             (
@@ -713,14 +707,20 @@ class InferenceInvocation(_BaseInferenceInvocation):
             if count is not None and count > 0:
                 counter.add(
                     count,
-                    attributes=attributes | {_GEN_AI_TOKEN_MODALITY: modality},
+                    attributes=attributes
+                    | {GenAI.GEN_AI_TOKEN_MODALITY: modality},
                     context=self._span_context,
                 )
                 known_tokens += count
         if total is not None and total > known_tokens:
             counter.add(
                 total - known_tokens,
-                attributes=attributes | {_GEN_AI_TOKEN_MODALITY: "unknown"},
+                attributes=attributes
+                | {
+                    GenAI.GEN_AI_TOKEN_MODALITY: (
+                        GenAI.GenAiTokenModalityValues.UNKNOWN.value
+                    )
+                },
                 context=self._span_context,
             )
 

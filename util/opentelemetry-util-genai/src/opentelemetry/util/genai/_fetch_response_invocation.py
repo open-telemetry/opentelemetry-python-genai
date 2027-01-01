@@ -9,10 +9,6 @@ from typing import Final
 
 from opentelemetry.context import Context, get_value
 from opentelemetry.logs import Logger
-from opentelemetry.semconv._incubating.attributes import (
-    gen_ai_attributes as GenAI,
-)
-from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.util.genai._inference_base import _TokenUsageInvocation
 from opentelemetry.util.genai._inference_invocation import (
@@ -24,6 +20,10 @@ from opentelemetry.util.genai._invocation import (
     Error,
     _resolve_suppressed_content_and_hook,
     get_content_attributes,
+)
+from opentelemetry.util.genai._semconv.gen_ai import attributes as GenAI
+from opentelemetry.util.genai._semconv.server import (
+    attributes as server_attributes,
 )
 from opentelemetry.util.genai.completion_hook import CompletionHook
 from opentelemetry.util.genai.types import (
@@ -39,13 +39,6 @@ from opentelemetry.util.types import AttributeValue
 CLIENT_FETCH_RESPONSE_CONTEXT_KEY: Final[str] = (
     "opentelemetry.genai.client.fetch_response.context"
 )
-
-# TODO: Migrate to gen_ai_attributes constants once available in the semconv
-# package. Added to the GenAI semantic conventions in
-# https://github.com/open-telemetry/semantic-conventions-genai/pull/353.
-_FETCH_RESPONSE_OPERATION_NAME: Final = "fetch_response"
-_GEN_AI_REQUEST_STREAM_CURSOR: Final = "gen_ai.request.stream_cursor"
-_GEN_AI_RESPONSE_STATUS: Final = "gen_ai.response.status"
 
 
 @dataclass
@@ -160,10 +153,10 @@ class FetchResponseInvocation(_TokenUsageInvocation):
             instruments,
             logger,
             completion_hook,
-            operation_name=_FETCH_RESPONSE_OPERATION_NAME,
+            operation_name=GenAI.GenAiOperationNameValues.FETCH_RESPONSE.value,
             # The response identifier is high cardinality, so semconv keeps it
             # out of the span name.
-            span_name=_FETCH_RESPONSE_OPERATION_NAME,
+            span_name=GenAI.GenAiOperationNameValues.FETCH_RESPONSE.value,
             span_kind=SpanKind.CLIENT,
             error_type_resolver=error_type_resolver,
             start_attributes=start_attributes,
@@ -367,13 +360,16 @@ class FetchResponseInvocation(_TokenUsageInvocation):
                 GenAI.GEN_AI_REQUEST_STREAM,
                 True if self.request_stream else None,
             ),
-            (_GEN_AI_REQUEST_STREAM_CURSOR, self._data.request_stream_cursor),
+            (
+                GenAI.GEN_AI_REQUEST_STREAM_CURSOR,
+                self._data.request_stream_cursor,
+            ),
             (
                 GenAI.GEN_AI_RESPONSE_FINISH_REASONS,
                 self._data.response_finish_reasons or None,
             ),
             (GenAI.GEN_AI_RESPONSE_MODEL, self._data.response_model),
-            (_GEN_AI_RESPONSE_STATUS, self._data.response_status),
+            (GenAI.GEN_AI_RESPONSE_STATUS, self._data.response_status),
             (
                 _GEN_AI_RESPONSE_SERVICE_TIER,
                 self._data.response_service_tier,

@@ -99,4 +99,7 @@ def test_schema_url_matches_pinned_semconv_genai() -> None:
     assert ref is not None
     assert _SCHEMA_URL == (
         f"https://opentelemetry.io/schemas/semconv-genai-dev/{ref[1]}-dev"
-    ), "Update _SCHEMA_URL in handler.py to match SEMCONV_GENAI_REF"
+    ), (
+        "Run 'tox -e generate' to update _semconv.SCHEMA_URL to match "
+        "SEMCONV_GENAI_REF"
+    )

@@ -1,0 +1,10 @@
+{% import "common.py.j2" as common %}
+{{ common.header() }}
+
+from __future__ import annotations
+
+from typing import Final
+
+SCHEMA_URL: Final[str] = "{{ ctx.schema_url }}"
+
+__all__ = ["SCHEMA_URL"]
