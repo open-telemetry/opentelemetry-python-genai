@@ -113,6 +113,7 @@ Retrieval Spans and Document Scores
 
 When invoking LangChain retrievers (e.g., vectorstores, knowledge bases, or contextual compression retrievers),
 retrieval spans are recorded with the query and retrieved document IDs and scores.
+The `workflow example <examples/workflow>`_ calls a small in-memory retriever.
 
 When message content capture is enabled (``OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY``
 or ``SPAN_AND_EVENT``), the retrieved documents are serialized into the
