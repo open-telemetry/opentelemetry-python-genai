@@ -27,7 +27,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
-from opentelemetry.trace import SpanKind
+from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -48,6 +48,7 @@ _REAL_PNG_BYTES = base64.b64decode(_REAL_PNG_B64)
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 REASONING_MODEL = "gpt-5.1"
+GEMINI_MODEL = "gemini-3.5-flash"
 # Chat models such as DEFAULT_MODEL are not served on /v1/completions.
 COMPLETION_MODEL = "gpt-3.5-turbo-instruct"
 TEXT_COMPLETION_OPERATION_NAME = (
@@ -827,6 +828,34 @@ def assert_messages_attribute(actual, expected):
 
     assert isinstance(actual, tuple)
     assert _to_json_like(actual, "messages") == expected
+
+
+def assert_streaming_tool_calls_without_index(span_exporter, tool_calls):
+    assert [tool_call.index for tool_call in tool_calls] == [None, None]
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    # Gemini reports "stop" rather than "tool_calls".
+    assert span.attributes[GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS] == (
+        "stop",
+    )
+    assert_messages_attribute(
+        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+        [
+            {
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool_call",
+                        "id": tool_call.id,
+                        "name": "get_current_weather",
+                        "arguments": json.loads(tool_call.function.arguments),
+                    }
+                    for tool_call in tool_calls
+                ],
+                "finish_reason": "stop",
+            }
+        ],
+    )
 
 
 def format_simple_expected_output_message(
