@@ -145,5 +145,6 @@ def finished_chat(exporter: InMemorySpanExporter) -> ReadableSpan:
     span = finished_span(exporter, "chat test-model")
     assert span.status.status_code == StatusCode.UNSET
     assert span.attributes is not None
-    assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS]
+    if GenAI.GEN_AI_RESPONSE_FINISH_REASONS in span.attributes:
+        assert span.attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS]
     return span

@@ -374,8 +374,13 @@ def _record_inference_result(
     service_tier: str | None,
 ) -> None:
     invocation.output_messages = output_messages
+    # An explicit empty list prevents the util from deriving a misaligned
+    # partial list from the captured messages.
     if finish_reasons:
-        invocation.finish_reasons = finish_reasons
+        generation_count = sum(len(group) for group in response.generations)
+        invocation.finish_reasons = (
+            finish_reasons if len(finish_reasons) == generation_count else []
+        )
 
     generation_model, generation_response_id = _generation_response_fields(
         response
@@ -883,7 +888,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         self,
         llm_invocation: InferenceInvocation,
         response: LLMResult,
-        missing_finish_reason: str = "error",
+        missing_finish_reason: str | None = None,
     ) -> None:
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
@@ -903,9 +908,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     chat_generation, "generation_info", None
                 )
                 if generation_info is not None:
-                    # ChatOllama spells its stop reason `done_reason`;
-                    # fall back to it so a successful run is not later
-                    # recorded as `"error"`.
+                    # ChatOllama spells its stop reason `done_reason`.
                     finish_reason = generation_info.get(
                         "finish_reason"
                     ) or generation_info.get("done_reason")
@@ -982,7 +985,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                                 name=name_str,
                             )
                             output_messages.append(output_message)
-                    finish_reasons.append(finish_reason)
+                    if finish_reason is not None:
+                        finish_reasons.append(finish_reason)
 
                     # Get token usage if available
                     if chat_generation.message.usage_metadata:
@@ -1062,10 +1066,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         capture_content = self._telemetry_handler.should_capture_content()
         output_messages: list[OutputMessage] = []
         finish_reasons: list[str] = []
-        generation_count = 0
         for generations in response.generations:
             for generation in generations:
-                generation_count += 1
                 generation_info = generation.generation_info
                 if generation_info is not None:
                     # Some LLMs (e.g. OllamaLLM) put the configured stop list
@@ -1090,9 +1092,6 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     invocation, response, generation_info
                 )
 
-        # A partial list would misalign reasons with their generations.
-        if len(finish_reasons) != generation_count:
-            finish_reasons = []
         _record_inference_result(
             invocation,
             response,

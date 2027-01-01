@@ -749,7 +749,7 @@ async def test_chat_response_parts_and_finish_reason(
             "end_turn",
             id="empty-metadata-finish-reason-falls-back",
         ),
-        pytest.param(None, {}, "error", id="missing-reason-keeps-default"),
+        pytest.param(None, {}, None, id="missing-reason"),
     ],
 )
 async def test_chat_finish_reason_metadata_fallback(
@@ -757,7 +757,7 @@ async def test_chat_finish_reason_metadata_fallback(
     streaming: bool,
     generation_info: dict[str, str] | None,
     response_metadata: dict[str, str],
-    expected: str,
+    expected: str | None,
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
@@ -781,10 +781,16 @@ async def test_chat_finish_reason_metadata_fallback(
     span = finished_chat(span_exporter)
     assert span.status.status_code == StatusCode.UNSET
     attrs = span.attributes
-    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (expected,)
+    if expected is None:
+        assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
+    else:
+        assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (expected,)
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         (output,) = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
-        assert output["finish_reason"] == expected
+        if expected is None:
+            assert "finish_reason" not in output
+        else:
+            assert output["finish_reason"] == expected
         assert list(output["parts"]) == [{"type": "text", "content": "answer"}]
     else:
         assert GenAI.GEN_AI_INPUT_MESSAGES not in attrs
@@ -824,18 +830,13 @@ async def test_chat_multiple_generations_keep_finish_reason_alignment(
     )
     assert len(result.generations[0]) == 4
     attrs = finished_chat(span_exporter).attributes
-    assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == (
-        "stop",
-        "error",
-        "error",
-        "length",
-    )
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
     if content_capture == ContentCapturingMode.SPAN_ONLY:
         outputs = attrs[GenAI.GEN_AI_OUTPUT_MESSAGES]
-        assert [m["finish_reason"] for m in outputs] == [
+        assert [m.get("finish_reason") for m in outputs] == [
             "stop",
-            "error",
-            "error",
+            None,
+            None,
             "length",
         ]
 
@@ -1271,6 +1272,7 @@ async def test_chat_model_without_model_name(
     attrs = span.attributes
     assert attrs[GenAI.GEN_AI_OPERATION_NAME] == "chat"
     assert GenAI.GEN_AI_REQUEST_MODEL not in attrs
+    assert GenAI.GEN_AI_RESPONSE_FINISH_REASONS not in attrs
     if streaming:
         assert attrs[GenAI.GEN_AI_REQUEST_STREAM] is True
 
