@@ -1,0 +1,116 @@
+{
+  "description": "Telemetry captured by opentelemetry-instrumentation-genai-langchain from an unmodified LangGraph human-in-the-loop application: one invoke that interrupts, one that resumes.",
+  "langgraph_ground_truth": {
+    "interrupts_returned_by_invoke": [
+      {
+        "id": "e8a6e8f7c83f9ad53b38f8f23e6d1fc7",
+        "value": {
+          "question": "approve expense?",
+          "amount": 250
+        }
+      }
+    ],
+    "final_state": {
+      "amount": 250,
+      "approval": "approved",
+      "status": "submitted"
+    }
+  },
+  "spans": [
+    {
+      "name": "invoke_workflow LangGraph",
+      "trace_id": "b14c99097768b182b51a2771d2fbec05",
+      "span_id": "62184a37edc5b6ca",
+      "parent_span_id": null,
+      "kind": "SpanKind.INTERNAL",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_workflow",
+        "gen_ai.conversation.id": "expense-4711",
+        "gen_ai.workflow.name": "LangGraph"
+      }
+    },
+    {
+      "name": "invoke_workflow LangGraph",
+      "trace_id": "c83099c6569f578e468141488b6d9058",
+      "span_id": "4125cdd0097f58f3",
+      "parent_span_id": null,
+      "kind": "SpanKind.INTERNAL",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_workflow",
+        "gen_ai.conversation.id": "expense-4711",
+        "gen_ai.workflow.name": "LangGraph"
+      }
+    }
+  ],
+  "logs": [
+    {
+      "event_name": "gen_ai.agent.checkpointed",
+      "body": "Agent execution checkpointed",
+      "trace_id": "b14c99097768b182b51a2771d2fbec05",
+      "span_id": "62184a37edc5b6ca",
+      "attributes": {
+        "gen_ai.agent.checkpoint.id": "1f1f387b-1318-6cdb-bfff-6af00dc72c58"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.checkpointed",
+      "body": "Agent execution checkpointed",
+      "trace_id": "b14c99097768b182b51a2771d2fbec05",
+      "span_id": "62184a37edc5b6ca",
+      "attributes": {
+        "gen_ai.agent.checkpoint.id": "1f1f387b-131a-64ed-8000-54226820299a",
+        "gen_ai.agent.checkpoint.parent_id": "1f1f387b-1318-6cdb-bfff-6af00dc72c58"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.checkpointed",
+      "body": "Agent execution checkpointed",
+      "trace_id": "b14c99097768b182b51a2771d2fbec05",
+      "span_id": "62184a37edc5b6ca",
+      "attributes": {
+        "gen_ai.agent.checkpoint.id": "1f1f387b-131b-6b1d-8001-e1a5bb7670bf",
+        "gen_ai.agent.checkpoint.parent_id": "1f1f387b-131a-64ed-8000-54226820299a"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.paused",
+      "body": "Agent execution paused",
+      "trace_id": "b14c99097768b182b51a2771d2fbec05",
+      "span_id": "62184a37edc5b6ca",
+      "attributes": {
+        "gen_ai.agent.pause.id": "e8a6e8f7c83f9ad53b38f8f23e6d1fc7",
+        "gen_ai.agent.checkpoint.id": "1f1f387b-131b-6b1d-8001-e1a5bb7670bf"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.resumed",
+      "body": "Agent execution resumed",
+      "trace_id": "c83099c6569f578e468141488b6d9058",
+      "span_id": "4125cdd0097f58f3",
+      "attributes": {
+        "gen_ai.agent.resumed_from.type": "checkpoint",
+        "gen_ai.agent.resumed_from.id": "1f1f387b-131b-6b1d-8001-e1a5bb7670bf"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.checkpointed",
+      "body": "Agent execution checkpointed",
+      "trace_id": "c83099c6569f578e468141488b6d9058",
+      "span_id": "4125cdd0097f58f3",
+      "attributes": {
+        "gen_ai.agent.checkpoint.id": "1f1f387b-131f-64b9-8002-9cacda8485c5",
+        "gen_ai.agent.checkpoint.parent_id": "1f1f387b-131b-6b1d-8001-e1a5bb7670bf"
+      }
+    },
+    {
+      "event_name": "gen_ai.agent.checkpointed",
+      "body": "Agent execution checkpointed",
+      "trace_id": "c83099c6569f578e468141488b6d9058",
+      "span_id": "4125cdd0097f58f3",
+      "attributes": {
+        "gen_ai.agent.checkpoint.id": "1f1f387b-1320-654e-8003-1e8c7c762f82",
+        "gen_ai.agent.checkpoint.parent_id": "1f1f387b-131f-64b9-8002-9cacda8485c5"
+      }
+    }
+  ]
+}
