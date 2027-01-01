@@ -1,0 +1,1 @@
+Map Portkey provider slugs `azure-ai` and `moonshot` to the semantic convention provider names `azure.ai.inference` and `moonshot_ai`.

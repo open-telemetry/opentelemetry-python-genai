@@ -1544,6 +1544,7 @@ def test_chat_completions_alternative_keys_p_and_max_completion_tokens(
     [
         ("azure-openai", "azure.ai.openai"),
         ("azure_openai", "azure.ai.openai"),
+        ("azure-ai", "azure.ai.inference"),
         ("bedrock", "aws.bedrock"),
         ("aws-bedrock", "aws.bedrock"),
         ("vertex-ai", "gcp.vertex_ai"),
@@ -1557,6 +1558,7 @@ def test_chat_completions_alternative_keys_p_and_max_completion_tokens(
         ("cohere", "cohere"),
         ("perplexity-ai", "perplexity"),
         ("deepseek", "deepseek"),
+        ("moonshot", "moonshot_ai"),
         ("custom_provider", "custom_provider"),
     ],
 )

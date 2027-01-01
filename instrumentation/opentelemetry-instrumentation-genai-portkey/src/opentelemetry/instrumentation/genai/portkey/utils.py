@@ -43,6 +43,7 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     "azure-openai": GenAIAttributes.GenAiProviderNameValues.AZURE_AI_OPENAI.value,
     "azure_openai": GenAIAttributes.GenAiProviderNameValues.AZURE_AI_OPENAI.value,
     "azure": GenAIAttributes.GenAiProviderNameValues.AZURE_AI_INFERENCE.value,
+    "azure-ai": GenAIAttributes.GenAiProviderNameValues.AZURE_AI_INFERENCE.value,
     "azure-ai-inference": GenAIAttributes.GenAiProviderNameValues.AZURE_AI_INFERENCE.value,
     "bedrock": GenAIAttributes.GenAiProviderNameValues.AWS_BEDROCK.value,
     "aws-bedrock": GenAIAttributes.GenAiProviderNameValues.AWS_BEDROCK.value,
@@ -66,6 +67,7 @@ _PROVIDER_NAME_OVERRIDES: dict[str, str] = {
     "ibm-watsonx": GenAIAttributes.GenAiProviderNameValues.IBM_WATSONX_AI.value,
     "deepseek": GenAIAttributes.GenAiProviderNameValues.DEEPSEEK.value,
     "groq": GenAIAttributes.GenAiProviderNameValues.GROQ.value,
+    "moonshot": "moonshot_ai",
 }
 
 
