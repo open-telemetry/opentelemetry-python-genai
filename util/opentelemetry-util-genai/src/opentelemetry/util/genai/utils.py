@@ -187,15 +187,18 @@ bytes, datetimes, etc. for GenAI observability."""
 
 _MAX_DEPTH = 32
 _OMIT = object()
+# OTLP encodes integers as int64 and rejects the whole attribute otherwise.
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 
 def object_to_any_value(value: object) -> AnyValue | None:
     """Convert an object into an AnyValue, or None if it cannot be converted.
 
     Models, dataclasses and objects with public ``__dict__`` attributes become
-    dicts; datetimes, UUIDs and enums become their primitive form. Other
-    objects with a custom ``__str__`` (e.g. ``Decimal``, ``Path``) become
-    strings. Values that cannot be converted (callables, types, non-finite
+    dicts; datetimes, UUIDs and enums become their primitive form. Integers
+    outside the signed 64-bit range become decimal strings. Other objects with
+    a custom ``__str__`` (e.g. ``Decimal``, ``Path``) become strings. Values that cannot be converted (callables, types, non-finite
     floats, cycles, too deep structures, objects raising on access) are
     dropped from collections. Generators and other iterables are not consumed.
     """
@@ -225,7 +228,9 @@ def _sanitize_for_any_value(
     if max_depth <= 0:
         return _OMIT
 
-    if value is None or isinstance(value, (str, bool, int, bytes)):
+    if value is None or isinstance(value, (str, bool, bytes)):
+        return value
+    if isinstance(value, int) and _INT64_MIN <= value <= _INT64_MAX:
         return value
     if isinstance(value, bytearray):
         return bytes(value)
@@ -278,6 +283,9 @@ def _dump_model(value: object) -> object | None:
 def _sanitize_object(
     value: object, *, max_depth: int, seen: frozenset[int]
 ) -> object:
+    if isinstance(value, int):
+        # str() raises on integers longer than sys.get_int_max_str_digits().
+        return str(value)
     dumped_model = _dump_model(value)
     if dumped_model is not None:
         return _sanitize_for_any_value(

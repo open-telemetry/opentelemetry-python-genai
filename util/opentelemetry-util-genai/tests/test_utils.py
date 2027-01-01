@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import sys
 import unittest
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -2697,6 +2698,21 @@ class TestObjectToAnyValue(unittest.TestCase):
         self.assertIs(object_to_any_value(False), False)
         self.assertEqual(object_to_any_value(b"hello"), b"hello")
         self.assertIsNone(object_to_any_value(None))
+
+    def test_integers_outside_int64_become_strings(self):
+        for value in (2**63 - 1, -(2**63)):
+            self.assertEqual(object_to_any_value(value), value)
+        for value in (2**63, -(2**63) - 1):
+            self.assertEqual(object_to_any_value(value), str(value))
+        self.assertEqual(
+            object_to_any_value({"ids": [1, 2**64]}),
+            {"ids": [1, "18446744073709551616"]},
+        )
+
+    def test_integer_too_long_for_str_is_dropped(self):
+        too_long = 10 ** sys.get_int_max_str_digits()
+        self.assertIsNone(object_to_any_value(too_long))
+        self.assertEqual(object_to_any_value([1, too_long]), [1])
 
     def test_rich_types(self):
         class Status(Enum):

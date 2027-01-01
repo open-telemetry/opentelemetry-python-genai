@@ -1,0 +1,1 @@
+Keep content attributes that contain integers outside the signed 64-bit range by converting those integers to strings, instead of losing the whole attribute on export.
