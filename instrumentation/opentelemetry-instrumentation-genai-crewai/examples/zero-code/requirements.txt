@@ -1,4 +1,4 @@
-crewai~=1.15.55
+crewai~=1.15.56
 openai~=3.74.0
 
 opentelemetry-sdk~=1.46.2
