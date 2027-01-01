@@ -14,7 +14,8 @@ chunks.
 
 .. note::
    This package continues the project previously published as
-   ``opentelemetry-instrumentation-openai-v2``
+   ``opentelemetry-instrumentation-openai-v2``. See the
+   `migration guide <https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/MIGRATION.md>`_ for what changed.
 
 Many LLM platforms support the OpenAI SDK. This means systems such as the following are observable with this instrumentation when accessed using it:
 

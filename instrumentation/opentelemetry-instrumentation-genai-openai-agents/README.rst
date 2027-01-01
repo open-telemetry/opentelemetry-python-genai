@@ -29,7 +29,8 @@ when it is installed and instrumented alongside this package.
 
 .. note::
    This package continues the project previously published as
-   ``opentelemetry-instrumentation-openai-agents-v2``.
+   ``opentelemetry-instrumentation-openai-agents-v2``. See the
+   `migration guide <https://github.com/open-telemetry/opentelemetry-python-genai/blob/main/MIGRATION.md>`_ for what changed.
 
 Installation
 ------------
