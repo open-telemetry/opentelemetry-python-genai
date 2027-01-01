@@ -1,0 +1,1 @@
+Map LiteLLM provider prefixes such as `azure_ai`, `cohere_chat`, `ollama_chat` and `codestral` to the semantic convention provider names.

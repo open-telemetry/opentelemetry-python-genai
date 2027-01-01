@@ -994,6 +994,27 @@ def test_provider_and_model_resolution() -> None:
     assert resolve_request_model(DummyLM([])) == "dummy"
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_provider"),
+    [
+        ("azure_ai/mistral-large", "azure.ai.inference"),
+        ("azure_text/gpt-35-turbo-instruct", "azure.ai.openai"),
+        ("codestral/codestral-latest", "mistral"),
+        ("text-completion-codestral/codestral-latest", "mistral"),
+        ("cohere_chat/command-r", "cohere"),
+        ("moonshot/kimi-k2", "moonshot_ai"),
+        ("ollama_chat/llama3", "ollama"),
+        ("vertex_ai_beta/gemini-2.0-flash", "gcp.vertex_ai"),
+        ("watsonx_text/ibm/granite-13b", "ibm.watsonx.ai"),
+    ],
+)
+def test_resolve_provider_litellm_prefixes(
+    model: str, expected_provider: str
+) -> None:
+    lm = dspy.LM(model)
+    assert resolve_provider(lm, model) == expected_provider
+
+
 def test_copy_and_deepcopy_lm(
     instrument_dspy: DSPyInstrumentor,
     span_exporter,
