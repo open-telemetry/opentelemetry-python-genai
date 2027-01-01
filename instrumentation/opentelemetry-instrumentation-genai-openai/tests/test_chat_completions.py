@@ -1995,10 +1995,10 @@ def test_chat_completion_streaming_tool_calls_without_index(
     [
         pytest.param(
             [
-                ("call_1", "get_weather", '{"city":'),
-                (None, None, ' "NYC"}'),
-                ("call_2", "get_time", '{"tz":'),
-                ("", None, ' "EST"}'),
+                (None, "call_1", "get_weather", '{"city":'),
+                (None, None, None, ' "NYC"}'),
+                (None, "call_2", "get_time", '{"tz":'),
+                (None, "", None, ' "EST"}'),
             ],
             [
                 ("call_1", "get_weather", {"city": "NYC"}),
@@ -2008,10 +2008,10 @@ def test_chat_completion_streaming_tool_calls_without_index(
         ),
         pytest.param(
             [
-                ("call_1", "get_weather", '{"city":'),
-                ("call_2", "get_time", '{"tz": "EST"}'),
-                ("call_1", "get_weather", ' "NYC"'),
-                (None, None, "}"),
+                (None, "call_1", "get_weather", '{"city":'),
+                (None, "call_2", "get_time", '{"tz": "EST"}'),
+                (None, "call_1", "get_weather", ' "NYC"'),
+                (None, None, None, "}"),
             ],
             [
                 ("call_1", "get_weather", {"city": "NYC"}),
@@ -2021,14 +2021,23 @@ def test_chat_completion_streaming_tool_calls_without_index(
         ),
         pytest.param(
             [
-                (None, "get_weather", '{"city": "NYC"}'),
-                (None, "get_time", '{"tz": "EST"}'),
+                (None, None, "get_weather", '{"city": "NYC"}'),
+                (None, None, "get_time", '{"tz": "EST"}'),
             ],
             [
                 (None, "get_weather", {"city": "NYC"}),
                 (None, "get_time", {"tz": "EST"}),
             ],
             id="name_without_id",
+        ),
+        pytest.param(
+            [
+                (0, None, "get_weather", '{"city":'),
+                (0, "call_1", None, ' "NYC"'),
+                (None, "call_1", None, "}"),
+            ],
+            [("call_1", "get_weather", {"city": "NYC"})],
+            id="late_id_then_missing_index",
         ),
     ],
 )
@@ -2047,6 +2056,7 @@ def test_chat_completion_streaming_groups_tool_call_deltas_without_index(
                     "delta": {
                         "tool_calls": [
                             {
+                                **({} if index is None else {"index": index}),
                                 "id": call_id,
                                 "type": "function",
                                 "function": {
@@ -2060,7 +2070,7 @@ def test_chat_completion_streaming_groups_tool_call_deltas_without_index(
                 }
             ],
         }
-        for call_id, name, arguments in deltas
+        for index, call_id, name, arguments in deltas
     ]
     body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
 

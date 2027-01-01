@@ -69,8 +69,10 @@ class ChoiceBuffer:
                 function.name if function else None,
             )
             self.tool_calls_buffers[idx] = buffer
-            if tool_call.id:
-                self._tool_call_index_by_id.setdefault(tool_call.id, idx)
+
+        if tool_call.id:
+            buffer.tool_call_id = buffer.tool_call_id or tool_call.id
+            self._tool_call_index_by_id.setdefault(tool_call.id, idx)
 
         if function:
             buffer.append_arguments(function.arguments)
