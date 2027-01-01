@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
 
 
@@ -30,6 +32,7 @@ class ChoiceBuffer:
         self.text_content: list[str] = []
         self.refusal: list[str] = []
         self.tool_calls_buffers: list[ToolCallBuffer | None] = []
+        self._last_tool_call_index: int = 0
 
     def append_text_content(self, content: str) -> None:
         self.text_content.append(content)
@@ -37,8 +40,24 @@ class ChoiceBuffer:
     def append_refusal(self, refusal: str) -> None:
         self.refusal.append(refusal)
 
+    def _resolve_tool_call_index(self, tool_call: ChoiceDeltaToolCall) -> int:
+        # Typed as int, but some OpenAI-compatible APIs (e.g. Gemini) omit it.
+        index = cast("int | None", tool_call.index)
+        if index is not None:
+            return index
+
+        if tool_call.id:
+            for idx, buffer in enumerate(self.tool_calls_buffers):
+                if buffer and buffer.tool_call_id == tool_call.id:
+                    return idx
+
+        if tool_call.id or (tool_call.function and tool_call.function.name):
+            return len(self.tool_calls_buffers)
+        return self._last_tool_call_index
+
     def append_tool_call(self, tool_call: ChoiceDeltaToolCall) -> None:
-        idx = tool_call.index
+        idx = self._resolve_tool_call_index(tool_call)
+        self._last_tool_call_index = idx
         for _ in range(len(self.tool_calls_buffers), idx + 1):
             self.tool_calls_buffers.append(None)
 

@@ -43,6 +43,7 @@ from .test_utils import (
     CACHEABLE_MESSAGES,
     DEFAULT_MODEL,
     EXPECTED_TOOL_DEFINITIONS,
+    GEMINI_MODEL,
     GEN_AI_REQUEST_SERVICE_TIER,
     GEN_AI_RESPONSE_SERVICE_TIER,
     MULTIMODAL_EXPECTED_INPUT_MESSAGES,
@@ -61,6 +62,7 @@ from .test_utils import (
     assert_message_in_logs,
     assert_messages_attribute,
     assert_reasoning_attributes,
+    assert_streaming_tool_calls_without_index,
     format_simple_expected_output_message,
     get_current_weather_tool_definition,
 )
@@ -1964,6 +1966,126 @@ def test_chat_completion_multiple_tools_streaming_no_content(
             False,
             is_experimental_mode(),
         )
+
+
+def test_chat_completion_streaming_tool_calls_without_index(
+    span_exporter, gemini_client, instrument_with_content, vcr
+):
+    with vcr.use_cassette(
+        "test_chat_completion_streaming_tool_calls_without_index.yaml"
+    ):
+        stream = gemini_client.chat.completions.create(
+            messages=WEATHER_TOOL_PROMPT,
+            model=GEMINI_MODEL,
+            tools=[get_current_weather_tool_definition()],
+            stream=True,
+        )
+        tool_calls = [
+            tool_call
+            for chunk in stream
+            for choice in chunk.choices
+            for tool_call in choice.delta.tool_calls or []
+        ]
+
+    assert_streaming_tool_calls_without_index(span_exporter, tool_calls)
+
+
+@pytest.mark.parametrize(
+    "deltas, expected",
+    [
+        pytest.param(
+            [
+                ("call_1", "get_weather", '{"city":'),
+                (None, None, ' "NYC"}'),
+                ("call_2", "get_time", '{"tz":'),
+                ("", None, ' "EST"}'),
+            ],
+            [
+                ("call_1", "get_weather", {"city": "NYC"}),
+                ("call_2", "get_time", {"tz": "EST"}),
+            ],
+            id="continuation_without_id",
+        ),
+        pytest.param(
+            [
+                ("call_1", "get_weather", '{"city":'),
+                ("call_2", "get_time", '{"tz": "EST"}'),
+                ("call_1", "get_weather", ' "NYC"'),
+                (None, None, "}"),
+            ],
+            [
+                ("call_1", "get_weather", {"city": "NYC"}),
+                ("call_2", "get_time", {"tz": "EST"}),
+            ],
+            id="interleaved_ids",
+        ),
+        pytest.param(
+            [
+                (None, "get_weather", '{"city": "NYC"}'),
+                (None, "get_time", '{"tz": "EST"}'),
+            ],
+            [
+                (None, "get_weather", {"city": "NYC"}),
+                (None, "get_time", {"tz": "EST"}),
+            ],
+            id="name_without_id",
+        ),
+    ],
+)
+def test_chat_completion_streaming_groups_tool_call_deltas_without_index(
+    span_exporter, instrument_with_content, deltas, expected
+):
+    chunks = [
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": DEFAULT_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments,
+                                },
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        for call_id, name, arguments in deltas
+    ]
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+
+    def respond(_request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=body + "data: [DONE]\n\n",
+        )
+
+    client = OpenAI(
+        api_key="test_openai_api_key",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    for _ in client.chat.completions.create(
+        messages=USER_ONLY_PROMPT, model=DEFAULT_MODEL, stream=True
+    ):
+        pass
+
+    (span,) = span_exporter.get_finished_spans()
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert [
+        (part.get("id"), part["name"], part["arguments"])
+        for part in message["parts"]
+    ] == expected
 
 
 def test_chat_completion_with_content_span_unsampled(
