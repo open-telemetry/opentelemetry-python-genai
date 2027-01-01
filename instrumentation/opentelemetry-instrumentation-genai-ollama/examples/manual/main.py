@@ -3,6 +3,7 @@
 
 # pylint: skip-file
 import os
+from typing import Protocol, cast
 
 import ollama
 
@@ -25,16 +26,16 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 # configure tracing
-trace.set_tracer_provider(TracerProvider())
-trace.get_tracer_provider().add_span_processor(
-    BatchSpanProcessor(OTLPSpanExporter())
-)
+tracer_provider = TracerProvider()
+tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(tracer_provider)
 
 # configure logging
-logs.set_logger_provider(LoggerProvider())
-logs.get_logger_provider().add_log_record_processor(
+logger_provider = LoggerProvider()
+logger_provider.add_log_record_processor(
     BatchLogRecordProcessor(OTLPLogExporter())
 )
+logs.set_logger_provider(logger_provider)
 
 # configure metrics
 metrics.set_meter_provider(
@@ -51,8 +52,17 @@ metrics.set_meter_provider(
 OllamaInstrumentor().instrument()
 
 
+class _ChatClient(Protocol):
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+    ) -> ollama.ChatResponse: ...
+
+
 def main():
-    response = ollama.chat(
+    response = cast(_ChatClient, ollama).chat(
         model=os.getenv("CHAT_MODEL", "qwen2.5:0.5b"),
         messages=[
             {
