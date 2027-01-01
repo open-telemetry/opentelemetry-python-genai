@@ -17,6 +17,7 @@ from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tools import StructuredTool, Tool, ToolException, tool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from tests._api import FakeChatModel as _ToolChatModel
+from tests._api import finished_chat
 from tests._api import invoke as _invoke
 
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
@@ -362,6 +363,29 @@ def _tool_span(span_exporter: InMemorySpanExporter, name: str) -> ReadableSpan:
 def multiply(a: int, b: int) -> int:
     """Multiply two integers."""
     return a * b
+
+
+def test_chat_model_bound_to_tool_objects_omits_parameters(
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    """``BaseTool.input_schema`` is a Pydantic class, not a JSON schema."""
+    model = _ToolChatModel(responses=[AIMessage(content="12")])
+    model.bind_tools([multiply]).invoke("What is 3 times 4?")
+
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs is not None
+    if content_capture == ContentCapturingMode.SPAN_ONLY:
+        assert attrs[gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS] == (
+            {
+                "type": "function",
+                "name": "multiply",
+                "description": "Multiply two integers.",
+            },
+        )
+    else:
+        assert gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS not in attrs
 
 
 @pytest.mark.asyncio
