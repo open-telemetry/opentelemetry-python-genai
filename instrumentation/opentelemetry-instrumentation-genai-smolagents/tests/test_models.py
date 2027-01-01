@@ -64,6 +64,21 @@ IMAGE_URL = (
     "?hmac=TmmQSbShHz9CdQm0NkEjx1Dyh_Y984R9LpNrpvH2D_U"
 )
 
+DATA_URL_IMAGE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Where is this?"},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/jpeg;base64,aVZCT1J3MEtHZ28="
+                },
+            },
+        ],
+    }
+]
+
 
 def test_transformers_generate_records_the_response(
     instrument_with_content, span_exporter, metric_reader
@@ -166,6 +181,34 @@ def test_no_content(instrument_no_content, span_exporter) -> None:
     assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
     # Token usage is metadata, so it survives without the content.
     assert attr(span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+
+
+def test_generate_records_a_data_url_image_as_a_blob(
+    instrument_with_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"},
+        {
+            "type": "blob",
+            "mime_type": "image/jpeg",
+            "modality": "image",
+            "content": b"iVBORw0KGgo",
+        },
+    ]
+
+
+def test_data_url_image_is_not_recorded_without_content(
+    instrument_no_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+    assert "aVZCT1J3MEtHZ28=" not in span.to_json()
 
 
 def test_event_only_content_capture(
@@ -875,23 +918,6 @@ def test_to_input_messages_data_url_keeps_media_type() -> None:
     (part,) = messages[0].parts
     assert isinstance(part, BlobPart)
     assert part.mime_type == "image/jpeg"
-
-
-def test_to_input_messages_decodes_image_url_data_url() -> None:
-    url = "data:image/jpeg;base64,aVZCT1J3MEtHZ28="
-    messages = to_input_messages(
-        [
-            {
-                "role": "user",
-                "content": [{"type": "image_url", "image_url": {"url": url}}],
-            }
-        ]
-    )
-    assert messages[0].parts == [
-        BlobPart(
-            mime_type="image/jpeg", modality="image", content=b"iVBORw0KGgo"
-        )
-    ]
 
 
 @pytest.mark.parametrize(
