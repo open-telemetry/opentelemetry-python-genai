@@ -209,6 +209,97 @@ def test_record_agent_call_counts_each_inference(
     assert agent.inference_calls == 5
 
 
+def test_record_inference_usage_for_agent_accumulates_deduplicates_and_respects_boundaries(
+    invocation_manager: _InvocationManager,
+) -> None:
+    (
+        outer_id,
+        workflow_id,
+        tool_id,
+        inner_id,
+        custom_id,
+        child_id,
+        second_id,
+    ) = (uuid.uuid4() for _ in range(7))
+    outer = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_agent",
+        inference_calls=0,
+        tool_calls=0,
+        input_tokens=None,
+        output_tokens=None,
+    )
+    workflow = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_workflow",
+        inference_calls=0,
+        tool_calls=0,
+        input_tokens=None,
+        output_tokens=None,
+    )
+    inner = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_agent",
+        inference_calls=0,
+        tool_calls=0,
+        input_tokens=None,
+        output_tokens=None,
+    )
+    custom = mock.Mock(
+        spec=LocalAgentInvocation,
+        operation_name="invoke_agent",
+        inference_calls=None,
+        tool_calls=None,
+        input_tokens=None,
+        output_tokens=None,
+    )
+    invocation_manager.add_invocation_state(outer_id, None, outer)
+    invocation_manager.add_invocation_state(workflow_id, outer_id, workflow)
+    invocation_manager.add_invocation_state(
+        tool_id, outer_id, mock.Mock(spec=ToolInvocation)
+    )
+    invocation_manager.add_invocation_state(inner_id, tool_id, inner)
+    invocation_manager.add_invocation_state(custom_id, outer_id, custom)
+    invocation_manager.add_invocation_state(
+        child_id, workflow_id, mock.Mock(spec=InferenceInvocation)
+    )
+    invocation_manager.add_invocation_state(
+        second_id, outer_id, mock.Mock(spec=InferenceInvocation)
+    )
+
+    invocation_manager.record_inference_usage_for_agent(
+        child_id, workflow_id, 10, 4
+    )
+    # Re-recording the same run (e.g. agent flush followed by on_llm_error) is a no-op.
+    invocation_manager.record_inference_usage_for_agent(
+        child_id, workflow_id, 10, 4
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        second_id, outer_id, None, None
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        second_id, outer_id, 5, 2
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), inner_id, 99, 1
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), tool_id, 50, 50
+    )
+    invocation_manager.record_inference_usage_for_agent(
+        uuid.uuid4(), custom_id, 30, 30
+    )
+
+    assert outer.input_tokens == 15
+    assert outer.output_tokens == 6
+    assert workflow.input_tokens is None
+    assert workflow.output_tokens is None
+    assert inner.input_tokens == 99
+    assert inner.output_tokens == 1
+    assert custom.input_tokens is None
+    assert custom.output_tokens is None
+
+
 def test_delete_invocation_state(invocation_manager, mock_invocation):
     run_id = uuid.uuid4()
     invocation_manager.add_invocation_state(

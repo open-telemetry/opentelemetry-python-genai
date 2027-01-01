@@ -1,0 +1,2 @@
+﻿Record summed gen_ai.usage.input_tokens and gen_ai.usage.output_tokens on invoke_agent spans in LangChain instrumentation
+([#1420](https://github.com/open-telemetry/opentelemetry-python-genai/pull/1420))
