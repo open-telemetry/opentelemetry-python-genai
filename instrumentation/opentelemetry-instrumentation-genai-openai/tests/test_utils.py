@@ -169,6 +169,52 @@ AUDIO_AND_FILE_EXPECTED_INPUT_MESSAGES = [
         ],
     }
 ]
+RESPONSES_FILE_URL_PROMPT = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "Summarize these files."},
+            {
+                "type": "input_file",
+                "file_url": "https://example.com/report.pdf",
+            },
+            {
+                "type": "input_file",
+                "filename": "summary.pdf",
+                "file_url": "https://example.com/download",
+            },
+            {
+                "type": "input_file",
+                "file_url": f"data:application/pdf;base64,{_PDF_B64}",
+            },
+        ],
+    }
+]
+RESPONSES_FILE_URL_EXPECTED_INPUT_MESSAGES = [
+    {
+        "role": "user",
+        "parts": [
+            {"type": "text", "content": "Summarize these files."},
+            {
+                "type": "uri",
+                "modality": "document",
+                "uri": "https://example.com/report.pdf",
+            },
+            {
+                "type": "uri",
+                "mime_type": "application/pdf",
+                "modality": "document",
+                "uri": "https://example.com/download",
+            },
+            {
+                "type": "blob",
+                "mime_type": "application/pdf",
+                "modality": "document",
+                "content": _PDF_BYTES,
+            },
+        ],
+    }
+]
 
 REFUSAL_PROMPT = [
     {"role": "user", "content": "Tell me how to do something disallowed."}

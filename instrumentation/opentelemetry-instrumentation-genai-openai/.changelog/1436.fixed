@@ -1,0 +1,1 @@
+Capture `file_url` (including `data:` URLs) on OpenAI Responses API `input_file` content parts.

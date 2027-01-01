@@ -66,6 +66,8 @@ from .test_utils import (
     GEN_AI_REQUEST_SERVICE_TIER,
     GEN_AI_RESPONSE_SERVICE_TIER,
     GEN_AI_RESPONSE_STATUS,
+    RESPONSES_FILE_URL_EXPECTED_INPUT_MESSAGES,
+    RESPONSES_FILE_URL_PROMPT,
     USER_ONLY_EXPECTED_INPUT_MESSAGES,
     USER_ONLY_PROMPT,
     ErrorInjectingStreamDelegate,
@@ -2696,3 +2698,94 @@ def test_responses_create_malformed_input_reaches_the_client(
         == "openai.APIConnectionError"
     )
     assert not trace.get_current_span().get_span_context().is_valid
+
+
+def _assert_file_url_documents_telemetry(
+    span_exporter, log_exporter, response, capture_content
+):
+    (span,) = span_exporter.get_finished_spans()
+    assert_all_attributes(
+        span,
+        DEFAULT_MODEL,
+        True,
+        response.id,
+        response.model,
+        response.usage.input_tokens,
+        response.usage.output_tokens,
+        response_service_tier=getattr(response, "service_tier", None),
+    )
+    if capture_content:
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES],
+            RESPONSES_FILE_URL_EXPECTED_INPUT_MESSAGES,
+        )
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS],
+            EXPECTED_SYSTEM_INSTRUCTIONS,
+        )
+        assert_messages_attribute(
+            span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+            format_simple_expected_output_message(response.output_text),
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+        assert (
+            GenAIAttributes.GEN_AI_SYSTEM_INSTRUCTIONS not in span.attributes
+        )
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert_inference_event_without_content(log_exporter.get_finished_logs())
+
+
+def _run_responses_file_url_documents(
+    span_exporter, log_exporter, openai_client, vcr, stream, capture_content
+):
+    _skip_if_not_latest()
+    cassette = (
+        "test_responses_create_streaming_captures_content[content_mode0].yaml"
+        if stream
+        else "test_responses_create_captures_content[content_mode0].yaml"
+    )
+    with vcr.use_cassette(cassette):
+        result = openai_client.responses.create(
+            model=DEFAULT_MODEL,
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=RESPONSES_FILE_URL_PROMPT,
+            stream=stream,
+        )
+        if stream:
+            with result as stream_ctx:
+                response = _collect_completed_response(stream_ctx)
+        else:
+            response = result
+
+    _assert_file_url_documents_telemetry(
+        span_exporter, log_exporter, response, capture_content
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_create_captures_file_url_documents(
+    span_exporter,
+    log_exporter,
+    openai_client,
+    instrument_with_content,
+    vcr,
+    stream,
+):
+    _run_responses_file_url_documents(
+        span_exporter, log_exporter, openai_client, vcr, stream, True
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_create_file_url_documents_no_content(
+    span_exporter,
+    log_exporter,
+    openai_client,
+    instrument_no_content,
+    vcr,
+    stream,
+):
+    _run_responses_file_url_documents(
+        span_exporter, log_exporter, openai_client, vcr, stream, False
+    )

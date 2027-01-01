@@ -37,6 +37,7 @@ from opentelemetry.util.genai.types import (
     ToolCallRequestPart,
     ToolCallResponsePart,
     ToolDefinition,
+    UriPart,
 )
 from opentelemetry.util.genai.utils import decode_base64, image_from_url
 
@@ -395,10 +396,21 @@ def _audio_to_part(input_audio: Any) -> MessagePart | None:
     )
 
 
+def _document_part_from_url(
+    url: str, mime_type: str | None
+) -> BlobPart | UriPart | None:
+    part = image_from_url(url, modality=Modality.DOCUMENT)
+    if not isinstance(part, (BlobPart, UriPart)):
+        return None
+    if part.mime_type is None:
+        part.mime_type = mime_type
+    return part
+
+
 def _document_to_part(file_obj: Any) -> MessagePart | None:
     """Build a part for a file descriptor: a reference when the file is
     hosted by OpenAI (``file_id``), a blob when it is uploaded inline
-    (``file_data``)."""
+    (``file_data``), or a URI/blob part when supplied via ``file_url``."""
     if file_obj is None:
         return None
     # The SDK carries no media type, but `filename` is what it sends for an
@@ -414,13 +426,16 @@ def _document_to_part(file_obj: Any) -> MessagePart | None:
         return FilePart(
             mime_type=mime_type, modality=Modality.DOCUMENT, file_id=file_id
         )
+    file_url = get_property_value(file_obj, "file_url")
+    if isinstance(file_url, str) and file_url:
+        return _document_part_from_url(file_url, mime_type)
     file_data = get_property_value(file_obj, "file_data")
     if not isinstance(file_data, str) or not file_data:
         return None
     if file_data.startswith("data:"):
         # Same data: URL shape as an inline image, so the mime type comes
-        # from the URL header rather than from the filename.
-        return image_from_url(file_data, modality=Modality.DOCUMENT)
+        # from the URL header when present and falls back to the filename.
+        return _document_part_from_url(file_data, mime_type)
     # `file_data` is documented as plain base64.
     content = decode_base64(file_data)
     if content is None:

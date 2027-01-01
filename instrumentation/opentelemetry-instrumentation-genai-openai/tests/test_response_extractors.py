@@ -331,6 +331,30 @@ def test_extract_input_messages_supports_image_data_url_and_file_id(
     ]
 
 
+def test_extract_input_messages_supports_input_file_url(loaded_module):
+    messages = loaded_module.get_input_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_url": "https://example.com/report.pdf",
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert messages[0].parts == [
+        UriPart(
+            mime_type=None,
+            modality="document",
+            uri="https://example.com/report.pdf",
+        ),
+    ]
+
+
 def test_extract_input_messages_extracts_name(loaded_module):
     messages = loaded_module.get_input_messages(
         [
