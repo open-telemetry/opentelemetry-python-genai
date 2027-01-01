@@ -1739,6 +1739,65 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
 
 
 @pytest.mark.asyncio
+async def test_async_invoke_model_max_completion_tokens(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    invoke_params = {
+        "modelId": "openai.gpt-oss-20b-1:0",
+        "body": json.dumps(
+            {
+                "messages": [{"role": "user", "content": "Hello!"}],
+                "max_completion_tokens": 50,
+            }
+        ),
+    }
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": _streaming_body(b'{"id": "chatcmpl-123"}'),
+        },
+        **invoke_params,
+    ):
+        response = await async_bedrock_client.invoke_model(**invoke_params)
+        await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_stream_max_completion_tokens(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    invoke_params = {
+        "modelId": "openai.gpt-oss-20b-1:0",
+        "body": json.dumps({"max_completion_tokens": 50}),
+    }
+    events = [{"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}]
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(events)},
+        **invoke_params,
+    ):
+        response = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                **invoke_params
+            )
+        )
+        assert [chunk async for chunk in response["body"]] == events
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+
+
+@pytest.mark.asyncio
 @pytest.mark.vcr
 @pytest.mark.cassette("test_file_like_body_attributes_are_recorded")
 async def test_async_invoke_model_records_the_file_like_body(

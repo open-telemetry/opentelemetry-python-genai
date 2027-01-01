@@ -1072,6 +1072,52 @@ def test_invoke_model_cohere(
     )
 
 
+@pytest.mark.parametrize(
+    "token_limits,expected",
+    [
+        ({"max_completion_tokens": 0}, 0),
+        ({"max_completion_tokens": 100, "max_tokens": 50}, 100),
+        ({"max_completion_tokens": 100, "max_tokens": None}, 100),
+        ({"max_completion_tokens": None, "max_tokens": 50}, 50),
+    ],
+)
+def test_invoke_model_openai_max_completion_tokens(
+    bedrock_client,
+    instrument_no_content,
+    span_exporter,
+    token_limits: dict[str, int | None],
+    expected: int,
+) -> None:
+    raw_response_bytes = json.dumps({"id": "chatcmpl-123"}).encode("utf-8")
+    invoke_params = {
+        "modelId": "openai.gpt-oss-20b-1:0",
+        "body": json.dumps(
+            {
+                "messages": [{"role": "user", "content": "Write a haiku"}],
+                **token_limits,
+            }
+        ),
+    }
+
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response(
+            "invoke_model",
+            service_response={
+                "contentType": "application/json",
+                "body": StreamingBody(
+                    io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+                ),
+            },
+            expected_params=invoke_params,
+        )
+        bedrock_client.invoke_model(**invoke_params)
+
+    (span,) = span_exporter.get_finished_spans()
+    max_tokens = span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS]
+    assert max_tokens == expected
+    assert isinstance(max_tokens, int)
+
+
 def test_invoke_model_openai(
     bedrock_client,
     content_capture,
@@ -1146,6 +1192,7 @@ def test_invoke_model_openai(
         span.attributes[GenAIAttributes.GEN_AI_PROVIDER_NAME]
         == GenAIAttributes.GenAiProviderNameValues.AWS_BEDROCK.value
     )
+    assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE] == 0.3
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_TOP_P] == 0.75
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_STOP_SEQUENCES] == (
