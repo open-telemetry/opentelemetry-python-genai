@@ -109,8 +109,11 @@ def _get_trace_processors() -> tuple[TracingProcessor, ...] | None:
     return _fallback_get_trace_processors()
 
 
-def _remove_trace_processor(processor: TracingProcessor) -> None:
-    if _remove_sdk_trace_processor is not None:
+def _remove_trace_processor(
+    processor: TracingProcessor,
+    previous_processors: tuple[TracingProcessor, ...] | None,
+) -> None:
+    if previous_processors is None and _remove_sdk_trace_processor is not None:
         try:
             _remove_sdk_trace_processor(processor)
             return
@@ -123,7 +126,24 @@ def _remove_trace_processor(processor: TracingProcessor) -> None:
             "active trace provider does not expose registered processors."
         )
         return
-    set_trace_processors([p for p in current if p is not processor])
+    remaining = [p for p in current if p is not processor]
+    if len(remaining) == len(current):
+        # The application has already removed our processor or replaced the list.
+        return
+    if previous_processors:
+        saved_counts: dict[int, int] = {}
+        for saved_processor in previous_processors:
+            key = id(saved_processor)
+            saved_counts[key] = saved_counts.get(key, 0) + 1
+        restored = list(previous_processors)
+        for live_processor in remaining:
+            key = id(live_processor)
+            if saved_counts.get(key, 0):
+                saved_counts[key] -= 1
+            else:
+                restored.append(live_processor)
+        remaining = restored
+    set_trace_processors(remaining)
 
 
 def _get_openai_agents_disable_trace_export() -> bool:
@@ -155,10 +175,13 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         when ``OPENAI_API_KEY`` is set) remains active alongside our OTel
         emission.
 
-        When ``True``, the default exporter is removed via
-        ``agents.tracing.set_trace_processors`` so traces flow only through
-        OpenTelemetry while this instrumentor is active. Previously registered
-        processors are restored on ``uninstrument()``.
+        When ``True``, OpenTelemetry replaces the SDK's trace processors.
+        If the trace provider exposes its processor list, ``uninstrument()``
+        restores the saved processors ahead of any processors added later,
+        unless the application has already removed the OpenTelemetry processor.
+        Re-registering the same instance counts toward its saved registrations.
+        Do not change trace processors while ``uninstrument()`` is running.
+        Concurrent changes can be lost.
 
         When omitted, this option follows
         ``OTEL_PYTHON_OPENAI_AGENTS_DISABLE_TRACE_EXPORT``.
@@ -257,10 +280,7 @@ class OpenAIAgentsInstrumentor(BaseInstrumentor):
         original_runner_methods = self._original_runner_methods
         try:
             try:
-                if previous_processors is not None:
-                    set_trace_processors(list(previous_processors))
-                else:
-                    _remove_trace_processor(processor)
+                _remove_trace_processor(processor, previous_processors)
             finally:
                 for name, method in original_runner_methods.items():
                     setattr(Runner, name, method)

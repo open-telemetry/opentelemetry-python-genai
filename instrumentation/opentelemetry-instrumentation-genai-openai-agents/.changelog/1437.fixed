@@ -1,0 +1,1 @@
+Preserve OpenAI Agents trace processor changes when uninstrumenting with native trace export disabled.
