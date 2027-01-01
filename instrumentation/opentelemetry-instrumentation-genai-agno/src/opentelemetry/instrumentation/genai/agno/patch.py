@@ -693,23 +693,11 @@ _EMBEDDER_METHOD_FACTORIES: tuple[
 
 
 def _has_message_payload(message: Message) -> bool:
-    if (
-        message.content is not None
-        or message.tool_calls
-        or message.reasoning_content
-        or message.audio
-        or message.images
-        or message.videos
-        or message.files
-        or message.audio_output
-        or message.image_output
-        or message.video_output
-        or message.file_output
-    ):
-        return True
-    if message.role == "tool" and message.tool_call_id is not None:
-        return True
-    return False
+    return (
+        has_model_output_content(message)
+        or message.content is not None
+        or (message.role == "tool" and message.tool_call_id is not None)
+    )
 
 
 def _validate_message_mapping(
