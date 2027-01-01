@@ -279,11 +279,9 @@ class RetrievalInvocation(GenAIInvocation):
             self._enrich_from_context(ctx_data)
         self._data.attributes = self.attributes
         self._data.metric_attributes = self.metric_attributes
-        attributes = self._get_attributes()
-        attributes.update(self._get_content_attributes_for_span())
-        attributes.update(self.attributes)
-        self.span.set_attributes(attributes)
-        self._record_client_metrics()
+        self._finish_span_and_client_metrics(
+            self._get_content_attributes_for_span()
+        )
 
 
 class SuppressedRetrievalInvocation(RetrievalInvocation):

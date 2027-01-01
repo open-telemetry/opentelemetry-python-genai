@@ -430,6 +430,19 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
         """Return low-cardinality attributes for metric recording."""
         return self.metric_attributes
 
+    def _finish_span_and_client_metrics(
+        self,
+        content_attributes: dict[str, AttributeValue] | None = None,
+    ) -> None:
+        """Set recording span attributes and record client metrics."""
+        if self.span.is_recording():
+            attributes = self._get_attributes()
+            if content_attributes:
+                attributes.update(content_attributes)
+            attributes.update(self.attributes)
+            self.span.set_attributes(attributes)
+        self._record_client_metrics()
+
     def _merge_context_data(
         self, target: ContextData, source: ContextData
     ) -> None:

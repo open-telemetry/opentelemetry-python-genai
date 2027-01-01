@@ -173,9 +173,6 @@ class MemoryInvocation(GenAIInvocation):
     def _apply_finish(self, error: Error | None = None) -> None:
         if error is not None:
             self._apply_error_attributes(error)
-        if self.span.is_recording():
-            attributes = self._get_attributes()
-            attributes.update(self._get_content_attributes_for_span())
-            attributes.update(self.attributes)
-            self.span.set_attributes(attributes)
-        self._record_client_metrics()
+        self._finish_span_and_client_metrics(
+            self._get_content_attributes_for_span()
+        )
