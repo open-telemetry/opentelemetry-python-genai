@@ -1198,6 +1198,50 @@ async def test_stream_error_event_fails_span(
         )
 
 
+@pytest.mark.parametrize(
+    "target", [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_stream_error_event_then_close_fails_span(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    asynchronous: bool,
+    target: dict[str, str],
+) -> None:
+    """The caller closes the stream at the error instead of draining it."""
+    raw_stream = _TrackingSSEStream([_ERROR_SSE, _AGENT_COMPLETED_SSE])
+
+    def _respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=raw_stream,
+        )
+
+    params = {**target, "input": "Say hello", "stream": True}
+    if asynchronous:
+        async with _async_client(_respond) as client:
+            stream = await client.aio.interactions.create(**params)
+            first = await anext(aiter(stream))
+            await stream.close()
+    else:
+        with _sync_client(_respond) as client:
+            stream = client.interactions.create(**params)
+            first = next(iter(stream))
+            stream.close()
+
+    assert first.event_type == "error"
+    assert raw_stream.closed
+    assert raw_stream.chunks_yielded == 1
+    span = _only_span(span_exporter)
+    assert span.attributes is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes[ERROR_TYPE] == "service_unavailable"
+    assert _duration_error_types(metric_reader) == ["service_unavailable"]
+
+
 @requires_continuation
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
