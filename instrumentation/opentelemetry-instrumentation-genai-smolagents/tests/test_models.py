@@ -201,6 +201,35 @@ def test_generate_records_a_data_url_image_as_a_blob(
     ]
 
 
+def test_generate_drops_a_malformed_data_url_image(
+    instrument_with_content, span_exporter
+) -> None:
+    output = transformers_model().generate(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where is this?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/jpeg;base64,not base64!!!!"
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    assert output.content == "In Paris"
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert span.status.status_code == StatusCode.UNSET
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"}
+    ]
+
+
 def test_data_url_image_is_not_recorded_without_content(
     instrument_no_content, span_exporter
 ) -> None:
