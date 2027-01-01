@@ -1,0 +1,8 @@
+# Packages whose conformance.yaml runs on the genai-conformance runner from
+# open-telemetry/semantic-conventions-conformance. Scenarios run under
+# `opentelemetry-instrument`. genai-conformance depends on the mock server,
+# which isn't on PyPI either. SEMCONV_CONFORMANCE_REF comes from versions.env.
+opentelemetry-distro >= 0.67b0, <1
+opentelemetry-conformance[pytest] @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@${SEMCONV_CONFORMANCE_REF}#subdirectory=tools/runner
+opentelemetry-genai-mock-server @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@${SEMCONV_CONFORMANCE_REF}#subdirectory=tools/gen-ai/mock-server
+genai-conformance @ git+https://github.com/open-telemetry/semantic-conventions-conformance.git@${SEMCONV_CONFORMANCE_REF}#subdirectory=tools/gen-ai/runner

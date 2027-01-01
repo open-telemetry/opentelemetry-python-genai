@@ -24,6 +24,7 @@ from opentelemetry.instrumentation.genai.langchain.agent_context import (
 )
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
+    _is_agent,
     _PromptContext,
 )
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
@@ -773,6 +774,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
                     serialized.get("kwargs") or {}
                 )
                 stop_sequences = serialized_kwargs.get("stop_sequences")
+            if isinstance(stop_sequences, str):
+                stop_sequences = [stop_sequences]
             seed = params.get("seed")
             request_service_tier = _request_service_tier(params)
             temperature = params.get("temperature")
@@ -1243,13 +1246,11 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         if not self._enabled:
             return
         meta = metadata or {}
-        provider = meta.get("ls_vector_store_provider") or None
         request_model = meta.get("ls_embedding_model") or None
         parent_context = self._invocation_manager.get_parent_context(
             parent_run_id
         )
         retrieval = self._telemetry_handler.retrieval(
-            provider=provider,
             request_model=request_model,
             context=parent_context,
             _attach_to_context=False,
@@ -1316,7 +1317,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         while current is not None and current not in visited:
             visited.add(current)
             entity = self._invocation_manager.get_invocation(current)
-            if isinstance(entity, LocalAgentInvocation):
+            if _is_agent(entity):
                 agent_name = self._invocation_manager.get_agent_name(current)
                 if not found_nearest_agent:
                     nearest_agent_name = agent_name

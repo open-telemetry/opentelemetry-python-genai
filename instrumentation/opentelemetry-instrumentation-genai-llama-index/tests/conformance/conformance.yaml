@@ -1,0 +1,110 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: llama-index-core
+instrumentation_library: opentelemetry-instrumentation-genai-llama-index
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-llama-index/tests/cassettes
+
+env:
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  agent:
+    run: opentelemetry-instrument python agent.py
+    env:
+      OPENAI_API_KEY: test_openai_api_key
+      OPENAI_API_BASE: ${MOCK_SERVER_URL}/cassettes/inference/v1
+      # Only LlamaIndex spans are under test.
+      OTEL_PYTHON_DISABLED_INSTRUMENTATIONS: openai
+    expected_violations: &agent_gaps
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.response.finish_reasons}
+        reason: >-
+          LlamaIndex records finish reasons only on output messages.
+          For workflow members, see https://github.com/open-telemetry/opentelemetry-python-genai/issues/875.
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.usage.input_tokens}
+        reason: &usage LlamaIndex does not aggregate token usage across model calls.
+      - id: genai_expected_attribute_missing
+        context: {operation: invoke_agent, missing_attribute: gen_ai.usage.output_tokens}
+        reason: *usage
+    spans:
+      - match: &agent
+          attributes: {gen_ai.operation.name: invoke_agent}
+        expect:
+          count: 3
+          attributes:
+            gen_ai.agent.name: {distinct: 3}
+      - match: &tool
+          attributes: {gen_ai.operation.name: execute_tool}
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.name: weather
+            gen_ai.tool.call.result: Sunny in Paris
+    metrics: &agent_metrics
+      - gen_ai.invoke_agent.duration
+      - gen_ai.invoke_agent.inference_calls
+      - gen_ai.invoke_agent.tool_calls
+      - gen_ai.execute_tool.duration
+    events: []
+
+  tool_result_error:
+    run: opentelemetry-instrument python tool_result_error.py
+    expected_violations: *agent_gaps
+    spans:
+      - match: *agent
+        expect:
+          count: 1
+          attributes:
+            gen_ai.agent.name: weather-agent
+      - match: *tool
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.name: fetch_weather
+            gen_ai.tool.call.result: Service unavailable
+            error.type: _OTHER
+    metrics: *agent_metrics
+    events: []
+
+  workflow:
+    run: opentelemetry-instrument python workflow.py
+    expected_violations: *agent_gaps
+    spans:
+      - match:
+          attributes: {gen_ai.operation.name: invoke_workflow}
+        expect:
+          count: 1
+      - match: *agent
+        expect:
+          count: 2
+          attributes:
+            gen_ai.agent.name: {distinct: 2}
+      - match: *tool
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.name: handoff
+    metrics: *agent_metrics
+    events: []
+
+  retrieval:
+    run: opentelemetry-instrument python retrieval.py
+    expected_violations:
+      - id: genai_expected_attribute_missing
+        context: {operation: retrieval, missing_attribute: server.address}
+        reason: The retriever runs in memory.
+    spans:
+      - match:
+          attributes: {gen_ai.operation.name: retrieval}
+        expect:
+          count: 1
+          attributes:
+            gen_ai.retrieval.top_k: 1
+    metrics:
+      - gen_ai.retrieval.duration
+    events: []

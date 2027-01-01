@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from mimetypes import guess_type
 from types import AsyncGeneratorType, CoroutineType, FrameType, GeneratorType
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias, TypeGuard, cast
 
 from llama_index.core.agent.workflow.base_agent import BaseWorkflowAgent
 from llama_index.core.agent.workflow.multi_agent_workflow import AgentWorkflow
@@ -43,6 +43,9 @@ from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
 
 from opentelemetry.context import Context, attach, detach
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAI,
+)
 from opentelemetry.semconv.attributes.error_attributes import ErrorTypeValues
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.invocation import (
@@ -50,13 +53,6 @@ from opentelemetry.util.genai.invocation import (
     RetrievalInvocation,
     ToolInvocation,
     WorkflowInvocation,
-)
-
-_AnyInvocation: TypeAlias = (
-    WorkflowInvocation
-    | LocalAgentInvocation
-    | ToolInvocation
-    | RetrievalInvocation
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -78,6 +74,23 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import object_to_any_value
 from opentelemetry.util.types import AnyValue
+
+_AnyInvocation: TypeAlias = (
+    LocalAgentInvocation | ToolInvocation | RetrievalInvocation
+)
+
+_INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
+
+
+def _is_workflow(invocation: _AnyInvocation) -> TypeGuard[WorkflowInvocation]:
+    return invocation.operation_name == _INVOKE_WORKFLOW
+
+
+def _is_agent(invocation: _AnyInvocation) -> TypeGuard[LocalAgentInvocation]:
+    return isinstance(invocation, LocalAgentInvocation) and not _is_workflow(
+        invocation
+    )
+
 
 _logger = logging.getLogger(__name__)
 
@@ -1002,14 +1015,9 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     return None
                 current_id = node.parent_id
                 continue
-            if getattr(
-                node._invocation, "operation_name", None
-            ) == "invoke_workflow" or (
-                WorkflowInvocation is not LocalAgentInvocation
-                and isinstance(node._invocation, WorkflowInvocation)
-            ):
+            if _is_workflow(node._invocation):
                 return node.workflow_invocation_for_run_id(workflow_run_id)
-            if isinstance(node._invocation, LocalAgentInvocation):
+            if _is_agent(node._invocation):
                 return node._invocation
             # Stop at tool or retrieval boundaries so calls made inside a
             # tool or retriever are not attributed to an outer agent.
@@ -1218,7 +1226,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 else None
             )
             if active_invocation is None and parent is not None:
-                if isinstance(parent._invocation, LocalAgentInvocation):
+                if _is_agent(parent._invocation):
                     active_invocation = parent._invocation
             workflow_run_id = (
                 tags.get("llamaindex.run_id") if tags is not None else None
@@ -1262,9 +1270,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     cast(Any, tool_call).tool_kwargs
                 )
             invocation = tool_invocation
-            if parent is not None and isinstance(
-                parent._invocation, WorkflowInvocation
-            ):
+            if parent is not None and _is_workflow(parent._invocation):
                 workflow_agent_invocation = active_invocation
                 workflow_handoff = tool_call.tool_name == "handoff"
         elif isinstance(instance, FunctionTool) and method_name in {
@@ -1456,7 +1462,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 self._register_llm_stream(span._llm_owner, result)
             return span
         span.deactivate()
-        if isinstance(span._invocation, WorkflowInvocation):
+        if _is_workflow(span._invocation):
             capture_content = self._handler.should_capture_content()
             if capture_content:
                 _set_workflow_output(span._invocation, result)
@@ -1555,7 +1561,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         span.deactivate()
         span.reset_tool_attributes()
         span.reset_workflow_tool()
-        if isinstance(span._invocation, WorkflowInvocation):
+        if _is_workflow(span._invocation):
             span.finalize_workflow_agents(err)
             if err is None:
                 span._invocation.stop()
@@ -1567,7 +1573,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             span._invocation.stop()
         else:
             span._invocation.fail(err)
-        if isinstance(span._invocation, LocalAgentInvocation):
+        if _is_agent(span._invocation):
             self._release_workflow_invocation(span, span._invocation)
         elif isinstance(span._invocation, ToolInvocation):
             self._finish_workflow_tool(

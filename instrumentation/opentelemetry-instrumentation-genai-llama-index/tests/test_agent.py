@@ -2194,16 +2194,18 @@ async def test_early_stopping_generate_counts_final_inference_call(
     async def noop(value: str) -> str:
         return value
 
-    loop_resp = lambda _m, **_k: ChatMessage(
-        role="assistant",
-        blocks=[
-            ToolCallBlock(
-                tool_call_id="call-1",
-                tool_name="noop",
-                tool_kwargs={"value": "x"},
-            )
-        ],
-    )
+    def loop_resp(_m: object, **_k: object) -> ChatMessage:
+        return ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="call-1",
+                    tool_name="noop",
+                    tool_kwargs={"value": "x"},
+                )
+            ],
+        )
+
     standalone = FunctionAgent(
         name="early-stop-agent",
         llm=_mock_llm(loop_resp),
