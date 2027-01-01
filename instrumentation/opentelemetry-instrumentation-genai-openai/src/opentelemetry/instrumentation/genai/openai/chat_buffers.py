@@ -32,6 +32,7 @@ class ChoiceBuffer:
         self.text_content: list[str] = []
         self.refusal: list[str] = []
         self.tool_calls_buffers: list[ToolCallBuffer | None] = []
+        self._tool_call_index_by_id: dict[str, int] = {}
         self._last_tool_call_index: int = 0
 
     def append_text_content(self, content: str) -> None:
@@ -46,13 +47,11 @@ class ChoiceBuffer:
         if index is not None:
             return index
 
+        next_index = len(self.tool_calls_buffers)
         if tool_call.id:
-            for idx, buffer in enumerate(self.tool_calls_buffers):
-                if buffer and buffer.tool_call_id == tool_call.id:
-                    return idx
-
-        if tool_call.id or (tool_call.function and tool_call.function.name):
-            return len(self.tool_calls_buffers)
+            return self._tool_call_index_by_id.get(tool_call.id, next_index)
+        if tool_call.function and tool_call.function.name:
+            return next_index
         return self._last_tool_call_index
 
     def append_tool_call(self, tool_call: ChoiceDeltaToolCall) -> None:
@@ -70,6 +69,8 @@ class ChoiceBuffer:
                 function.name if function else None,
             )
             self.tool_calls_buffers[idx] = buffer
+            if tool_call.id:
+                self._tool_call_index_by_id.setdefault(tool_call.id, idx)
 
         if function:
             buffer.append_arguments(function.arguments)
