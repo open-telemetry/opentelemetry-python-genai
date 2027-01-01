@@ -46,6 +46,7 @@ from .bedrock_bodies import (
     TITAN_MODEL_ID,
     TITAN_REQUEST,
 )
+from .sdk_support import requires_output_config
 
 MODEL_ID = "anthropic.claude-3-sonnet-20240229-v1:0"
 NOVA_MODEL_ID = "amazon.nova-micro-v1:0"
@@ -315,6 +316,121 @@ async def test_async_converse_stream_prompt_variables(
         }
     else:
         assert "gen_ai.prompt.variables" not in attrs
+
+
+_JSON_SCHEMA_OUTPUT_CONFIG = {
+    "textFormat": {
+        "type": "json_schema",
+        "structure": {
+            "jsonSchema": {"schema": '{"type": "object"}', "name": "answer"}
+        },
+    }
+}
+
+
+@requires_output_config
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_enabled", [True, False])
+async def test_async_converse_records_output_type(
+    capture_enabled: bool,
+    async_bedrock_client,
+    span_exporter,
+    request: pytest.FixtureRequest,
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_enabled
+        else "instrument_no_content"
+    )
+    messages = [{"role": "user", "content": [{"text": "Hello"}]}]
+    with _stub(
+        async_bedrock_client,
+        "converse",
+        CONVERSE_RESPONSE,
+        modelId=NOVA_MODEL_ID,
+        messages=messages,
+        outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
+    ):
+        await async_bedrock_client.converse(
+            modelId=NOVA_MODEL_ID,
+            messages=messages,
+            outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
+        )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
+
+
+@requires_output_config
+@pytest.mark.asyncio
+async def test_async_converse_records_output_type_when_request_fails(
+    async_bedrock_client,
+    instrument_no_content,
+    span_exporter,
+) -> None:
+    messages = [{"role": "user", "content": [{"text": "Hello"}]}]
+    stubber = Stubber(async_bedrock_client)
+    stubber.add_client_error(
+        "converse",
+        service_error_code="ValidationException",
+        service_message="Invalid input",
+        expected_params={
+            "modelId": NOVA_MODEL_ID,
+            "messages": messages,
+            "outputConfig": _JSON_SCHEMA_OUTPUT_CONFIG,
+        },
+    )
+
+    with stubber, pytest.raises(ClientError) as exc_info:
+        await async_bedrock_client.converse(
+            modelId=NOVA_MODEL_ID,
+            messages=messages,
+            outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
+        )
+
+    assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
+
+
+@requires_output_config
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_enabled", [True, False])
+@pytest.mark.parametrize("consume", [True, False])
+async def test_async_converse_stream_records_output_type(
+    capture_enabled: bool,
+    consume: bool,
+    async_bedrock_client,
+    span_exporter,
+    request: pytest.FixtureRequest,
+) -> None:
+    request.getfixturevalue(
+        "instrument_with_content"
+        if capture_enabled
+        else "instrument_no_content"
+    )
+    messages = [{"role": "user", "content": [{"text": "Hello"}]}]
+    with _stub(
+        async_bedrock_client,
+        "converse_stream",
+        {"stream": _MockAsyncEventStream(CONVERSE_STREAM_EVENTS)},
+        modelId=NOVA_MODEL_ID,
+        messages=messages,
+        outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
+    ):
+        response = await async_bedrock_client.converse_stream(
+            modelId=NOVA_MODEL_ID,
+            messages=messages,
+            outputConfig=_JSON_SCHEMA_OUTPUT_CONFIG,
+        )
+        if consume:
+            _ = [chunk async for chunk in response["stream"]]
+        else:
+            response["stream"].close()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[GenAIAttributes.GEN_AI_OUTPUT_TYPE] == "json"
 
 
 @pytest.mark.asyncio

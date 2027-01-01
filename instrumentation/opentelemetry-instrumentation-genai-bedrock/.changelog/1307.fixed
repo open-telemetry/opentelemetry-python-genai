@@ -1,0 +1,1 @@
+Record `gen_ai.output.type` as `json` for Converse requests whose `outputConfig.textFormat` is a `json_schema` structure.

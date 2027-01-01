@@ -9,6 +9,9 @@ from typing import Any, TypeGuard
 from urllib.parse import urlparse
 
 from opentelemetry.semconv._incubating.attributes import aws_attributes
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes as GenAIAttributes,
+)
 from opentelemetry.util.genai.invocation import (
     EmbeddingInvocation,
     GenAIInvocation,
@@ -356,10 +359,10 @@ def extract_converse_request(
     output_config = kwargs.get("outputConfig")
     if _is_dict(output_config):
         text_format = output_config.get("textFormat")
-        if text_format:
-            text_format_str = str(text_format).lower()
-            if text_format_str in ("json", "text"):
-                invocation.output_type = text_format_str
+        if _is_dict(text_format) and text_format.get("type") == "json_schema":
+            invocation.output_type = (
+                GenAIAttributes.GenAiOutputTypeValues.JSON.value
+            )
 
     prompt_variables = kwargs.get("promptVariables")
     if capture_content and _is_dict(prompt_variables) and prompt_variables:
