@@ -376,6 +376,26 @@ class ResponseStreamManagerWrapper(
         )
 
 
+class FetchResponseStreamManagerWrapper(
+    ResponseStreamManagerWrapper[TextFormatT],
+    Generic[TextFormatT],
+):
+    """Wrapper for a ``Responses.stream`` manager given a ``response_id``.
+
+    The nested ``Responses.retrieve`` invocation is suppressed but still
+    enriches this one: it sees the events ``starting_after`` filters out.
+    """
+
+    def _wrap_stream(
+        self,
+        stream: ResponseStream[TextFormatT],
+        invocation: _ResponseInvocation,
+    ) -> FetchResponseStreamWrapper[TextFormatT]:
+        return FetchResponseStreamWrapper(
+            stream, invocation, self._self_capture_content
+        )
+
+
 class AsyncResponseStreamWrapper(
     _ResponseStreamMixin[TextFormatT],
     AsyncStreamWrapper["ResponseStreamEvent[TextFormatT]"],
@@ -481,4 +501,20 @@ class AsyncResponseStreamManagerWrapper(
     def parse(self) -> AsyncResponseStreamManagerWrapper[TextFormatT]:
         raise NotImplementedError(
             "AsyncResponseStreamManagerWrapper.parse() is not implemented"
+        )
+
+
+class AsyncFetchResponseStreamManagerWrapper(
+    AsyncResponseStreamManagerWrapper[TextFormatT],
+    Generic[TextFormatT],
+):
+    """Async counterpart of ``FetchResponseStreamManagerWrapper``."""
+
+    def _wrap_stream(
+        self,
+        stream: AsyncResponseStream[TextFormatT],
+        invocation: _ResponseInvocation,
+    ) -> AsyncFetchResponseStreamWrapper[TextFormatT]:
+        return AsyncFetchResponseStreamWrapper(
+            stream, invocation, self._self_capture_content
         )

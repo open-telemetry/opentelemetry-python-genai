@@ -1,0 +1,1 @@
+Report ``responses.stream(response_id=...)`` as a single ``fetch_response`` span instead of an extra ``chat`` span with inference metrics.

@@ -42,6 +42,7 @@ from opentelemetry.semconv._incubating.attributes import (
 from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
+from opentelemetry.semconv._incubating.metrics import gen_ai_metrics
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.trace.status import StatusCode
 from opentelemetry.util.genai.utils import is_experimental_mode
@@ -51,9 +52,11 @@ from .test_responses import (
     ComputerCallOutput,
     ResponseComputerToolCall,
     _assert_statusless_reasoning_content,
+    _collect_metrics,
     _has_computer_call_output_input_type,
     _has_computer_tool_type,
     _statusless_reasoning_transport,
+    _stored_response_transport,
     _supports_computer_call_response_output,
     assert_responses_streaming_timing_metrics,
     is_compaction_item_event,
@@ -1605,6 +1608,191 @@ async def test_async_responses_stream_user_exception(
         span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == DEFAULT_MODEL
     )
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+
+
+@pytest.fixture(name="async_stored_response_client")
+def fixture_async_stored_response_client():
+    _skip_if_not_latest()
+    return AsyncOpenAI(
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=_stored_response_transport()),
+    )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("kwargs", "stream_cursor", "event_types"),
+    [
+        (
+            {},
+            None,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.completed",
+            ],
+        ),
+        (
+            {"starting_after": 0},
+            "0",
+            ["response.in_progress", "response.completed"],
+        ),
+        ({"starting_after": 2}, "2", []),
+    ],
+    ids=["from_start", "starting_after", "starting_after_last_event"],
+)
+async def test_async_responses_stream_by_response_id(
+    span_exporter,
+    metric_reader,
+    async_stored_response_client,
+    instrument_no_content,
+    kwargs,
+    stream_cursor,
+    event_types,
+):
+    """Streaming a stored response is a fetch, so no inference is recorded."""
+    async with async_stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID, **kwargs
+    ) as stream:
+        assert [event.type async for event in stream] == event_types
+        assert (await stream.get_final_response()).output_text == "Done"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        input_tokens=11,
+        output_tokens=13,
+        response_status="completed",
+        finish_reasons=("stop",),
+        request_stream=True,
+        stream_cursor=stream_cursor,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert set(_collect_metrics(metric_reader)) == {
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    }
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_by_response_id_captures_content(
+    span_exporter, async_stored_response_client, instrument_with_content
+):
+    async with async_stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID
+    ) as stream:
+        await stream.until_done()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "fetch_response"
+    assert_messages_attribute(
+        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+        format_simple_expected_output_message("Done"),
+    )
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_by_response_id_early_exit(
+    span_exporter, async_stored_response_client, instrument_no_content
+):
+    async with async_stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID
+    ) as stream:
+        await anext(stream)
+        assert span_exporter.get_finished_spans() == ()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_by_response_id_caller_exception(
+    span_exporter, async_stored_response_client, instrument_no_content
+):
+    with pytest.raises(ValueError, match="User raised exception"):
+        async with async_stored_response_client.responses.stream(
+            response_id=RETRIEVE_RESPONSE_ID
+        ) as stream:
+            async for _ in stream:
+                raise ValueError("User raised exception")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_by_response_id_mid_stream_error(
+    span_exporter,
+    async_stored_response_client,
+    instrument_no_content,
+    monkeypatch,
+):
+    with pytest.raises(ConnectionError, match="connection reset"):
+        async with async_stored_response_client.responses.stream(
+            response_id=RETRIEVE_RESPONSE_ID
+        ) as stream:
+            monkeypatch.setattr(
+                stream,
+                "stream",
+                AsyncErrorInjectingStreamDelegate(
+                    stream.stream, ConnectionError("connection reset")
+                ),
+            )
+            await stream.until_done()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
+@pytest.mark.asyncio()
+async def test_async_responses_stream_by_response_id_api_error(
+    span_exporter,
+    metric_reader,
+    async_stored_response_client,
+    instrument_no_content,
+):
+    with pytest.raises(NotFoundError):
+        async with async_stored_response_client.responses.stream(
+            response_id=RETRIEVE_MISSING_RESPONSE_ID
+        ):
+            pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_MISSING_RESPONSE_ID,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert (
+        span.attributes[ErrorAttributes.ERROR_TYPE] == "openai.NotFoundError"
+    )
+    assert set(_collect_metrics(metric_reader)) == {
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    }
 
 
 @pytest.mark.asyncio()

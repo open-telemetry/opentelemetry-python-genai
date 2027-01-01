@@ -331,6 +331,86 @@ def _statusless_reasoning_transport(stream: bool) -> httpx.MockTransport:
     return httpx.MockTransport(respond)
 
 
+def _stored_response_transport() -> httpx.MockTransport:
+    """Serve a stored response the way ``GET /responses/{id}?stream=true`` does."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        response_id = request.url.path.rsplit("/", 1)[-1]
+        if response_id == RETRIEVE_MISSING_RESPONSE_ID:
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "message": "Response not found.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        response = {
+            "id": response_id,
+            "object": "response",
+            "created_at": 0.0,
+            "model": DEFAULT_MODEL,
+            "status": "in_progress",
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": [],
+        }
+        completed = {
+            **response,
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Done",
+                            "annotations": [],
+                        },
+                    ],
+                },
+            ],
+            "usage": {
+                "input_tokens": 11,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 13,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 24,
+            },
+        }
+        events = [
+            {"type": "response.created", "response": response},
+            {"type": "response.in_progress", "response": response},
+            {"type": "response.completed", "response": completed},
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(
+                f"event: {event['type']}\n"
+                f"data: {json.dumps({**event, 'sequence_number': number})}\n\n"
+                for number, event in enumerate(events)
+            ),
+        )
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.fixture(name="stored_response_client")
+def fixture_stored_response_client():
+    _skip_if_not_latest()
+    return OpenAI(
+        max_retries=0,
+        http_client=httpx.Client(transport=_stored_response_transport()),
+    )
+
+
 def _assert_statusless_reasoning_content(
     span_exporter, log_exporter, mode: str
 ) -> None:
@@ -1801,6 +1881,170 @@ def test_responses_stream_user_exception(
         span.attributes[GenAIAttributes.GEN_AI_REQUEST_MODEL] == DEFAULT_MODEL
     )
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "stream_cursor", "event_types"),
+    [
+        (
+            {},
+            None,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.completed",
+            ],
+        ),
+        (
+            {"starting_after": 0},
+            "0",
+            ["response.in_progress", "response.completed"],
+        ),
+        ({"starting_after": 2}, "2", []),
+    ],
+    ids=["from_start", "starting_after", "starting_after_last_event"],
+)
+def test_responses_stream_by_response_id(
+    span_exporter,
+    metric_reader,
+    stored_response_client,
+    instrument_no_content,
+    kwargs,
+    stream_cursor,
+    event_types,
+):
+    """Streaming a stored response is a fetch, so no inference is recorded."""
+    with stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID, **kwargs
+    ) as stream:
+        assert [event.type for event in stream] == event_types
+        assert stream.get_final_response().output_text == "Done"
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        input_tokens=11,
+        output_tokens=13,
+        response_status="completed",
+        finish_reasons=("stop",),
+        request_stream=True,
+        stream_cursor=stream_cursor,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in span.attributes
+    assert set(_collect_metrics(metric_reader)) == {
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    }
+
+
+def test_responses_stream_by_response_id_captures_content(
+    span_exporter, stored_response_client, instrument_with_content
+):
+    with stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID
+    ) as stream:
+        stream.until_done()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "fetch_response"
+    assert_messages_attribute(
+        span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES],
+        format_simple_expected_output_message("Done"),
+    )
+
+
+def test_responses_stream_by_response_id_early_exit(
+    span_exporter, stored_response_client, instrument_no_content
+):
+    with stored_response_client.responses.stream(
+        response_id=RETRIEVE_RESPONSE_ID
+    ) as stream:
+        next(stream)
+        assert span_exporter.get_finished_spans() == ()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.UNSET
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+def test_responses_stream_by_response_id_caller_exception(
+    span_exporter, stored_response_client, instrument_no_content
+):
+    with pytest.raises(ValueError, match="User raised exception"):
+        with stored_response_client.responses.stream(
+            response_id=RETRIEVE_RESPONSE_ID
+        ) as stream:
+            for _ in stream:
+                raise ValueError("User raised exception")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ValueError"
+
+
+def test_responses_stream_by_response_id_mid_stream_error(
+    span_exporter, stored_response_client, instrument_no_content, monkeypatch
+):
+    with pytest.raises(ConnectionError, match="connection reset"):
+        with stored_response_client.responses.stream(
+            response_id=RETRIEVE_RESPONSE_ID
+        ) as stream:
+            monkeypatch.setattr(
+                stream,
+                "stream",
+                ErrorInjectingStreamDelegate(
+                    stream.stream, ConnectionError("connection reset")
+                ),
+            )
+            stream.until_done()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_RESPONSE_ID,
+        response_model=DEFAULT_MODEL,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes[ErrorAttributes.ERROR_TYPE] == "ConnectionError"
+
+
+def test_responses_stream_by_response_id_api_error(
+    span_exporter, metric_reader, stored_response_client, instrument_no_content
+):
+    with pytest.raises(NotFoundError):
+        with stored_response_client.responses.stream(
+            response_id=RETRIEVE_MISSING_RESPONSE_ID
+        ):
+            pass
+
+    (span,) = span_exporter.get_finished_spans()
+    assert_fetch_response_attributes(
+        span,
+        response_id=RETRIEVE_MISSING_RESPONSE_ID,
+        request_stream=True,
+    )
+    assert span.status.status_code is StatusCode.ERROR
+    assert (
+        span.attributes[ErrorAttributes.ERROR_TYPE] == "openai.NotFoundError"
+    )
+    assert set(_collect_metrics(metric_reader)) == {
+        gen_ai_metrics.GEN_AI_CLIENT_OPERATION_DURATION
+    }
 
 
 @pytest.mark.vcr()
