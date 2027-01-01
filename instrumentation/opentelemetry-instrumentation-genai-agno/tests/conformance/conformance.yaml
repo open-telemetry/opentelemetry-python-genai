@@ -1,0 +1,34 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: agno
+instrumentation_library: opentelemetry-instrumentation-genai-agno
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-agno/tests/cassettes
+
+env:
+  AGNO_TELEMETRY: "false"
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  workflow_continue:
+    run: opentelemetry-instrument python workflow_continue.py
+    spans: &workflow_spans
+      - match:
+          attributes:
+            gen_ai.operation.name: invoke_workflow
+        expect:
+          count: 1
+          attributes:
+            gen_ai.input.messages:
+              present: true
+    metrics: &workflow_metrics
+      - gen_ai.invoke_agent.duration
+    events: []
+  workflow_continue_streaming:
+    run: opentelemetry-instrument python workflow_continue.py --stream
+    spans: *workflow_spans
+    metrics: *workflow_metrics
+    events: []

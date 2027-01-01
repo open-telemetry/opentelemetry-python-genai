@@ -38,6 +38,26 @@ pytestmark = pytest.mark.skipif(
         ),
         (
             {
+                "requires_user_input": True,
+                "user_input_schema": [
+                    ("count", 0),
+                    ("flag", False),
+                    ("text", ""),
+                    ("optional", None),
+                ],
+            },
+            {"user_input": {"count": 0, "flag": False, "text": ""}},
+        ),
+        (
+            {
+                "requires_user_input": True,
+                "user_input": {"count": 1},
+                "user_input_schema": [("count", 0)],
+            },
+            {"user_input": {"count": 1}},
+        ),
+        (
+            {
                 "requires_route_selection": True,
                 "available_choices": ["a", "b"],
                 "selected_choices": ["b"],
@@ -56,13 +76,38 @@ pytestmark = pytest.mark.skipif(
         ({"requires_confirmation": True, "user_input": {"partial": 1}}, None),
         (None, None),
     ],
-    ids=["input", "choices", "edit", "executor", "unresolved", "empty"],
+    ids=[
+        "input",
+        "schema-input",
+        "explicit-input-precedence",
+        "choices",
+        "edit",
+        "executor",
+        "unresolved",
+        "empty",
+    ],
 )
 async def test_explicit_review_answers(
     instrument_agno_content_capture, span_exporter, use_async, fields, expected
 ):
     from agno.run.workflow import RunStatus, WorkflowRunOutput
-    from agno.workflow.types import StepRequirement
+    from agno.workflow.types import StepRequirement, UserInputField
+
+    if fields and "user_input_schema" in fields:
+        fields = {
+            **fields,
+            "user_input_schema": [
+                UserInputField(
+                    name=name,
+                    field_type="str",
+                    value=value,
+                    required=value is not None,
+                    description="private prompt",
+                    allowed_values=["private choice"],
+                )
+                for name, value in fields["user_input_schema"]
+            ],
+        }
 
     workflow = Workflow(name="review", steps=[])
     previous = StepRequirement(

@@ -909,6 +909,20 @@ def _workflow_review_input(
         )
         if (value := getattr(step, name, None)) is not None
     }
+    # Agno also accepts answers stored directly on the input schema.
+    if "user_input" not in answers and getattr(
+        step, "requires_user_input", False
+    ):
+        schema = getattr(step, "user_input_schema", None)
+        if isinstance(schema, list):
+            user_input = {
+                name: value
+                for field in cast(list[object], schema)
+                if isinstance(name := getattr(field, "name", None), str)
+                and (value := getattr(field, "value", None)) is not None
+            }
+            if user_input:
+                answers["user_input"] = user_input
     # Agno keeps rejection feedback if the reviewer later confirms the step.
     if answers.get("confirmed") is False:
         feedback = getattr(step, "rejection_feedback", None)

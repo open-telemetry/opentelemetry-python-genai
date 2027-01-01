@@ -65,6 +65,14 @@ pass ``None`` to use the environment setting (default: ``NO_CONTENT``):
         content_capturing_mode=ContentCapturingMode.SPAN_AND_EVENT,
     )
 
+When resuming a paused workflow, the instrumentation records human review
+answers from the last resolved active step as a user input message in
+``SPAN_ONLY`` and ``SPAN_AND_EVENT`` modes. These answers may include a
+confirmation or rejection, rejection feedback, user input, selected routes,
+or edited output, so they can contain sensitive data. This input message
+excludes review prompts, available choices, step identifiers, and executor state. The instrumentation
+does not look up additional state when continuation is supplied only a run ID.
+
 References
 ----------
 
