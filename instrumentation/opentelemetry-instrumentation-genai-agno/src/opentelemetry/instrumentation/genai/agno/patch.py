@@ -885,6 +885,54 @@ def _extract_resumed_tools(run_response: object) -> list[object]:
     return []
 
 
+def _workflow_review_input(
+    wrapped: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> str | None:
+    requirements = get_argument("step_requirements", wrapped, args, kwargs)
+    if requirements is None:
+        response = get_argument("run_response", wrapped, args, kwargs)
+        requirements = getattr(response, "step_requirements", None)
+    if not isinstance(requirements, list) or not requirements:
+        return None
+
+    # Agno retains earlier pauses as history. Only the last step is active.
+    step = cast(list[object], requirements)[-1]
+    if not getattr(step, "is_resolved", False):
+        return None
+    answers = {
+        name: value
+        for name in (
+            "confirmed",
+            "user_input",
+            "selected_choices",
+            "edited_output",
+        )
+        if (value := getattr(step, name, None)) is not None
+    }
+    # Agno also accepts answers stored directly on the input schema.
+    if "user_input" not in answers and getattr(
+        step, "requires_user_input", False
+    ):
+        schema = getattr(step, "user_input_schema", None)
+        if isinstance(schema, list):
+            user_input = {
+                name: value
+                for field in cast(list[object], schema)
+                if isinstance(name := getattr(field, "name", None), str)
+                and (value := getattr(field, "value", None)) is not None
+            }
+            if user_input:
+                answers["user_input"] = user_input
+    # Agno keeps rejection feedback if the reviewer later confirms the step.
+    if answers.get("confirmed") is False:
+        feedback = getattr(step, "rejection_feedback", None)
+        if feedback is not None:
+            answers["rejection_feedback"] = feedback
+    return format_content(answers) if answers else None
+
+
 def _set_continue_invocation_input(
     invocation: LocalAgentInvocation | WorkflowInvocation,
     wrapped: Callable[..., Any],
@@ -955,7 +1003,9 @@ def _set_continue_invocation_input(
             )
 
     input_val = (
-        get_argument("input", wrapped, args, kwargs) if is_agent else None
+        get_argument("input", wrapped, args, kwargs)
+        if is_agent
+        else _workflow_review_input(wrapped, args, kwargs)
     )
     if input_val is not None:
         content_str = _extract_input_content(input_val)

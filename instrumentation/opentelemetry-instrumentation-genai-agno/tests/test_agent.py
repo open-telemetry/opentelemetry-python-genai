@@ -1210,11 +1210,19 @@ def test_team_acontinue_run_spans(
         )
 
 
+def _assert_workflow_confirmation(span):
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    (part,) = message["parts"]
+    assert part["type"] == "text"
+    assert json.loads(part["content"]) == {"confirmed": True}
+
+
 def test_workflow_continue_run_spans(
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Test that Workflow.continue_run emits a workflow span without agent inputs."""
+    """Check that the workflow span captures only the review answer."""
     from agno.workflow.workflow import Workflow
 
     if not hasattr(Workflow, "continue_run"):
@@ -1223,6 +1231,7 @@ def test_workflow_continue_run_spans(
         )
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-continue-workflow",
@@ -1235,7 +1244,14 @@ def test_workflow_continue_run_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     with (
@@ -1252,6 +1268,7 @@ def test_workflow_continue_run_spans(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.name == "invoke_workflow test-continue-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
@@ -1261,14 +1278,13 @@ def test_workflow_continue_run_spans(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "wf-session-cont"
     )
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
 def test_workflow_acontinue_run_spans(
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
-    """Test that Workflow.acontinue_run emits a workflow span without agent inputs."""
+    """Check that the async workflow span captures only the review answer."""
     from agno.workflow.workflow import Workflow
 
     if not hasattr(Workflow, "acontinue_run"):
@@ -1279,6 +1295,7 @@ def test_workflow_acontinue_run_spans(
     from unittest.mock import AsyncMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-async-continue-workflow",
@@ -1291,7 +1308,14 @@ def test_workflow_acontinue_run_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow async continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     async def _run() -> None:
@@ -1319,6 +1343,7 @@ def test_workflow_acontinue_run_spans(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.name == "invoke_workflow test-async-continue-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
@@ -1328,7 +1353,6 @@ def test_workflow_acontinue_run_spans(
         span.attributes.get(GenAIAttributes.GEN_AI_CONVERSATION_ID)
         == "wf-async-session-cont"
     )
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
 def test_workflow_acontinue_run_without_run_id_or_response_preserves_error(
@@ -1509,7 +1533,7 @@ def test_team_acontinue_run_error(
 
 
 def test_workflow_continue_run_error(
-    instrument_agno,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
     """Test that an error in Workflow.continue_run records error telemetry."""
@@ -1521,6 +1545,7 @@ def test_workflow_continue_run_error(
         )
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-err-workflow",
@@ -1533,7 +1558,11 @@ def test_workflow_continue_run_error(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="review", requires_confirmation=True, confirmed=True
+            )
+        ],
     )
     with (
         patch.object(Workflow, "get_session", return_value=MagicMock()),
@@ -1549,12 +1578,13 @@ def test_workflow_continue_run_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
 
 def test_workflow_acontinue_run_error(
-    instrument_agno,
+    instrument_agno_content_capture,
     span_exporter,
 ) -> None:
     """Test that an error in Workflow.acontinue_run records error telemetry."""
@@ -1568,6 +1598,7 @@ def test_workflow_acontinue_run_error(
     from unittest.mock import AsyncMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-err-async-workflow",
@@ -1580,7 +1611,11 @@ def test_workflow_acontinue_run_error(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow async continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="review", requires_confirmation=True, confirmed=True
+            )
+        ],
     )
 
     async def _run() -> None:
@@ -1606,6 +1641,7 @@ def test_workflow_acontinue_run_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    _assert_workflow_confirmation(span)
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == "RuntimeError"
 
@@ -2139,7 +2175,7 @@ def test_workflow_nested_hitl_captures_only_active_step_requirement(
         step_id="step_1",
         step_name="first_step",
         requires_confirmation=True,
-        confirmed=True,
+        confirmed=False,
     )
     req2 = StepRequirement(
         step_id="step_2",
@@ -2168,8 +2204,7 @@ def test_workflow_nested_hitl_captures_only_active_step_requirement(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    # Step requirements are not LLM tool calls and must not be captured as tool messages
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+    _assert_workflow_confirmation(span)
 
 
 def test_workflow_nested_hitl_explicit_step_requirements(
@@ -2195,7 +2230,7 @@ def test_workflow_nested_hitl_explicit_step_requirements(
         step_id="step_1",
         step_name="first_step",
         requires_confirmation=True,
-        confirmed=True,
+        confirmed=False,
     )
     req2 = StepRequirement(
         step_id="step_2",
@@ -2226,8 +2261,7 @@ def test_workflow_nested_hitl_explicit_step_requirements(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    # Step requirements are not LLM tool calls and must not be captured as tool messages
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+    _assert_workflow_confirmation(span)
 
 
 def test_workflow_nested_hitl_acontinue_run(
@@ -2255,7 +2289,7 @@ def test_workflow_nested_hitl_acontinue_run(
         step_id="step_1",
         step_name="first_step",
         requires_confirmation=True,
-        confirmed=True,
+        confirmed=False,
     )
     req2 = StepRequirement(
         step_id="step_2",
@@ -2295,8 +2329,7 @@ def test_workflow_nested_hitl_acontinue_run(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
-    # Step requirements are not LLM tool calls and must not be captured as tool messages
-    assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+    _assert_workflow_confirmation(span)
 
 
 def test_agent_continue_run_with_user_input_schema(

@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import gc
 import inspect
+import json
 from collections.abc import Iterator
 from unittest.mock import patch
 
@@ -826,7 +827,6 @@ def test_agent_run_stream_structured_pydantic_output(
     span_exporter,
 ) -> None:
     """Test that Agent.run with stream=True serializes Pydantic model chunk content as JSON."""
-    import json
     from dataclasses import dataclass
 
     from pydantic import BaseModel
@@ -1167,7 +1167,9 @@ def test_team_acontinue_run_stream_spans(
     )
 
 
+@pytest.mark.parametrize("finish", ["drain", "close", "error"])
 def test_workflow_continue_run_stream_spans(
+    finish,
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
@@ -1182,6 +1184,7 @@ def test_workflow_continue_run_stream_spans(
     from unittest.mock import MagicMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-cont-stream-workflow",
@@ -1194,10 +1197,20 @@ def test_workflow_continue_run_stream_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     def fake_stream(*args, **kwargs):
+        yield MagicMock()
+        if finish == "error":
+            raise RuntimeError("stream failed")
         yield MagicMock()
 
     with (
@@ -1210,12 +1223,25 @@ def test_workflow_continue_run_stream_spans(
             run_response=mock_wf_output, stream=True
         )
         assert len(span_exporter.get_finished_spans()) == 0
-        chunks = list(stream)
-        assert len(chunks) == 1
+        assert next(stream) is not None
+        if finish == "close":
+            stream.close()
+        elif finish == "error":
+            with pytest.raises(RuntimeError, match="stream failed"):
+                next(stream)
+        else:
+            assert len(list(stream)) == 1
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    if finish == "error":
+        assert span.status.status_code == StatusCode.ERROR
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    (part,) = message["parts"]
+    assert part["type"] == "text"
+    assert json.loads(part["content"]) == {"confirmed": True}
     assert span.name == "invoke_workflow test-cont-stream-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
@@ -1227,7 +1253,9 @@ def test_workflow_continue_run_stream_spans(
     )
 
 
+@pytest.mark.parametrize("finish", ["drain", "close", "error"])
 def test_workflow_acontinue_run_stream_spans(
+    finish,
     instrument_agno_content_capture,
     span_exporter,
 ) -> None:
@@ -1242,6 +1270,7 @@ def test_workflow_acontinue_run_stream_spans(
     from unittest.mock import AsyncMock, MagicMock
 
     from agno.run.workflow import RunStatus, WorkflowRunOutput
+    from agno.workflow.types import StepRequirement
 
     workflow = Workflow(
         name="test-async-cont-stream-workflow",
@@ -1254,10 +1283,20 @@ def test_workflow_acontinue_run_stream_spans(
         status=RunStatus.paused,
         paused_step_index=0,
         content="Workflow async continued",
-        step_requirements=[],
+        step_requirements=[
+            StepRequirement(
+                step_id="private",
+                requires_confirmation=True,
+                confirmation_message="internal prompt",
+                confirmed=True,
+            )
+        ],
     )
 
     async def fake_astream(*args, **kwargs):
+        yield MagicMock()
+        if finish == "error":
+            raise RuntimeError("stream failed")
         yield MagicMock()
 
     async def _run() -> None:
@@ -1278,16 +1317,27 @@ def test_workflow_acontinue_run_stream_spans(
                 run_response=mock_wf_output, stream=True
             )
             assert len(span_exporter.get_finished_spans()) == 0
-            chunks = []
-            async for chunk in stream:
-                chunks.append(chunk)
-            assert len(chunks) == 1
+            assert await anext(stream) is not None
+            if finish == "close":
+                await stream.aclose()
+            elif finish == "error":
+                with pytest.raises(RuntimeError, match="stream failed"):
+                    await anext(stream)
+            else:
+                assert len([chunk async for chunk in stream]) == 1
 
     asyncio.run(_run())
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    if finish == "error":
+        assert span.status.status_code == StatusCode.ERROR
+    (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert message["role"] == "user"
+    (part,) = message["parts"]
+    assert part["type"] == "text"
+    assert json.loads(part["content"]) == {"confirmed": True}
     assert span.name == "invoke_workflow test-async-cont-stream-workflow"
     assert (
         span.attributes.get(GenAIAttributes.GEN_AI_OPERATION_NAME)
