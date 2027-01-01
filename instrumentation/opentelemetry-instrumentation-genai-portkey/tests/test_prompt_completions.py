@@ -27,6 +27,8 @@ from opentelemetry.semconv.attributes import server_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.trace import StatusCode
 
+from .finish_reason_utils import FINISH_REASONS, assert_finish_reason
+
 _has_async_portkey = AsyncPortkey is not None
 
 
@@ -288,3 +290,69 @@ async def test_async_prompt_completions_error_handling(
         assert (
             span.attributes.get(ErrorAttributes.ERROR_TYPE) == "TimeoutError"
         )
+
+
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
+def test_sync_prompt_completions_normalizes_finish_reason(
+    raw,
+    expected,
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        p = Portkey(api_key="test_pk")
+        p.prompts.completions._post = MagicMock(
+            return_value=_create_mock_prompt_completion(finish_reason=raw)
+        )
+
+        p.prompts.completions.create(
+            prompt_id="pp-test-1", variables={"var": "val"}
+        )
+
+        (span,) = span_exporter.get_finished_spans()
+        assert_finish_reason(span, expected, content_capture)
+
+
+@pytest.mark.skipif(
+    not _has_async_portkey, reason="AsyncPortkey not available"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", None])
+@pytest.mark.parametrize("raw, expected", FINISH_REASONS)
+async def test_async_prompt_completions_normalizes_finish_reason(
+    raw,
+    expected,
+    content_capture,
+    tracer_provider,
+    logger_provider,
+    meter_provider,
+    span_exporter,
+):
+    with instrument(
+        PortkeyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture=content_capture,
+    ):
+        ap = AsyncPortkey(api_key="test_pk")
+        ap.prompts.completions._post = AsyncMock(
+            return_value=_create_mock_prompt_completion(finish_reason=raw)
+        )
+
+        await ap.prompts.completions.create(
+            prompt_id="pp-test-1", variables={"var": "val"}
+        )
+
+        (span,) = span_exporter.get_finished_spans()
+        assert_finish_reason(span, expected, content_capture)
