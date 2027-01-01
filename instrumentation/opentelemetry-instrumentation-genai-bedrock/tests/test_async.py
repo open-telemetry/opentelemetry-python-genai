@@ -1041,6 +1041,7 @@ INVOKE_MODEL_STREAM_EVENTS = [
                 {
                     "type": "message_start",
                     "message": {
+                        "id": "msg_async_123",
                         "role": "assistant",
                         "usage": {
                             "input_tokens": 20,
@@ -1090,12 +1091,18 @@ INVOKE_MODEL_STREAM_EVENTS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
 @pytest.mark.asyncio
 async def test_async_invoke_model_stream_success(
+    request,
     async_bedrock_client,
-    instrument_with_content,
     span_exporter,
+    instrument_fixture: str,
 ) -> None:
+    request.getfixturevalue(instrument_fixture)
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1118,6 +1125,9 @@ async def test_async_invoke_model_stream_success(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_async_123"
+    )
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 25
     assert span.attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
     assert (
@@ -1253,15 +1263,28 @@ async def test_async_invoke_model_stream_nova_no_content(
         assert "Seoul" not in value
 
 
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
 @pytest.mark.asyncio
 async def test_async_invoke_model_stream_error(
+    request,
     async_bedrock_client,
-    instrument_with_content,
     span_exporter,
+    instrument_fixture: str,
 ) -> None:
     """A stream-side failure raised by the SDK mid-iteration."""
+    request.getfixturevalue(instrument_fixture)
     events = [
-        {"chunk": {"bytes": b'{"type":"message_start"}'}},
+        {
+            "chunk": {
+                "bytes": (
+                    b'{"type":"message_start",'
+                    b'"message":{"id":"msg_async_read_err"}}'
+                )
+            }
+        },
         {"fail": True},
     ]
     with _stub(
@@ -1284,14 +1307,24 @@ async def test_async_invoke_model_stream_error(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].attributes[ErrorAttributes.ERROR_TYPE] == "RuntimeError"
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_read_err"
+    )
 
 
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
 @pytest.mark.asyncio
 async def test_async_invoke_model_stream_caller_error(
+    request,
     async_bedrock_client,
-    instrument_with_content,
     span_exporter,
+    instrument_fixture: str,
 ) -> None:
+    request.getfixturevalue(instrument_fixture)
     with _stub(
         async_bedrock_client,
         "invoke_model_with_response_stream",
@@ -1314,6 +1347,10 @@ async def test_async_invoke_model_stream_caller_error(
     assert len(spans) == 1
     assert spans[0].status.status_code == StatusCode.UNSET
     assert ErrorAttributes.ERROR_TYPE not in spans[0].attributes
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_123"
+    )
 
 
 @pytest.mark.asyncio
@@ -1355,6 +1392,49 @@ async def test_async_invoke_model_stream_dropped_without_close(
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[ErrorAttributes.ERROR_TYPE] == "_OTHER"
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_async_123"
+    )
+
+
+@pytest.mark.parametrize(
+    "instrument_fixture",
+    ["instrument_with_content", "instrument_no_content"],
+)
+@pytest.mark.asyncio
+async def test_async_invoke_model_stream_early_close(
+    request,
+    async_bedrock_client,
+    span_exporter,
+    instrument_fixture: str,
+) -> None:
+    request.getfixturevalue(instrument_fixture)
+    mock_stream = _MockAsyncEventStream(INVOKE_MODEL_STREAM_EVENTS)
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": mock_stream},
+        modelId=MODEL_ID,
+        body="{}",
+    ):
+        response = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                modelId=MODEL_ID, body="{}"
+            )
+        )
+
+        with contextlib.closing(response["body"]) as stream:
+            async for chunk in stream:
+                assert chunk == INVOKE_MODEL_STREAM_EVENTS[0]
+                break
+
+    assert mock_stream.closed
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_123"
+    )
 
 
 @pytest.mark.asyncio
@@ -1384,6 +1464,10 @@ async def test_async_invoke_model_stream_closing_success(
     assert mock_stream.closed
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
+    assert (
+        spans[0].attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "msg_async_123"
+    )
 
 
 @pytest.mark.asyncio
