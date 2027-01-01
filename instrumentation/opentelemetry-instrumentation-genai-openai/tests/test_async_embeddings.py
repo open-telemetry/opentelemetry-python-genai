@@ -352,3 +352,32 @@ async def test_async_embeddings_with_raw_response_without_parse(
         span.attributes[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT]
         == 1536
     )
+
+
+@pytest.mark.asyncio
+async def test_async_embeddings_with_streaming_response_does_not_buffer_stream(
+    span_exporter, async_openai_client, instrument_no_content, vcr
+):
+    """Async with_streaming_response must not eagerly call parse() or buffer the stream."""
+    input_text = "This is a test for async embeddings token metrics"
+
+    with vcr.use_cassette("test_async_embeddings_token_metrics.yaml"):
+        async with (
+            async_openai_client.embeddings.with_streaming_response.create(
+                model=DEFAULT_EMBEDDING_MODEL,
+                input=input_text,
+            ) as stream_response
+        ):
+            assert stream_response.http_response.is_stream_consumed is False
+            response = await stream_response.parse()
+            assert stream_response.http_response.is_stream_consumed is True
+            assert len(response.data[0].embedding) > 0
+
+    (span,) = span_exporter.get_finished_spans()
+    # Response telemetry is unset for with_streaming_response (see #1329).
+    assert GenAIAttributes.GEN_AI_RESPONSE_MODEL not in span.attributes
+    assert GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS not in span.attributes
+    assert (
+        GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT
+        not in span.attributes
+    )
