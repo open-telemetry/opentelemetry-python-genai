@@ -65,6 +65,21 @@ IMAGE_URL = (
     "?hmac=TmmQSbShHz9CdQm0NkEjx1Dyh_Y984R9LpNrpvH2D_U"
 )
 
+DATA_URL_IMAGE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Where is this?"},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/jpeg;base64,aVZCT1J3MEtHZ28="
+                },
+            },
+        ],
+    }
+]
+
 
 @pytest.fixture
 def fake_vllm() -> Generator[None, None, None]:
@@ -173,6 +188,63 @@ def test_no_content(instrument_no_content, span_exporter) -> None:
     assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
     # Token usage is metadata, so it survives without the content.
     assert attr(span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+
+
+def test_generate_records_a_data_url_image_as_a_blob(
+    instrument_with_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"},
+        {
+            "type": "blob",
+            "mime_type": "image/jpeg",
+            "modality": "image",
+            "content": b"iVBORw0KGgo",
+        },
+    ]
+
+
+def test_generate_drops_a_malformed_data_url_image(
+    instrument_with_content, span_exporter
+) -> None:
+    output = transformers_model().generate(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where is this?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/jpeg;base64,not base64!!!!"
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    assert output.content == "In Paris"
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert span.status.status_code == StatusCode.UNSET
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"}
+    ]
+
+
+def test_data_url_image_is_not_recorded_without_content(
+    instrument_no_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+    assert "aVZCT1J3MEtHZ28=" not in span.to_json()
 
 
 def test_event_only_content_capture(
