@@ -23,8 +23,9 @@ are generated.
 
 ``interactions.create`` emits a ``chat`` span for model calls and an ``invoke_agent`` span for agent calls.
 
-``interactions.get`` emits a ``fetch_response`` span. A fetch performs no inference, so the token
-counts carried by the fetched interaction describe its original generation and are not recorded.
+``interactions.get`` emits a ``fetch_response`` span, including any token counts carried by the
+fetched interaction. Those counts describe its original generation, so fetches don't record token
+usage metrics.
 
 ``with_raw_response.create`` and ``with_streaming_response.create`` emit request-only spans.
 Reading or parsing the returned response does not add response attributes, output content or

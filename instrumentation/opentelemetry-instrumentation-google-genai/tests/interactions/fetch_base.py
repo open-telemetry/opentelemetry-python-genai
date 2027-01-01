@@ -546,19 +546,73 @@ class TestCase(CommonTestCaseBase):
                     expected_reasons,
                 )
 
-    def test_no_token_usage_recorded(self) -> None:
-        self.configure_valid_fetch(input_tokens=15, output_tokens=25)
-        self.run_fetch("abc-123")
+    def _assert_usage_on_span_only(self, expected: dict[str, int]) -> None:
         span = self.otel.get_span_named(_SPAN_NAME)
-        for attribute in span.attributes:
-            self.assertFalse(
-                attribute.startswith("gen_ai.usage."),
-                f"fetch_response must not report token usage, got {attribute}",
-            )
+        usage = {
+            name: value
+            for name, value in span.attributes.items()
+            if name.startswith("gen_ai.usage.")
+        }
+        self.assertEqual(usage, expected)
+        for value in usage.values():
+            self.assertIs(type(value), int)
         self.assertEqual(
             {metric.name for metric in self.otel.get_metrics_data()},
             {"gen_ai.client.operation.duration"},
         )
+
+    def test_token_usage_recorded_on_span_only(self) -> None:
+        self.configure_valid_fetch(input_tokens=15, output_tokens=25)
+        self.run_fetch("abc-123")
+        self._assert_usage_on_span_only(
+            {
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 25,
+            }
+        )
+
+    def test_token_usage_details_recorded(self) -> None:
+        self.configure_valid_fetch(input_tokens=15, output_tokens=25)
+        usage = self._interaction.usage
+        usage.total_tool_use_tokens = 4
+        usage.total_cached_tokens = 6
+        usage.total_thought_tokens = 7
+        self.run_fetch("abc-123")
+        self._assert_usage_on_span_only(
+            {
+                # The provider reports tool-use prompt tokens and thoughts
+                # apart from the input and output totals.
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 19,
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 32,
+                GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 6,
+                GenAIAttributes.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: 7,
+            }
+        )
+
+    def _assert_zero_totals_on_span_only(self) -> None:
+        # Zero totals are reported; zero cache and reasoning counts are not.
+        self._assert_usage_on_span_only(
+            {
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 0,
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 0,
+            }
+        )
+
+    def test_zero_token_totals_recorded(self) -> None:
+        self.configure_valid_fetch(input_tokens=0, output_tokens=0)
+        self.run_fetch("abc-123")
+        self._assert_zero_totals_on_span_only()
+
+    def test_zero_token_totals_recorded_when_streaming(self) -> None:
+        self.configure_valid_fetch(input_tokens=0, output_tokens=0)
+        self.run_streaming_fetch("abc-123", stream=True)
+        self._assert_zero_totals_on_span_only()
+
+    def test_pending_interaction_without_usage(self) -> None:
+        self.configure_valid_fetch(status="in_progress")
+        self._interaction.usage = None
+        self.run_fetch("abc-123")
+        self._assert_usage_on_span_only({})
 
     def test_records_duration_metric(self) -> None:
         self.configure_valid_fetch()
@@ -720,12 +774,15 @@ class TestCase(CommonTestCaseBase):
             GenAIAttributes.GEN_AI_REQUEST_STREAM, span.attributes
         )
 
-    def test_streaming_fetch_records_no_token_usage(self) -> None:
+    def test_streaming_fetch_records_token_usage_on_span_only(self) -> None:
         self.configure_valid_fetch(input_tokens=15, output_tokens=25)
         self.run_streaming_fetch("abc-123", stream=True)
-        span = self.otel.get_span_named(_SPAN_NAME)
-        for attribute in span.attributes:
-            self.assertFalse(attribute.startswith("gen_ai.usage."))
+        self._assert_usage_on_span_only(
+            {
+                GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 25,
+            }
+        )
 
     def test_streaming_request_exception_records_error(self) -> None:
         self.configure_exception(ValueError("stream request failed"))

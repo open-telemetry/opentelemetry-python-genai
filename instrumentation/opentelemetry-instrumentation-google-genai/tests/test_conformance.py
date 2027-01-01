@@ -29,6 +29,7 @@ from .conformance.continuation import (
 )
 from .conformance.embedding import EmbeddingScenario
 from .conformance.fetch_response import (
+    FetchResponseCachedTokensScenario,
     FetchResponseScenario,
     FetchResponseStreamingScenario,
 )
@@ -63,6 +64,7 @@ from .conformance.tool_calling import (
         ToolCallingScenario(),
         ToolCallingStreamingScenario(),
         FetchResponseScenario(),
+        FetchResponseCachedTokensScenario(),
         FetchResponseStreamingScenario(),
         GenerateContentServerToolCallingScenario(),
         InteractionsServerToolCallingScenario(),
