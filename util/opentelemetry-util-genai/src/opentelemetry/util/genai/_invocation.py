@@ -51,6 +51,7 @@ from opentelemetry.util.genai.types import (
     OutputMessage,
     SystemInstructionPart,
     ToolDefinition,
+    _AnyValueMapping,
     _convert_generic_parts,
 )
 from opentelemetry.util.genai.utils import (
@@ -73,9 +74,36 @@ __all__ = [
     "GenAIInvocation",
     "_is_active_completion_hook",
     "_resolve_suppressed_content_and_hook",
+    "_serialize_scored_mappings",
     "_strip_cached_usage_attributes",
     "get_content_attributes",
 ]
+
+
+def _serialize_scored_mappings(
+    items: Sequence[_AnyValueMapping | Mapping[str, object]],
+) -> list[AttributeValue]:
+    """Serialize ``_AnyValueMapping`` or mapping items for span attributes.
+
+    ``_AnyValueMapping`` items are passed directly (preserving lazy sanitization)
+    with non-finite ``score`` values omitted; other mappings are converted via
+    ``object_to_any_value``.
+    """
+    result: list[AttributeValue] = []
+    for item in items:
+        if isinstance(item, _AnyValueMapping):
+            score = getattr(item, "score", None)
+            if score is not None and object_to_any_value(score) is None:
+                result.append(
+                    {key: item[key] for key in item if key != "score"}
+                )
+            else:
+                result.append(item)
+        else:
+            converted = object_to_any_value(item)
+            if converted is not None:
+                result.append(converted)
+    return result
 
 
 @dataclass
@@ -401,6 +429,19 @@ class GenAIInvocation(AbstractContextManager["GenAIInvocation"]):
     def _get_metric_attributes(self) -> dict[str, AttributeValue]:
         """Return low-cardinality attributes for metric recording."""
         return self.metric_attributes
+
+    def _finish_span_and_client_metrics(
+        self,
+        content_attributes: dict[str, AttributeValue] | None = None,
+    ) -> None:
+        """Set recording span attributes and record client metrics."""
+        if self.span.is_recording():
+            attributes = self._get_attributes()
+            if content_attributes:
+                attributes.update(content_attributes)
+            attributes.update(self.attributes)
+            self.span.set_attributes(attributes)
+        self._record_client_metrics()
 
     def _merge_context_data(
         self, target: ContextData, source: ContextData

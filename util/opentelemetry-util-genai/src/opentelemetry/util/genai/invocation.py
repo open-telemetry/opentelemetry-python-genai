@@ -48,6 +48,9 @@ from opentelemetry.util.genai._invocation import (
     Error,
     GenAIInvocation,
 )
+from opentelemetry.util.genai._memory_invocation import (
+    MemoryInvocation,
+)
 from opentelemetry.util.genai._realtime_invocation import (
     RealtimeInferenceInvocation,
     UserSpeechInvocation,
@@ -78,6 +81,7 @@ __all__ = [
     "InferenceData",
     "InferenceInvocation",
     "LocalAgentInvocation",
+    "MemoryInvocation",
     "RealtimeInferenceInvocation",
     "RemoteAgentInvocation",
     "RetrievalData",

@@ -98,6 +98,10 @@ nitpick_ignore = [
     # Sphinx 9 parses the generated functools.partial signature for
     # gen_ai_json_dump(s) as a class reference to the closing separator string.
     ("py:class", "')"),
+    # opentelemetry.util.types.AnyValue is a type alias / union, not a class in
+    # opentelemetry-python's Sphinx inventory, so sphinx-autodoc-typehints emits
+    # a nitpicky py:class warning when public models (e.g. MemoryRecord) annotate with it.
+    ("py:class", "AnyValue"),
 ]
 
 # Add any paths that contain templates here, relative to this directory.
