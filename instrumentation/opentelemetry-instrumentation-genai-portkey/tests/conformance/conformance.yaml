@@ -1,0 +1,83 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: portkey-ai
+instrumentation_library: opentelemetry-instrumentation-genai-portkey
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-portkey/tests/cassettes
+
+env:
+  PORTKEY_API_KEY: test_portkey_api_key
+  GEMINI_API_KEY: test_gemini_api_key
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  inference:
+    run: opentelemetry-instrument python inference.py
+    env:
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.service_tier: flex
+            gen_ai.response.service_tier: standard
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
+
+  inference_streaming:
+    run: opentelemetry-instrument python inference_streaming.py
+    env:
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.service_tier: flex
+            gen_ai.response.service_tier: flex
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events:
+      - gen_ai.client.inference.operation.details
+
+  tool_calling:
+    run: opentelemetry-instrument python tool_calling.py
+    env:
+      PORTKEY_PROXY: ${MOCK_SERVER_URL}/cassettes/tool_calling_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 2
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.usage.reasoning.output_tokens
+    events:
+      - gen_ai.client.inference.operation.details
