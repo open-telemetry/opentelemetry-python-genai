@@ -44,7 +44,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import (
@@ -265,9 +265,12 @@ def _seen_span_operations(report: LiveCheckReport) -> dict[str, int]:
 
 def _normalize_sample_value(val: Any) -> Any:
     if isinstance(val, (tuple, list)):
-        return [_normalize_sample_value(x) for x in val]
+        return [_normalize_sample_value(x) for x in cast(Sequence[Any], val)]
     if isinstance(val, dict):
-        return {k: _normalize_sample_value(v) for k, v in val.items()}
+        return {
+            k: _normalize_sample_value(v)
+            for k, v in cast(dict[str, Any], val).items()
+        }
     return val
 
 
@@ -276,7 +279,7 @@ def _enrich_attributes(
 ) -> None:
     for attr_entry in sample_attrs:
         name = attr_entry.get("name")
-        if name not in attrs:
+        if name is None or name not in attrs:
             continue
         attr_entry["value"] = _normalize_sample_value(attrs[name])
 
@@ -301,7 +304,8 @@ def _span_matches_sample(
     sample_kind = sample_span.get("kind")
     if sample_kind and span.kind.name.lower() != str(sample_kind).lower():
         return False
-    sample_status = (sample_span.get("status") or {}).get("code")
+    status: dict[str, Any] = sample_span.get("status") or {}
+    sample_status = status.get("code")
     if (
         sample_status
         and span.status.status_code.name.lower() != str(sample_status).lower()
@@ -361,7 +365,9 @@ def _log_matches_sample(
         return False
     if sample_event_name and event_name != sample_event_name:
         return False
-    log_attrs = getattr(log_record, "attributes", None) or {}
+    log_attrs: Mapping[str, Any] = (
+        getattr(log_record, "attributes", None) or {}
+    )
     return all(
         k in log_attrs and log_attrs[k] == v for k, v in sample_scalars.items()
     )
@@ -417,7 +423,7 @@ def _enrich_report_samples(
     for entry in report.get("samples", []):
         if "span" in entry:
             span = _match_span(entry["span"], remaining_spans)
-            if span is not None and span.attributes:
+            if span.attributes:
                 _enrich_attributes(
                     entry["span"].get("attributes", []), span.attributes
                 )

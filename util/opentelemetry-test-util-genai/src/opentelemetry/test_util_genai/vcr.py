@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, Protocol, cast
 
 import pytest
 import yaml
@@ -57,8 +57,14 @@ class LiteralBlockScalar(str):
     """
 
 
+class _ScalarDumper(Protocol):
+    def represent_scalar(
+        self, tag: str, value: str, style: str | None = None
+    ) -> yaml.ScalarNode: ...
+
+
 def _literal_block_scalar_presenter(
-    dumper: yaml.Dumper, data: LiteralBlockScalar
+    dumper: _ScalarDumper, data: LiteralBlockScalar
 ) -> yaml.ScalarNode:
     return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
 
@@ -80,6 +86,7 @@ def _process_string_value(string_value: str) -> str:
 def _convert_body_to_literal(data: Any) -> Any:
     """Recursively pretty-print every ``body`` field in a cassette dict."""
     if isinstance(data, dict):
+        data = cast(dict[str, Any], data)
         for key, value in data.items():
             # Response body case: response.body.string
             if (
@@ -95,6 +102,7 @@ def _convert_body_to_literal(data: Any) -> Any:
             else:
                 _convert_body_to_literal(value)
     elif isinstance(data, list):
+        data = cast(list[Any], data)
         for idx, item in enumerate(data):
             data[idx] = _convert_body_to_literal(item)
     return data
@@ -128,8 +136,13 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+class _CassetteRequest(Protocol):
+    @property
+    def node(self) -> pytest.Item: ...
+
+
 @pytest.fixture
-def vcr_cassette_name(request: pytest.FixtureRequest) -> str:
+def vcr_cassette_name(request: _CassetteRequest) -> str:
     """Cassette name, overridable per test with ``@pytest.mark.cassette``.
 
     Overrides ``pytest-recording``'s default so several tests can replay one
@@ -168,6 +181,7 @@ def scrub_response_headers(
     def _scrub(response: dict[str, Any]) -> dict[str, Any]:
         headers = response.get("headers")
         if isinstance(headers, dict):
+            headers = cast(dict[str, Any], headers)
             for key in list(headers):
                 if key.lower() in targets:
                     headers.pop(key, None)
@@ -201,6 +215,7 @@ def scrub_response_headers_overwrite(
         headers = response.get("headers")
         if not isinstance(headers, dict):
             return response
+        headers = cast(dict[str, Any], headers)
         existing_by_lower = {k.lower(): k for k in headers}
         for lower, (default_key, value) in targets.items():
             key = existing_by_lower.get(lower, default_key)

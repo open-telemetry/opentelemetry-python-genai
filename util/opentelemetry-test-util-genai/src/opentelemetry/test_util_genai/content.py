@@ -7,11 +7,14 @@ import base64
 import functools
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import jsonschema
 
 from opentelemetry.test_util_genai._setup_weaver import _provision_genai_root
+
+if TYPE_CHECKING:
+    from jsonschema.protocols import Validator
 
 _SCHEMA_FILES: dict[str, str] = {
     "gen_ai.input.messages": "gen-ai-input-messages.json",
@@ -23,7 +26,7 @@ _SCHEMA_FILES: dict[str, str] = {
 
 
 @functools.cache
-def _validator(name: str) -> jsonschema.Draft202012Validator:
+def _validator(name: str) -> Validator:
     path = _provision_genai_root() / "model" / "gen-ai" / _SCHEMA_FILES[name]
     return jsonschema.Draft202012Validator(
         json.loads(path.read_text(encoding="utf-8"))
@@ -34,8 +37,12 @@ def _to_json_like(value: Any, path: str) -> Any:
     # SDK attributes store sequences as tuples; anything else (list, JSON string,
     # dataclass) means the value wasn't converted to AnyValue.
     if isinstance(value, tuple):
-        return [_to_json_like(v, f"{path}[{i}]") for i, v in enumerate(value)]
+        return [
+            _to_json_like(v, f"{path}[{i}]")
+            for i, v in enumerate(cast(tuple[Any, ...], value))
+        ]
     if isinstance(value, Mapping):
+        value = cast(Mapping[str, Any], value)
         return {k: _to_json_like(v, f"{path}.{k}") for k, v in value.items()}
     assert value is None or isinstance(
         value, (str, bool, int, float, bytes)
@@ -46,8 +53,9 @@ def _to_json_like(value: Any, path: str) -> Any:
 def _encode_blob_content(value: Any) -> Any:
     # The schema expects blob content as a base64 string, as in OTLP JSON.
     if isinstance(value, list):
-        return [_encode_blob_content(v) for v in value]
+        return [_encode_blob_content(v) for v in cast(list[Any], value)]
     if isinstance(value, dict):
+        value = cast(dict[str, Any], value)
         if value.get("type") == "blob" and isinstance(
             value.get("content"), bytes
         ):
