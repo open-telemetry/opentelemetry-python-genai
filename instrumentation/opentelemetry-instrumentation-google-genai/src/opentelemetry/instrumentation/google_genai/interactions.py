@@ -779,12 +779,14 @@ class _InteractionStreamMixin:
     _self_invocation: Any
     _self_telemetry_handler: TelemetryHandler
     _self_last_interaction: Interaction | None
+    _self_stream_error: Error | None
     _self_capture_content: bool
     _self_content: _StreamedContent
 
     def _init_stream_state(self, telemetry_handler: TelemetryHandler) -> None:
         self._self_telemetry_handler = telemetry_handler
         self._self_last_interaction = None
+        self._self_stream_error = None
         # Snapshotted so no response text is buffered when content capture is
         # off; the handler settles the mode at construction anyway.
         self._self_capture_content = telemetry_handler.should_capture_content()
@@ -808,6 +810,8 @@ class _InteractionStreamMixin:
             return
         if interaction := _interaction_from_event(chunk):
             self._process_completed_interaction(interaction)
+        elif error := _interaction_stream_error(chunk):
+            self._self_stream_error = error
         else:
             self._process_other_event(chunk)
 
@@ -815,7 +819,7 @@ class _InteractionStreamMixin:
         self._self_last_interaction = interaction
 
     def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
-        """Handle an event that is neither a step nor the completion."""
+        """Handle an event that is not a step, the completion, or an error."""
 
     def _record_interaction(
         self, interaction: Interaction, streamed_parts: list[MessagePart]
@@ -846,6 +850,15 @@ class _InteractionStreamMixin:
             self._self_invocation.output_messages = _streamed_output_messages(
                 streamed_parts
             )
+
+    def _on_stream_end(self) -> None:
+        self._record_response()
+        if self._self_stream_error is not None:
+            # The provider reported the failure in-band, so the SDK did not
+            # raise.
+            self._self_invocation.fail(self._self_stream_error)
+            return
+        self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._self_invocation.fail(error)
@@ -916,10 +929,6 @@ class _CreateStreamMixin(_InteractionStreamMixin):
             streamed_parts=streamed_parts,
             hop_usages=self._self_hop_usages,
         )
-
-    def _on_stream_end(self) -> None:
-        self._record_response()
-        self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
         if self._self_last_interaction is not None:
@@ -1213,11 +1222,6 @@ class _FetchStreamMixin(_InteractionStreamMixin):
     """Records a streamed ``interactions.get``."""
 
     _self_invocation: FetchResponseInvocation
-    _self_stream_error: Error | None
-
-    def _process_other_event(self, chunk: InteractionSSEEvent) -> None:
-        if error := _interaction_stream_error(chunk):
-            self._self_stream_error = error
 
     def _record_interaction(
         self, interaction: Interaction, streamed_parts: list[MessagePart]
@@ -1228,15 +1232,6 @@ class _FetchStreamMixin(_InteractionStreamMixin):
             self._self_telemetry_handler,
             streamed_parts=streamed_parts,
         )
-
-    def _on_stream_end(self) -> None:
-        self._record_response()
-        if self._self_stream_error is not None:
-            # The provider reported the failure in-band; the caller never
-            # receives the response, so the retrieval itself failed.
-            self._self_invocation.fail(self._self_stream_error)
-            return
-        self._self_invocation.stop()
 
     def _on_stream_error(self, error: BaseException) -> None:
         self._record_response()
@@ -1260,7 +1255,6 @@ class FetchInteractionStreamWrapper(
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
 
     @property
@@ -1281,7 +1275,6 @@ class AsyncFetchInteractionStreamWrapper(
     ) -> None:
         super().__init__(stream, invocation=invocation)
         self._self_invocation = invocation
-        self._self_stream_error = None
         self._init_stream_state(telemetry_handler)
 
     @property

@@ -1109,6 +1109,134 @@ async def test_agent_stream_mid_stream_error_records_request_stream(
     )
 
 
+_ERROR_SSE = _agent_sse_event(
+    {
+        "event_type": "error",
+        "error": {
+            "message": "The model is currently experiencing high demand.",
+            "code": "service_unavailable",
+        },
+    }
+)
+
+
+def _duration_error_types(metric_reader: InMemoryMetricReader) -> list[Any]:
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    return [
+        point.attributes.get(ERROR_TYPE)
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name.endswith(".duration")
+        for point in metric.data.data_points
+    ]
+
+
+@pytest.mark.parametrize(
+    "target", [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_stream_error_event_fails_span(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+    content_mode: str,
+    asynchronous: bool,
+    target: dict[str, str],
+) -> None:
+    """The provider reports a failure as an event over a 200 response."""
+    content = b"".join(
+        [
+            _agent_sse_event(
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": "v1_error",
+                        "object": "interaction",
+                        "status": "in_progress",
+                        **target,
+                    },
+                }
+            ),
+            *(_agent_sse_event(event) for event in _text_step(0, "Partial")),
+            _ERROR_SSE,
+        ]
+    )
+
+    def _respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=content,
+        )
+
+    events = await _create(
+        _respond, asynchronous, input="Say hello", stream=True, **target
+    )
+
+    assert events[-1].event_type == "error"
+    span = _only_span(span_exporter)
+    attributes = span.attributes
+    assert attributes is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert (
+        span.status.description
+        == "The model is currently experiencing high demand."
+    )
+    assert attributes[ERROR_TYPE] == "service_unavailable"
+    assert _duration_error_types(metric_reader) == ["service_unavailable"]
+    if content_mode == "NO_CONTENT":
+        assert GenAIAttributes.GEN_AI_OUTPUT_MESSAGES not in attributes
+    else:
+        assert attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
+            {
+                "role": "assistant",
+                "parts": ({"type": "text", "content": "Partial"},),
+            },
+        )
+
+
+@requires_continuation
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_stream_error_event_keeps_completed_hops(
+    instrumented: None,
+    span_exporter: InMemorySpanExporter,
+    asynchronous: bool,
+) -> None:
+    bodies = [_sse(_HOPS[0]), _ERROR_SSE]
+    requests: list[httpx.Request] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    events = await _create(
+        _respond,
+        asynchronous,
+        model="gemini-2.5-flash",
+        input="Say hello",
+        stream=True,
+    )
+
+    assert len(requests) == 2
+    assert events[-1].event_type == "error"
+    span = _only_span(span_exporter)
+    attributes = span.attributes
+    assert attributes is not None
+    assert span.status.status_code == StatusCode.ERROR
+    assert attributes[ERROR_TYPE] == "service_unavailable"
+    assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
 async def test_agent_stream_closed_early_records_request_stream(
