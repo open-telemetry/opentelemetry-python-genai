@@ -25,16 +25,13 @@ scenarios:
         id: genai_expected_attribute_missing
         context: {operation: chat, missing_attribute: server.address}
         reason: "LangChain does not record the chat endpoint (#1372)."
-      - &chat_api_type
-        id: genai_expected_attribute_missing
-        context: {operation: chat, missing_attribute: openai.api.type}
-        reason: "LangChain does not record the OpenAI API type (#1366)."
     spans:
       - match: &chat
           attributes: {gen_ai.operation.name: chat}
         expect:
           count: 1
           attributes:
+            openai.api.type: chat_completions
             gen_ai.request.service_tier: auto
             gen_ai.response.service_tier: default
     metrics: &inference_metrics
@@ -52,7 +49,6 @@ scenarios:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
     expected_violations:
       - *chat_address
-      - *chat_api_type
       - id: genai_expected_attribute_missing
         context: {operation: chat, missing_attribute: gen_ai.response.id}
         reason: LangChain does not expose the chat response ID when streaming.
@@ -62,9 +58,10 @@ scenarios:
           count: 1
           attributes:
             gen_ai.request.stream: true
+            openai.api.type: chat_completions
             gen_ai.request.service_tier: auto
             gen_ai.response.service_tier: default
-    metrics:
+    metrics: &streaming_metrics
       - gen_ai.client.inference.duration
       - gen_ai.client.inference.operation.input_tokens
       - gen_ai.client.inference.operation.output_tokens
@@ -72,6 +69,21 @@ scenarios:
       - gen_ai.client.inference.usage.output_tokens
       - gen_ai.client.inference.time_to_first_chunk
       - gen_ai.client.inference.time_per_output_chunk
+    events: *inference_events
+
+  responses_streaming:
+    run: opentelemetry-instrument python responses_streaming.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_streaming_conformance/v1
+    expected_violations: *openai_gaps
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            openai.api.type: responses
+            gen_ai.request.stream: true
+    metrics: *streaming_metrics
     events: *inference_events
 
   text_completion:
@@ -185,7 +197,6 @@ scenarios:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/agent_conformance/v1
     expected_violations: &agent_gaps
       - *chat_address
-      - *chat_api_type
       - id: genai_expected_attribute_missing
         context: {operation: invoke_agent, missing_attribute: gen_ai.response.finish_reasons}
         reason: The agent callback does not expose a finish reason.

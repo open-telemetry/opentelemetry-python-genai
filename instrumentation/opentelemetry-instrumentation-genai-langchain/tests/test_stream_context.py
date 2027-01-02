@@ -33,6 +33,7 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
+from opentelemetry.semconv._incubating.attributes import openai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 
@@ -158,6 +159,10 @@ async def test_chat_stream_is_lazy_and_restores_consumer_context(
         assert context.get_current() is before
     assert config == original_config
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert (
+        model_span.attributes[openai_attributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert _spans(span_exporter, _OPENAI_SCOPE) == []
     http, consumer_http = _spans(span_exporter, _HTTP_SCOPE)
     assert model_span.parent == root.get_span_context()
@@ -218,9 +223,15 @@ async def test_stream_reads_config_on_first_advancement(
     not _RESPONSES_API, reason="langchain-openai predates the Responses API"
 )
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("truncated", [False, True])
 async def test_responses_stream_restores_consumer_context(
-    clients, span_exporter, tracer_provider, asynchronous: bool
+    clients,
+    span_exporter,
+    tracer_provider,
+    asynchronous: bool,
+    truncated: bool,
 ) -> None:
+    clients.truncate_response = truncated
     model = _model(clients, use_responses_api=True)
     with tracer_provider.get_tracer("test").start_as_current_span(
         "request"
@@ -251,6 +262,9 @@ async def test_responses_stream_restores_consumer_context(
         )
         assert context.get_current() is before
     (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert (
+        model_span.attributes[openai_attributes.OPENAI_API_TYPE] == "responses"
+    )
     assert _spans(span_exporter, _OPENAI_SCOPE) == []
     http, consumer_http = _spans(span_exporter, _HTTP_SCOPE)
     assert model_span.parent == root.get_span_context()

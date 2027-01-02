@@ -8,6 +8,7 @@ from importlib.metadata import version as _pkg_version
 from typing import Optional
 
 import botocore.session
+import httpx
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -37,7 +38,10 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
-from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
+from opentelemetry.semconv._incubating.attributes import (
+    gen_ai_attributes,
+    openai_attributes,
+)
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
@@ -891,6 +895,7 @@ def test_chat_anthropic_claude_sonnet_llm_call(
         == 1024
     )
     assert span.attributes["gen_ai.response.service_tier"] == "standard"
+    assert openai_attributes.OPENAI_API_TYPE not in span.attributes
 
 
 @pytest.mark.vcr()
@@ -1185,6 +1190,9 @@ def test_chat_openai_responses_api_input_image_llm_call(
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert (
+        spans[0].attributes[openai_attributes.OPENAI_API_TYPE] == "responses"
+    )
+    assert (
         spans[0].attributes[gen_ai_attributes.GEN_AI_RESPONSE_MODEL]
         == "gpt-4o-2024-11-20"
     )
@@ -1476,6 +1484,7 @@ def assert_openai_completion_attributes(
     assert attributes[gen_ai_attributes.GEN_AI_REQUEST_MAX_TOKENS] == 100
     assert attributes[gen_ai_attributes.GEN_AI_REQUEST_TEMPERATURE] == 0.1
     assert attributes["gen_ai.provider.name"] == "openai"
+    assert attributes[openai_attributes.OPENAI_API_TYPE] == "chat_completions"
     # Response ID may not be present in older langchain integration versions
     has_response_id = False
     if (
@@ -2360,3 +2369,86 @@ def test_mistral_provider_name(
         span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
         == "mistral"
     )
+
+
+_CHAT_COMPLETION_PAYLOAD = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "test-model",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "answer"},
+            "finish_reason": "stop",
+        }
+    ],
+}
+_RESPONSE_PAYLOAD = {
+    "id": "resp-test",
+    "object": "response",
+    "created_at": 1,
+    "model": "test-model",
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg-test",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "text": "answer", "annotations": []}
+            ],
+        }
+    ],
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("options", "payload", "api_type"),
+    [
+        pytest.param(
+            {}, _CHAT_COMPLETION_PAYLOAD, "chat_completions", id="chat"
+        ),
+        pytest.param(
+            {"use_responses_api": True},
+            _RESPONSE_PAYLOAD,
+            "responses",
+            id="responses",
+            marks=pytest.mark.skipif(
+                not _supports_responses_api,
+                reason="langchain-openai predates the Responses API",
+            ),
+        ),
+    ],
+)
+def test_openai_api_type_sync_and_async(
+    span_exporter,
+    start_instrumentation,
+    asynchronous,
+    options,
+    payload,
+    api_type,
+):
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(200, json=payload)
+    )
+    model = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        http_client=httpx.Client(transport=transport),
+        http_async_client=httpx.AsyncClient(transport=transport),
+        **options,
+    )
+
+    if asynchronous:
+        asyncio.run(model.ainvoke("hi"))
+    else:
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes[openai_attributes.OPENAI_API_TYPE] == api_type

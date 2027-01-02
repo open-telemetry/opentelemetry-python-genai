@@ -31,6 +31,9 @@ from opentelemetry.instrumentation.genai.agno.utils import (
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
+from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
 from opentelemetry.semconv._incubating.attributes.error_attributes import (
     ERROR_TYPE,
 )
@@ -2201,6 +2204,10 @@ def test_real_openai_chat_sync_and_async(
     assert resp.content == "Response from OpenAIChat!"
 
     (sync_span,) = span_exporter.get_finished_spans()
+    assert (
+        sync_span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert sync_span.name == "chat gpt-4o"
     assert (
         sync_span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
@@ -2260,6 +2267,10 @@ def test_real_openai_chat_sync_and_async(
     assert async_resp.content == "Response from OpenAIChat!"
 
     (async_span,) = span_exporter.get_finished_spans()
+    assert (
+        async_span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert async_span.name == "chat gpt-4o"
     assert (
         async_span.attributes.get(GenAIAttributes.GEN_AI_PROVIDER_NAME)
@@ -2591,6 +2602,10 @@ def test_real_openai_chat_stream_sync_and_async(
 
     (sync_span,) = span_exporter.get_finished_spans()
     assert (
+        sync_span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
+    assert (
         sync_span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
     )
     has_stream_id = any(
@@ -2651,6 +2666,10 @@ def test_real_openai_chat_stream_sync_and_async(
     assert asyncio.run(_consume_async()) == "Hello world!"
 
     (async_span,) = span_exporter.get_finished_spans()
+    assert (
+        async_span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert (
         async_span.attributes.get(GenAIAttributes.GEN_AI_REQUEST_STREAM)
         is True
@@ -2767,6 +2786,9 @@ def test_openai_stream_partial_tool_call_deltas_early_close_and_error(
     stream.close()
 
     (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "chat_completions"
+    )
     out_msgs: Any = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert list(out_msgs[0]["parts"]) == [
         {
@@ -2787,6 +2809,9 @@ def test_openai_stream_partial_tool_call_deltas_early_close_and_error(
             pass
 
     (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "chat_completions"
+    )
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ERROR_TYPE) == "ConnectionError"
     out_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
@@ -2813,6 +2838,9 @@ def test_openai_stream_partial_tool_call_deltas_early_close_and_error(
 
     asyncio.run(_async_close())
     (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "chat_completions"
+    )
     out_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
     assert list(out_msgs[0]["parts"]) == [
         {
@@ -2836,6 +2864,9 @@ def test_openai_stream_partial_tool_call_deltas_early_close_and_error(
         asyncio.run(_async_err())
 
     (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[OpenAIAttributes.OPENAI_API_TYPE] == "chat_completions"
+    )
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes.get(ERROR_TYPE) == "ConnectionError"
     out_msgs = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
@@ -4249,6 +4280,9 @@ def test_openai_responses_preserves_response_id_sync_async_and_streaming(
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 4
+    assert {
+        span.attributes[OpenAIAttributes.OPENAI_API_TYPE] for span in spans
+    } == {"responses"}
     assert [
         span.attributes.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
         for span in spans
@@ -5404,6 +5438,9 @@ def test_recorded_openai_chat_streaming_and_cached_tokens(
         attrs = span.attributes
         assert attrs.get(GenAIAttributes.GEN_AI_OPERATION_NAME) == "chat"
         assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
+        assert (
+            attrs.get(OpenAIAttributes.OPENAI_API_TYPE) == "chat_completions"
+        )
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_MODEL) == "gpt-5.1"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_TEMPERATURE) == 0.5
@@ -5540,6 +5577,7 @@ def test_recorded_openai_responses_streaming_and_tool_calling(
     for span in stream_spans:
         attrs = span.attributes
         assert attrs.get(GenAIAttributes.GEN_AI_PROVIDER_NAME) == "openai"
+        assert attrs.get(OpenAIAttributes.OPENAI_API_TYPE) == "responses"
         assert attrs.get(GenAIAttributes.GEN_AI_REQUEST_STREAM) is True
         assert (
             attrs.get(GenAIAttributes.GEN_AI_RESPONSE_ID)
@@ -6781,6 +6819,54 @@ def test_model_endpoint_omitted_when_base_url_missing(
                         assert "server.address" not in dp.attributes
                         assert "server.port" not in dp.attributes
     assert observed_duration_points == 2
+
+
+def test_openai_api_type_only_set_for_openai_provider(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """OpenAI-compatible servers reuse OpenAIChat but aren't the OpenAI provider."""
+    import httpx
+    import openai
+    from agno.models.openai import OpenAIChat
+    from agno.models.openai.like import OpenAILike
+
+    payload = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "llama3",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    for model_class in (OpenAIChat, OpenAILike):
+        client = openai.OpenAI(
+            api_key="fake",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(200, json=payload)
+                )
+            ),
+        )
+        model_class(id="llama3", client=client).response(
+            messages=[Message(role="user", content="hi")]
+        )
+
+    openai_span, compatible_span = span_exporter.get_finished_spans()
+    assert (
+        openai_span.attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
+    assert (
+        compatible_span.attributes[GenAIAttributes.GEN_AI_PROVIDER_NAME]
+        == "unknown"
+    )
+    assert OpenAIAttributes.OPENAI_API_TYPE not in compatible_span.attributes
 
 
 def test_concurrent_first_use_ainvoke_stream_wrapping_and_uninstrument(

@@ -24,6 +24,9 @@ from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import (
+    openai_attributes as OpenAIAttributes,
+)
+from opentelemetry.semconv._incubating.attributes import (
     server_attributes as ServerAttributes,
 )
 from opentelemetry.util.genai.utils import is_experimental_mode
@@ -73,6 +76,10 @@ async def test_async_chat_completion_with_content(
         )
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,
@@ -234,6 +241,10 @@ async def test_async_chat_completion_no_content(
         )
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,
@@ -380,6 +391,10 @@ async def test_async_chat_completion_404(
             )
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
 
     assert_all_attributes(
         spans[0], llm_model_value, latest_experimental_enabled
@@ -1249,6 +1264,10 @@ async def test_async_chat_completion_streaming(
                 response_stream_id = chunk.id
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         llm_model_value,
@@ -1373,6 +1392,10 @@ async def test_async_chat_completion_streaming_user_exception_propagates(
                     raise RuntimeError("user failure")
 
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         llm_model_value,
@@ -1426,6 +1449,10 @@ async def test_async_chat_completion_streaming_not_complete(
         else:
             response.close()
     spans = span_exporter.get_finished_spans()
+    assert (
+        spans[0].attributes[OpenAIAttributes.OPENAI_API_TYPE]
+        == "chat_completions"
+    )
     assert_all_attributes(
         spans[0],
         DEFAULT_MODEL,
