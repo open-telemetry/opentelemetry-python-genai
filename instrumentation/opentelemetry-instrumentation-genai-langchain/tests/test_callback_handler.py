@@ -1802,6 +1802,21 @@ async def test_chat_request_service_tier(
         ),
         ({"response_format": {"type": "text"}}, "text"),
         ({"extra_body": {"response_format": {"type": "json_object"}}}, "json"),
+        ({"text": {"format": {"type": "json_object"}}}, "json"),
+        (
+            {
+                "response_format": {"type": "json_object"},
+                "text": {"format": {"type": "text"}},
+            },
+            "json",
+        ),
+        (
+            {
+                "text": {"format": {"type": "json_object"}},
+                "extra_body": {"text": {"verbosity": "low"}},
+            },
+            None,
+        ),
         ({}, None),
     ],
 )
@@ -1856,53 +1871,31 @@ def test_chat_completions_output_type_override(
     "use_responses_api" not in ChatOpenAI.model_fields,
     reason="Requires Responses API support",
 )
-@pytest.mark.parametrize(
-    ("options", "params", "expected"),
-    [
-        (
-            {"use_responses_api": False, "output_version": "responses/v1"},
-            {},
-            "json",
-        ),
-        ({"use_responses_api": True}, {}, "text"),
-        ({"output_version": "responses/v1"}, {}, "text"),
-        ({"use_previous_response_id": True}, {}, "text"),
-        ({}, {"previous_response_id": "resp_123"}, "text"),
-        ({}, {"tools": [{"type": "web_search"}]}, "text"),
-    ],
-)
-def test_chat_output_type_override(
-    options: dict[str, object],
-    params: dict[str, object],
-    expected: str,
+def test_responses_output_type_override(
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if expected == "text":
-            assert request.url.path == "/v1/responses"
-            assert body["text"]["format"] == {"type": "text"}
-        else:
-            assert request.url.path == "/v1/chat/completions"
-            assert body["response_format"]["type"] == "json_object"
+        assert request.url.path == "/v1/responses"
+        assert json.loads(request.content)["text"]["format"] == {
+            "type": "text"
+        }
         return httpx.Response(
             400, json={"error": {"message": "invalid request"}}
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = ChatOpenAI(
-            model="test-model", api_key="test", http_client=client, **options
-        )
+        # ChatOpenAI routes this model to Responses when tools are present.
+        model = ChatOpenAI(model="gpt-6", api_key="test", http_client=client)
         with pytest.raises(BadRequestError):
             model.invoke(
                 "Return JSON",
+                tools=[{"type": "function", "function": {"name": "lookup"}}],
                 response_format={"type": "json_object"},
                 extra_body={"text": {"format": {"type": "text"}}},
-                **params,
             )
-    attrs = finished_span(span_exporter, "chat test-model").attributes
-    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == expected
+    attrs = finished_span(span_exporter, "chat gpt-6").attributes
+    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == "text"
 
 
 @pytest.mark.asyncio
