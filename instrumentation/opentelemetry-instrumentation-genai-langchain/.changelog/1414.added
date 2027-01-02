@@ -1,1 +1,1 @@
-Record configured LangChain tools on `invoke_agent` spans when content capture is enabled.
+Record local tools registered on the LangChain graph in `gen_ai.tool.definitions` on `invoke_agent` spans when content capture is enabled.

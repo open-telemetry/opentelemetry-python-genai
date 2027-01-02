@@ -84,6 +84,32 @@ def test_agent_tools_before_model_filtering(
     assert [t["name"] for t in chat_span.attributes[key]] == ["lookup", "echo"]
 
 
+@pytest.mark.skipif(
+    not hasattr(langchain.agents, "create_agent"),
+    reason="requires provider tool support",
+)
+@pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
+@pytest.mark.parametrize(
+    "local", [False, True], ids=["provider-only", "mixed"]
+)
+def test_agent_reports_tools_registered_on_the_graph(
+    agent_factory: Callable[..., Runnable],
+    local: bool,
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="done")])
+    echo = Tool(name="echo", func=str, description="Echo text.")
+    provider = {"type": "web_search"}
+    agent = agent_factory(model, [echo, provider] if local else [provider])
+    agent.invoke({"messages": [("user", "hi")]})
+
+    # Provider tools bypass the compiled graph's ToolNode.
+    span = finished_span(span_exporter, "invoke_agent")
+    _assert_agent_tools(span, content_capture, ["echo"] if local else [])
+
+
 def test_agent_reuses_tool_definitions(
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
