@@ -1,7 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance scenario: two prompts streamed into one run.
+"""Conformance scenario: two prompts, one with images, streamed into one run.
 
 An ``AsyncIterable`` prompt makes the SDK run one turn per prompt inside a
 single invocation, so one agent span carries two user messages, two assistant
@@ -19,7 +19,24 @@ from claude_agent_sdk.types import ClaudeAgentOptions
 
 from .._replay import ReplayTransport, _message, assistant, result
 
-PROMPTS = ["Read /tmp/a.txt", "Now summarise it"]
+PROMPTS: list[str | list[dict[str, Any]]] = [
+    "Read /tmp/a.txt",
+    [
+        {"type": "text", "text": "Now compare it with these images"},
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgo=",
+            },
+        },
+        {
+            "type": "image",
+            "source": {"type": "url", "url": "https://example.com/cat.png"},
+        },
+    ],
+]
 USAGE = (350, 62)
 
 
@@ -69,10 +86,10 @@ STREAM = [
 
 async def _run_turn() -> None:
     async def _prompts():
-        for text in PROMPTS:
+        for content in PROMPTS:
             yield {
                 "type": "user",
-                "message": {"role": "user", "content": text},
+                "message": {"role": "user", "content": content},
             }
 
     options = ClaudeAgentOptions(model="claude-sonnet-4-5")
