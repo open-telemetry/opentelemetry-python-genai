@@ -564,12 +564,19 @@ def _extract_embedder_input_tokens(usage: Mapping[str, Any]) -> int | None:
 def _start_embedding(
     handler: TelemetryHandler,
     instance: Embedder,
+    *,
+    is_async: bool = False,
 ) -> EmbeddingInvocation:
     provider = resolve_embedder_provider(instance)
     request_model = extract_model_id(instance)
+    server_address, server_port = _resolve_embedder_endpoint(
+        instance, is_async=is_async
+    )
     invocation = handler.embedding(
         provider=provider,
         request_model=request_model,
+        server_address=server_address,
+        server_port=server_port,
         _attach_to_context=False,
     )
     if encoding_format := getattr(instance, "encoding_format", None):
@@ -648,7 +655,7 @@ def _embedder_async_get_embedding(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Sequence[float] | str:
-        with _start_embedding(handler, instance) as invocation:
+        with _start_embedding(handler, instance, is_async=True) as invocation:
             token = _in_async_embedding.set(True)
             try:
                 result = await wrapped(*args, **kwargs)
@@ -671,7 +678,7 @@ def _embedder_async_get_embedding_and_usage(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> tuple[Sequence[float] | str, dict[str, Any] | None]:
-        with _start_embedding(handler, instance) as invocation:
+        with _start_embedding(handler, instance, is_async=True) as invocation:
             token = _in_async_embedding.set(True)
             try:
                 result = await wrapped(*args, **kwargs)
@@ -1964,15 +1971,34 @@ _DEFAULT_SCHEME_PORTS: dict[str, int] = {
 }
 
 
-def _parse_endpoint_url(raw_url: Any) -> tuple[str | None, int | None]:
+def _parse_endpoint_url(
+    raw_url: Any, *, embedding: bool = False, ollama_host: bool = False
+) -> tuple[str | None, int | None]:
     if raw_url is None or not (
         isinstance(raw_url, str) or hasattr(raw_url, "host")
     ):
         return None, None
     try:
-        parsed = urllib.parse.urlparse(str(raw_url))
+        url = str(raw_url)
+        if ollama_host and "://" not in url:
+            # Ollama uses port 11434 for a bare host, but 80 for http://host.
+            parsed = urllib.parse.urlparse("//" + url)
+            if parsed.hostname:
+                return (
+                    parsed.hostname,
+                    parsed.port if parsed.port is not None else 11434,
+                )
+            return None, None
+        parsed = urllib.parse.urlparse(url)
         if parsed.scheme in _DEFAULT_SCHEME_PORTS and parsed.hostname:
             port = safe_int(parsed.port)
+            if embedding:
+                return (
+                    parsed.hostname,
+                    port
+                    if port is not None
+                    else _DEFAULT_SCHEME_PORTS[parsed.scheme],
+                )
             if port == _DEFAULT_SCHEME_PORTS[parsed.scheme]:
                 port = None
             return parsed.hostname, port
@@ -2003,14 +2029,66 @@ def _resolve_model_endpoint(
     else:
         effective_client = _get_property_value(instance, "client")
 
-    if effective_client is not None:
-        addr, port = _parse_endpoint_url(
-            _extract_client_base_url(effective_client)
+    return _resolve_endpoint(instance, effective_client)
+
+
+def _is_ollama_embedder(instance: Model | Embedder) -> bool:
+    return any(
+        cls.__name__ == "OllamaEmbedder" for cls in type(instance).__mro__
+    )
+
+
+def _resolve_embedder_endpoint(
+    instance: Embedder,
+    *,
+    is_async: bool = False,
+) -> tuple[str | None, int | None]:
+    # Embedders expose `client` and `aclient` as properties that build the SDK
+    # client on access, so read the fields that hold an existing client.
+    # GeminiEmbedder uses one client for sync and async calls.
+    fields = (
+        ("async_client", "async_remote_client", "gemini_client")
+        if is_async
+        else (
+            "openai_client",
+            "ollama_client",
+            "remote_client",
+            "gemini_client",
         )
+    )
+    for field in fields:
+        client = _get_property_value(instance, field)
+        if client is not None:
+            break
+    else:
+        client = None
+    if (
+        client is not None
+        and _is_ollama_embedder(instance)
+        and _extract_client_base_url(client) is None
+    ):
+        # Ollama clients keep the endpoint on the httpx client they wrap.
+        client = getattr(client, "_client", None)
+    return _resolve_endpoint(instance, client, embedding=True)
+
+
+def _resolve_endpoint(
+    instance: Model | Embedder,
+    client: Any,
+    *,
+    embedding: bool = False,
+) -> tuple[str | None, int | None]:
+    parse = functools.partial(_parse_endpoint_url, embedding=embedding)
+    ollama = embedding and _is_ollama_embedder(instance)
+    if client is not None:
+        addr, port = parse(_extract_client_base_url(client))
         if addr is not None:
             return addr, port
 
     client_params = _get_property_value(instance, "client_params")
+    if client_params is None:
+        # OllamaEmbedder names the same overrides `client_kwargs`.
+        client_params = _get_property_value(instance, "client_kwargs")
     typed_client_params = (
         cast(Mapping[str, Any], client_params)
         if isinstance(client_params, Mapping)
@@ -2019,12 +2097,15 @@ def _resolve_model_endpoint(
     if typed_client_params is not None:
         for key in ("base_url", "azure_endpoint", "host"):
             if key in typed_client_params:
-                addr, port = _parse_endpoint_url(typed_client_params[key])
+                addr, port = parse(
+                    typed_client_params[key],
+                    ollama_host=ollama and key == "host",
+                )
                 if addr is not None:
                     return addr, port
         http_options = typed_client_params.get("http_options")
         if http_options is not None:
-            addr, port = _parse_endpoint_url(
+            addr, port = parse(
                 _extract_mapping_or_attr(http_options, "base_url")
             )
             if addr is not None:
@@ -2035,9 +2116,13 @@ def _resolve_model_endpoint(
             continue
         raw_url = _get_property_value(instance, key)
         if raw_url:
-            addr, port = _parse_endpoint_url(raw_url)
+            addr, port = parse(raw_url, ollama_host=ollama and key == "host")
             if addr is not None:
                 return addr, port
+
+    if embedding:
+        # An HTTP transport's base URL need not be the SDK's request endpoint.
+        return None, None
 
     http_client = _get_property_value(instance, "http_client")
     if http_client is None and typed_client_params is not None:

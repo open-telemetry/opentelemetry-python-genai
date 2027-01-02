@@ -23,6 +23,7 @@
 # agno workflow dependencies
 fastapi >= 0.100.0
 google-genai >= 1.52.0
+ollama >= 0.6.0
 openai >= 1.68.0
 
 -e util/opentelemetry-util-genai[wrapt]
