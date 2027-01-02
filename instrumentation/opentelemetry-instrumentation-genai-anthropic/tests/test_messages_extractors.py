@@ -15,9 +15,11 @@ from anthropic.types import (
     WebSearchToolResultBlock,
     WebSearchToolResultError,
 )
+from anthropic.types.beta import BetaUsage
 
 from opentelemetry.instrumentation.genai.anthropic.messages_extractors import (
     extract_params,
+    extract_usage_tokens,
     get_input_messages,
     get_output_messages_from_message,
     get_tool_definitions,
@@ -526,6 +528,42 @@ def test_set_invocation_response_attributes_records_usage_tokens():
     assert invocation.thinking_tokens == 12
     assert invocation.cache_write_input_tokens == 15
     assert invocation.cache_read_input_tokens == 5
+
+
+@pytest.mark.skipif(
+    "iterations" not in BetaUsage.__annotations__,
+    reason="SDK does not expose typed beta usage iterations",
+)
+def test_extract_usage_tokens_adds_only_compaction_iterations():
+    message = dict(
+        input_tokens=10,
+        output_tokens=20,
+        cache_creation_input_tokens=15,
+        cache_read_input_tokens=5,
+    )
+    compaction = dict(
+        type="compaction",
+        input_tokens=7,
+        output_tokens=4,
+        cache_creation_input_tokens=2,
+        cache_read_input_tokens=3,
+    )
+    usage = BetaUsage(
+        **message,
+        iterations=[
+            compaction,
+            {**compaction, "input_tokens": 9},
+            dict(type="message", **message),
+        ],
+    )
+
+    tokens = extract_usage_tokens(usage)
+
+    # 10 + 7 + 9 + 19 cache writes + 11 cache reads.
+    assert tokens.input_tokens == 56
+    assert tokens.output_tokens == 28
+    assert tokens.cache_creation_input_tokens == 19
+    assert tokens.cache_read_input_tokens == 11
 
 
 def test_set_invocation_response_attributes_handles_missing_token_details():
