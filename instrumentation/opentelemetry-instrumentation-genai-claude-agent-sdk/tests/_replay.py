@@ -41,6 +41,7 @@ def assistant(
     session_id: str = "session-1",
     model: str = "claude-sonnet-4-5",
     stop_reason: str = "tool_use",
+    message_id: str | None = "msg",
 ) -> dict[str, Any]:
     tokens: dict[str, Any] = {
         "input_tokens": usage[0],
@@ -50,30 +51,20 @@ def assistant(
         tokens["cache_read_input_tokens"] = cache_read
     if cache_creation is not None:
         tokens["cache_creation_input_tokens"] = cache_creation
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "usage": tokens,
+    }
+    if message_id is not None:
+        message["id"] = message_id
     return {
         "type": "assistant",
         "session_id": session_id,
-        "message": {
-            "id": "msg",
-            "role": "assistant",
-            "model": model,
-            "content": content,
-            "stop_reason": stop_reason,
-            "usage": tokens,
-        },
+        "message": message,
     }
-
-
-def with_message_id(
-    payload: dict[str, Any], message_id: str | None
-) -> dict[str, Any]:
-    """Return a copy of an assistant replay payload with an updated message id."""
-    updated = {**payload, "message": dict(payload["message"])}
-    if message_id is None:
-        updated["message"].pop("id", None)
-    else:
-        updated["message"]["id"] = message_id
-    return updated
 
 
 def tool_result(
@@ -163,12 +154,14 @@ def single_turn(
                 },
             ],
             usage=assistant_usage,
+            message_id="msg-1",
         ),
         tool_result(tool_use_id, is_error=tool_error),
         assistant(
             [{"type": "text", "text": "Done: hello"}],
             usage=(8, 8),
             stop_reason="end_turn",
+            message_id="msg-2",
         ),
         result(usage=result_usage),
     ]

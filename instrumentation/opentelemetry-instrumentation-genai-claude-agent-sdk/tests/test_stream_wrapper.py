@@ -22,6 +22,7 @@ from claude_agent_sdk.types import ClaudeAgentOptions
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.claude_agent_sdk import patch
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.util.genai._conversation_context import (
@@ -36,7 +37,6 @@ from ._replay import (
     result,
     single_turn,
     tool_result,
-    with_message_id,
 )
 
 AGENT_SPAN = "invoke_agent claude-agent-sdk"
@@ -438,22 +438,12 @@ def test_result_without_usage_exports_no_tokens(
     assert "gen_ai.usage.output_tokens" not in span.attributes
 
 
-def _single_turn_with_distinct_ids() -> list[dict[str, Any]]:
-    ids = iter(("msg-1", "msg-2"))
-    return [
-        with_message_id(item, next(ids))
-        if item.get("type") == "assistant"
-        else item
-        for item in single_turn()
-    ]
-
-
 def test_result_error_marks_agent_span_failed(
     span_exporter, metric_reader, capture
 ) -> None:
     # The SDK reports a failed run through ResultMessage.is_error without
     # raising, so the span must not stay UNSET.
-    messages = _single_turn_with_distinct_ids()
+    messages = single_turn()
     messages[-1] = result(
         usage=(20, 38),
         is_error=True,
@@ -598,7 +588,7 @@ def test_caller_closing_early_ends_span(
     span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
-        stream = open_stream(_single_turn_with_distinct_ids())
+        stream = open_stream(single_turn())
         async for message in stream:
             if isinstance(message, sdk_types.AssistantMessage):
                 break
@@ -878,7 +868,7 @@ def test_caller_exception_inside_aclosing_ends_agent_span(
     async def _run() -> tuple[int, int]:
         with tracer.start_as_current_span("caller") as caller:
             with pytest.raises(CallerError):
-                stream = open_stream(_single_turn_with_distinct_ids())
+                stream = open_stream(single_turn())
                 async with contextlib.aclosing(stream):
                     async for message in stream:
                         if isinstance(message, sdk_types.AssistantMessage):
@@ -908,7 +898,7 @@ def test_dropped_stream_ends_agent_span_as_abandoned(
 
     async def _run() -> tuple[int, int]:
         with tracer.start_as_current_span("caller") as caller:
-            stream = open_stream(_single_turn_with_distinct_ids())
+            stream = open_stream(single_turn())
             error = CallerError("caller failed")
             message = None
             try:
@@ -955,7 +945,7 @@ def test_closing_twice_does_not_duplicate_spans(
     span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
-        stream = open_stream(_single_turn_with_distinct_ids())
+        stream = open_stream(single_turn())
         async for message in stream:
             if isinstance(message, sdk_types.AssistantMessage):
                 break
@@ -972,7 +962,7 @@ def test_close_before_first_read_ends_span(
     span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
-        stream = open_stream(_single_turn_with_distinct_ids())
+        stream = open_stream(single_turn())
         await stream.aclose()
 
     anyio.run(_run)
@@ -1002,10 +992,7 @@ def _assert_call_counts(
     tool_calls: int,
 ) -> None:
     points = _metric_points(metric_reader)
-    has_message_id = "message_id" in getattr(
-        sdk_types.AssistantMessage, "__dataclass_fields__", {}
-    )
-    if inference_calls is None or not has_message_id:
+    if inference_calls is None or not patch._ASSISTANT_HAS_MESSAGE_ID:
         assert "gen_ai.invoke_agent.inference_calls" not in points
     else:
         assert [
@@ -1022,63 +1009,55 @@ def test_call_counts_deduped_and_reported_regardless_of_capture(
 ) -> None:
     messages: list[dict[str, Any]] = [
         _message(),
-        with_message_id(
-            assistant(
-                [
-                    {"type": "text", "text": "Step 1"},
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "Read",
-                        "input": {"file_path": "/tmp/a.txt"},
-                    },
-                ]
-            ),
-            "msg-1",
+        assistant(
+            [
+                {"type": "text", "text": "Step 1"},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                },
+            ],
+            message_id="msg-1",
         ),
-        with_message_id(
-            assistant(
-                [
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "Read",
-                        "input": {"file_path": "/tmp/a.txt"},
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_2",
-                        "name": "Read",
-                        "input": {"file_path": "/tmp/b.txt"},
-                    },
-                ]
-            ),
-            "msg-1",
+        assistant(
+            [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/b.txt"},
+                },
+            ],
+            message_id="msg-1",
         ),
         tool_result("toolu_1"),
         tool_result("toolu_2"),
         {
-            **with_message_id(
-                assistant(
-                    [
-                        {
-                            "type": "tool_use",
-                            "id": "toolu_sub",
-                            "name": "Read",
-                            "input": {"file_path": "/tmp/sub.txt"},
-                        }
-                    ]
-                ),
-                "msg-sub",
+            **assistant(
+                [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_sub",
+                        "name": "Read",
+                        "input": {"file_path": "/tmp/sub.txt"},
+                    }
+                ],
+                message_id="msg-sub",
             ),
             "parent_tool_use_id": "toolu_1",
         },
-        with_message_id(
-            assistant(
-                [{"type": "text", "text": "Done"}],
-                stop_reason="end_turn",
-            ),
-            "msg-2",
+        assistant(
+            [{"type": "text", "text": "Done"}],
+            stop_reason="end_turn",
+            message_id="msg-2",
         ),
         result(),
     ]
@@ -1093,12 +1072,10 @@ def test_call_counts_zero_tools(
     run_query(
         [
             _message(),
-            with_message_id(
-                assistant(
-                    [{"type": "text", "text": "Hi"}],
-                    stop_reason="end_turn",
-                ),
-                "msg-1",
+            assistant(
+                [{"type": "text", "text": "Hi"}],
+                stop_reason="end_turn",
+                message_id="msg-1",
             ),
             result(),
         ]
@@ -1110,18 +1087,16 @@ def test_call_counts_zero_tools(
 def test_call_counts_recorded_on_stream_error(metric_reader, capture) -> None:
     messages = [
         _message(),
-        with_message_id(
-            assistant(
-                [
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "Read",
-                        "input": {"file_path": "/tmp/a.txt"},
-                    }
-                ]
-            ),
-            "msg-1",
+        assistant(
+            [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                }
+            ],
+            message_id="msg-1",
         ),
         result(),
     ]
@@ -1137,18 +1112,16 @@ def test_call_counts_inference_calls_unset_when_message_id_missing(
     run_query(
         [
             _message(),
-            with_message_id(
-                assistant(
-                    [
-                        {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "Read",
-                            "input": {"file_path": "/tmp/a.txt"},
-                        }
-                    ]
-                ),
-                None,
+            assistant(
+                [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Read",
+                        "input": {"file_path": "/tmp/a.txt"},
+                    }
+                ],
+                message_id=None,
             ),
             result(),
         ]

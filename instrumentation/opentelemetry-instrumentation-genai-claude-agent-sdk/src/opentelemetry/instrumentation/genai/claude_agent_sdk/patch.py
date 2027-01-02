@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import os
 from collections.abc import AsyncIterator
@@ -143,8 +144,9 @@ def _native_tracing_enabled(options: ClaudeAgentOptions | None) -> bool:
     )
 
 
-_ASSISTANT_HAS_MESSAGE_ID = "message_id" in getattr(
-    AssistantMessage, "__dataclass_fields__", {}
+_ASSISTANT_HAS_MESSAGE_ID = any(
+    field.name == "message_id"
+    for field in dataclasses.fields(AssistantMessage)
 )
 
 
@@ -193,7 +195,7 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
 
     def _handle_assistant(self, chunk: AssistantMessage) -> None:
         message_id = chunk.message_id if _ASSISTANT_HAS_MESSAGE_ID else None
-        if isinstance(message_id, str) and message_id:
+        if message_id:
             self._self_message_ids.add(message_id)
         else:
             self._self_missing_message_id = True

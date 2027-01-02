@@ -15,7 +15,6 @@ from .._replay import (
     assistant,
     result,
     tool_result,
-    with_message_id,
 )
 
 STREAM = [
@@ -38,6 +37,7 @@ STREAM = [
         usage=(12, 30),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-1",
     ),
     tool_result("toolu_1", session_id="conformance"),
     assistant(
@@ -53,6 +53,7 @@ STREAM = [
         usage=(10, 12),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-2",
     ),
     assistant(
         [
@@ -68,12 +69,14 @@ STREAM = [
         usage=(6, 4),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-3",
     ),
     assistant(
         [{"type": "text", "text": "Done: hello"}],
         usage=(8, 8),
         session_id="conformance",
         stop_reason="end_turn",
+        message_id="msg-4",
     ),
     result(
         usage=(20, 38),
@@ -83,22 +86,12 @@ STREAM = [
 ]
 
 
-def _replay_stream() -> list[dict[str, object]]:
-    ids = iter(("msg-1", "msg-2", "msg-3", "msg-4"))
-    return [
-        with_message_id(item, next(ids))
-        if item.get("type") == "assistant"
-        else item
-        for item in STREAM
-    ]
-
-
 async def _run_turn() -> None:
     options = ClaudeAgentOptions(model="claude-sonnet-4-5")
     async for _ in claude_agent_sdk.query(
         prompt="Read /tmp/a.txt and summarise it",
         options=options,
-        transport=ReplayTransport(_replay_stream()),
+        transport=ReplayTransport(STREAM),
     ):
         pass
 
