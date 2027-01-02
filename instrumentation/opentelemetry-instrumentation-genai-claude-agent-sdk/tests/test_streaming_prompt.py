@@ -507,6 +507,36 @@ def test_prompt_image_blocks_keep_their_order(span_exporter, capture) -> None:
     ]
 
 
+def test_prompt_url_image(span_exporter, capture) -> None:
+    """A URL image is recorded by reference; an empty URL is skipped."""
+    blocks = [
+        {"type": "text", "text": "What is this?"},
+        {
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": "@url:`https://example.com/cat.png`",
+            },
+        },
+        {"type": "image", "source": {"type": "url", "url": ""}},
+    ]
+    run_prompts([_message(), result()], [image_prompt(*blocks)])
+
+    attributes = agent_spans(span_exporter)[0].attributes
+    if not capture:
+        assert "gen_ai.input.messages" not in attributes
+        return
+    inputs = get_content_attribute(attributes, "gen_ai.input.messages")
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "What is this?"},
+        {
+            "type": "uri",
+            "modality": "image",
+            "uri": "@url:`https://example.com/cat.png`",
+        },
+    ]
+
+
 def test_second_turn_failure_keeps_first_turn(span_exporter, capture) -> None:
     """A transport error in turn two still reports what turn one produced."""
     import claude_agent_sdk

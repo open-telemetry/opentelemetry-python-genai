@@ -45,7 +45,7 @@ from opentelemetry.util.genai.types import (
     ToolCallRequestPart,
     ToolCallResponsePart,
 )
-from opentelemetry.util.genai.utils import decode_base64
+from opentelemetry.util.genai.utils import decode_base64, image_from_url
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import (
@@ -199,9 +199,12 @@ def _as_mapping(value: object) -> Mapping[str, object]:
     )
 
 
-def _image_part(source: object) -> BlobPart | None:
-    """Blob for an inline image; other sources and bad data are skipped."""
+def _image_part(source: object) -> MessagePart | None:
+    """Part for an inline or URL image; other sources and bad data are skipped."""
     source_map = _as_mapping(source)
+    if source_map.get("type") == "url":
+        url = source_map.get("url")
+        return image_from_url(url) if isinstance(url, str) and url else None
     data = source_map.get("data")
     if source_map.get("type") != "base64" or not isinstance(data, str):
         return None
