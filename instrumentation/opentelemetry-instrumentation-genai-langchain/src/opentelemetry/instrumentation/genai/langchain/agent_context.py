@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
@@ -65,7 +66,8 @@ class _PendingAgent:
                 prepare_agent_tool_definition(tool) for tool in tools.values()
             ]
             _tool_definitions[self.graph] = definitions
-        return definitions
+        # Completion hooks can mutate a definition, including its nested parameters.
+        return deepcopy(definitions)
 
 
 _pending: ContextVar[tuple[_PendingAgent, ...]] = ContextVar(
@@ -111,12 +113,12 @@ def _react_agent_name(graph: Any) -> str | None:
     return str(name) if name and name != "LangGraph" else ""
 
 
-def _agent_name(graph: Any) -> tuple[bool, str | None]:
-    """Return whether ``graph`` is an agent and its application-provided name."""
+def _pending_agent(graph: _Graph) -> _PendingAgent | None:
+    """Announce only graphs built by an agent factory."""
     config = getattr(graph, "config", None)
     create_agent_name = create_agent_graph_name(config)
     if create_agent_name:
-        return True, create_agent_name
+        return _PendingAgent(create_agent_name, graph)
     if isinstance(config, Mapping):
         metadata = cast("Mapping[str, Any]", config).get("metadata")
         if isinstance(metadata, Mapping):
@@ -125,16 +127,11 @@ def _agent_name(graph: Any) -> tuple[bool, str | None]:
                 typed_metadata.get("ls_integration")
                 in CREATE_AGENT_INTEGRATIONS
             ):
-                return True, None
+                return _PendingAgent(None, graph)
     react_name = _react_agent_name(graph)
     if react_name is not None:
-        return True, react_name or None
-    return False, None
-
-
-def _pending_agent(graph: _Graph) -> _PendingAgent | None:
-    is_agent, name = _agent_name(graph)
-    return _PendingAgent(name, graph) if is_agent else None
+        return _PendingAgent(react_name or None, graph)
+    return None
 
 
 def _push(entry: _PendingAgent) -> None:
