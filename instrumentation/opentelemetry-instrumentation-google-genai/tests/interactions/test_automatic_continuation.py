@@ -1135,7 +1135,8 @@ async def _replay_stream(
         "stream": True,
     }
     events: list[Any] = []
-    with Client(api_key="test-key", vertexai=False) as client:
+    api_key = os.getenv("GOOGLE_API_KEY", "test_google_genai_api_key")
+    with Client(api_key=api_key, vertexai=False) as client:
         if asynchronous:
             stream = await client.aio.interactions.create(**params)
             async for event in stream:
