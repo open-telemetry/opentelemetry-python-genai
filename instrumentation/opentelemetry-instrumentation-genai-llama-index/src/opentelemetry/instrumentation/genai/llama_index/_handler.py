@@ -71,7 +71,10 @@ from opentelemetry.util.genai.types import (
     ToolDefinition,
     UriPart,
 )
-from opentelemetry.util.genai.utils import object_to_any_value
+from opentelemetry.util.genai.utils import (
+    object_to_any_value,
+    tool_arguments_to_any_value,
+)
 from opentelemetry.util.types import AnyValue
 
 _INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
@@ -129,7 +132,7 @@ def _chat_message_parts(message: ChatMessage) -> list[MessagePart]:
         elif isinstance(block, ToolCallBlock):
             parts.append(
                 ToolCallRequestPart(
-                    arguments=block.tool_kwargs,
+                    arguments=tool_arguments_to_any_value(block.tool_kwargs),
                     name=block.tool_name,
                     id=block.tool_call_id,
                 )
