@@ -1,0 +1,1 @@
+Record tool call arguments that LlamaIndex keeps as a JSON string, as its OpenAI models do, as an object.
