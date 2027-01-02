@@ -1240,6 +1240,39 @@ def test_invoke_model_openai_tool_definition_shapes(
     )
 
 
+@pytest.mark.parametrize(
+    "operation", ["invoke_model", "invoke_model_with_response_stream"]
+)
+def test_openai_tool_definitions_recorded_on_provider_error(
+    operation: str,
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_client_error(
+            operation,
+            service_error_code="ValidationException",
+            expected_params=invoke_params,
+        )
+        with pytest.raises(ClientError):
+            getattr(bedrock_client, operation)(**invoke_params)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
 def test_invoke_model_openai(
     bedrock_client,
     content_capture,

@@ -1804,6 +1804,100 @@ async def test_async_invoke_model_stream_openai_tool_definitions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", ["invoke_model", "invoke_model_with_response_stream"]
+)
+async def test_async_openai_tool_definitions_recorded_on_provider_error(
+    operation: str,
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with Stubber(async_bedrock_client) as stubber:
+        stubber.add_client_error(
+            operation,
+            service_error_code="ValidationException",
+            expected_params=invoke_params,
+        )
+        with pytest.raises(ClientError):
+            await getattr(async_bedrock_client, operation)(**invoke_params)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending,error_type",
+    [
+        ("stream_error", "RuntimeError"),
+        ("close", None),
+        ("drop", "_OTHER"),
+    ],
+)
+async def test_async_openai_tool_definitions_recorded_on_unfinished_stream(
+    ending: str,
+    error_type: str | None,
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    events = [
+        {"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}},
+        {"fail": True},
+    ]
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _FailingAsyncEventStream(events)},
+        **invoke_params,
+    ):
+        stream = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                **invoke_params
+            )
+        )["body"]
+        if ending == "stream_error":
+            with pytest.raises(RuntimeError, match="Stream read failure"):
+                async for _ in stream:
+                    pass
+        elif ending == "close":
+            with contextlib.closing(stream):
+                async for _ in stream:
+                    break
+        else:
+            async for _ in stream:
+                break
+        del stream
+        gc.collect()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
+@pytest.mark.asyncio
 async def test_async_invoke_model_max_completion_tokens(
     async_bedrock_client,
     instrument_no_content,

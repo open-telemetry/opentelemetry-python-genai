@@ -1247,6 +1247,63 @@ def test_invoke_model_with_response_stream_openai_tool_definitions(
         assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
 
 
+@pytest.mark.parametrize(
+    "ending,error_type",
+    [
+        ("stream_error", "ConnectionError"),
+        ("close", None),
+        ("drop", "_OTHER"),
+    ],
+)
+def test_openai_tool_definitions_recorded_on_unfinished_stream(
+    ending: str,
+    error_type: str | None,
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    def events():
+        yield {"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}
+        raise ConnectionError("connection reset")
+
+    stubber = Stubber(bedrock_client)
+    stubber._validate_response = lambda *a, **kw: None
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    stubber.add_response(
+        "invoke_model_with_response_stream",
+        service_response={"contentType": "application/json", "body": events()},
+        expected_params=invoke_params,
+    )
+
+    with stubber:
+        stream = bedrock_client.invoke_model_with_response_stream(
+            **invoke_params
+        )["body"]
+        if ending == "stream_error":
+            with pytest.raises(ConnectionError, match="connection reset"):
+                list(stream)
+        elif ending == "close":
+            with contextlib.closing(stream):
+                next(iter(stream))
+        else:
+            next(iter(stream))
+        del stream
+        gc.collect()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
 def test_invoke_model_with_response_stream_end_to_end_stubber(
     bedrock_client,
     instrument_with_content,
