@@ -24,9 +24,11 @@ from .response_extractors import (
     set_invocation_response_attributes,
 )
 from .response_wrappers import (
+    AsyncFetchResponseStreamManagerWrapper,
     AsyncFetchResponseStreamWrapper,
     AsyncResponseStreamManagerWrapper,
     AsyncResponseStreamWrapper,
+    FetchResponseStreamManagerWrapper,
     FetchResponseStreamWrapper,
     ResponseStreamManagerWrapper,
     ResponseStreamWrapper,
@@ -187,12 +189,12 @@ def async_responses_create(
     )
 
 
-def _get_retrieve_response_id(
+def _get_response_id(
     wrapped: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> str | None:
-    """Return the ``response_id`` a ``responses.retrieve`` call was made with."""
+    """Return the ``response_id`` of the stored response a call fetches."""
     response_id = get_argument("response_id", wrapped, args, kwargs)
     return response_id if isinstance(response_id, str) else None
 
@@ -210,10 +212,12 @@ def _start_fetch_response_invocation(
     instance: Responses | AsyncResponses,
     response_id: str,
     kwargs: dict[str, Any],
+    *,
+    stream: bool,
 ) -> FetchResponseInvocation:
     invocation = handler.fetch_response(
         **get_fetch_response_creation_kwargs(response_id, instance),
-        request_stream=True if is_streaming(kwargs) else None,
+        request_stream=True if stream else None,
         _attach_to_context=False,
     )
     invocation.stream_cursor = _get_stream_cursor(kwargs)
@@ -253,14 +257,18 @@ def responses_retrieve(
         ResponseStreamResult,
         FetchResponseStreamWrapper[Any],
     ]:
-        response_id = _get_retrieve_response_id(wrapped, args, kwargs)
+        response_id = _get_response_id(wrapped, args, kwargs)
         if response_id is None:
             # gen_ai.response.id is required on a fetch_response span and the
             # SDK rejects the call without it, so leave it untraced.
             return wrapped(*args, **kwargs)
 
         invocation = _start_fetch_response_invocation(
-            handler, instance, response_id, kwargs
+            handler,
+            instance,
+            response_id,
+            kwargs,
+            stream=is_streaming(kwargs),
         )
 
         with invocation.activate():
@@ -323,14 +331,18 @@ def async_responses_retrieve(
         AsyncResponseStreamResult,
         AsyncFetchResponseStreamWrapper[Any],
     ]:
-        response_id = _get_retrieve_response_id(wrapped, args, kwargs)
+        response_id = _get_response_id(wrapped, args, kwargs)
         if response_id is None:
             # gen_ai.response.id is required on a fetch_response span and the
             # SDK rejects the call without it, so leave it untraced.
             return await wrapped(*args, **kwargs)
 
         invocation = _start_fetch_response_invocation(
-            handler, instance, response_id, kwargs
+            handler,
+            instance,
+            response_id,
+            kwargs,
+            stream=is_streaming(kwargs),
         )
 
         with invocation.activate():
@@ -373,6 +385,18 @@ def responses_stream(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> ResponseStreamManagerWrapper[Any]:
+        response_id = _get_response_id(wrapped, args, kwargs)
+        if response_id is not None:
+            # The SDK manager replays a stored response through
+            # Responses.retrieve, which performs no inference.
+            return FetchResponseStreamManagerWrapper(
+                wrapped(*args, **kwargs),
+                lambda: _start_fetch_response_invocation(
+                    handler, instance, response_id, kwargs, stream=True
+                ),
+                capture_content,
+            )
+
         def invocation_factory() -> Any:
             params = extract_params(**kwargs)
             invocation = handler.inference(
@@ -411,6 +435,18 @@ def async_responses_stream(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> AsyncResponseStreamManagerWrapper[Any]:
+        response_id = _get_response_id(wrapped, args, kwargs)
+        if response_id is not None:
+            # The SDK manager replays a stored response through
+            # AsyncResponses.retrieve, which performs no inference.
+            return AsyncFetchResponseStreamManagerWrapper(
+                wrapped(*args, **kwargs),
+                lambda: _start_fetch_response_invocation(
+                    handler, instance, response_id, kwargs, stream=True
+                ),
+                capture_content,
+            )
+
         def invocation_factory() -> Any:
             params = extract_params(**kwargs)
             invocation = handler.inference(

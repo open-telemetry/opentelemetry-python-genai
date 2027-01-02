@@ -300,6 +300,22 @@ scenarios:
       - gen_ai.client.operation.duration
     events: []
 
+  responses_fetch_stream_manager:
+    run: opentelemetry-instrument python responses_fetch_stream_manager.py
+    env:
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/responses_fetch_stream_manager_conformance/v1
+    spans:
+      - match:
+          attributes:
+            gen_ai.operation.name: fetch_response
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+    metrics:
+      - gen_ai.client.operation.duration
+    events: []
+
   responses_fetch_streaming:
     run: opentelemetry-instrument python responses_fetch_streaming.py
     env:
