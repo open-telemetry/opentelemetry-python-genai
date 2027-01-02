@@ -12,11 +12,11 @@ from typing import Any
 
 import langchain.agents
 import pytest
-from jsonschema import Draft7Validator
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, Tool, tool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
 from pydantic import BaseModel
@@ -38,7 +38,6 @@ from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.types import ContentCapturingMode
-from opentelemetry.util.types import AnyValue
 
 AGENT_FACTORIES = [create_react_agent]
 if hasattr(langchain.agents, "create_agent"):
@@ -85,6 +84,43 @@ def test_agent_tools_before_model_filtering(
     assert [t["name"] for t in chat_span.attributes[key]] == ["lookup", "echo"]
 
 
+def test_agent_reuses_tool_definitions(
+    span_exporter: InMemorySpanExporter,
+    content_capture: ContentCapturingMode,
+    instrument_langchain: None,
+) -> None:
+    reads = 0
+
+    class CountingTool(StructuredTool):
+        @property
+        def tool_call_schema(self) -> Any:
+            nonlocal reads
+            reads += 1
+            return super().tool_call_schema
+
+    def lookup(item: str) -> str:
+        """Look up an item."""
+        return item
+
+    model = FakeChatModel(responses=[AIMessage(content="done")])
+    agent = create_react_agent(model, [CountingTool.from_function(lookup)])
+    inputs = {"messages": [("user", "hi")]}
+    agent.invoke(inputs)
+    first_reads = reads
+    assert (first_reads > 0) == (
+        content_capture == ContentCapturingMode.SPAN_ONLY
+    )
+    agent.invoke(inputs)
+    assert reads == first_reads
+    first, second = (
+        span
+        for span in span_exporter.get_finished_spans()
+        if span.name == "invoke_agent"
+    )
+    for span in (first, second):
+        _assert_agent_tools(span, content_capture, ["lookup"])
+
+
 class _StoreArgsV1(BaseModelV1):
     data: list[str]
 
@@ -93,69 +129,59 @@ class _RecursiveArgs(BaseModel):
     data: list[_RecursiveArgs]
 
 
-def _array_args(constraint: dict[str, AnyValue]) -> dict[str, AnyValue]:
-    return {
-        "type": "object",
-        "properties": {"data": {"type": "array", **constraint}},
-    }
+class _Item(BaseModel):
+    name: str
 
 
 @pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
-@pytest.mark.parametrize(
-    "args_schema",
-    [
-        pytest.param(_array_args({"items": None}), id="invalid-items"),
-        pytest.param(_array_args({"minItems": -1}), id="negative-min-items"),
-        pytest.param(
-            _array_args({"unevaluatedItems": False}), id="unsupported"
-        ),
-        pytest.param(_array_args({"$ref": "#"}), id="reference"),
-        pytest.param(_RecursiveArgs, id="recursive"),
-        pytest.param(_StoreArgsV1, id="pydantic-v1"),
-    ],
-)
+@pytest.mark.parametrize("args_schema", [_StoreArgsV1, _RecursiveArgs])
 def test_agent_tool_parameter_schemas(
     agent_factory: Callable[..., Runnable],
-    args_schema: type[BaseModel | BaseModelV1] | dict[str, AnyValue],
+    args_schema: type[BaseModel | BaseModelV1],
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
 ) -> None:
     @tool
-    def lookup(keys: list[tuple[int, str]]) -> str:
+    def lookup(item: _Item, keys: list[tuple[int, str]]) -> str:
         """Look up entries by key."""
-        return str(keys)
+        return item.name
 
     @tool(args_schema=args_schema)
     def store(data: list[str] | list[_RecursiveArgs]) -> str:
         """Store entries."""
         return str(data)
 
-    model = FakeChatModel(responses=[AIMessage(content="done")])
-    agent_factory(model, [lookup, store]).invoke(
-        {"messages": [("user", "hi")]}
+    @tool(
+        args_schema={
+            "type": "object",
+            "properties": {"data": {"$ref": "#/$defs/missing"}},
+        }
     )
+    def broken(data: str) -> str:
+        """Unresolved reference."""
+        return data
+
+    model = FakeChatModel(responses=[AIMessage(content="done")])
+    agent = agent_factory(model, [broken, lookup, store])
+    agent.invoke({"messages": [("user", "hi")]})
     span = finished_span(span_exporter, "invoke_agent")
     key = gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS
     if content_capture == ContentCapturingMode.NO_CONTENT:
         assert key not in span.attributes
         return
 
-    lookup_def, store_def = json.loads(span.to_json())["attributes"][key]
-    Draft7Validator.check_schema(lookup_def["parameters"])
-    validator = Draft7Validator(lookup_def["parameters"])
-    assert validator.is_valid({"keys": [[1, "a"]]})
-    assert not validator.is_valid({"keys": [["a", 1]]})
-    if args_schema is _StoreArgsV1:
-        data = store_def["parameters"]["properties"]["data"]
-        assert data["type"] == "array"
-        assert data["items"] == {"type": "string"}
-        return
-    assert store_def == {
+    fallback, nested, stored = json.loads(span.to_json())["attributes"][key]
+    assert fallback == {
         "type": "function",
-        "name": "store",
-        "description": "Store entries.",
+        "name": "broken",
+        "description": "Unresolved reference.",
     }
+    for definition, configured in ((nested, lookup), (stored, store)):
+        expected = convert_to_openai_tool(configured)["function"]
+        assert definition["parameters"] == expected["parameters"]
+    item = nested["parameters"]["properties"]["item"]
+    assert item["properties"]["name"]["type"] == "string"
 
 
 def _assert_agent_tools(

@@ -399,11 +399,6 @@ that call ``TelemetryHandler`` directly without monkeypatching or proxy wrappers
 
 Additional capabilities are provided via optional extras:
 
-- ``jsonschema`` -- Converts and validates Draft 7 tool parameter schemas with
-  ``opentelemetry.util.genai.tool_schema.to_draft7_schema``::
-
-      pip install opentelemetry-util-genai[jsonschema]
-
 - ``wrapt`` -- Installs ``wrapt`` for transparent object-proxy wrappers in
   ``opentelemetry.util.genai.stream`` (``SyncStreamWrapper``, ``AsyncStreamWrapper``,
   ``SyncStreamManagerWrapper``, ``AsyncStreamManagerWrapper``) and

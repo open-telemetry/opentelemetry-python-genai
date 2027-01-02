@@ -46,7 +46,6 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     modality_tokens,
     normalize_output_tokens,
     normalize_provider,
-    prepare_agent_tool_definition,
     prepare_tool_definitions,
     raw_usage_matches_message_usage,
     raw_vertex_thoughts_tokens,
@@ -596,11 +595,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         ):
             invocation.inference_calls = 0
             invocation.tool_calls = 0
-            if invocation.should_capture_content and agent_announcement.tools:
-                invocation.tool_definitions = [
-                    prepare_agent_tool_definition(tool)
-                    for tool in agent_announcement.tools.values()
-                ]
+            if invocation.should_capture_content:
+                invocation.tool_definitions = (
+                    agent_announcement.tool_definitions()
+                )
 
         if prompt_context := _extract_prompt_context(
             serialized,

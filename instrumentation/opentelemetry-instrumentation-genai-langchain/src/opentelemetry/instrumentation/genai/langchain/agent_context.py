@@ -18,17 +18,28 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakKeyDictionary
 
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
     CREATE_AGENT_INTEGRATIONS,
     create_agent_graph_name,
 )
+from opentelemetry.instrumentation.genai.langchain.utils import (
+    prepare_agent_tool_definition,
+)
+from opentelemetry.util.genai.types import ToolDefinition
 
 if TYPE_CHECKING:
-    from langchain_core.tools import BaseTool
     from langgraph.pregel import Pregel
 
+    _Graph = Pregel[Any, Any, Any, Any]
+
 _REACT_AGENT_MODULE = "langgraph.prebuilt.chat_agent_executor"
+
+# The tool list is fixed at compile time. Don't keep the graph alive.
+_tool_definitions: WeakKeyDictionary[_Graph, list[ToolDefinition]] = (
+    WeakKeyDictionary()
+)
 
 
 @dataclass
@@ -36,8 +47,25 @@ class _PendingAgent:
     """An agent graph that has started running but whose root run is not seen yet."""
 
     name: str | None
-    tools: Mapping[str, BaseTool] | None = None
+    graph: _Graph | None = None
     claimed: bool = False
+
+    def tool_definitions(self) -> list[ToolDefinition] | None:
+        if self.graph is None:
+            return None
+        definitions = _tool_definitions.get(self.graph)
+        if definitions is None:
+            node = self.graph.nodes.get("tools")
+            tools = (
+                getattr(node.bound, "tools_by_name", None) if node else None
+            )
+            if not tools:
+                return None
+            definitions = [
+                prepare_agent_tool_definition(tool) for tool in tools.values()
+            ]
+            _tool_definitions[self.graph] = definitions
+        return definitions
 
 
 _pending: ContextVar[tuple[_PendingAgent, ...]] = ContextVar(
@@ -104,13 +132,9 @@ def _agent_name(graph: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _pending_agent(graph: Pregel[Any, Any, Any, Any]) -> _PendingAgent | None:
+def _pending_agent(graph: _Graph) -> _PendingAgent | None:
     is_agent, name = _agent_name(graph)
-    if not is_agent:
-        return None
-    node = graph.nodes.get("tools")
-    tools = getattr(node.bound, "tools_by_name", None) if node else None
-    return _PendingAgent(name, tools)
+    return _PendingAgent(name, graph) if is_agent else None
 
 
 def _push(entry: _PendingAgent) -> None:

@@ -21,14 +21,13 @@ from langchain_core.messages import (
     convert_to_messages,
 )
 from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
-from langchain_core.tools import BaseTool, Tool
+from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import BaseModel, PydanticUserError
+from pydantic import PydanticUserError
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
 )
-from opentelemetry.util.genai.tool_schema import to_draft7_schema
 from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
@@ -431,26 +430,7 @@ def _get_property_value(obj: Any, property_name: str) -> Any:
 
 def prepare_agent_tool_definition(tool: BaseTool) -> ToolDefinition:
     try:
-        if isinstance(tool, Tool) and not tool.args_schema:
-            definition = convert_to_openai_tool(tool)
-            if definition["type"] != "function":
-                return GenericToolDefinition(
-                    name=tool.name, type=definition["type"]
-                )
-            schema = definition["function"]["parameters"]
-        else:
-            # LangChain's OpenAI conversion replaces recursive references with {}.
-            schema = tool.tool_call_schema
-            if not isinstance(schema, dict):
-                schema = (
-                    schema.model_json_schema()
-                    if issubclass(schema, BaseModel)
-                    else schema.schema()
-                )
-        parameters = to_draft7_schema(schema)
-        if parameters is not None:
-            parameters.pop("title", None)
-            parameters.pop("description", None)
+        definition = convert_to_openai_tool(tool)
     except (
         AttributeError,
         KeyError,
@@ -458,8 +438,12 @@ def prepare_agent_tool_definition(tool: BaseTool) -> ToolDefinition:
         ValueError,
         PydanticUserError,
     ):
-        parameters = None
-    return FunctionToolDefinition(tool.name, tool.description, parameters)
+        return FunctionToolDefinition(tool.name, tool.description, None)
+    if definition["type"] != "function":
+        return GenericToolDefinition(name=tool.name, type=definition["type"])
+    return FunctionToolDefinition(
+        tool.name, tool.description, definition["function"].get("parameters")
+    )
 
 
 def prepare_tool_definitions(tools: list[Any]) -> list[ToolDefinition] | None:
