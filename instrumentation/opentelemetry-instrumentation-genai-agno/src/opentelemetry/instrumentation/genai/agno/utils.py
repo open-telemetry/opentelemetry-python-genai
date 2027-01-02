@@ -992,6 +992,13 @@ def _media_item_to_part(
     return None
 
 
+def _typed_media_attr(obj: Any, attr: str) -> Any:
+    extras = getattr(obj, "model_extra", None)
+    if isinstance(extras, Mapping) and attr in extras:
+        return None
+    return getattr(obj, attr, None)
+
+
 def _append_media_items(
     parts: list[MessagePart],
     items: Sequence[MediaItem] | MediaItem | None,
@@ -999,10 +1006,14 @@ def _append_media_items(
     *,
     decode_base64_bytes: bool = False,
 ) -> None:
-    if items is None:
+    if items is None or isinstance(items, (str, bytes, bytearray, Mapping)):
         return
     if isinstance(items, Sequence):
         for item in items:
+            if isinstance(
+                item, (str, bytes, bytearray, Mapping)
+            ) or not hasattr(item, "mime_type"):
+                continue
             if (
                 part := _media_item_to_part(
                     item, modality, decode_base64_bytes=decode_base64_bytes
@@ -1010,10 +1021,14 @@ def _append_media_items(
             ) is not None:
                 parts.append(part)
     elif (
-        part := _media_item_to_part(
-            items, modality, decode_base64_bytes=decode_base64_bytes
+        hasattr(items, "mime_type")
+        and (
+            part := _media_item_to_part(
+                items, modality, decode_base64_bytes=decode_base64_bytes
+            )
         )
-    ) is not None:
+        is not None
+    ):
         parts.append(part)
 
 
@@ -1038,8 +1053,10 @@ def _extract_media_parts(
         _append_media_items(parts, image_output, Modality.IMAGE)
 
     _append_media_items(parts, obj.audio, Modality.AUDIO)
-    _append_media_items(parts, getattr(obj, "audios", None), Modality.AUDIO)
-    audio_output = getattr(obj, "audio_output", None) or (
+    _append_media_items(
+        parts, _typed_media_attr(obj, "audios"), Modality.AUDIO
+    )
+    audio_output = _typed_media_attr(obj, "audio_output") or (
         getattr(stream_data, "response_audio", None)
         if stream_data is not None
         else None
@@ -1099,11 +1116,11 @@ def has_model_output_content(obj: Message | ModelResponse | None) -> bool:
         or obj.audio
         or obj.videos
         or obj.files
-        or getattr(obj, "audios", None)
-        or getattr(obj, "image_output", None)
-        or getattr(obj, "audio_output", None)
-        or getattr(obj, "video_output", None)
-        or getattr(obj, "file_output", None)
+        or _typed_media_attr(obj, "audios")
+        or _typed_media_attr(obj, "image_output")
+        or _typed_media_attr(obj, "audio_output")
+        or _typed_media_attr(obj, "video_output")
+        or _typed_media_attr(obj, "file_output")
     )
 
 

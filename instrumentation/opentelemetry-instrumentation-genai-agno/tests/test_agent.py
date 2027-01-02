@@ -3977,3 +3977,37 @@ def test_team_structured_input_omitted_when_capture_disabled(
         )
         for span in span_exporter.get_finished_spans():
             assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+def test_message_mapping_with_untyped_extra_audios_does_not_crash(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Test dict Message with untyped extra 'audios' list formats safely."""
+    agent = Agent(name="extra-media-agent", model=MockModel(id="mock-model"))
+    payload_with_content = {
+        "role": "user",
+        "content": "hi",
+        "audios": [{"url": "https://example.com/a.wav"}],
+    }
+    payload_without_content = {
+        "role": "user",
+        "audios": [{"url": "https://example.com/a.wav"}],
+    }
+    _run_dict_inputs(
+        [(agent, payload_with_content), (agent, payload_without_content)],
+        use_async=False,
+        stream=False,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {"role": "user", "parts": ({"type": "text", "content": "hi"},)},
+    )
+    fallback_msgs = spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert fallback_msgs[0]["role"] == "user"
+    assert (
+        json.loads(fallback_msgs[0]["parts"][0]["content"])
+        == payload_without_content
+    )
