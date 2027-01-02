@@ -1,0 +1,1 @@
+Hash canonical sorted-key payloads with SHA-256 for all attributes uploaded by the ``upload`` hook using ``<sha256>_<attr_suffix>.<format>`` filenames, and omit ``*_ref`` when an upload is skipped or dropped before queueing.

@@ -171,3 +171,43 @@ def test_parse_non_positive_max_queue_size_envvar(
             "is not a positive integer for OTEL_INSTRUMENTATION_GENAI_UPLOAD_MAX_QUEUE_SIZE. Defaulting to 20."
             in caplog.records[0].message
         )
+
+
+@pytest.mark.parametrize(
+    "envvar_value,expect_size,expect_warn",
+    (
+        (None, 0, None),
+        ("", 0, None),
+        ("   ", 0, None),
+        ("0", 0, None),
+        ("1024", 1024, None),
+        (
+            "foobar",
+            0,
+            "is not a valid integer for OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE. Defaulting to 0.",
+        ),
+        (
+            "-5",
+            0,
+            "is not a non-negative integer for OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE. Defaulting to 0.",
+        ),
+    ),
+)
+def test_parse_min_size_envvar(
+    envvar_value, expect_size, expect_warn, load_completion_hook, caplog
+):
+    with patch.dict(
+        "os.environ",
+        {"OTEL_INSTRUMENTATION_GENAI_UPLOAD_MIN_SIZE": envvar_value}
+        if envvar_value is not None
+        else {},
+    ):
+        assert isinstance(hook := load_completion_hook(), UploadCompletionHook)
+        assert hook._min_size_bytes == expect_size
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        if expect_warn is not None:
+            assert warnings
+            assert expect_warn in warnings[0].message
+        else:
+            assert not warnings
