@@ -98,10 +98,20 @@ _COMPACTION_REQUEST = {
 def _assert_compaction_usage(span_exporter, metric_reader):
     (span,) = span_exporter.get_finished_spans()
     metrics = _metrics_by_name(metric_reader)
-    # Top-level usage excludes the compaction but includes the message.
+    # Input includes 23k message tokens, 180k compaction tokens and 5k cache tokens.
     for attribute, suffix, total in (
-        (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, "input_tokens", 203000),
+        (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, "input_tokens", 208000),
         (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens", 4500),
+        (
+            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+            "cache_read.input_tokens",
+            3000,
+        ),
+        (
+            "gen_ai.usage.cache_write.input_tokens",
+            "cache_write.input_tokens",
+            2000,
+        ),
     ):
         assert span.attributes[attribute] == total
         (point,) = metrics[

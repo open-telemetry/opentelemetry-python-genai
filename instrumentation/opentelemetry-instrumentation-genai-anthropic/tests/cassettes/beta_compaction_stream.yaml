@@ -36,7 +36,7 @@ interactions:
         data: {"type":"content_block_stop","index":1}
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":180000,"output_tokens":3500},{"type":"message","cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":23000,"output_tokens":1000}]}}
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","cache_creation_input_tokens":2000,"cache_read_input_tokens":3000,"input_tokens":180000,"output_tokens":3500},{"type":"message","cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":23000,"output_tokens":1000}]}}
 
         event: message_stop
         data: {"type":"message_stop"}
