@@ -1225,9 +1225,13 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 if parent is not None
                 else None
             )
-            if active_invocation is None and parent is not None:
-                if _is_agent(parent._invocation):
-                    active_invocation = parent._invocation
+            if (
+                active_invocation is None
+                and parent is not None
+                and parent._invocation is not None
+                and _is_agent(parent._invocation)
+            ):
+                active_invocation = parent._invocation
             workflow_run_id = (
                 tags.get("llamaindex.run_id") if tags is not None else None
             )
@@ -1270,7 +1274,11 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     cast(Any, tool_call).tool_kwargs
                 )
             invocation = tool_invocation
-            if parent is not None and _is_workflow(parent._invocation):
+            if (
+                parent is not None
+                and parent._invocation is not None
+                and _is_workflow(parent._invocation)
+            ):
                 workflow_agent_invocation = active_invocation
                 workflow_handoff = tool_call.tool_name == "handoff"
         elif isinstance(instance, FunctionTool) and method_name in {
