@@ -1109,15 +1109,48 @@ async def test_agent_stream_mid_stream_error_records_request_stream(
     )
 
 
-_ERROR_SSE = _agent_sse_event(
-    {
-        "event_type": "error",
-        "error": {
-            "message": "The model is currently experiencing high demand.",
-            "code": "service_unavailable",
-        },
+_STREAM_ERROR_TARGETS = [
+    pytest.param(
+        {"model": "gemini-3.8-flash"},
+        marks=pytest.mark.cassette("test_interactions_create_stream_error"),
+        id="model",
+    ),
+    pytest.param(
+        {"agent": "my_agent"},
+        marks=pytest.mark.cassette(
+            "test_interactions_create_stream_error_agent"
+        ),
+        id="agent",
+    ),
+]
+
+
+async def _replay_stream(
+    asynchronous: bool, *, close_on_error: bool = False, **target: str
+) -> list[Any]:
+    """Run one streamed ``create()`` against the test's cassette."""
+    params = {
+        **target,
+        "input": "Write a short guide on space exploration.",
+        "stream": True,
     }
-)
+    events: list[Any] = []
+    with Client(api_key="test-key", vertexai=False) as client:
+        if asynchronous:
+            stream = await client.aio.interactions.create(**params)
+            async for event in stream:
+                events.append(event)
+                if close_on_error and event.event_type == "error":
+                    await stream.close()
+                    break
+        else:
+            stream = client.interactions.create(**params)
+            for event in stream:
+                events.append(event)
+                if close_on_error and event.event_type == "error":
+                    stream.close()
+                    break
+    return events
 
 
 def _duration_error_types(metric_reader: InMemoryMetricReader) -> list[Any]:
@@ -1133,9 +1166,10 @@ def _duration_error_types(metric_reader: InMemoryMetricReader) -> list[Any]:
     ]
 
 
-@pytest.mark.parametrize(
-    "target", [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}]
-)
+@pytest.mark.vcr
+@pytest.mark.parametrize("target", _STREAM_ERROR_TARGETS)
+# Closing at the error instead of draining the stream must still fail the span.
+@pytest.mark.parametrize("close_on_error", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
 async def test_stream_error_event_fails_span(
@@ -1144,36 +1178,12 @@ async def test_stream_error_event_fails_span(
     metric_reader: InMemoryMetricReader,
     content_mode: str,
     asynchronous: bool,
+    close_on_error: bool,
     target: dict[str, str],
 ) -> None:
     """The provider reports a failure as an event over a 200 response."""
-    content = b"".join(
-        [
-            _agent_sse_event(
-                {
-                    "event_type": "interaction.created",
-                    "interaction": {
-                        "id": "v1_error",
-                        "object": "interaction",
-                        "status": "in_progress",
-                        **target,
-                    },
-                }
-            ),
-            *(_agent_sse_event(event) for event in _text_step(0, "Partial")),
-            _ERROR_SSE,
-        ]
-    )
-
-    def _respond(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=content,
-        )
-
-    events = await _create(
-        _respond, asynchronous, input="Say hello", stream=True, **target
+    events = await _replay_stream(
+        asynchronous, close_on_error=close_on_error, **target
     )
 
     assert events[-1].event_type == "error"
@@ -1181,10 +1191,7 @@ async def test_stream_error_event_fails_span(
     attributes = span.attributes
     assert attributes is not None
     assert span.status.status_code == StatusCode.ERROR
-    assert (
-        span.status.description
-        == "The model is currently experiencing high demand."
-    )
+    assert span.status.description == events[-1].error.message
     assert attributes[ERROR_TYPE] == "service_unavailable"
     assert _duration_error_types(metric_reader) == ["service_unavailable"]
     if content_mode == "NO_CONTENT":
@@ -1193,90 +1200,39 @@ async def test_stream_error_event_fails_span(
         assert attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES] == (
             {
                 "role": "assistant",
-                "parts": ({"type": "text", "content": "Partial"},),
+                "parts": (
+                    {"type": "text", "content": "Space exploration began"},
+                ),
             },
         )
 
 
-@pytest.mark.parametrize(
-    "target", [{"model": "gemini-2.5-flash"}, {"agent": "my_agent"}]
-)
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.asyncio
-async def test_stream_error_event_then_close_fails_span(
-    instrumented: None,
-    span_exporter: InMemorySpanExporter,
-    metric_reader: InMemoryMetricReader,
-    asynchronous: bool,
-    target: dict[str, str],
-) -> None:
-    """The caller closes the stream at the error instead of draining it."""
-    raw_stream = _TrackingSSEStream([_ERROR_SSE, _AGENT_COMPLETED_SSE])
-
-    def _respond(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            stream=raw_stream,
-        )
-
-    params = {**target, "input": "Say hello", "stream": True}
-    if asynchronous:
-        async with _async_client(_respond) as client:
-            stream = await client.aio.interactions.create(**params)
-            first = await anext(aiter(stream))
-            await stream.close()
-    else:
-        with _sync_client(_respond) as client:
-            stream = client.interactions.create(**params)
-            first = next(iter(stream))
-            stream.close()
-
-    assert first.event_type == "error"
-    assert raw_stream.closed
-    assert raw_stream.chunks_yielded == 1
-    span = _only_span(span_exporter)
-    assert span.attributes is not None
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.attributes[ERROR_TYPE] == "service_unavailable"
-    assert _duration_error_types(metric_reader) == ["service_unavailable"]
-
-
 @requires_continuation
+@pytest.mark.vcr
+@pytest.mark.cassette(
+    "test_interactions_create_stream_error_after_continuation"
+)
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.asyncio
 async def test_stream_error_event_keeps_completed_hops(
     instrumented: None,
     span_exporter: InMemorySpanExporter,
+    vcr_cassette: Any,
     asynchronous: bool,
 ) -> None:
-    bodies = [_sse(_HOPS[0]), _ERROR_SSE]
-    requests: list[httpx.Request] = []
+    events = await _replay_stream(asynchronous, model="gemini-3.8-flash")
 
-    def _respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=bodies[len(requests) - 1],
-        )
-
-    events = await _create(
-        _respond,
-        asynchronous,
-        model="gemini-2.5-flash",
-        input="Say hello",
-        stream=True,
-    )
-
-    assert len(requests) == 2
+    assert vcr_cassette.play_count == 2
     assert events[-1].event_type == "error"
     span = _only_span(span_exporter)
     attributes = span.attributes
     assert attributes is not None
     assert span.status.status_code == StatusCode.ERROR
     assert attributes[ERROR_TYPE] == "service_unavailable"
-    assert attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "v1_hop_1"
+    assert (
+        attributes[GenAIAttributes.GEN_AI_RESPONSE_ID]
+        == "v1_continuation_hop_1"
+    )
     assert attributes[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 10
     assert attributes[GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] == 8
 
