@@ -125,28 +125,6 @@ def test_input_message_preserves_tool_call_blocks() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("tool_kwargs", "arguments"),
-    [
-        ('{"city": "Paris"}', {"city": "Paris"}),
-        ('{"city": "Par', '{"city": "Par'),
-    ],
-)
-def test_tool_call_arguments_from_json_string(
-    tool_kwargs: str, arguments: object
-) -> None:
-    message = ChatMessage(
-        role="assistant",
-        blocks=[ToolCallBlock(tool_name="weather", tool_kwargs=tool_kwargs)],
-    )
-    expected = [
-        ToolCallRequestPart(id=None, name="weather", arguments=arguments)
-    ]
-
-    assert _input_message(message).parts == expected
-    assert _output_message(message).parts == expected
-
-
 def test_output_message_preserves_tool_call_blocks() -> None:
     message = ChatMessage(
         role="assistant",
@@ -395,6 +373,64 @@ async def test_agent_run_captures_chat_message_input(
             ),
             "role": "user",
         },
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_kwargs", "arguments"),
+    [
+        ('{"city": "Paris"}', {"city": "Paris"}),
+        ('{"city": "Par', '{"city": "Par'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_records_tool_call_arguments_given_as_json_string(
+    span_exporter,
+    instrument_llama_index_with_content,
+    tool_kwargs: str,
+    arguments: object,
+) -> None:
+    tool_call = ToolCallBlock(
+        tool_call_id="weather-call",
+        tool_name="weather",
+        tool_kwargs=tool_kwargs,
+    )
+    # A ReActAgent acts on the text only, so the tool call stays in the final
+    # response.
+    answer = ChatMessage(
+        role="assistant",
+        blocks=[
+            TextBlock(text="Thought: I know the answer.\nAnswer: Sunny."),
+            tool_call,
+        ],
+    )
+    agent = ReActAgent(
+        name="json-arguments-agent",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda messages, **kwargs: answer,
+        ),
+        streaming=False,
+    )
+
+    await agent.run(
+        user_msg="And now?",
+        chat_history=[ChatMessage(role="assistant", blocks=[tool_call])],
+    )
+
+    span = _spans_named(span_exporter, "invoke_agent json-arguments-agent")[0]
+    expected = {
+        "arguments": arguments,
+        "name": "weather",
+        "id": "weather-call",
+        "type": "tool_call",
+    }
+    input_messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert input_messages[0]["parts"] == (expected,)
+    output_messages = span.attributes[GenAIAttributes.GEN_AI_OUTPUT_MESSAGES]
+    assert output_messages[0]["parts"] == (
+        {"content": "Sunny.", "type": "text"},
+        expected,
     )
 
 
