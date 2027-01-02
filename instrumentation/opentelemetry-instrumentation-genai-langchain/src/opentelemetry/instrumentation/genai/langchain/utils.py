@@ -454,13 +454,18 @@ def prepare_tool_definitions(tools: list[Any]) -> list[ToolDefinition] | None:
             # function-calling path still populates ``gen_ai.tool.definitions``.
             func_name = _get_property_value(tool, "name")
             func_description = _get_property_value(tool, "description")
+            parameters = _get_property_value(tool, "parameters")
+            if parameters is None and isinstance(tool, dict):
+                # Anthropic's flat tools name the JSON schema ``input_schema``.
+                # On ``BaseTool`` objects that attribute is a Pydantic class.
+                parameters = _get_property_value(tool, "input_schema")
             definitions.append(
                 FunctionToolDefinition(
                     name=str(func_name),
                     description=str(func_description)
                     if func_description is not None
                     else None,
-                    parameters=_get_property_value(tool, "parameters"),
+                    parameters=parameters,
                 )
             )
     return definitions or None

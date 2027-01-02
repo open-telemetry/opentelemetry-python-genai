@@ -263,6 +263,16 @@ scenarios:
       - gen_ai.execute_tool.duration
     events: *inference_events
 
+  anthropic_tool_calling:
+    run: opentelemetry-instrument python anthropic_tool_calling.py
+    env:
+      ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_claude_sonnet_tool_call
+    expected_violations:
+      - *chat_address
+    spans: *one_chat
+    metrics: *inference_metrics
+    events: *inference_events
+
   tool_result_error:
     run: opentelemetry-instrument python tool_result_error.py
     spans:

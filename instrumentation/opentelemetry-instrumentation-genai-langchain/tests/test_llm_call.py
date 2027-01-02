@@ -944,6 +944,57 @@ def test_chat_anthropic_claude_sonnet_tool_call(
     ) == ("tool_use",)
 
 
+@pytest.mark.parametrize("content_capture", ["SPAN_ONLY", "NO_CONTENT"])
+def test_chat_anthropic_tool_definitions(
+    span_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    chat_anthropic_claude_sonnet,
+    vcr,
+    content_capture,
+):
+    @tool
+    def get_current_weather(location: str) -> str:
+        """Get the current weather in a given location."""
+        return f"The weather in {location} is sunny."
+
+    llm_with_tools = chat_anthropic_claude_sonnet.bind_tools(
+        [get_current_weather]
+    )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        content_capture=content_capture,
+    ):
+        with vcr.use_cassette(
+            "test_chat_anthropic_claude_sonnet_tool_call.yaml"
+        ):
+            llm_with_tools.invoke(
+                [HumanMessage(content="What's the weather in Seattle?")]
+            )
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture == "NO_CONTENT":
+        assert gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+        return
+    assert span.attributes[gen_ai_attributes.GEN_AI_TOOL_DEFINITIONS] == (
+        {
+            "type": "function",
+            "name": "get_current_weather",
+            "description": "Get the current weather in a given location.",
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}},
+                "required": ("location",),
+            },
+        },
+    )
+
+
 def test_chat_openai_legacy_function_call(
     span_exporter,
     tracer_provider,
