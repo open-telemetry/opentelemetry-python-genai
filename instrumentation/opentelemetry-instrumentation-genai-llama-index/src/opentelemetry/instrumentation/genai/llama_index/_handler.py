@@ -3,18 +3,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import gc
 import inspect
 import logging
 import math
-import weakref
 from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from mimetypes import guess_type
-from types import AsyncGeneratorType, CoroutineType, FrameType, GeneratorType
 from typing import Any, TypeAlias, TypeGuard, cast
 
 from llama_index.core.agent.workflow.base_agent import BaseWorkflowAgent
@@ -26,7 +22,6 @@ from llama_index.core.agent.workflow.workflow_events import (
     ToolCallResult,
 )
 from llama_index.core.base.base_retriever import BaseRetriever
-from llama_index.core.base.llms.base import BaseLLM
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatMessage,
@@ -42,7 +37,14 @@ from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
 
-from opentelemetry.context import Context, attach, detach
+from opentelemetry.context import (
+    Context,
+    attach,
+    create_key,
+    detach,
+    get_value,
+    set_value,
+)
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -53,6 +55,10 @@ from opentelemetry.util.genai.invocation import (
     RetrievalInvocation,
     ToolInvocation,
     WorkflowInvocation,
+)
+
+_AnyInvocation: TypeAlias = (
+    LocalAgentInvocation | ToolInvocation | RetrievalInvocation
 )
 from opentelemetry.util.genai.types import (
     BlobPart,
@@ -74,10 +80,6 @@ from opentelemetry.util.genai.types import (
 )
 from opentelemetry.util.genai.utils import object_to_any_value
 from opentelemetry.util.types import AnyValue
-
-_AnyInvocation: TypeAlias = (
-    LocalAgentInvocation | ToolInvocation | RetrievalInvocation
-)
 
 _INVOKE_WORKFLOW = GenAI.GenAiOperationNameValues.INVOKE_WORKFLOW.value
 
@@ -101,18 +103,9 @@ _AGENT_TOOL_ATTRIBUTES: ContextVar[
 _ACTIVE_WORKFLOW_TOOL: ContextVar[tuple[str, ToolInvocation] | None] = (
     ContextVar("llama_index_active_workflow_tool", default=None)
 )
-_LLM_INFERENCE_METHODS = frozenset(
-    {
-        "chat",
-        "achat",
-        "stream_chat",
-        "astream_chat",
-        "complete",
-        "acomplete",
-        "stream_complete",
-        "astream_complete",
-    }
-)
+# The agent that owns operations started in the current context. Tools and
+# retrievers clear it, so calls they make are not counted on an outer agent.
+_OWNING_AGENT_KEY = create_key("llama-index-owning-agent")
 
 
 def _finish_member_agent(
@@ -122,100 +115,6 @@ def _finish_member_agent(
         invocation.stop()
     else:
         invocation.fail(error)
-
-
-def _is_generator_stream(value: Any) -> bool:
-    return isinstance(value, (AsyncGeneratorType, GeneratorType))
-
-
-def _stream_frame(stream: Any) -> FrameType | None:
-    if isinstance(stream, AsyncGeneratorType):
-        return stream.ag_frame
-    if isinstance(stream, GeneratorType):
-        return stream.gi_frame
-    return None
-
-
-def _stream_is_alive(stream: Any) -> bool:
-    return _stream_frame(stream) is not None
-
-
-def _stream_is_running(stream: Any) -> bool:
-    if isinstance(stream, AsyncGeneratorType):
-        return stream.ag_running
-    if isinstance(stream, GeneratorType):
-        return stream.gi_running
-    return False
-
-
-def _any_frame_on_current_stack(target_frames: set[FrameType]) -> bool:
-    frame = inspect.currentframe()
-    try:
-        while frame is not None:
-            if frame in target_frames:
-                return True
-            frame = frame.f_back
-        return False
-    finally:
-        del frame
-
-
-def _task_awaited_by_streams(running_streams: Sequence[Any]) -> bool:
-    try:
-        current_task = asyncio.current_task()
-    except RuntimeError:
-        return False
-    if current_task is None:
-        return False
-    stack: list[Any] = [
-        root
-        for stream in running_streams
-        if (root := getattr(stream, "ag_await", None)) is not None
-    ]
-    seen: set[int] = set()
-    while stack:
-        obj = stack.pop()
-        oid = id(obj)
-        if oid in seen:
-            continue
-        seen.add(oid)
-        if obj is current_task:
-            return True
-        if isinstance(obj, asyncio.Task):
-            coro: Any = cast(Any, obj).get_coro()
-            if coro is not None:
-                stack.append(coro)
-        elif isinstance(obj, asyncio.Future):
-            children: Any = getattr(cast(Any, obj), "_children", None)
-            if children:
-                stack.extend(children)
-        elif isinstance(obj, CoroutineType):
-            if obj.cr_await is not None:
-                stack.append(obj.cr_await)
-        elif isinstance(obj, AsyncGeneratorType):
-            if obj.ag_await is not None:
-                stack.append(obj.ag_await)
-        elif isinstance(obj, GeneratorType):
-            yieldfrom: Any = getattr(cast(Any, obj), "gi_yieldfrom", None)
-            if yieldfrom is not None:
-                stack.append(yieldfrom)
-        elif type(obj).__name__ in {
-            "FutureIter",
-            "async_generator_asend",
-            "async_generator_athrow",
-        }:
-            for ref in gc.get_referents(obj):
-                if isinstance(
-                    ref,
-                    (
-                        asyncio.Future,
-                        AsyncGeneratorType,
-                        CoroutineType,
-                        GeneratorType,
-                    ),
-                ):
-                    stack.append(cast(Any, ref))
-    return False
 
 
 def _method_name(span_id: str) -> str:
@@ -670,9 +569,7 @@ def _tool_call_result(tool_output: ToolOutput) -> AnyValue | None:
 class _LlamaIndexInvocation(BaseSpan):
     """Pair a LlamaIndex span ID with the GenAI invocation it controls."""
 
-    _invocation: _AnyInvocation | None = PrivateAttr()
-    _is_llm: bool = PrivateAttr()
-    _llm_owner: LocalAgentInvocation | None = PrivateAttr()
+    _invocation: _AnyInvocation = PrivateAttr()
     _tool_attributes_token: (
         Token[dict[str, _ToolExecutionAttributes] | None] | None
     ) = PrivateAttr()
@@ -701,9 +598,7 @@ class _LlamaIndexInvocation(BaseSpan):
         *,
         id_: str,
         parent_id: str | None,
-        invocation: _AnyInvocation | None,
-        is_llm: bool = False,
-        llm_owner: LocalAgentInvocation | None = None,
+        invocation: _AnyInvocation,
         tool_attributes_token: Token[
             dict[str, _ToolExecutionAttributes] | None
         ]
@@ -719,8 +614,6 @@ class _LlamaIndexInvocation(BaseSpan):
         """Create the adapter used by LlamaIndex's span-handler lifecycle."""
         super().__init__(id_=id_, parent_id=parent_id)
         self._invocation = invocation
-        self._is_llm = is_llm
-        self._llm_owner = llm_owner
         self._tool_attributes_token = tool_attributes_token
         self._workflow_tool_token = workflow_tool_token
         self._workflow_run_id = workflow_run_id
@@ -880,8 +773,15 @@ class _LlamaIndexInvocation(BaseSpan):
         The dispatcher has no hook that wraps the operation, only enter and
         exit callbacks, which run in the same context.
         """
-        if self._context_token is None and self._invocation is not None:
-            self._context_token = attach(self._invocation.context)
+        if self._context_token is None:
+            owning_agent = (
+                self._invocation if _is_agent(self._invocation) else None
+            )
+            self._context_token = attach(
+                set_value(
+                    _OWNING_AGENT_KEY, owning_agent, self._invocation.context
+                )
+            )
 
     def deactivate(self) -> None:
         """Restore the context that was current when this dispatcher span entered."""
@@ -922,15 +822,11 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
     """Map LlamaIndex-owned agent, tool, and retrieval operations to spans."""
 
     _handler: TelemetryHandler = PrivateAttr()
-    _active_llm_streams: weakref.WeakKeyDictionary[
-        LocalAgentInvocation, list[weakref.ReferenceType[Any]]
-    ] = PrivateAttr()
 
     def __init__(self, handler: TelemetryHandler) -> None:
         """Initialize the bridge to ``opentelemetry-util-genai``."""
         super().__init__()
         self._handler = handler
-        self._active_llm_streams = weakref.WeakKeyDictionary()
 
     def _is_open_tool(self, invocation: ToolInvocation) -> bool:
         """Check that a task-local tool still belongs to this handler.
@@ -942,109 +838,11 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
             adapters = list(self.open_spans.values())
         return any(adapter._invocation is invocation for adapter in adapters)
 
-    def _has_running_llm_stream(self, owner: LocalAgentInvocation) -> bool:
-        """Return whether the current call belongs to a deferred LLM stream.
-
-        Checks both the current call stack and any child asyncio task awaited
-        by a running stream so deferred delegation is deduplicated without
-        suppressing an independent sibling task while another stream awaits I/O.
-
-        Must be called while holding ``self.lock``.
-        """
-        refs = self._active_llm_streams.get(owner)
-        if not refs:
-            return False
-        live: list[weakref.ReferenceType[Any]] = []
-        running_frames: set[FrameType] = set()
-        running_streams: list[Any] = []
-        for ref in refs:
-            stream = ref()
-            frame = _stream_frame(stream) if stream is not None else None
-            if stream is not None and frame is not None:
-                live.append(ref)
-                if _stream_is_running(stream):
-                    running_frames.add(frame)
-                    running_streams.append(stream)
-        if live:
-            self._active_llm_streams[owner] = live
-        else:
-            self._active_llm_streams.pop(owner, None)
-        if not running_frames:
-            return False
-        return _any_frame_on_current_stack(
-            running_frames
-        ) or _task_awaited_by_streams(running_streams)
-
-    def _register_llm_stream(
-        self, owner: LocalAgentInvocation, stream: Any
-    ) -> None:
-        """Track a returned LLM generator so deferred delegation is deduplicated."""
-        try:
-            ref = weakref.ref(stream)
-        except TypeError:
-            return
-        with self.lock:
-            refs = [
-                existing
-                for existing in self._active_llm_streams.get(owner, [])
-                if (obj := existing()) is not None and _stream_is_alive(obj)
-            ]
-            refs.append(ref)
-            self._active_llm_streams[owner] = refs
-
-    def _find_owning_agent_locked(
-        self,
-        parent_span_id: str | None,
-        workflow_run_id: str | None,
-        *,
-        stop_at_llm: bool = False,
-    ) -> LocalAgentInvocation | None:
-        """Walk open spans to find the owning agent, stopping at boundaries.
-
-        Must be called while holding ``self.lock``.
-        """
-        current_id = parent_span_id
-        visited: set[str] = set()
-        while current_id and current_id not in visited:
-            visited.add(current_id)
-            node = self.open_spans.get(current_id)
-            if node is None:
-                return None
-            if node._invocation is None:
-                if stop_at_llm and node._is_llm:
-                    return None
-                current_id = node.parent_id
-                continue
-            if _is_workflow(node._invocation):
-                return node.workflow_invocation_for_run_id(workflow_run_id)
-            if _is_agent(node._invocation):
-                return node._invocation
-            # Stop at tool or retrieval boundaries so calls made inside a
-            # tool or retriever are not attributed to an outer agent.
-            return None
-        return None
-
-    def _record_agent_inference_call(
-        self,
-        parent_span_id: str | None,
-        workflow_run_id: str | None,
-    ) -> LocalAgentInvocation | None:
-        """Count a top-level LLM call against its owning agent invocation."""
-        with self.lock:
-            owner = self._find_owning_agent_locked(
-                parent_span_id, workflow_run_id, stop_at_llm=True
-            )
-            if owner is None or self._has_running_llm_stream(owner):
-                return None
-            if owner.inference_calls is not None:
-                owner.inference_calls += 1
-            return owner
-
-    def _has_open_span(self, span_id: str | None) -> bool:
-        if not span_id:
-            return False
-        with self.lock:
-            return span_id in self.open_spans
+    def _count_tool_call(self, agent: object) -> None:
+        if isinstance(agent, LocalAgentInvocation):
+            # An agent can run synchronous tools from several threads at once.
+            with self.lock:
+                agent.tool_calls = (agent.tool_calls or 0) + 1
 
     def new_span(
         self,
@@ -1057,10 +855,8 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
     ) -> _LlamaIndexInvocation | None:
         """Start GenAI invocations for agents, tools, and retrievers.
 
-        Provider inference spans are not emitted here so provider-specific
-        instrumentations can emit them, while top-level LLM calls under an
-        active agent are counted on that agent invocation and nested tool
-        callbacks are deduplicated.
+        Provider inference is deliberately ignored so its own instrumentation
+        can emit inference telemetry, and nested tool callbacks are deduplicated.
         """
         method_name = _method_name(id_)
         invocation: _AnyInvocation
@@ -1071,7 +867,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         workflow_run_id: str | None = None
         workflow_agent: BaseWorkflowAgent | None = None
         workflow_agent_invocation: LocalAgentInvocation | None = None
-        tool_owner: LocalAgentInvocation | None = None
         workflow_handoff = False
         workflow_tool_token: (
             Token[tuple[str, ToolInvocation] | None] | None
@@ -1118,7 +913,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 agent_name=agent_name,
                 _attach_to_context=False,
             )
-            agent_invocation.inference_calls = 0
             agent_invocation.tool_calls = 0
             agent_invocation.agent_description = agent_description
             agent_invocation.input_messages = input_messages
@@ -1138,12 +932,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 else None
             )
             if agent is None:
-                if self._has_open_span(parent_span_id):
-                    return _LlamaIndexInvocation(
-                        id_=id_,
-                        parent_id=parent_span_id,
-                        invocation=None,
-                    )
                 return None
             capture_content = self._handler.should_capture_content()
             agent_name = agent.name or type(agent).__name__
@@ -1178,7 +966,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     agent_name=agent_name,
                     _attach_to_context=False,
                 )
-                workflow_agent_invocation.inference_calls = 0
                 workflow_agent_invocation.tool_calls = 0
                 workflow_agent_invocation.agent_description = agent_description
                 workflow_agent_invocation.input_messages = input_messages
@@ -1225,13 +1012,9 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 if parent is not None
                 else None
             )
-            if (
-                active_invocation is None
-                and parent is not None
-                and parent._invocation is not None
-                and _is_agent(parent._invocation)
-            ):
-                active_invocation = parent._invocation
+            if active_invocation is None and parent is not None:
+                if _is_agent(parent._invocation):
+                    active_invocation = parent._invocation
             workflow_run_id = (
                 tags.get("llamaindex.run_id") if tags is not None else None
             )
@@ -1263,7 +1046,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 ),
                 _attach_to_context=False,
             )
-            tool_owner = active_invocation
+            self._count_tool_call(active_invocation)
             workflow_tool_token = _ACTIVE_WORKFLOW_TOOL.set(
                 (tool_call.tool_name, tool_invocation)
             )
@@ -1274,11 +1057,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     cast(Any, tool_call).tool_kwargs
                 )
             invocation = tool_invocation
-            if (
-                parent is not None
-                and parent._invocation is not None
-                and _is_workflow(parent._invocation)
-            ):
+            if parent is not None and _is_workflow(parent._invocation):
                 workflow_agent_invocation = active_invocation
                 workflow_handoff = tool_call.tool_name == "handoff"
         elif isinstance(instance, FunctionTool) and method_name in {
@@ -1296,11 +1075,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 parent._invocation.tool_description = (
                     instance.metadata.description or None
                 )
-                return _LlamaIndexInvocation(
-                    id_=id_,
-                    parent_id=parent_span_id,
-                    invocation=None,
-                )
+                return None
             active_workflow_tool = _ACTIVE_WORKFLOW_TOOL.get()
             if active_workflow_tool is not None:
                 active_tool_name, active_tool = active_workflow_tool
@@ -1310,12 +1085,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     active_tool.tool_description = (
                         instance.metadata.description or None
                     )
-                    if self._has_open_span(parent_span_id):
-                        return _LlamaIndexInvocation(
-                            id_=id_,
-                            parent_id=parent_span_id,
-                            invocation=None,
-                        )
                     return None
             metadata = instance.metadata
             tool_invocation = self._handler.tool(
@@ -1323,52 +1092,15 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 tool_type="function",
                 _attach_to_context=False,
             )
+            self._count_tool_call(get_value(_OWNING_AGENT_KEY))
             tool_invocation.tool_description = metadata.description or None
             if tool_invocation.should_capture_content:
                 tool_invocation.arguments = _tool_arguments(
                     instance, bound_args
                 )
             invocation = tool_invocation
-        elif (
-            isinstance(instance, BaseLLM)
-            and method_name in _LLM_INFERENCE_METHODS
-        ):
-            if self._has_open_span(parent_span_id):
-                run_id = (
-                    tags.get("llamaindex.run_id") if tags is not None else None
-                )
-                llm_owner = self._record_agent_inference_call(
-                    parent_span_id, run_id
-                )
-                return _LlamaIndexInvocation(
-                    id_=id_,
-                    parent_id=parent_span_id,
-                    invocation=None,
-                    is_llm=True,
-                    llm_owner=llm_owner,
-                )
-            return None
         else:
-            if self._has_open_span(parent_span_id):
-                return _LlamaIndexInvocation(
-                    id_=id_,
-                    parent_id=parent_span_id,
-                    invocation=None,
-                )
             return None
-
-        if isinstance(invocation, ToolInvocation):
-            run_id = (
-                tags.get("llamaindex.run_id") if tags is not None else None
-            )
-            with self.lock:
-                owner = (
-                    tool_owner
-                    if tool_owner is not None
-                    else self._find_owning_agent_locked(parent_span_id, run_id)
-                )
-                if owner is not None and owner.tool_calls is not None:
-                    owner.tool_calls += 1
 
         adapter = _LlamaIndexInvocation(
             id_=id_,
@@ -1461,14 +1193,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         span = self.open_spans.get(id_)
         if span is None:
             return None
-        if span._invocation is None:
-            if (
-                span._is_llm
-                and span._llm_owner is not None
-                and _is_generator_stream(result)
-            ):
-                self._register_llm_stream(span._llm_owner, result)
-            return span
         span.deactivate()
         if _is_workflow(span._invocation):
             capture_content = self._handler.should_capture_content()
@@ -1564,8 +1288,6 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         span = self.open_spans.get(id_)
         if span is None:
             return None
-        if span._invocation is None:
-            return span
         span.deactivate()
         span.reset_tool_attributes()
         span.reset_workflow_tool()
