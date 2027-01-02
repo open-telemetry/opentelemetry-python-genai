@@ -1,0 +1,1 @@
+Record the id of tool calls in messages, so that a tool response can be matched to its call. A tool response without an id no longer records the tool name as its id.

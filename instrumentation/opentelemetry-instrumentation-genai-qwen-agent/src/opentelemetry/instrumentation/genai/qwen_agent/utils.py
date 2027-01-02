@@ -140,7 +140,10 @@ def find_tool_call_id(
     return None
 
 
-def _function_call_part(function_call: Any) -> ToolCallRequestPart:
+def _function_call_part(
+    msg: QwenMessage, function_call: Any
+) -> ToolCallRequestPart:
+    function_id = _field_value(_field_value(msg, "extra"), "function_id")
     name = _field_value(function_call, "name") or ""
     arguments = _field_value(function_call, "arguments") or "{}"
     if isinstance(arguments, str):
@@ -148,19 +151,18 @@ def _function_call_part(function_call: Any) -> ToolCallRequestPart:
             arguments = json.loads(arguments)
         except (json.JSONDecodeError, ValueError):
             pass
-    return ToolCallRequestPart(name=name, arguments=arguments, id=None)
+    return ToolCallRequestPart(
+        name=name, arguments=arguments, id=function_id or None
+    )
 
 
-def _tool_call_response_id(msg: Any) -> str:
+def _tool_call_response_id(msg: QwenMessage) -> str | None:
     """Extract a tool call id for a function/tool role message."""
-    tool_call_id = _field_value(msg, "id") or ""
-    if not tool_call_id:
-        extra = _field_value(msg, "extra")
-        if extra is not None:
-            tool_call_id = _field_value(extra, "function_id") or ""
-    if not tool_call_id:
-        tool_call_id = _field_value(msg, "name") or ""
-    return tool_call_id
+    return (
+        _field_value(msg, "id")
+        or _field_value(_field_value(msg, "extra"), "function_id")
+        or None
+    )
 
 
 def convert_to_input_messages(
@@ -181,7 +183,7 @@ def convert_to_input_messages(
             parts: list[MessagePart] = []
 
             if function_call:
-                parts.append(_function_call_part(function_call))
+                parts.append(_function_call_part(msg, function_call))
 
             # qwen-agent uses role="function" internally, but the DashScope
             # API converts it to role="tool"; handle both.
@@ -225,7 +227,7 @@ def convert_to_output_messages(
             finish_reason = "stop"
 
             if function_call:
-                parts.append(_function_call_part(function_call))
+                parts.append(_function_call_part(msg, function_call))
                 finish_reason = "tool_call"
 
             if content:
