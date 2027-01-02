@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Any, TypeGuard, cast
+from urllib.parse import urlsplit
 
 from langchain_core.messages import (
     AIMessage,
@@ -86,6 +89,74 @@ def normalize_provider(metadata: dict[str, Any] | None) -> str | None:
     if not isinstance(raw, str) or not raw:
         return None
     return _PROVIDER_NAME_OVERRIDES.get(raw, raw)
+
+
+# Constructor arguments that hold the endpoint in a serialized model.
+_ENDPOINT_KWARGS = ("openai_api_base", "anthropic_api_url")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+# Callbacks get a cached serialization, which can predate instrumentation and
+# does not distinguish the clients used for synchronous and asynchronous calls.
+current_model_endpoint: ContextVar[tuple[str | None, int | None] | None] = (
+    ContextVar("otel_langchain_model_endpoint", default=None)
+)
+
+
+def model_endpoint(
+    model: Any, asynchronous: bool
+) -> tuple[str | None, int | None] | None:
+    # A langchain-openai model can only exist once its package is loaded, so
+    # don't import it on behalf of models from other providers.
+    if "langchain_openai" not in sys.modules:
+        return None
+    try:
+        from langchain_openai.chat_models.base import (
+            BaseChatOpenAI,
+        )
+        from langchain_openai.llms.base import BaseOpenAI
+    except ImportError:
+        return None
+    if not isinstance(model, (BaseChatOpenAI, BaseOpenAI)):
+        return None
+
+    client = getattr(
+        model, "root_async_client" if asynchronous else "root_client", None
+    )
+    if client is None:
+        resource = model.async_client if asynchronous else model.client
+        client = getattr(resource, "_client", None)
+    base_url = getattr(client, "base_url", None)
+    if base_url is None:
+        return None
+    return _parse_server_url(str(base_url))
+
+
+def resolve_server_address_and_port(
+    serialized: Mapping[str, Any],
+) -> tuple[str | None, int | None]:
+    """Return the ``server.address`` and ``server.port`` of a serialized model."""
+    endpoint = current_model_endpoint.get()
+    if endpoint is not None:
+        return endpoint
+
+    kwargs: Mapping[str, Any] = serialized.get("kwargs") or {}
+    for key in _ENDPOINT_KWARGS:
+        if isinstance(url := kwargs.get(key), str) and url:
+            return _parse_server_url(url)
+
+    return None, None
+
+
+def _parse_server_url(url: str) -> tuple[str | None, int | None]:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None, None
+    if port is None:
+        port = _DEFAULT_PORTS.get(parsed.scheme)
+    return parsed.hostname, port
 
 
 _ROLE_BY_CLASS: tuple[tuple[type[BaseMessage], Role], ...] = (

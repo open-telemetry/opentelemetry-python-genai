@@ -21,10 +21,6 @@ scenarios:
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_conformance/v1
     expected_violations: &openai_gaps
-      - &chat_address
-        id: genai_expected_attribute_missing
-        context: {operation: chat, missing_attribute: server.address}
-        reason: "LangChain does not record the chat endpoint (#1372)."
       - &chat_api_type
         id: genai_expected_attribute_missing
         context: {operation: chat, missing_attribute: openai.api.type}
@@ -35,6 +31,7 @@ scenarios:
         expect:
           count: 1
           attributes:
+            server.port: {present: true}
             gen_ai.request.service_tier: auto
             gen_ai.response.service_tier: default
     metrics: &inference_metrics
@@ -51,7 +48,6 @@ scenarios:
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/inference_streaming_conformance/v1
     expected_violations:
-      - *chat_address
       - *chat_api_type
       - id: genai_expected_attribute_missing
         context: {operation: chat, missing_attribute: gen_ai.response.id}
@@ -62,6 +58,7 @@ scenarios:
           count: 1
           attributes:
             gen_ai.request.stream: true
+            server.port: {present: true}
             gen_ai.request.service_tier: auto
             gen_ai.response.service_tier: default
     metrics:
@@ -79,10 +76,6 @@ scenarios:
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_text_completion/v1
     expected_violations:
-      - &completion_address
-        id: genai_expected_attribute_missing
-        context: {operation: text_completion, missing_attribute: server.address}
-        reason: "LangChain does not record the completion endpoint (#1372)."
       - &completion_api_type
         id: genai_expected_attribute_missing
         context: {operation: text_completion, missing_attribute: openai.api.type}
@@ -104,7 +97,6 @@ scenarios:
     env:
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_text_completion_stream/v1
     expected_violations:
-      - *completion_address
       - *completion_api_type
       - *completion_id
       - id: genai_expected_attribute_missing
@@ -163,8 +155,6 @@ scenarios:
     run: opentelemetry-instrument python multimodal.py anthropic
     env:
       ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_multimodal_image_llm_call
-    expected_violations:
-      - *chat_address
     spans: *one_chat
     metrics: *inference_metrics
     events: *inference_events
@@ -173,8 +163,6 @@ scenarios:
     run: opentelemetry-instrument python multimodal.py anthropic_file
     env:
       ANTHROPIC_BASE_URL: ${MOCK_SERVER_URL}/cassettes/test_chat_anthropic_file_ref_image_llm_call
-    expected_violations:
-      - *chat_address
     spans: *one_chat
     metrics: *inference_metrics
     events: *inference_events
@@ -184,7 +172,6 @@ scenarios:
     env: &agent_env
       OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/agent_conformance/v1
     expected_violations: &agent_gaps
-      - *chat_address
       - *chat_api_type
       - id: genai_expected_attribute_missing
         context: {operation: invoke_agent, missing_attribute: gen_ai.response.finish_reasons}

@@ -10,6 +10,7 @@ from typing import Optional
 import botocore.session
 import pytest
 from langchain_anthropic import ChatAnthropic
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import (
     FakeMessagesListChatModel,
 )
@@ -24,13 +25,19 @@ from langchain_core.messages import (
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_openai import (
+    AzureChatOpenAI,
+    AzureOpenAI,
+    ChatOpenAI,
+    OpenAI,
+)
 from openai import AuthenticationError
 
 from opentelemetry.instrumentation.genai.langchain import (
     LangChainInstrumentor,
 )
 from opentelemetry.instrumentation.genai.langchain.utils import (
+    resolve_server_address_and_port,
     to_input_messages,
 )
 from opentelemetry.sdk.trace import ReadableSpan
@@ -38,7 +45,10 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
 
@@ -1691,7 +1701,9 @@ def assert_duration_metric_attributes(attributes, parent_span):
     # Older langchain-openai doesn't surface the response service tier.
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (6 if service_tier is None else 7)
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1723,7 +1735,9 @@ def assert_duration_metric_when_error(metric, parent_span):
 
 
 def assert_duration_metric_attributes_when_error(attributes, parent_span):
-    assert len(attributes) == 4
+    assert len(attributes) == 6
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert (
         attributes[error_attributes.ERROR_TYPE]
         == parent_span.attributes[error_attributes.ERROR_TYPE]
@@ -1757,7 +1771,9 @@ def assert_token_usage_metric(metric, parent_span):
 def assert_token_usage_metric_attributes(attributes, parent_span):
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (6 if service_tier is None else 7)
+    assert attributes[server_attributes.SERVER_ADDRESS] == "api.openai.com"
+    assert attributes[server_attributes.SERVER_PORT] == 443
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -2359,4 +2375,214 @@ def test_mistral_provider_name(
     assert (
         span.attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME)
         == "mistral"
+    )
+
+
+def _raise_connection_error(*args, **kwargs):
+    raise ConnectionError("no network in tests")
+
+
+@pytest.mark.parametrize(
+    ("model_class", "options", "env", "address", "port"),
+    [
+        pytest.param(
+            ChatOpenAI,
+            {"base_url": "https://proxy.example.com:8443/v1"},
+            {"OPENAI_BASE_URL": "https://unused.example.com/v1"},
+            "proxy.example.com",
+            8443,
+            id="openai-base_url",
+        ),
+        pytest.param(
+            ChatOpenAI,
+            {},
+            {"OPENAI_API_BASE": "http://api-base.example.com:80/v1"},
+            "api-base.example.com",
+            80,
+            id="openai-OPENAI_API_BASE",
+        ),
+        pytest.param(
+            ChatOpenAI,
+            {},
+            {"OPENAI_BASE_URL": "http://localhost:8000/v1"},
+            "localhost",
+            8000,
+            id="openai-OPENAI_BASE_URL",
+        ),
+        pytest.param(
+            ChatOpenAI, {}, {}, "api.openai.com", 443, id="openai-default"
+        ),
+        pytest.param(
+            OpenAI, {}, {}, "api.openai.com", 443, id="openai-text-default"
+        ),
+        pytest.param(
+            ChatAnthropic,
+            {"base_url": "https://proxy.example.com:8443"},
+            {},
+            "proxy.example.com",
+            8443,
+            id="anthropic-base_url",
+        ),
+        pytest.param(
+            ChatAnthropic,
+            {},
+            {},
+            "api.anthropic.com",
+            443,
+            id="anthropic-default",
+        ),
+    ],
+)
+def test_server_address(
+    span_exporter,
+    start_instrumentation,
+    monkeypatch,
+    model_class,
+    options,
+    env,
+    address,
+    port,
+):
+    for name in (
+        "OPENAI_API_BASE",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_URL",
+        "ANTHROPIC_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+    model = model_class(model="test-model", api_key="test", **options)
+
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(server_attributes.SERVER_ADDRESS) == address
+    assert span.attributes.get(server_attributes.SERVER_PORT) == port
+
+
+class CustomChatOpenAI(ChatOpenAI):
+    pass
+
+
+@pytest.mark.parametrize("model_class", [ChatOpenAI, OpenAI, CustomChatOpenAI])
+def test_server_address_uses_initialized_client(
+    span_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    monkeypatch,
+    model_class,
+):
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com:8443/v1")
+    model = model_class(model="test-model", api_key="test")
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+
+    # Invoke once before instrumentation so LangChain caches its serialization.
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.example.com/v1")
+    with (
+        instrument(
+            LangChainInstrumentor(),
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+            logger_provider=logger_provider,
+        ),
+        pytest.raises(ConnectionError),
+    ):
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS]
+        == "proxy.example.com"
+    )
+    assert span.attributes[server_attributes.SERVER_PORT] == 8443
+
+
+def test_server_address_omitted_for_other_models(
+    span_exporter, start_instrumentation, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unused.example.com/v1")
+
+    FakeMessagesListChatModel(responses=[AIMessage(content="hi")]).invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert server_attributes.SERVER_ADDRESS not in span.attributes
+    assert server_attributes.SERVER_PORT not in span.attributes
+
+
+def test_server_address_omitted_for_invalid_url():
+    serialized = {"kwargs": {"openai_api_base": "http://localhost:not-a-port"}}
+
+    assert resolve_server_address_and_port(serialized) == (None, None)
+
+
+@pytest.mark.parametrize("model_class", [AzureChatOpenAI, AzureOpenAI])
+def test_server_address_of_azure_models(
+    span_exporter, start_instrumentation, monkeypatch, model_class
+):
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    model = model_class(
+        azure_deployment="test-deployment",
+        azure_endpoint="https://test-resource.openai.azure.com",
+        api_version="2024-10-21",
+        api_key="test",
+    )
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+
+    with pytest.raises(ConnectionError):
+        model.invoke("hi")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS]
+        == "test-resource.openai.azure.com"
+    )
+    assert span.attributes[server_attributes.SERVER_PORT] == 443
+
+
+def test_inner_model_stream_does_not_inherit_outer_endpoint(
+    span_exporter, start_instrumentation, monkeypatch
+):
+    def fake_stream(*args, **kwargs):
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="hi", response_metadata={"stop_reason": "end_turn"}
+            )
+        )
+
+    monkeypatch.setattr(ChatAnthropic, "_stream", fake_stream)
+    inner = ChatAnthropic(
+        model="test-model", api_key="test", require_finish_signal=False
+    )
+
+    class NestedCall(BaseCallbackHandler):
+        raise_error = True
+
+        def on_chat_model_start(self, *args, **kwargs):
+            list(inner.stream("hi"))
+
+    outer = ChatOpenAI(
+        model="test-model",
+        api_key="test",
+        base_url="https://outer.example.com/v1",
+    )
+    monkeypatch.setattr(ChatOpenAI, "_generate", _raise_connection_error)
+    with pytest.raises(ConnectionError):
+        outer.invoke("hi", config={"callbacks": [NestedCall()]})
+    inner_span, outer_span = span_exporter.get_finished_spans()
+    assert (
+        inner_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "api.anthropic.com"
+    )
+    assert (
+        outer_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "outer.example.com"
     )

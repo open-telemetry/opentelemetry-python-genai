@@ -33,9 +33,13 @@ from opentelemetry.instrumentation.genai.langchain import _run_context
 from opentelemetry.instrumentation.genai.langchain.callback_handler import (
     OpenTelemetryLangChainCallbackHandler,
 )
-from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.trace import StatusCode
 
+from ._api import invoke
 from .test_execution_context import (
     _HTTP_SCOPE,
     _LC_SCOPE,
@@ -63,12 +67,13 @@ def _model(clients: Any, **kwargs: Any) -> ChatOpenAI:
     )
 
 
-def _llm(clients: Any) -> OpenAI:
+def _llm(clients: Any, **kwargs: Any) -> OpenAI:
     return OpenAI(
         model="test-model",
         api_key="test",
         http_client=clients.http,
         http_async_client=clients.ahttp,
+        **kwargs,
     )
 
 
@@ -825,3 +830,134 @@ async def test_composite_stream_attaches_each_context_once(
     assert attached
     assert not any(attached)
     _assert_no_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_model", [_model, _llm], ids=["chat", "text"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_server_address_recorded_on_every_call_path(
+    clients,
+    span_exporter,
+    metric_reader,
+    make_model: Any,
+    asynchronous: bool,
+    streaming: bool,
+) -> None:
+    sdk = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=clients.ahttp,
+        base_url="https://async.example.com:9443/v1",
+    )
+    model = make_model(
+        clients,
+        base_url="https://proxy.example.com:8443/v1",
+        async_client=sdk.chat.completions
+        if make_model is _model
+        else sdk.completions,
+    )
+    if streaming:
+        if asynchronous:
+            assert [chunk async for chunk in model.astream("hello")]
+        else:
+            assert list(model.stream("hello"))
+    else:
+        await invoke(model, "hello", asynchronous)
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.status.status_code == StatusCode.UNSET
+    request = clients.requests[-1]
+    assert request.url.host == (
+        "async.example.com" if asynchronous else "proxy.example.com"
+    )
+    assert (
+        model_span.attributes[server_attributes.SERVER_ADDRESS]
+        == request.url.host
+    )
+    assert (
+        model_span.attributes[server_attributes.SERVER_PORT]
+        == request.url.port
+    )
+
+    points = [
+        point
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        if scope.scope.name == _LC_SCOPE
+        for metric in scope.metrics
+        for point in metric.data.data_points
+    ]
+    assert points
+    for point in points:
+        assert (
+            point.attributes[server_attributes.SERVER_ADDRESS]
+            == request.url.host
+        )
+        assert (
+            point.attributes[server_attributes.SERVER_PORT] == request.url.port
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_model", [_model, _llm], ids=["chat", "text"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("ending", ["provider_error", "close"])
+async def test_server_address_recorded_on_unfinished_stream(
+    clients,
+    span_exporter,
+    make_model: Any,
+    asynchronous: bool,
+    ending: str,
+) -> None:
+    if ending == "provider_error":
+        clients.stream_error = ConnectionError("stream failed")
+    model = make_model(clients, base_url="https://proxy.example.com:8443/v1")
+    stream = model.astream("hello") if asynchronous else model.stream("hello")
+    if ending == "close":
+        if asynchronous:
+            await anext(stream)
+            await stream.aclose()
+        else:
+            next(stream)
+            stream.close()
+    else:
+        with pytest.raises(ConnectionError):
+            if asynchronous:
+                async for _ in stream:
+                    pass
+            else:
+                list(stream)
+
+    (model_span,) = _spans(span_exporter, _LC_SCOPE)
+    assert model_span.status.status_code == (
+        StatusCode.ERROR if ending == "provider_error" else StatusCode.UNSET
+    )
+    assert (
+        model_span.attributes[server_attributes.SERVER_ADDRESS]
+        == "proxy.example.com"
+    )
+    assert model_span.attributes[server_attributes.SERVER_PORT] == 8443
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_stream_endpoint_is_read_at_first_iteration(
+    clients, span_exporter, asynchronous
+):
+    model = _model(clients, base_url="https://before.example.com/v1")
+    other = _model(clients, base_url="https://after.example.com:8443/v1")
+    if asynchronous:
+        stream = model.astream("hello")
+        model.async_client = other.async_client
+        model.root_async_client = other.root_async_client
+        assert [chunk async for chunk in stream]
+    else:
+        stream = model.stream("hello")
+        model.client = other.client
+        model.root_client = other.root_client
+        assert list(stream)
+    (span,) = _spans(span_exporter, _LC_SCOPE)
+    url = clients.requests[-1].url
+    assert url.host == "after.example.com"
+    assert span.attributes[server_attributes.SERVER_ADDRESS] == url.host
+    assert span.attributes[server_attributes.SERVER_PORT] == url.port

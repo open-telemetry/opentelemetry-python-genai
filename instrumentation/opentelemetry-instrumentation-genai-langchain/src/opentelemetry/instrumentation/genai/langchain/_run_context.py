@@ -16,7 +16,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import wraps
+from functools import cache, wraps
 from inspect import BoundArguments, Signature, signature
 from typing import Any
 from uuid import UUID
@@ -34,6 +34,10 @@ except ImportError:  # older langchain-core
 from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.instrumentation.genai.langchain.invocation_manager import (
     _InvocationManager,
+)
+from opentelemetry.instrumentation.genai.langchain.utils import (
+    current_model_endpoint,
+    model_endpoint,
 )
 from opentelemetry.util.genai.stream import (
     AsyncStreamWrapper,
@@ -64,6 +68,9 @@ class _RunScope:
         self.invocations = invocations
         self.context: Context | None = None
         self.on_error = on_error
+        self.endpoint: (
+            Callable[[], tuple[str | None, int | None] | None] | None
+        ) = None
 
     @contextmanager
     def activate(self) -> Iterator[None]:
@@ -72,6 +79,11 @@ class _RunScope:
                 _RunActivation(self, stack, _current_task())
             )
             stack.callback(_active_run.reset, token)
+            if self.endpoint is not None:
+                stack.callback(
+                    current_model_endpoint.reset,
+                    current_model_endpoint.set(self.endpoint()),
+                )
             # A stream read inside an enclosing read of the same run tree
             # already has this context current.
             if self.context is not None and get_current() is not self.context:
@@ -255,6 +267,7 @@ def _signature(original: Callable[..., Any]) -> Signature:
 def _wrap_stream(
     original: Callable[..., Any],
     invocations: _InvocationManager,
+    is_model_stream: bool,
     asynchronous: bool,
 ) -> Callable[..., Any]:
     parameters = _signature(original)
@@ -267,6 +280,13 @@ def _wrap_stream(
         kwargs: dict[str, Any],
     ) -> Any:
         scope = _RunScope(None, invocations)
+        if is_model_stream:
+            # LangChain chooses the client on the first read, not at stream creation.
+            @cache
+            def endpoint() -> tuple[str | None, int | None] | None:
+                return model_endpoint(instance, asynchronous)
+
+            scope.endpoint = endpoint
         bound = parameters.bind(instance, *args, **kwargs)
 
         def start() -> Any:
