@@ -388,7 +388,7 @@ async def test_agent_records_tool_call_arguments_given_as_json_string(
     span_exporter,
     instrument_llama_index_with_content,
     tool_kwargs: str,
-    arguments: object,
+    arguments: str | dict[str, str],
 ) -> None:
     tool_call = ToolCallBlock(
         tool_call_id="weather-call",
