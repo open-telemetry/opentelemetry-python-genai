@@ -620,12 +620,16 @@ def test_agent_run_input_history_records_tool_call_parts(
 
 
 def test_agent_run_records_no_tool_call_id_without_function_id(
-    span_exporter, instrument_with_content
+    span_exporter, instrument_with_content, vcr
 ):
     """Older qwen-agent versions set no ``function_id``; the tool name is not
     recorded in its place."""
-    agent = _StubAgent.create(name="NoToolIdBot", llm=_StubLLM())
+    bot = Assistant(
+        llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
+        name="NoToolIdBot",
+    )
     history = [
+        Message(role="user", content="What is the weather in Beijing?"),
         Message(
             role="assistant",
             content="",
@@ -636,17 +640,16 @@ def test_agent_run_records_no_tool_call_id_without_function_id(
         Message(role="function", name="get_weather", content="Sunny"),
     ]
 
-    def fake_run(messages, **kwargs):
-        yield [Message(role="assistant", content="It is sunny.")]
-
-    with patch.object(_StubAgent, "_run", side_effect=fake_run):
-        list(agent.run(history))
+    # Requests are matched by URL, so the recorded reply answers any history.
+    with vcr.use_cassette("test_agent_run.yaml"):
+        responses = list(bot.run(history))
+    assert responses
 
     (agent_span,) = _spans_named(span_exporter, "invoke_agent NoToolIdBot")
     input_messages = agent_span.attributes[
         GenAIAttributes.GEN_AI_INPUT_MESSAGES
     ]
-    assert [dict(m["parts"][0]) for m in input_messages] == [
+    assert [dict(m["parts"][0]) for m in input_messages[1:]] == [
         {
             "arguments": {"city": "Beijing"},
             "name": "get_weather",
