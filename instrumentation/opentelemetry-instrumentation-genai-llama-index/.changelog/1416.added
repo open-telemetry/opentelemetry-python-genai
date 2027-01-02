@@ -1,0 +1,1 @@
+Record the `gen_ai.invoke_agent.tool_calls` metric on LlamaIndex `invoke_agent` invocations.

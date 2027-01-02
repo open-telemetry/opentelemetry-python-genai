@@ -16,6 +16,7 @@ from llama_index.core.agent.workflow import (
     FunctionAgent,
     ReActAgent,
 )
+from llama_index.core.base.base_retriever import BaseRetriever
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatResponse,
@@ -27,6 +28,7 @@ from llama_index.core.base.llms.types import (
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
+from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -1819,17 +1821,18 @@ async def test_agent_workflow_does_not_log_context_detach_failures(
     assert len(_spans_named(span_exporter, "invoke_agent worker")) == 1
 
 
-def _tool_then_answer(tool_name: str, value: str):
+def _tool_then_answer(tool_name: str, *values: str):
     def _generate(messages, **kwargs):
-        if any(message.role.value == "tool" for message in messages):
+        turn = sum(message.role.value == "tool" for message in messages)
+        if turn == len(values):
             return ChatMessage(role="assistant", content="done")
         return ChatMessage(
             role="assistant",
             blocks=[
                 ToolCallBlock(
-                    tool_call_id="tool-1",
+                    tool_call_id=f"tool-{turn + 1}",
                     tool_name=tool_name,
-                    tool_kwargs={"value": value},
+                    tool_kwargs={"value": values[turn]},
                 )
             ],
         )
@@ -1859,3 +1862,194 @@ def test_open_span_lookup_holds_the_handler_lock() -> None:
     assert handler._is_open_tool(cast(Any, object())) is False
     assert handler.open_spans.locked_during_iteration is True
     assert handler.lock.locked() is False
+
+
+def _agent_tool_call_counts(metric_reader) -> dict[str, list[float]]:
+    counts: dict[str, list[float]] = {}
+    for rm in metric_reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name != "gen_ai.invoke_agent.tool_calls":
+                    continue
+                for point in metric.data.data_points:
+                    agent_name = str(
+                        point.attributes[GenAIAttributes.GEN_AI_AGENT_NAME]
+                    )
+                    counts.setdefault(agent_name, []).append(point.sum)
+    return counts
+
+
+def _answering_llm(content: str = "Done.") -> MockFunctionCallingLLM:
+    return MockFunctionCallingLLM(
+        is_chat_model=True,
+        response_generator=lambda *_args, **_kwargs: ChatMessage(
+            role="assistant", content=content
+        ),
+    )
+
+
+def _tool_calling_llm(tool_name: str, *values: str) -> MockFunctionCallingLLM:
+    return MockFunctionCallingLLM(
+        is_chat_model=True,
+        response_generator=_tool_then_answer(tool_name, *values),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_records_tool_call_count(
+    instrument_llama_index, metric_reader, streaming: bool
+) -> None:
+    async def weather(value: str) -> str:
+        return f"Sunny in {value}"
+
+    await FunctionAgent(
+        name="weather-agent",
+        llm=_tool_calling_llm("weather", "Paris", "Tokyo"),
+        tools=[weather],
+        streaming=streaming,
+    ).run(user_msg="Weather?")
+    member = FunctionAgent(
+        name="member-agent",
+        description="Reports the weather.",
+        llm=_tool_calling_llm("weather", "Paris", "Tokyo"),
+        tools=[weather],
+        streaming=streaming,
+    )
+    await AgentWorkflow(agents=[member], root_agent="member-agent").run(
+        user_msg="Weather?"
+    )
+    await FunctionAgent(
+        name="no-tool-agent", llm=_answering_llm(), streaming=streaming
+    ).run(user_msg="2 + 2")
+
+    assert _agent_tool_call_counts(metric_reader) == {
+        "weather-agent": [2],
+        "member-agent": [2],
+        "no-tool-agent": [0],
+    }
+
+
+@pytest.mark.asyncio
+async def test_agent_counts_failed_tool_call(
+    instrument_llama_index, metric_reader
+) -> None:
+    async def failing_tool(value: str) -> str:
+        raise RuntimeError(f"boom: {value}")
+
+    await FunctionAgent(
+        name="failing-tool-agent",
+        llm=_tool_calling_llm("failing_tool", "x"),
+        tools=[failing_tool],
+        streaming=False,
+    ).run(user_msg="Run")
+
+    assert _agent_tool_call_counts(metric_reader) == {
+        "failing-tool-agent": [1]
+    }
+
+
+@pytest.mark.asyncio
+async def test_handoff_and_sub_agent_tool_calls_stay_on_their_agent(
+    instrument_llama_index, metric_reader
+) -> None:
+    router = FunctionAgent(
+        name="router-agent",
+        description="Routes requests.",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda *_args, **_kwargs: ChatMessage(
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(
+                        tool_call_id="handoff-1",
+                        tool_name="handoff",
+                        tool_kwargs={
+                            "to_agent": "worker-agent",
+                            "reason": "delegate",
+                        },
+                    )
+                ],
+            ),
+        ),
+        streaming=False,
+    )
+    worker = FunctionAgent(
+        name="worker-agent",
+        description="Answers requests.",
+        llm=_answering_llm(),
+        streaming=False,
+    )
+    await AgentWorkflow(
+        agents=[router, worker], root_agent="router-agent"
+    ).run(user_msg="Handle this")
+
+    async def lookup(value: str) -> str:
+        return value
+
+    async def delegate(value: str) -> str:
+        sub_agent = FunctionAgent(
+            name="sub-agent",
+            llm=_tool_calling_llm("lookup", value),
+            tools=[lookup],
+            streaming=False,
+        )
+        return str(await sub_agent.run(user_msg=value))
+
+    await FunctionAgent(
+        name="outer-agent",
+        llm=_tool_calling_llm("delegate", "hello"),
+        tools=[delegate],
+        streaming=False,
+    ).run(user_msg="Delegate")
+
+    assert _agent_tool_call_counts(metric_reader) == {
+        "router-agent": [1],
+        "worker-agent": [0],
+        "outer-agent": [1],
+        "sub-agent": [1],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_workflow", [False, True])
+async def test_agent_step_counts_direct_tool_call(
+    span_exporter, metric_reader, instrument_llama_index, in_workflow: bool
+) -> None:
+    """Only tools the agent step runs itself count, not ones nested in them."""
+    inner_tool = FunctionTool.from_defaults(
+        lambda x: f"inner:{x}", name="inner_tool"
+    )
+    direct_tool = FunctionTool.from_defaults(
+        lambda x: f"outer:{inner_tool(x).raw_output}", name="direct_tool"
+    )
+
+    class _ToolCallingRetriever(BaseRetriever):
+        def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
+            inner_tool(query_bundle.query_str)
+            return []
+
+    class _DirectToolAgent(FunctionAgent):
+        async def take_step(self, ctx, llm_input, tools, memory):
+            await asyncio.gather(
+                direct_tool.acall(x="a"), direct_tool.acall(x="b")
+            )
+            _ToolCallingRetriever().retrieve("query")
+            return await super().take_step(ctx, llm_input, tools, memory)
+
+    agent = _DirectToolAgent(
+        name="direct-tool-agent",
+        description="Calls a tool directly in take_step.",
+        llm=_answering_llm(),
+        streaming=False,
+    )
+    runner = (
+        AgentWorkflow(agents=[agent], root_agent="direct-tool-agent")
+        if in_workflow
+        else agent
+    )
+    await runner.run(user_msg="Run direct tool")
+
+    assert len(_spans_named(span_exporter, "execute_tool direct_tool")) == 2
+    assert len(_spans_named(span_exporter, "execute_tool inner_tool")) == 3
+    assert _agent_tool_call_counts(metric_reader) == {"direct-tool-agent": [2]}

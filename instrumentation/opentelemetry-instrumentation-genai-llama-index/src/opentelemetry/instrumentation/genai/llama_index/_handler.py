@@ -37,7 +37,14 @@ from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.tools import BaseTool, FunctionTool, ToolOutput
 from pydantic import PrivateAttr
 
-from opentelemetry.context import Context, attach, detach
+from opentelemetry.context import (
+    Context,
+    attach,
+    create_key,
+    detach,
+    get_value,
+    set_value,
+)
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAI,
 )
@@ -96,6 +103,9 @@ _AGENT_TOOL_ATTRIBUTES: ContextVar[
 _ACTIVE_WORKFLOW_TOOL: ContextVar[tuple[str, ToolInvocation] | None] = (
     ContextVar("llama_index_active_workflow_tool", default=None)
 )
+# The agent that owns operations started in the current context. Tools and
+# retrievers clear it, so calls they make are not counted on an outer agent.
+_OWNING_AGENT_KEY = create_key("llama-index-owning-agent")
 
 
 def _finish_member_agent(
@@ -764,7 +774,14 @@ class _LlamaIndexInvocation(BaseSpan):
         exit callbacks, which run in the same context.
         """
         if self._context_token is None:
-            self._context_token = attach(self._invocation.context)
+            owning_agent = (
+                self._invocation if _is_agent(self._invocation) else None
+            )
+            self._context_token = attach(
+                set_value(
+                    _OWNING_AGENT_KEY, owning_agent, self._invocation.context
+                )
+            )
 
     def deactivate(self) -> None:
         """Restore the context that was current when this dispatcher span entered."""
@@ -820,6 +837,12 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
         with self.lock:
             adapters = list(self.open_spans.values())
         return any(adapter._invocation is invocation for adapter in adapters)
+
+    def _count_tool_call(self, agent: object) -> None:
+        if isinstance(agent, LocalAgentInvocation):
+            # An agent can run synchronous tools from several threads at once.
+            with self.lock:
+                agent.tool_calls = (agent.tool_calls or 0) + 1
 
     def new_span(
         self,
@@ -890,6 +913,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 agent_name=agent_name,
                 _attach_to_context=False,
             )
+            agent_invocation.tool_calls = 0
             agent_invocation.agent_description = agent_description
             agent_invocation.input_messages = input_messages
             agent_invocation.tool_definitions = tool_definitions
@@ -942,6 +966,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                     agent_name=agent_name,
                     _attach_to_context=False,
                 )
+                workflow_agent_invocation.tool_calls = 0
                 workflow_agent_invocation.agent_description = agent_description
                 workflow_agent_invocation.input_messages = input_messages
                 workflow_agent_invocation.tool_definitions = tool_definitions
@@ -1021,6 +1046,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 ),
                 _attach_to_context=False,
             )
+            self._count_tool_call(active_invocation)
             workflow_tool_token = _ACTIVE_WORKFLOW_TOOL.set(
                 (tool_call.tool_name, tool_invocation)
             )
@@ -1066,6 +1092,7 @@ class LlamaIndexSpanHandler(BaseSpanHandler[_LlamaIndexInvocation]):
                 tool_type="function",
                 _attach_to_context=False,
             )
+            self._count_tool_call(get_value(_OWNING_AGENT_KEY))
             tool_invocation.tool_description = metadata.description or None
             if tool_invocation.should_capture_content:
                 tool_invocation.arguments = _tool_arguments(

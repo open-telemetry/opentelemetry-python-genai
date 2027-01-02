@@ -47,6 +47,7 @@ scenarios:
             gen_ai.tool.call.result: Sunny in Paris
     metrics: &agent_metrics
       - gen_ai.invoke_agent.duration
+      - gen_ai.invoke_agent.tool_calls
       - gen_ai.execute_tool.duration
     events: []
 
