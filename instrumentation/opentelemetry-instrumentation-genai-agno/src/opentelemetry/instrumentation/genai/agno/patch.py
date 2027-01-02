@@ -2019,6 +2019,12 @@ def _resolve_model_endpoint(
     return _resolve_endpoint(instance, effective_client)
 
 
+def _is_ollama_embedder(instance: Model | Embedder) -> bool:
+    return any(
+        cls.__name__ == "OllamaEmbedder" for cls in type(instance).__mro__
+    )
+
+
 def _resolve_embedder_endpoint(
     instance: Embedder,
     *,
@@ -2043,7 +2049,11 @@ def _resolve_embedder_endpoint(
             break
     else:
         client = None
-    if client is not None and _extract_client_base_url(client) is None:
+    if (
+        client is not None
+        and _is_ollama_embedder(instance)
+        and _extract_client_base_url(client) is None
+    ):
         # Ollama clients keep the endpoint on the httpx client they wrap.
         client = getattr(client, "_client", None)
     return _resolve_endpoint(instance, client, embedding=True)
@@ -2056,9 +2066,7 @@ def _resolve_endpoint(
     embedding: bool = False,
 ) -> tuple[str | None, int | None]:
     parse = functools.partial(_parse_endpoint_url, embedding=embedding)
-    ollama = embedding and any(
-        cls.__name__ == "OllamaEmbedder" for cls in type(instance).__mro__
-    )
+    ollama = embedding and _is_ollama_embedder(instance)
     if client is not None:
         addr, port = parse(_extract_client_base_url(client))
         if addr is not None:

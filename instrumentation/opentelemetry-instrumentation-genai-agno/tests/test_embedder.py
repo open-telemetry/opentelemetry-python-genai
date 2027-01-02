@@ -971,6 +971,24 @@ def test_http_transport_base_url_is_not_the_embedding_endpoint(
     assert _duration_endpoints(metric_reader) == {(None, None)}
 
 
+def test_wrapped_http_client_url_is_only_used_for_ollama(
+    instrument_agno, span_exporter
+) -> None:
+    """Other SDK clients can wrap a transport that has an unrelated URL."""
+
+    class _Client:
+        embeddings = _openai_client().embeddings
+        _client = httpx.Client(base_url="https://unrelated.example.com")
+
+    embedder = OpenAIEmbedder(openai_client=_Client())
+
+    embedder.get_embedding("text")
+
+    (span,) = span_exporter.get_finished_spans()
+    assert SERVER_ADDRESS not in span.attributes
+    assert SERVER_PORT not in span.attributes
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     "options",
