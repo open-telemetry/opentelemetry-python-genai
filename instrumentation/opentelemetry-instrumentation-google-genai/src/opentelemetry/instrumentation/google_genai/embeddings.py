@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any, cast
+from typing import Any
 
 from google.genai.models import AsyncModels, Models
 from google.genai.types import EmbedContentResponse
@@ -125,10 +125,8 @@ def _apply_embedding_response_attributes(
             body_dict = json.loads(raw_body)
             raw_usage_metadata = body_dict.get("usageMetadata")
             if isinstance(raw_usage_metadata, dict):
-                prompt_tokens = cast(
-                    "int | None", raw_usage_metadata.get("promptTokenCount")
-                )
-                if prompt_tokens is not None:
+                prompt_tokens = raw_usage_metadata.get("promptTokenCount")
+                if isinstance(prompt_tokens, int):
                     invocation.input_tokens = prompt_tokens
         except Exception:
             _logger.debug(

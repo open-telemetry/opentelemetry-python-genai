@@ -367,6 +367,15 @@ class TestVertexPredictEmbeddings(TestCase):
 
         self.assertEqual(self._input_tokens(), 10)
 
+    @unittest.skipIf(
+        _HAS_EMBED_USAGE_METADATA,
+        "google-genai >= 3.1.0 parses usageMetadata itself",
+    )
+    def test_non_integer_prompt_token_count_keeps_the_sum(self):
+        self._embed_with_usage_metadata({"promptTokenCount": "7"})
+
+        self.assertEqual(self._input_tokens(), 10)
+
     def test_statistics_without_a_count_are_not_reported(self):
         body = _predict_body(4, 6)
         del body["predictions"][1]["embeddings"]["statistics"]["token_count"]

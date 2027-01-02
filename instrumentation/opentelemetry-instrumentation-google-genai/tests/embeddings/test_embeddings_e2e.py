@@ -19,6 +19,7 @@ from opentelemetry.trace import StatusCode
 # Disable mTLS client certificates to prevent workstation-specific OpenSSL/cryptography dependencies
 os.environ["GOOGLE_API_USE_CLIENT_CERTIFICATE"] = "false"
 
+from ..common.auth import FakeCredentials
 from ..common.otel_mocker import OTelMocker
 
 # Real key needed to re-record VCR against real gemini API.
@@ -46,8 +47,8 @@ def setup_vcr(vcr):
     return vcr
 
 
-@pytest.fixture(name="setup_instrumentation", scope="module", autouse=True)
-def fixture_setup_instrumentation():
+@pytest.fixture(name="setup_instrumentation", autouse=True)
+def fixture_setup_instrumentation(otel_mocker):
     instrumentor = GoogleGenAiSdkInstrumentor()
     instrumentor.instrument()
     yield
@@ -97,6 +98,29 @@ def fixture_client():
         pass
 
 
+# Real credentials and project needed to re-record against Vertex AI.
+@pytest.fixture(name="vertex_client")
+def fixture_vertex_client():
+    client = google.genai.Client(
+        vertexai=True,
+        project="test-project",
+        location="us-central1",
+        credentials=FakeCredentials(),
+        http_options=types.HttpOptions(
+            timeout=10.0,
+            headers={
+                "accept-encoding": "identity",
+                "connection": "close",
+            },
+        ),
+    )
+    yield client
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
 @pytest.mark.vcr
 def test_embeddings_e2e(client, otel_mocker: OTelMocker):
     response = client.models.embed_content(
@@ -119,3 +143,28 @@ def test_embeddings_e2e(client, otel_mocker: OTelMocker):
     assert attrs[GenAIAttributes.GEN_AI_REQUEST_MODEL] == "gemini-embedding-2"
     assert attrs[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT] == 3072
     assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 2
+
+
+@pytest.mark.vcr
+def test_vertex_predict_embeddings_e2e(vertex_client, otel_mocker: OTelMocker):
+    response = vertex_client.models.embed_content(
+        model="text-embedding-005",
+        contents=["hello world", "the quick brown fox"],
+        config=types.EmbedContentConfig(output_dimensionality=3),
+    )
+
+    assert response is not None
+
+    spans = otel_mocker.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+
+    assert span.name == "embeddings text-embedding-005"
+    assert span.status.status_code == StatusCode.UNSET
+
+    attrs = span.attributes
+    assert attrs[GenAIAttributes.GEN_AI_OPERATION_NAME] == "embeddings"
+    assert attrs[GenAIAttributes.GEN_AI_PROVIDER_NAME] == "vertex_ai"
+    assert attrs[GenAIAttributes.GEN_AI_REQUEST_MODEL] == "text-embedding-005"
+    assert attrs[GenAIAttributes.GEN_AI_EMBEDDINGS_DIMENSION_COUNT] == 3
+    assert attrs[GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS] == 6
