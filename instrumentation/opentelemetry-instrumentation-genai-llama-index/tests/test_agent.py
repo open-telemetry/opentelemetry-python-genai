@@ -125,6 +125,28 @@ def test_input_message_preserves_tool_call_blocks() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("tool_kwargs", "arguments"),
+    [
+        ('{"city": "Paris"}', {"city": "Paris"}),
+        ('{"city": "Par', '{"city": "Par'),
+    ],
+)
+def test_tool_call_arguments_from_json_string(
+    tool_kwargs: str, arguments: object
+) -> None:
+    message = ChatMessage(
+        role="assistant",
+        blocks=[ToolCallBlock(tool_name="weather", tool_kwargs=tool_kwargs)],
+    )
+    expected = [
+        ToolCallRequestPart(id=None, name="weather", arguments=arguments)
+    ]
+
+    assert _input_message(message).parts == expected
+    assert _output_message(message).parts == expected
+
+
 def test_output_message_preserves_tool_call_blocks() -> None:
     message = ChatMessage(
         role="assistant",
