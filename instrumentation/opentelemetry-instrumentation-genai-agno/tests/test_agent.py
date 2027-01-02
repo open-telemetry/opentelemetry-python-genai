@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 from types import SimpleNamespace
@@ -2641,6 +2642,73 @@ def test_dict_input_omitted_when_content_capture_disabled(
         assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
 
 
+def test_schema_input_with_role_preserves_payload(
+    instrument_agno_content_capture, span_exporter
+) -> None:
+    """Test schema-backed dicts stay user JSON while genuine Messages remain structured."""
+    from agno.models.message import Message
+    from pydantic import BaseModel
+
+    class Order(BaseModel):
+        role: str
+        order_id: int
+
+    class ReasoningNote(BaseModel):
+        role: str
+        reasoning_content: str
+
+    order_agent = Agent(model=MockModel(id="mock-model"), input_schema=Order)
+    note_agent = Agent(
+        model=MockModel(id="mock-model"), input_schema=ReasoningNote
+    )
+    plain_agent = Agent(model=MockModel(id="mock-model"))
+
+    admin_payload = {"role": "admin", "order_id": 42}
+    tool_payload = {"role": "tool", "order_id": 42}
+    reasoning_payload = {"role": "assistant", "reasoning_content": "checking"}
+    genuine_msg = Message(
+        role="user", name="alice", content='{"role": "tool", "order_id": 42}'
+    )
+
+    _run_dict_inputs(
+        [
+            (order_agent, admin_payload),
+            (order_agent, tool_payload),
+            (note_agent, reasoning_payload),
+            (plain_agent, tool_payload),
+            (order_agent, genuine_msg),
+        ],
+        use_async=False,
+        stream=False,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 5
+
+    for span, expected in (
+        (spans[0], admin_payload),
+        (spans[1], tool_payload),
+        (spans[2], reasoning_payload),
+        (spans[3], tool_payload),
+    ):
+        (message,) = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        assert message["role"] == "user"
+        assert json.loads(message["parts"][0]["content"]) == expected
+
+    assert spans[4].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": (
+                {
+                    "type": "text",
+                    "content": '{"role": "tool", "order_id": 42}',
+                },
+            ),
+        },
+    )
+
+
 @pytest.mark.parametrize("use_async", [False, True])
 def test_dict_input_with_iterator_content_not_consumed(
     instrument_agno_content_capture,
@@ -2690,3 +2758,1256 @@ def test_dict_input_with_iterator_content_not_consumed(
     assert received_content == [blocks]
     (span,) = span_exporter.get_finished_spans()
     assert span.name == "invoke_agent iter-dict-agent"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_message_list_input_preserves_roles_and_parts(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Message and list[Message] inputs preserve roles, names, and parts."""
+    from agno.models.message import Message
+
+    agent = Agent(name="msg-list-agent", model=MockModel(id="mock-model"))
+    message_list = [
+        Message(role="system", name="sys", content="Be brief"),
+        Message(role="user", name="alice", content="Weather?"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking forecast",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "NYC"}',
+                    },
+                }
+            ],
+            content="Calling weather tool",
+        ),
+        Message(
+            role="tool",
+            name="get_weather",
+            tool_call_id="call_1",
+            content="Sunny",
+        ),
+    ]
+    single_message = Message(
+        role="assistant", name="helper", content="Prior turn"
+    )
+    dict_message_list = [
+        {"role": "system", "name": "policy", "content": "Rule"},
+        {
+            "role": "assistant",
+            "name": "bot",
+            "tool_calls": [
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": '{"key": "v"}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": "lookup",
+            "tool_call_id": "call_2",
+            "content": "val",
+        },
+    ]
+
+    _run_dict_inputs(
+        [
+            (agent, message_list),
+            (agent, single_message),
+            (agent, dict_message_list),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    list_msgs = spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert list_msgs == (
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be brief"},),
+        },
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": ({"type": "text", "content": "Weather?"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking forecast"},
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "NYC"},
+                },
+                {"type": "text", "content": "Calling weather tool"},
+            ),
+        },
+        {
+            "role": "tool",
+            "name": "get_weather",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_1",
+                    "response": "Sunny",
+                },
+            ),
+        },
+    )
+
+    single_msgs = spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert single_msgs == (
+        {
+            "role": "assistant",
+            "name": "helper",
+            "parts": ({"type": "text", "content": "Prior turn"},),
+        },
+    )
+
+    dict_msgs = spans[2].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert dict_msgs == (
+        {
+            "role": "system",
+            "name": "policy",
+            "parts": ({"type": "text", "content": "Rule"},),
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": (
+                {
+                    "type": "tool_call",
+                    "id": "call_2",
+                    "name": "lookup",
+                    "arguments": {"key": "v"},
+                },
+            ),
+        },
+        {
+            "role": "tool",
+            "name": "lookup",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_2",
+                    "response": "val",
+                },
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_message_list_input_omitted_when_content_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Message and list[Message] inputs are omitted when capture is disabled."""
+    from agno.models.message import Message
+
+    agent = Agent(name="msg-list-agent-nc", model=MockModel(id="mock-model"))
+    message_list = [
+        Message(role="system", name="sys", content="Secret system"),
+        Message(role="user", name="alice", content="Secret prompt"),
+    ]
+    single_message = Message(
+        role="assistant", name="helper", content="Secret turn"
+    )
+    dict_message_list = [
+        {"role": "system", "name": "policy", "content": "Secret rule"},
+        {"role": "user", "name": "bob", "content": "Secret question"},
+    ]
+
+    _run_dict_inputs(
+        [
+            (agent, message_list),
+            (agent, single_message),
+            (agent, dict_message_list),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+def _run_continue_with_inputs(
+    agent: Any,
+    initial_prompt: str,
+    continuations: list[tuple[list[Any], Any]],
+    *,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    def _fake_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="continued")
+
+    async def _fake_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="continued")
+
+    if use_async:
+
+        async def _run_async() -> None:
+            with patch(
+                "agno.models.base.Model.aresponse",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = await agent.arun(initial_prompt)
+
+            if stream:
+                with patch(
+                    "agno.models.base.Model.aresponse_stream",
+                    side_effect=_fake_astream,
+                ):
+                    for requirements, cont_input in continuations:
+                        async for _ in agent.acontinue_run(
+                            run_res,
+                            requirements=requirements,
+                            input=cont_input,
+                            stream=True,
+                        ):
+                            pass
+            else:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="continued"),
+                ):
+                    for requirements, cont_input in continuations:
+                        await agent.acontinue_run(
+                            run_res,
+                            requirements=requirements,
+                            input=cont_input,
+                        )
+
+        asyncio.run(_run_async())
+    else:
+        with patch(
+            "agno.models.base.Model.response",
+            return_value=ModelResponse(content="initial"),
+        ):
+            run_res = agent.run(initial_prompt)
+
+        if stream:
+            with patch(
+                "agno.models.base.Model.response_stream",
+                side_effect=_fake_stream,
+            ):
+                for requirements, cont_input in continuations:
+                    list(
+                        agent.continue_run(
+                            run_res,
+                            requirements=requirements,
+                            input=cont_input,
+                            stream=True,
+                        )
+                    )
+        else:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="continued"),
+            ):
+                for requirements, cont_input in continuations:
+                    agent.continue_run(
+                        run_res,
+                        requirements=requirements,
+                        input=cont_input,
+                    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_continue_run_structured_input_preserves_roles_and_parts(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test continue_run/acontinue_run preserve resumed tool results and structured inputs."""
+    if "input" not in inspect.signature(Agent.continue_run).parameters:
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    agent = Agent(
+        name="cont-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-cont-structured",
+    )
+    req_single = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_resumed_1",
+                tool_name="lookup",
+                result={"status": "approved"},
+            )
+        )
+    ]
+    req_list = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_resumed_2",
+                tool_name="lookup",
+                result="done",
+            )
+        )
+    ]
+    req_dicts = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_resumed_3",
+                tool_name="lookup",
+                result="ok",
+            )
+        )
+    ]
+
+    single_msg = Message(
+        role="user",
+        name="alice",
+        reasoning_content="Need summary",
+        content="Follow up",
+    )
+    msg_list = [
+        Message(role="system", name="sys", content="Be brief"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking",
+            tool_calls=[
+                {
+                    "id": "call_sub",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "NYC"}',
+                    },
+                }
+            ],
+            content="Calling weather tool",
+        ),
+    ]
+    dict_list = [
+        {"role": "system", "name": "policy", "content": "Rule"},
+        {"role": "user", "name": "bob", "content": "Proceed"},
+    ]
+
+    _run_continue_with_inputs(
+        agent,
+        "initial",
+        [
+            (req_single, single_msg),
+            (req_list, msg_list),
+            (req_dicts, dict_list),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 4
+    _, cont_single_span, cont_list_span, cont_dict_span = spans
+
+    assert cont_single_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_resumed_1",
+                    "response": {"status": "approved"},
+                },
+            ),
+        },
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": (
+                {"type": "reasoning", "content": "Need summary"},
+                {"type": "text", "content": "Follow up"},
+            ),
+        },
+    )
+
+    assert cont_list_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_resumed_2",
+                    "response": "done",
+                },
+            ),
+        },
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be brief"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking"},
+                {
+                    "type": "tool_call",
+                    "id": "call_sub",
+                    "name": "get_weather",
+                    "arguments": {"city": "NYC"},
+                },
+                {"type": "text", "content": "Calling weather tool"},
+            ),
+        },
+    )
+
+    assert cont_dict_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ] == (
+        {
+            "role": "tool",
+            "parts": (
+                {
+                    "type": "tool_call_response",
+                    "id": "call_resumed_3",
+                    "response": "ok",
+                },
+            ),
+        },
+        {
+            "role": "system",
+            "name": "policy",
+            "parts": ({"type": "text", "content": "Rule"},),
+        },
+        {
+            "role": "user",
+            "name": "bob",
+            "parts": ({"type": "text", "content": "Proceed"},),
+        },
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_continue_run_structured_input_omitted_when_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test continue_run/acontinue_run omit structured input content when capture is disabled."""
+    if "input" not in inspect.signature(Agent.continue_run).parameters:
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    agent = Agent(
+        name="cont-structured-agent-nc",
+        model=MockModel(id="mock-model"),
+        session_id="session-cont-structured-nc",
+    )
+    req = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_secret",
+                tool_name="lookup",
+                result="secret-result",
+            )
+        )
+    ]
+
+    _run_continue_with_inputs(
+        agent,
+        "initial",
+        [
+            (req, Message(role="user", name="alice", content="Secret msg")),
+            (req, [{"role": "user", "name": "bob", "content": "Secret dict"}]),
+        ],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+    for span in spans[1:]:
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+def test_message_mapping_with_extra_metadata_preserves_roles(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Test content-bearing Message dicts with extra keys keep roles and list structure."""
+    agent = Agent(name="meta-msg-agent", model=MockModel(id="mock-model"))
+    single_meta = {
+        "role": "assistant",
+        "name": "bot",
+        "content": "Hello",
+        "custom_tag": "x",
+    }
+    list_meta = [
+        {
+            "role": "user",
+            "name": "alice",
+            "content": "Hi",
+            "trace_id": "t1",
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "content": "Hello",
+            "custom_tag": "x",
+        },
+    ]
+    non_message_role = {"role": "tool", "order_id": 42}
+
+    _run_dict_inputs(
+        [
+            (agent, single_meta),
+            (agent, list_meta),
+            (agent, non_message_role),
+        ],
+        use_async=False,
+        stream=False,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 3
+
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": ({"type": "text", "content": "Hello"},),
+        },
+    )
+    assert spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": ({"type": "text", "content": "Hi"},),
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": ({"type": "text", "content": "Hello"},),
+        },
+    )
+    (fallback_msg,) = spans[2].attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
+    assert fallback_msg["role"] == "user"
+    assert json.loads(fallback_msg["parts"][0]["content"]) == non_message_role
+
+
+def _build_error_path_inputs() -> tuple[Any, list[Any], tuple[Any, ...]]:
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    req = [
+        RunRequirement(
+            tool_execution=ToolExecution(
+                tool_call_id="call_err_resumed",
+                tool_name="lookup",
+                result="done",
+            )
+        )
+    ]
+    structured_input = [
+        Message(role="system", name="sys", content="Be brief"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking",
+            content="Follow up",
+        ),
+    ]
+    expected_tail = (
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be brief"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking"},
+                {"type": "text", "content": "Follow up"},
+            ),
+        },
+    )
+    return req, structured_input, expected_tail
+
+
+def _patch_dispatch_target(
+    *, use_async: bool, use_continuation: bool, stream: bool, side_effect: Any
+) -> Any:
+    try:
+        import agno.agent._run  # noqa: F401
+
+        if use_continuation:
+            target = (
+                "agno.agent._run.acontinue_run_dispatch"
+                if use_async
+                else "agno.agent._run.continue_run_dispatch"
+            )
+        else:
+            target = (
+                "agno.agent._run.arun_dispatch"
+                if use_async
+                else "agno.agent._run.run_dispatch"
+            )
+        return patch(target, side_effect=side_effect)
+    except (ImportError, AttributeError):
+        if use_continuation:
+            attr = (
+                ("_acontinue_run_stream" if stream else "_acontinue_run")
+                if use_async
+                else ("_continue_run_stream" if stream else "_continue_run")
+            )
+        else:
+            attr = (
+                ("_arun_stream" if stream else "_arun")
+                if use_async
+                else ("_run_stream" if stream else "_run")
+            )
+        return patch.object(Agent, attr, side_effect=side_effect)
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_provider_error_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test provider errors keep exception behavior and structured input telemetry."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="err-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-err-structured",
+    )
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with (
+                _patch_dispatch_target(
+                    use_async=True,
+                    use_continuation=use_continuation,
+                    stream=False,
+                    side_effect=RuntimeError("provider boom"),
+                ),
+                pytest.raises(RuntimeError, match="provider boom"),
+            ):
+                if use_continuation:
+                    await agent.acontinue_run(
+                        run_res, requirements=req, input=structured_input
+                    )
+                else:
+                    await agent.arun(structured_input)
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with (
+            _patch_dispatch_target(
+                use_async=False,
+                use_continuation=use_continuation,
+                stream=False,
+                side_effect=RuntimeError("provider boom"),
+            ),
+            pytest.raises(RuntimeError, match="provider boom"),
+        ):
+            if use_continuation:
+                agent.continue_run(
+                    run_res, requirements=req, input=structured_input
+                )
+            else:
+                agent.run(structured_input)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    assert target_span.attributes.get("error.type") == "RuntimeError"
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_stream_error_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test stream errors keep exception behavior and structured input telemetry."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="stream-err-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-stream-err-structured",
+    )
+
+    def _failing_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield "chunk 1"
+        raise ConnectionError("stream boom")
+
+    async def _failing_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield "chunk 1"
+        raise ConnectionError("stream boom")
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with (
+                _patch_dispatch_target(
+                    use_async=True,
+                    use_continuation=use_continuation,
+                    stream=True,
+                    side_effect=_failing_astream,
+                ),
+                pytest.raises(ConnectionError, match="stream boom"),
+            ):
+                stream = (
+                    agent.acontinue_run(
+                        run_res,
+                        requirements=req,
+                        input=structured_input,
+                        stream=True,
+                    )
+                    if use_continuation
+                    else agent.arun(structured_input, stream=True)
+                )
+                async for _ in stream:
+                    pass
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with (
+            _patch_dispatch_target(
+                use_async=False,
+                use_continuation=use_continuation,
+                stream=True,
+                side_effect=_failing_stream,
+            ),
+            pytest.raises(ConnectionError, match="stream boom"),
+        ):
+            stream = (
+                agent.continue_run(
+                    run_res,
+                    requirements=req,
+                    input=structured_input,
+                    stream=True,
+                )
+                if use_continuation
+                else agent.run(structured_input, stream=True)
+            )
+            for _ in stream:
+                pass
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    assert target_span.attributes.get("error.type") == "ConnectionError"
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("use_continuation", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_structured_input_early_stream_close_preserves_captured_messages(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    use_continuation: bool,
+) -> None:
+    """Test early stream close preserves structured input telemetry for run/continue_run."""
+    if (
+        use_continuation
+        and "input" not in inspect.signature(Agent.continue_run).parameters
+    ):
+        pytest.skip(
+            "Agent.continue_run does not accept input in this Agno version"
+        )
+
+    req, structured_input, expected_tail = _build_error_path_inputs()
+    agent = Agent(
+        name="stream-close-structured-agent",
+        model=MockModel(id="mock-model"),
+        session_id="session-stream-close-structured",
+    )
+
+    def _two_chunk_stream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    async def _two_chunk_astream(*_args: Any, **_kwargs: Any) -> Any:
+        yield ModelResponse(content="chunk 1")
+        yield ModelResponse(content="chunk 2")
+
+    if use_async:
+
+        async def _run_async() -> None:
+            run_res = None
+            if use_continuation:
+                with patch(
+                    "agno.models.base.Model.aresponse",
+                    return_value=ModelResponse(content="initial"),
+                ):
+                    run_res = await agent.arun("initial")
+
+            with patch(
+                "agno.models.base.Model.aresponse_stream",
+                side_effect=_two_chunk_astream,
+            ):
+                stream = (
+                    agent.acontinue_run(
+                        run_res,
+                        requirements=req,
+                        input=structured_input,
+                        stream=True,
+                    )
+                    if use_continuation
+                    else agent.arun(structured_input, stream=True)
+                )
+                async with contextlib.aclosing(stream):
+                    async for _ in stream:
+                        break
+
+        asyncio.run(_run_async())
+    else:
+        run_res = None
+        if use_continuation:
+            with patch(
+                "agno.models.base.Model.response",
+                return_value=ModelResponse(content="initial"),
+            ):
+                run_res = agent.run("initial")
+
+        with patch(
+            "agno.models.base.Model.response_stream",
+            side_effect=_two_chunk_stream,
+        ):
+            stream = (
+                agent.continue_run(
+                    run_res,
+                    requirements=req,
+                    input=structured_input,
+                    stream=True,
+                )
+                if use_continuation
+                else agent.run(structured_input, stream=True)
+            )
+            with contextlib.closing(stream):
+                for _ in stream:
+                    break
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == (2 if use_continuation else 1)
+    target_span = spans[-1]
+    expected = (
+        (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_err_resumed",
+                        "response": "done",
+                    },
+                ),
+            },
+            *expected_tail,
+        )
+        if use_continuation
+        else expected_tail
+    )
+    assert (
+        target_span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_team_structured_input_preserves_roles_and_parts(
+    instrument_agno_content_capture,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Team.run/arun and continue_run/acontinue_run preserve structured inputs."""
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    member = Agent(name="member", model=MockModel(id="mock-model"))
+    team = Team(
+        name="structured-team",
+        members=[member],
+        model=MockModel(id="mock-model"),
+        session_id="session-structured-team",
+    )
+
+    msg_list = [
+        Message(role="system", name="sys", content="Be concise"),
+        Message(
+            role="assistant",
+            name="planner",
+            reasoning_content="Checking",
+            tool_calls=[
+                {
+                    "id": "call_team_1",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": '{"key": "v"}',
+                    },
+                }
+            ],
+            content="Using tool",
+        ),
+    ]
+    single_msg = Message(role="user", name="alice", content="Hello team")
+    dict_list = [
+        {"role": "system", "name": "policy", "content": "Rule"},
+        {
+            "role": "assistant",
+            "name": "bot",
+            "content": "",
+            "custom_tag": "x",
+        },
+    ]
+
+    _run_dict_inputs(
+        [(team, msg_list), (team, single_msg), (team, dict_list)],
+        use_async=use_async,
+        stream=stream,
+    )
+
+    team_spans = [
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "invoke_agent structured-team"
+    ]
+    assert len(team_spans) == 3
+
+    assert team_spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "system",
+            "name": "sys",
+            "parts": ({"type": "text", "content": "Be concise"},),
+        },
+        {
+            "role": "assistant",
+            "name": "planner",
+            "parts": (
+                {"type": "reasoning", "content": "Checking"},
+                {
+                    "type": "tool_call",
+                    "id": "call_team_1",
+                    "name": "lookup",
+                    "arguments": {"key": "v"},
+                },
+                {"type": "text", "content": "Using tool"},
+            ),
+        },
+    )
+    assert team_spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "name": "alice",
+            "parts": ({"type": "text", "content": "Hello team"},),
+        },
+    )
+    assert team_spans[2].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "system",
+            "name": "policy",
+            "parts": ({"type": "text", "content": "Rule"},),
+        },
+        {
+            "role": "assistant",
+            "name": "bot",
+            "parts": ({"type": "text", "content": ""},),
+        },
+    )
+
+    if (
+        hasattr(Team, "continue_run")
+        and "input" in inspect.signature(Team.continue_run).parameters
+    ):
+        span_exporter.clear()
+        req = [
+            RunRequirement(
+                tool_execution=ToolExecution(
+                    tool_call_id="call_team_cont",
+                    tool_name="lookup",
+                    result="team-ok",
+                )
+            )
+        ]
+        _run_continue_with_inputs(
+            team,
+            "initial",
+            [(req, msg_list)],
+            use_async=use_async,
+            stream=stream,
+        )
+        cont_spans = [
+            s
+            for s in span_exporter.get_finished_spans()
+            if s.name == "invoke_agent structured-team"
+        ]
+        assert len(cont_spans) == 2
+        assert cont_spans[1].attributes[
+            GenAIAttributes.GEN_AI_INPUT_MESSAGES
+        ] == (
+            {
+                "role": "tool",
+                "parts": (
+                    {
+                        "type": "tool_call_response",
+                        "id": "call_team_cont",
+                        "response": "team-ok",
+                    },
+                ),
+            },
+            {
+                "role": "system",
+                "name": "sys",
+                "parts": ({"type": "text", "content": "Be concise"},),
+            },
+            {
+                "role": "assistant",
+                "name": "planner",
+                "parts": (
+                    {"type": "reasoning", "content": "Checking"},
+                    {
+                        "type": "tool_call",
+                        "id": "call_team_1",
+                        "name": "lookup",
+                        "arguments": {"key": "v"},
+                    },
+                    {"type": "text", "content": "Using tool"},
+                ),
+            },
+        )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_team_structured_input_omitted_when_capture_disabled(
+    instrument_agno,
+    span_exporter,
+    use_async: bool,
+    stream: bool,
+) -> None:
+    """Test Team.run/arun and continue_run/acontinue_run omit structured input when off."""
+    from agno.models.message import Message
+    from agno.models.response import ToolExecution
+    from agno.run.requirement import RunRequirement
+
+    member = Agent(name="member", model=MockModel(id="mock-model"))
+    team = Team(
+        name="structured-team-nc",
+        members=[member],
+        model=MockModel(id="mock-model"),
+        session_id="session-structured-team-nc",
+    )
+    msg_list = [Message(role="user", name="alice", content="Secret team msg")]
+    _run_dict_inputs(
+        [(team, msg_list)],
+        use_async=use_async,
+        stream=stream,
+    )
+    for span in span_exporter.get_finished_spans():
+        assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+    if (
+        hasattr(Team, "continue_run")
+        and "input" in inspect.signature(Team.continue_run).parameters
+    ):
+        span_exporter.clear()
+        req = [
+            RunRequirement(
+                tool_execution=ToolExecution(
+                    tool_call_id="call_team_nc",
+                    tool_name="lookup",
+                    result="secret-ok",
+                )
+            )
+        ]
+        _run_continue_with_inputs(
+            team,
+            "initial",
+            [(req, msg_list)],
+            use_async=use_async,
+            stream=stream,
+        )
+        for span in span_exporter.get_finished_spans():
+            assert GenAIAttributes.GEN_AI_INPUT_MESSAGES not in span.attributes
+
+
+def test_message_mapping_with_untyped_extra_audios_does_not_crash(
+    instrument_agno_content_capture,
+    span_exporter,
+) -> None:
+    """Test dict Message with untyped extra 'audios' list formats safely."""
+    agent = Agent(name="extra-media-agent", model=MockModel(id="mock-model"))
+    payload_with_content = {
+        "role": "user",
+        "content": "hi",
+        "audios": [{"url": "https://example.com/a.wav"}],
+    }
+    payload_without_content = {
+        "role": "user",
+        "audios": [{"url": "https://example.com/a.wav"}],
+    }
+    _run_dict_inputs(
+        [(agent, payload_with_content), (agent, payload_without_content)],
+        use_async=False,
+        stream=False,
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert spans[0].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES] == (
+        {"role": "user", "parts": ({"type": "text", "content": "hi"},)},
+    )
+    fallback_msgs = spans[1].attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert fallback_msgs[0]["role"] == "user"
+    assert (
+        json.loads(fallback_msgs[0]["parts"][0]["content"])
+        == payload_without_content
+    )
