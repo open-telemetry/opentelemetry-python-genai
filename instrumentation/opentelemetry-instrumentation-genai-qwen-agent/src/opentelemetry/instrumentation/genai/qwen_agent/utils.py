@@ -140,7 +140,9 @@ def find_tool_call_id(
     return None
 
 
-def _function_call_part(msg: Any, function_call: Any) -> ToolCallRequestPart:
+def _function_call_part(
+    msg: QwenMessage, function_call: Any
+) -> ToolCallRequestPart:
     function_id = _field_value(_field_value(msg, "extra"), "function_id")
     name = _field_value(function_call, "name") or ""
     arguments = _field_value(function_call, "arguments") or "{}"
