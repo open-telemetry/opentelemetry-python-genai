@@ -195,13 +195,14 @@ scenarios:
       - id: genai_expected_attribute_missing
         context: {operation: invoke_agent, missing_attribute: gen_ai.usage.output_tokens}
         reason: *agent_usage
-    spans:
+    spans: &agent_spans
       - match: &invoke_agent
           attributes: {gen_ai.operation.name: invoke_agent}
         expect:
           count: 1
           attributes:
             gen_ai.agent.name: {present: false}
+            gen_ai.tool.definitions: {present: true}
       - &agent_chats
         match: *chat
         expect:
@@ -225,8 +226,16 @@ scenarios:
       - gen_ai.invoke_agent.tool_calls
     events: *inference_events
 
+  react_agent:
+    run: opentelemetry-instrument python agent.py --react
+    env: *agent_env
+    expected_violations: *agent_gaps
+    spans: *agent_spans
+    metrics: *agent_metrics
+    events: *inference_events
+
   named_agent:
-    run: opentelemetry-instrument python agent.py math_agent
+    run: opentelemetry-instrument python agent.py math_agent --stream
     env: *agent_env
     expected_violations: *agent_gaps
     spans:
@@ -235,6 +244,7 @@ scenarios:
           count: 1
           attributes:
             gen_ai.agent.name: math_agent
+            gen_ai.tool.definitions: {present: true}
       - *agent_chats
       - *agent_tools
     metrics: *agent_metrics

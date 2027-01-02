@@ -21,6 +21,9 @@ from langchain_core.messages import (
     convert_to_messages,
 )
 from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
+from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import PydanticUserError
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -29,6 +32,7 @@ from opentelemetry.util.genai.types import (
     BlobPart,
     FilePart,
     FunctionToolDefinition,
+    GenericToolDefinition,
     InputMessage,
     MessagePart,
     Modality,
@@ -422,6 +426,24 @@ def _get_property_value(obj: Any, property_name: str) -> Any:
         return cast(dict[str, Any], obj).get(property_name)
 
     return getattr(obj, property_name, None)
+
+
+def prepare_agent_tool_definition(tool: BaseTool) -> ToolDefinition:
+    try:
+        definition = convert_to_openai_tool(tool)
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        PydanticUserError,
+    ):
+        return FunctionToolDefinition(tool.name, tool.description, None)
+    if definition["type"] != "function":
+        return GenericToolDefinition(name=tool.name, type=definition["type"])
+    return FunctionToolDefinition(
+        tool.name, tool.description, definition["function"].get("parameters")
+    )
 
 
 def prepare_tool_definitions(tools: list[Any]) -> list[ToolDefinition] | None:

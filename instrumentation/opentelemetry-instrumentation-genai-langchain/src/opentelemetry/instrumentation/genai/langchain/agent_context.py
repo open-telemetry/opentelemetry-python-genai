@@ -16,15 +16,31 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakKeyDictionary
 
 from opentelemetry.instrumentation.genai.langchain.operation_mapping import (
     CREATE_AGENT_INTEGRATIONS,
     create_agent_graph_name,
 )
+from opentelemetry.instrumentation.genai.langchain.utils import (
+    prepare_agent_tool_definition,
+)
+from opentelemetry.util.genai.types import ToolDefinition
+
+if TYPE_CHECKING:
+    from langgraph.pregel import Pregel
+
+    _Graph = Pregel[Any, Any, Any, Any]
 
 _REACT_AGENT_MODULE = "langgraph.prebuilt.chat_agent_executor"
+
+# The tool list is fixed at compile time. Don't keep the graph alive.
+_tool_definitions: WeakKeyDictionary[_Graph, list[ToolDefinition]] = (
+    WeakKeyDictionary()
+)
 
 
 @dataclass
@@ -32,7 +48,26 @@ class _PendingAgent:
     """An agent graph that has started running but whose root run is not seen yet."""
 
     name: str | None
+    graph: _Graph | None = None
     claimed: bool = False
+
+    def tool_definitions(self) -> list[ToolDefinition] | None:
+        if self.graph is None:
+            return None
+        definitions = _tool_definitions.get(self.graph)
+        if definitions is None:
+            node = self.graph.nodes.get("tools")
+            tools = (
+                getattr(node.bound, "tools_by_name", None) if node else None
+            )
+            if not tools:
+                return None
+            definitions = [
+                prepare_agent_tool_definition(tool) for tool in tools.values()
+            ]
+            _tool_definitions[self.graph] = definitions
+        # Completion hooks can mutate a definition, including its nested parameters.
+        return deepcopy(definitions)
 
 
 _pending: ContextVar[tuple[_PendingAgent, ...]] = ContextVar(
@@ -78,12 +113,12 @@ def _react_agent_name(graph: Any) -> str | None:
     return str(name) if name and name != "LangGraph" else ""
 
 
-def _agent_name(graph: Any) -> tuple[bool, str | None]:
-    """Return whether ``graph`` is an agent and its application-provided name."""
+def _pending_agent(graph: _Graph) -> _PendingAgent | None:
+    """Announce only graphs built by an agent factory."""
     config = getattr(graph, "config", None)
     create_agent_name = create_agent_graph_name(config)
     if create_agent_name:
-        return True, create_agent_name
+        return _PendingAgent(create_agent_name, graph)
     if isinstance(config, Mapping):
         metadata = cast("Mapping[str, Any]", config).get("metadata")
         if isinstance(metadata, Mapping):
@@ -92,18 +127,15 @@ def _agent_name(graph: Any) -> tuple[bool, str | None]:
                 typed_metadata.get("ls_integration")
                 in CREATE_AGENT_INTEGRATIONS
             ):
-                return True, None
+                return _PendingAgent(None, graph)
     react_name = _react_agent_name(graph)
     if react_name is not None:
-        return True, react_name or None
-    return False, None
+        return _PendingAgent(react_name or None, graph)
+    return None
 
 
-def _push(name: str | None) -> _PendingAgent:
-    """Announce ``name`` as the innermost running agent."""
-    entry = _PendingAgent(name)
+def _push(entry: _PendingAgent) -> None:
     _pending.set(_pending.get() + (entry,))
-    return entry
 
 
 def _pop(entry: _PendingAgent) -> None:
@@ -123,10 +155,10 @@ def wrap_stream(
 
     ``Pregel.invoke`` runs through ``stream``, so this covers both entry points.
     """
-    is_agent, name = _agent_name(instance)
-    if not is_agent:
+    entry = _pending_agent(instance)
+    if entry is None:
         return wrapped(*args, **kwargs)
-    return _announce_at_stream_start(wrapped(*args, **kwargs), name)
+    return _announce_at_stream_start(wrapped(*args, **kwargs), entry)
 
 
 def wrap_astream(
@@ -139,16 +171,16 @@ def wrap_astream(
 
     ``Pregel.ainvoke`` runs through ``astream``, so this covers both entry points.
     """
-    is_agent, name = _agent_name(instance)
-    if not is_agent:
+    entry = _pending_agent(instance)
+    if entry is None:
         return wrapped(*args, **kwargs)
-    return _announce_at_astream_start(wrapped(*args, **kwargs), name)
+    return _announce_at_astream_start(wrapped(*args, **kwargs), entry)
 
 
 def _announce_at_stream_start(
-    stream: Iterator[Any], name: str | None
+    stream: Iterator[Any], entry: _PendingAgent
 ) -> Iterator[Any]:
-    """Announce ``name`` for the first step of ``stream`` only.
+    """Announce the agent for the first step of ``stream`` only.
 
     The graph opens its root run before it can produce anything, so the
     announcement has served its purpose once the first item is in hand.
@@ -159,7 +191,7 @@ def _announce_at_stream_start(
     # A generator body runs in the consumer's context, so the announcement lands
     # where the callbacks fire - on the first ``next()``, not here.
     iterator = iter(stream)
-    entry = _push(name)
+    _push(entry)
     try:
         first = next(iterator)
     except StopIteration:
@@ -171,11 +203,11 @@ def _announce_at_stream_start(
 
 
 async def _announce_at_astream_start(
-    stream: AsyncIterator[Any], name: str | None
+    stream: AsyncIterator[Any], entry: _PendingAgent
 ) -> AsyncIterator[Any]:
-    """Announce ``name`` for the first step of ``stream`` only."""
+    """Announce the agent for the first step of ``stream`` only."""
     iterator = stream.__aiter__()
-    entry = _push(name)
+    _push(entry)
     try:
         first = await iterator.__anext__()
     except StopAsyncIteration:

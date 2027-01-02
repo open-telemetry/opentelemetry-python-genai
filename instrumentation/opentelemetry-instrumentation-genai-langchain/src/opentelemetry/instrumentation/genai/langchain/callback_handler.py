@@ -595,6 +595,10 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         ):
             invocation.inference_calls = 0
             invocation.tool_calls = 0
+            if invocation.should_capture_content:
+                invocation.tool_definitions = (
+                    agent_announcement.tool_definitions()
+                )
 
         if prompt_context := _extract_prompt_context(
             serialized,
