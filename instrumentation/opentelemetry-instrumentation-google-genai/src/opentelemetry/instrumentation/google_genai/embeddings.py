@@ -54,18 +54,14 @@ class _HttpResponse(Protocol):
 
 class _EmbeddingMethodsSnapshot:
     def __init__(self) -> None:
-        self._original_embed_content: _HasCode = cast(
-            _HasCode, Models.embed_content
-        )
-        self._original_embed_content_code: CodeType = (
-            self._original_embed_content.__code__
-        )
-        self._original_async_embed_content: _HasCode = cast(
-            _HasCode, AsyncModels.embed_content
-        )
-        self._original_async_embed_content_code: CodeType = (
-            self._original_async_embed_content.__code__
-        )
+        self._original_embed_content = Models.embed_content
+        self._original_embed_content_code: CodeType = cast(
+            _HasCode, self._original_embed_content
+        ).__code__
+        self._original_async_embed_content = AsyncModels.embed_content
+        self._original_async_embed_content_code: CodeType = cast(
+            _HasCode, self._original_async_embed_content
+        ).__code__
         if _HAS_EMBED_USAGE_METADATA:
             self._client_methods = None
         else:
@@ -78,17 +74,15 @@ class _EmbeddingMethodsSnapshot:
             )
 
     def restore(self) -> None:
-        self._original_embed_content.__code__ = (
-            self._original_embed_content_code
-        )
-        self._original_async_embed_content.__code__ = (
-            self._original_async_embed_content_code
-        )
+        cast(
+            _HasCode, self._original_embed_content
+        ).__code__ = self._original_embed_content_code
+        cast(
+            _HasCode, self._original_async_embed_content
+        ).__code__ = self._original_async_embed_content_code
 
-        setattr(Models, "embed_content", self._original_embed_content)
-        setattr(
-            AsyncModels, "embed_content", self._original_async_embed_content
-        )
+        Models.embed_content = self._original_embed_content
+        AsyncModels.embed_content = self._original_async_embed_content
         if self._client_methods is not None:
             base_api_client, request, async_request = self._client_methods
             base_api_client.request = request
