@@ -25,4 +25,6 @@ scenarios:
               present: true
     metrics:
       - gen_ai.invoke_agent.duration
+      - gen_ai.invoke_agent.inference_calls
+      - gen_ai.invoke_agent.tool_calls
     events: []

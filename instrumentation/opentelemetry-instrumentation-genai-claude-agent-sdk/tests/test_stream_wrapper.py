@@ -22,6 +22,7 @@ from claude_agent_sdk.types import ClaudeAgentOptions
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from opentelemetry.instrumentation.genai.claude_agent_sdk import patch
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.test_util_genai.content import get_content_attribute
 from opentelemetry.util.genai._conversation_context import (
@@ -35,6 +36,7 @@ from ._replay import (
     assistant,
     result,
     single_turn,
+    tool_result,
 )
 
 AGENT_SPAN = "invoke_agent claude-agent-sdk"
@@ -60,12 +62,15 @@ def claude_agent_sdk_instrumentor():
 
 
 @pytest.fixture(params=["NO_CONTENT", "SPAN_ONLY"])
-def capture(request, tracer_provider, monkeypatch):
+def capture(request, tracer_provider, meter_provider, monkeypatch):
     monkeypatch.setenv(
         "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", request.param
     )
     instrumentor = claude_agent_sdk_instrumentor()
-    instrumentor.instrument(tracer_provider=tracer_provider)
+    instrumentor.instrument(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
     yield request.param != "NO_CONTENT"
     instrumentor.uninstrument()
 
@@ -434,7 +439,7 @@ def test_result_without_usage_exports_no_tokens(
 
 
 def test_result_error_marks_agent_span_failed(
-    span_exporter, instrument_claude_agent_sdk
+    span_exporter, metric_reader, capture
 ) -> None:
     # The SDK reports a failed run through ResultMessage.is_error without
     # raising, so the span must not stay UNSET.
@@ -452,6 +457,7 @@ def test_result_error_marks_agent_span_failed(
     assert agent.attributes["gen_ai.usage.input_tokens"] == 20
     assert agent.attributes["gen_ai.usage.output_tokens"] == 38
     assert exception_events(agent) == []
+    _assert_call_counts(metric_reader, inference_calls=2, tool_calls=1)
 
 
 def test_result_error_with_success_subtype(
@@ -579,12 +585,13 @@ def test_query_argument_error_ends_span_and_restores_context(
 
 
 def test_caller_closing_early_ends_span(
-    span_exporter, instrument_claude_agent_sdk
+    span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
         stream = open_stream(single_turn())
-        async for _ in stream:
-            break
+        async for message in stream:
+            if isinstance(message, sdk_types.AssistantMessage):
+                break
         await stream.aclose()
 
     anyio.run(_run)
@@ -593,6 +600,7 @@ def test_caller_closing_early_ends_span(
     assert len(spans) == 1
     # Early-close semantics are tracked upstream; pin today's behaviour only.
     assert spans[0].status.status_code.name == "UNSET"
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
 
 
 def test_thinking_block_as_reasoning_part(span_exporter, capture) -> None:
@@ -853,7 +861,7 @@ def test_caller_context_kept_while_stream_is_idle(
 
 
 def test_caller_exception_inside_aclosing_ends_agent_span(
-    span_exporter, tracer_provider, instrument_claude_agent_sdk
+    span_exporter, metric_reader, tracer_provider, capture
 ) -> None:
     tracer = tracer_provider.get_tracer("test")
 
@@ -862,10 +870,8 @@ def test_caller_exception_inside_aclosing_ends_agent_span(
             with pytest.raises(CallerError):
                 stream = open_stream(single_turn())
                 async with contextlib.aclosing(stream):
-                    seen = 0
-                    async for _ in stream:
-                        seen += 1
-                        if seen == 2:
+                    async for message in stream:
+                        if isinstance(message, sdk_types.AssistantMessage):
                             raise CallerError("caller failed")
             current = trace.get_current_span().get_span_context()
             return caller.get_span_context().span_id, current.span_id
@@ -877,11 +883,25 @@ def test_caller_exception_inside_aclosing_ends_agent_span(
     (agent,) = agent_spans(span_exporter)
     assert agent.status.status_code.name == "UNSET"
     assert "error.type" not in agent.attributes
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
 
 
 @pytest.mark.parametrize("raise_error", [True, False])
+@pytest.mark.parametrize(
+    ("stop_after", "expected_calls"),
+    [
+        (sdk_types.SystemMessage, 0),
+        (sdk_types.AssistantMessage, 1),
+    ],
+)
 def test_dropped_stream_ends_agent_span_as_abandoned(
-    span_exporter, tracer_provider, instrument_claude_agent_sdk, raise_error
+    span_exporter,
+    metric_reader,
+    tracer_provider,
+    capture,
+    raise_error,
+    stop_after,
+    expected_calls,
 ) -> None:
     tracer = tracer_provider.get_tracer("test")
 
@@ -889,16 +909,18 @@ def test_dropped_stream_ends_agent_span_as_abandoned(
         with tracer.start_as_current_span("caller") as caller:
             stream = open_stream(single_turn())
             error = CallerError("caller failed")
+            message = None
             try:
-                async for _ in stream:
-                    if raise_error:
-                        raise error
-                    break
+                async for message in stream:
+                    if isinstance(message, stop_after):
+                        if raise_error:
+                            raise error
+                        break
             except CallerError as caught:
                 assert caught is error
             else:
                 assert not raise_error
-            del stream, _
+            del stream, message
             gc.collect()
             current = trace.get_current_span().get_span_context()
             return caller.get_span_context().span_id, current.span_id
@@ -909,6 +931,11 @@ def test_dropped_stream_ends_agent_span_as_abandoned(
     (agent,) = agent_spans(span_exporter)
     assert agent.status.status_code.name == "ERROR"
     assert agent.attributes["error.type"] == "_OTHER"
+    _assert_call_counts(
+        metric_reader,
+        inference_calls=expected_calls,
+        tool_calls=expected_calls,
+    )
 
 
 def test_cancellation_marks_agent_span_failed(
@@ -928,22 +955,24 @@ def test_cancellation_marks_agent_span_failed(
 
 
 def test_closing_twice_does_not_duplicate_spans(
-    span_exporter, instrument_claude_agent_sdk
+    span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
         stream = open_stream(single_turn())
-        async for _ in stream:
-            break
+        async for message in stream:
+            if isinstance(message, sdk_types.AssistantMessage):
+                break
         await stream.aclose()
         await stream.aclose()
 
     anyio.run(_run)
 
     assert len(agent_spans(span_exporter)) == 1
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
 
 
 def test_close_before_first_read_ends_span(
-    span_exporter, instrument_claude_agent_sdk
+    span_exporter, metric_reader, capture
 ) -> None:
     async def _run() -> None:
         stream = open_stream(single_turn())
@@ -952,3 +981,253 @@ def test_close_before_first_read_ends_span(
     anyio.run(_run)
 
     assert len(agent_spans(span_exporter)) == 1
+    _assert_call_counts(metric_reader, inference_calls=0, tool_calls=0)
+
+
+def _metric_points(metric_reader) -> dict[str, list[Any]]:
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return {}
+    points: dict[str, list[Any]] = {}
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                points.setdefault(metric.name, []).extend(
+                    metric.data.data_points
+                )
+    return points
+
+
+def _assert_call_counts(
+    metric_reader,
+    *,
+    inference_calls: int | None,
+    tool_calls: int,
+) -> None:
+    points = _metric_points(metric_reader)
+    if inference_calls is None or not patch._ASSISTANT_HAS_MESSAGE_ID:
+        assert "gen_ai.invoke_agent.inference_calls" not in points
+    else:
+        assert [
+            (p.count, p.sum)
+            for p in points["gen_ai.invoke_agent.inference_calls"]
+        ] == [(1, inference_calls)]
+    assert [
+        (p.count, p.sum) for p in points["gen_ai.invoke_agent.tool_calls"]
+    ] == [(1, tool_calls)]
+
+
+def test_call_counts_deduped_and_reported_regardless_of_capture(
+    metric_reader, capture
+) -> None:
+    messages: list[dict[str, Any]] = [
+        _message(),
+        assistant(
+            [
+                {"type": "text", "text": "Step 1"},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                },
+            ],
+            message_id="msg-1",
+        ),
+        assistant(
+            [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/b.txt"},
+                },
+            ],
+            message_id="msg-1",
+        ),
+        tool_result("toolu_1"),
+        tool_result("toolu_2"),
+        {
+            **assistant(
+                [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_sub",
+                        "name": "Read",
+                        "input": {"file_path": "/tmp/sub.txt"},
+                    }
+                ],
+                message_id="msg-sub",
+            ),
+            "parent_tool_use_id": "toolu_1",
+        },
+        assistant(
+            [{"type": "text", "text": "Done"}],
+            stop_reason="end_turn",
+            message_id="msg-2",
+        ),
+        result(),
+    ]
+    run_query(messages)
+
+    _assert_call_counts(metric_reader, inference_calls=2, tool_calls=2)
+
+
+def test_call_counts_zero_tools(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "Hi"}],
+                stop_reason="end_turn",
+                message_id="msg-1",
+            ),
+            result(),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=0)
+
+
+def test_call_counts_recorded_on_stream_error(metric_reader, capture) -> None:
+    messages = [
+        _message(),
+        assistant(
+            [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/a.txt"},
+                }
+            ],
+            message_id="msg-1",
+        ),
+        result(),
+    ]
+    with pytest.raises(Exception, match="transport broke"):
+        run_query(messages, fail_after=2)
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
+
+
+@pytest.mark.parametrize(
+    "message_ids",
+    [(None,), (None, "msg-2"), ("msg-1", None)],
+)
+def test_call_counts_inference_calls_unset_when_message_id_missing(
+    metric_reader, instrument_claude_agent_sdk, message_ids
+) -> None:
+    messages: list[dict[str, Any]] = [_message()]
+    for index, message_id in enumerate(message_ids, start=1):
+        tool_id = f"toolu_{index}"
+        messages.append(
+            assistant(
+                [
+                    {
+                        "type": "tool_use",
+                        "id": tool_id,
+                        "name": "Read",
+                        "input": {"file_path": f"/tmp/{index}.txt"},
+                    }
+                ],
+                message_id=message_id,
+            )
+        )
+        messages.append(tool_result(tool_id))
+    messages.append(result())
+    run_query(messages)
+
+    _assert_call_counts(
+        metric_reader, inference_calls=None, tool_calls=len(message_ids)
+    )
+
+
+def test_call_counts_inference_calls_unset_without_sdk_message_id_field(
+    monkeypatch, metric_reader, instrument_claude_agent_sdk
+) -> None:
+    monkeypatch.setattr(
+        "opentelemetry.instrumentation.genai.claude_agent_sdk.patch._ASSISTANT_HAS_MESSAGE_ID",
+        False,
+        raising=False,
+    )
+    run_query(single_turn())
+
+    _assert_call_counts(metric_reader, inference_calls=None, tool_calls=1)
+
+
+def test_call_counts_skips_synthetic_non_error_message(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "Total cost: $0.00"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id="msg-synthetic",
+            ),
+            result(),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=0, tool_calls=0)
+
+
+def test_call_counts_mixed_real_and_synthetic_messages(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "Notice"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id=None,
+            ),
+            assistant(
+                [{"type": "text", "text": "Hi"}],
+                stop_reason="end_turn",
+                message_id="msg-1",
+            ),
+            assistant(
+                [{"type": "text", "text": "Trailing"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id="msg-synthetic",
+            ),
+            result(),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=0)
+
+
+def test_call_counts_counts_synthetic_error_message(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "API error: rate limited"}],
+                model="<synthetic>",
+                error="rate_limit",
+                stop_reason="end_turn",
+                message_id="msg-err",
+            ),
+            result(is_error=True),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=0)

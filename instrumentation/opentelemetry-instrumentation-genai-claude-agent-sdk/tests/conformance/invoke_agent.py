@@ -37,6 +37,7 @@ STREAM = [
         usage=(12, 30),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-1",
     ),
     tool_result("toolu_1", session_id="conformance"),
     assistant(
@@ -52,6 +53,7 @@ STREAM = [
         usage=(10, 12),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-2",
     ),
     assistant(
         [
@@ -67,12 +69,14 @@ STREAM = [
         usage=(6, 4),
         session_id="conformance",
         stop_reason="tool_use",
+        message_id="msg-3",
     ),
     assistant(
         [{"type": "text", "text": "Done: hello"}],
         usage=(8, 8),
         session_id="conformance",
         stop_reason="end_turn",
+        message_id="msg-4",
     ),
     result(
         usage=(20, 38),
