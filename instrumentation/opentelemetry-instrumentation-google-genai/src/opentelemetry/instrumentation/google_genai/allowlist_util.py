@@ -1,13 +1,15 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import os
 import re
 from collections.abc import Iterable
 
 
 def _parse_env_list(s: str) -> set[str]:
-    result = set()
+    result: set[str] = set()
     for entry in s.split(","):
         stripped_entry = entry.strip()
         if not stripped_entry:
@@ -17,11 +19,11 @@ def _parse_env_list(s: str) -> set[str]:
 
 
 class _CompoundMatcher:
-    def __init__(self, entries: set[str]):
+    def __init__(self, entries: set[str]) -> None:
         self._match_all = "*" in entries
         self._entries = entries
-        self._regex_matcher = None
-        regex_entries = []
+        self._regex_matcher: re.Pattern[str] | None = None
+        regex_entries: list[str] = []
         for entry in entries:
             if "*" not in entry:
                 continue
@@ -38,10 +40,10 @@ class _CompoundMatcher:
             self._regex_matcher = re.compile(regex_str)
 
     @property
-    def match_all(self):
+    def match_all(self) -> bool:
         return self._match_all
 
-    def matches(self, x):
+    def matches(self, x: str) -> bool:
         if self._match_all:
             return True
         if x in self._entries:
@@ -58,14 +60,14 @@ class AllowList:
         self,
         includes: Iterable[str] | None = None,
         excludes: Iterable[str] | None = None,
-    ):
+    ) -> None:
         self._includes = _CompoundMatcher(set(includes or []))
         self._excludes = _CompoundMatcher(set(excludes or []))
         assert (not self._includes.match_all) or (
             not self._excludes.match_all
         ), "Can't have '*' in both includes and excludes."
 
-    def allowed(self, x: str):
+    def allowed(self, x: str) -> bool:
         if self._excludes.match_all:
             return self._includes.matches(x)
         if self._includes.match_all:
@@ -73,9 +75,11 @@ class AllowList:
         return self._includes.matches(x) and not self._excludes.matches(x)
 
     @staticmethod
-    def from_env(includes_env_var: str, excludes_env_var: str | None = None):
+    def from_env(
+        includes_env_var: str, excludes_env_var: str | None = None
+    ) -> AllowList:
         includes = _parse_env_list(os.getenv(includes_env_var) or "")
-        excludes = set()
+        excludes: set[str] = set()
         if excludes_env_var:
             excludes = _parse_env_list(os.getenv(excludes_env_var) or "")
         return AllowList(includes=includes, excludes=excludes)

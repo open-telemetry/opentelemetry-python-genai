@@ -7,12 +7,11 @@ import functools
 import inspect
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any
-
-from google.genai.types import (
-    ToolListUnion,
-    ToolListUnionDict,
-    ToolOrDict,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeAlias,
+    cast,
 )
 
 from opentelemetry.util.genai.handler import TelemetryHandler
@@ -21,8 +20,14 @@ from opentelemetry.util.genai.utils import (
     object_to_any_value,
 )
 
+if TYPE_CHECKING:
+    from google.genai.types import ToolDict, ToolUnion
+
 ToolFunction = Callable[..., Any]
 ToolStartHook = Callable[[], AbstractContextManager[None]]
+ToolInput: TypeAlias = (
+    "None | ToolUnion | ToolDict | list[ToolInput] | dict[str, ToolInput]"
+)
 
 
 def _wrap_tool_function(
@@ -88,28 +93,28 @@ def _wrap_tool_function(
 
 
 def wrapped_tool(
-    tool_or_tools: ToolFunction
-    | ToolOrDict
-    | ToolListUnion
-    | ToolListUnionDict
-    | None,
+    tool_or_tools: ToolInput,
     telemetry_handler: TelemetryHandler,
     *,
     on_tool_start: ToolStartHook | None = None,
-):
+) -> ToolInput:
     if tool_or_tools is None:
         return None
     if isinstance(tool_or_tools, list):
         return [
             wrapped_tool(tool, telemetry_handler, on_tool_start=on_tool_start)
-            for tool in tool_or_tools
+            for tool in cast("list[ToolInput]", tool_or_tools)
         ]
     if isinstance(tool_or_tools, dict):
         return {
             key: wrapped_tool(
-                tool, telemetry_handler, on_tool_start=on_tool_start
+                tool,
+                telemetry_handler,
+                on_tool_start=on_tool_start,
             )
-            for (key, tool) in tool_or_tools.items()
+            for (key, tool) in cast(
+                "dict[str, ToolInput]", tool_or_tools
+            ).items()
         }
     if callable(tool_or_tools):
         return _wrap_tool_function(
