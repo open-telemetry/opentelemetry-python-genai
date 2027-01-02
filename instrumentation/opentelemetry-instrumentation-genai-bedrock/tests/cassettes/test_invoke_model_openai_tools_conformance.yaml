@@ -1,0 +1,113 @@
+interactions:
+- request:
+    body: |-
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris?"
+          }
+        ],
+        "max_completion_tokens": 200,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get weather for a city",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    headers:
+      Content-Length:
+      - '317'
+      User-Agent:
+      - !!binary |
+        Qm90bzMvMS40NS4xMSBtZC9Cb3RvY29yZSMxLjQ1LjExIG1kL2F3c2NydCMwLjM4LjMgdWEvMi4x
+        IG9zL21hY29zIzI3LjMuMCBtZC9hcmNoI2FybTY0IGxhbmcvcHl0aG9uIzMuMTIuMTYgbWQvcHlp
+        bXBsI0NQeXRob24gbS9FLGIsQUQsQUMsWiBjZmcvcmV0cnktbW9kZSNzdGFuZGFyZCBCb3RvY29y
+        ZS8xLjQ1LjEx
+      X-Amz-Date:
+      - !!binary |
+        MjAyNzAxMDJUMTc1NTU3Wg==
+      amz-sdk-invocation-id:
+      - !!binary |
+        YTEzOTY1NmMtN2YzNi00M2Q2LWFmMzctZWIxZTBkMmZkMDU4
+      amz-sdk-request:
+      - !!binary |
+        YXR0ZW1wdD0xOyBtYXg9Mw==
+      authorization:
+      - Bearer test_aws_authorization
+      host:
+      - !!binary |
+        YmVkcm9jay1ydW50aW1lLnVzLWVhc3QtMS5hbWF6b25hd3MuY29t
+      x-amz-security-token:
+      - test_aws_token
+    method: POST
+    uri: https://bedrock-runtime.us-east-1.amazonaws.com/model/openai.gpt-oss-20b-1%3A0/invoke
+  response:
+    body:
+      string: |-
+        {
+          "choices": [
+            {
+              "finish_reason": "tool_calls",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "<reasoning>User asks: \"What is the weather in Paris?\" I must call the function get_weather.</reasoning>",
+                "refusal": null,
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "function": {
+                      "arguments": "{\"city\":\"Paris\"}",
+                      "name": "get_weather"
+                    },
+                    "id": "chatcmpl-tool-8fb32c97976bd5be",
+                    "type": "function"
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1798912558,
+          "id": "chatcmpl-80e79ffe-30cb-4eb7-8d04-17b862fe043a",
+          "model": "openai.gpt-oss-20b-1:0",
+          "object": "chat.completion",
+          "service_tier": "default",
+          "usage": {
+            "completion_tokens": 43,
+            "prompt_tokens": 126,
+            "total_tokens": 169
+          }
+        }
+    headers:
+      Connection:
+      - keep-alive
+      Content-Type:
+      - application/json
+      Date:
+      - Sat, 02 Jan 2027 17:55:58 GMT
+      X-Amzn-Bedrock-Input-Token-Count:
+      - '126'
+      X-Amzn-Bedrock-Invocation-Latency:
+      - '238'
+      X-Amzn-Bedrock-Output-Token-Count:
+      - '43'
+    status:
+      code: 200
+      message: OK
+version: 1

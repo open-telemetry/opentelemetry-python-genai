@@ -9,6 +9,7 @@ import gc
 import io
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
 
 import aiobotocore
@@ -43,6 +44,9 @@ from .bedrock_bodies import (
     ANTHROPIC_REQUEST,
     LLAMA_MODEL_ID,
     LLAMA_REQUEST,
+    OPENAI_MODEL_ID,
+    OPENAI_TOOL_DEFINITIONS,
+    OPENAI_TOOLS_REQUEST,
     TITAN_MODEL_ID,
     TITAN_REQUEST,
 )
@@ -1736,6 +1740,160 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
     assert seen == [span.context.span_id]
     assert content.seen
     assert set(content.seen) == {span.context.span_id}
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_openai_tool_definitions(
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": _streaming_body(b'{"id": "chatcmpl-123"}'),
+        },
+        **invoke_params,
+    ):
+        response = await async_bedrock_client.invoke_model(**invoke_params)
+        await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
+async def test_async_invoke_model_stream_openai_tool_definitions(
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    response = await async_bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+    )
+    assert [event async for event in response["body"]]
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", ["invoke_model", "invoke_model_with_response_stream"]
+)
+async def test_async_openai_tool_definitions_recorded_on_provider_error(
+    operation: str,
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with Stubber(async_bedrock_client) as stubber:
+        stubber.add_client_error(
+            operation,
+            service_error_code="ValidationException",
+            expected_params=invoke_params,
+        )
+        with pytest.raises(ClientError):
+            await getattr(async_bedrock_client, operation)(**invoke_params)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
+@pytest.mark.parametrize(
+    "ending,error_type",
+    [
+        ("stream_error", "ConnectionError"),
+        ("close", None),
+        ("drop", "_OTHER"),
+    ],
+)
+async def test_async_openai_tool_definitions_recorded_on_unfinished_stream(
+    ending: str,
+    error_type: str | None,
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    def reset_connection(response_dict, **_kwargs) -> None:
+        raw = response_dict["body"]
+
+        async def iter_chunks():
+            async for chunk in raw.content.iter_chunks():
+                yield chunk
+            raise ConnectionError("connection reset")
+
+        response_dict["body"] = SimpleNamespace(
+            content=SimpleNamespace(iter_chunks=iter_chunks), close=raw.close
+        )
+
+    if ending == "stream_error":
+        async_bedrock_client.meta.events.register(
+            "before-parse.bedrock-runtime.InvokeModelWithResponseStream",
+            reset_connection,
+        )
+    stream = (
+        await async_bedrock_client.invoke_model_with_response_stream(
+            modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+        )
+    )["body"]
+    async for event in stream:
+        assert event
+        break
+    if ending == "stream_error":
+        with pytest.raises(ConnectionError, match="connection reset"):
+            async for _ in stream:
+                pass
+    elif ending == "close":
+        stream.close()
+    del stream
+    gc.collect()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,6 +32,12 @@ from opentelemetry.semconv.attributes import (
 )
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
+
+from .bedrock_bodies import (
+    OPENAI_MODEL_ID,
+    OPENAI_TOOL_DEFINITIONS,
+    OPENAI_TOOLS_REQUEST,
+)
 
 
 @pytest.mark.vcr
@@ -1205,6 +1212,87 @@ def test_invoke_model_with_response_stream_max_completion_tokens(
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
+def test_invoke_model_with_response_stream_openai_tool_definitions(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+    )
+    assert list(response["body"])
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
+@pytest.mark.parametrize(
+    "ending,error_type",
+    [
+        ("stream_error", "ConnectionError"),
+        ("close", None),
+        ("drop", "_OTHER"),
+    ],
+)
+def test_openai_tool_definitions_recorded_on_unfinished_stream(
+    ending: str,
+    error_type: str | None,
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    def reset_connection(response_dict, **_kwargs) -> None:
+        raw = response_dict["body"]
+
+        def stream():
+            yield next(raw.stream())
+            raise ConnectionError("connection reset")
+
+        response_dict["body"] = SimpleNamespace(stream=stream, close=raw.close)
+
+    if ending == "stream_error":
+        bedrock_client.meta.events.register(
+            "before-parse.bedrock-runtime.InvokeModelWithResponseStream",
+            reset_connection,
+        )
+    stream = bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+    )["body"]
+    events = iter(stream)
+    assert next(events)
+    if ending == "stream_error":
+        with pytest.raises(ConnectionError, match="connection reset"):
+            list(events)
+    elif ending == "close":
+        stream.close()
+    del events, stream
+    gc.collect()
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
 
 
 def test_invoke_model_with_response_stream_end_to_end_stubber(

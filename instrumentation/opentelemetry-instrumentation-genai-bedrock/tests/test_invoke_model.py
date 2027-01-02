@@ -39,6 +39,9 @@ from .bedrock_bodies import (
     ANTHROPIC_REQUEST,
     LLAMA_MODEL_ID,
     LLAMA_REQUEST,
+    OPENAI_MODEL_ID,
+    OPENAI_TOOL_DEFINITIONS,
+    OPENAI_TOOLS_REQUEST,
     TITAN_MODEL_ID,
     TITAN_REQUEST,
 )
@@ -1116,6 +1119,158 @@ def test_invoke_model_openai_max_completion_tokens(
     max_tokens = span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS]
     assert max_tokens == expected
     assert isinstance(max_tokens, int)
+
+
+def _invoke_openai_model(bedrock_client, body: str) -> None:
+    raw_response_bytes = json.dumps({"id": "chatcmpl-123"}).encode("utf-8")
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": body}
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_response(
+            "invoke_model",
+            service_response={
+                "contentType": "application/json",
+                "body": StreamingBody(
+                    io.BytesIO(raw_response_bytes), len(raw_response_bytes)
+                ),
+            },
+            expected_params=invoke_params,
+        )
+        response = bedrock_client.invoke_model(**invoke_params)
+        assert response["body"].read() == raw_response_bytes
+
+
+def test_invoke_model_openai_tool_definitions(
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    _invoke_openai_model(bedrock_client, OPENAI_TOOLS_REQUEST)
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.parametrize(
+    "tools,expected",
+    [
+        pytest.param(
+            [{"type": "function", "function": {"name": "now"}}],
+            ({"type": "function", "name": "now"},),
+            id="name-only",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "now",
+                        "description": None,
+                        "parameters": {},
+                        "strict": True,
+                    },
+                }
+            ],
+            ({"type": "function", "name": "now", "parameters": {}},),
+            id="null-description-empty-parameters-strict",
+        ),
+        pytest.param(
+            [{"function": {"name": "now"}}],
+            ({"type": "function", "name": "now"},),
+            id="type-omitted",
+        ),
+        pytest.param(
+            [
+                {"type": "function", "function": {"name": "first"}},
+                {"name": "second", "input_schema": {"type": "object"}},
+                {"type": "function", "function": {"name": "third"}},
+            ],
+            (
+                {"type": "function", "name": "first"},
+                {
+                    "type": "function",
+                    "name": "second",
+                    "parameters": {"type": "object"},
+                },
+                {"type": "function", "name": "third"},
+            ),
+            id="nested-and-flat-keep-order",
+        ),
+        pytest.param(
+            [
+                "now",
+                {"type": "function", "function": None},
+                {"type": "function", "function": "now"},
+                {"type": "function", "function": {}},
+                {"type": "function", "function": {"name": ""}},
+                {"type": "function", "function": {"name": 1}},
+                {"type": "function", "function": {"name": "valid"}},
+            ],
+            ({"type": "function", "name": "valid"},),
+            id="malformed-entries-skipped",
+        ),
+        pytest.param([], None, id="empty"),
+        pytest.param(None, None, id="null"),
+    ],
+)
+def test_invoke_model_openai_tool_definition_shapes(
+    bedrock_client,
+    instrument_with_content,
+    span_exporter,
+    tools,
+    expected,
+) -> None:
+    _invoke_openai_model(
+        bedrock_client,
+        json.dumps(
+            {"messages": [{"role": "user", "content": "Hi"}], "tools": tools}
+        ),
+    )
+
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "operation", ["invoke_model", "invoke_model_with_response_stream"]
+)
+def test_openai_tool_definitions_recorded_on_provider_error(
+    operation: str,
+    bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with Stubber(bedrock_client) as stubber:
+        stubber.add_client_error(
+            operation,
+            service_error_code="ValidationException",
+            expected_params=invoke_params,
+        )
+        with pytest.raises(ClientError):
+            getattr(bedrock_client, operation)(**invoke_params)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    expected = (
+        OPENAI_TOOL_DEFINITIONS
+        if content_capture.name == "SPAN_ONLY"
+        else None
+    )
+    assert (
+        span.attributes.get(GenAIAttributes.GEN_AI_TOOL_DEFINITIONS)
+        == expected
+    )
 
 
 def test_invoke_model_openai(

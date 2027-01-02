@@ -1,7 +1,7 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The file-like request bodies and model ids the file-body tests replay.
+"""The request bodies and model ids shared by the sync and async tests.
 
 Shared so the sync and async suites send the same bytes and can replay the
 same cassette: ``gen_ai.request.*`` comes from the body, so a drift between
@@ -53,3 +53,41 @@ TITAN_REQUEST = json.dumps(
         "normalize": True,
     }
 ).encode()
+
+#: OpenAI Chat Completions request, which nests each tool under ``function``,
+#: and the tool definitions its span should carry.
+OPENAI_MODEL_ID = "openai.gpt-oss-20b-1:0"
+OPENAI_TOOLS_REQUEST = json.dumps(
+    {
+        "messages": [
+            {"role": "user", "content": "What is the weather in Paris?"}
+        ],
+        "max_completion_tokens": 200,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather for a city",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+    }
+)
+OPENAI_TOOL_DEFINITIONS = (
+    {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ("city",),
+        },
+    },
+)

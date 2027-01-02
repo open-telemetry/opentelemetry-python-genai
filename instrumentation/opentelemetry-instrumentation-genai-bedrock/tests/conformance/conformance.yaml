@@ -152,6 +152,58 @@ scenarios:
     metrics: *chat_streaming_metrics
     events: *chat_events
 
+  invoke_model_tool_calling:
+    run: opentelemetry-instrument python invoke_model_tool_calling.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_openai_tools_conformance
+    expected_violations:
+      - *chat_guardrail_id
+      - &choices_finish_reasons
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.finish_reasons
+        reason: >-
+          Finish reasons in a choices array are not recorded, see
+          https://github.com/open-telemetry/opentelemetry-python-genai/issues/1350.
+      - &choices_response_model
+        id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.model
+        reason: The model named in the response body is not recorded.
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.definitions: {present: true}
+    metrics: *chat_metrics
+    events: *chat_events
+
+  invoke_model_streaming_tool_calling:
+    run: opentelemetry-instrument python invoke_model_streaming_tool_calling.py
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: ${MOCK_SERVER_URL}/cassettes/test_invoke_model_stream_openai_tools_conformance
+    expected_violations:
+      - *chat_guardrail_id
+      - *choices_finish_reasons
+      - *choices_response_model
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.id
+        reason: The response ID in the stream chunks is not recorded.
+    spans:
+      - match: *chat
+        expect:
+          count: 1
+          attributes:
+            gen_ai.request.stream: true
+            gen_ai.tool.definitions: {present: true}
+    metrics: *chat_streaming_metrics
+    events: *chat_events
+
   embedding:
     run: opentelemetry-instrument python embedding.py
     env:

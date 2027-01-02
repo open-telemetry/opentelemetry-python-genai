@@ -1,0 +1,1 @@
+Record OpenAI style function tools in `gen_ai.tool.definitions` for `invoke_model` and `invoke_model_with_response_stream`.

@@ -568,12 +568,25 @@ def extract_invoke_model_request(
     # Seed
     invocation.seed = _safe_int(body.get("seed"))
 
-    # Tool definitions (e.g. Anthropic format)
+    # Tool definitions
     raw_tools = body.get("tools")
-    if _is_list(raw_tools):
+    if capture_content and _is_list(raw_tools):
         tool_defs: list[ToolDefinition] = []
         for tool in raw_tools:
             if not _is_dict(tool):
+                continue
+            # OpenAI Chat Completions nests the definition under "function".
+            function = tool.get("function")
+            if _is_dict(function):
+                function_name = function.get("name")
+                if isinstance(function_name, str) and function_name:
+                    tool_defs.append(
+                        FunctionToolDefinition(
+                            name=function_name,
+                            description=function.get("description"),
+                            parameters=function.get("parameters"),
+                        )
+                    )
                 continue
             name = tool.get("name", "")
             description = tool.get("description")
