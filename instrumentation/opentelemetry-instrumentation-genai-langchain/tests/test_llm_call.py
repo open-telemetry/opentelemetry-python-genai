@@ -25,7 +25,12 @@ from langchain_core.messages import (
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI, OpenAI
+from langchain_openai import (
+    AzureChatOpenAI,
+    AzureOpenAI,
+    ChatOpenAI,
+    OpenAI,
+)
 from openai import AuthenticationError
 
 from opentelemetry.instrumentation.genai.langchain import (
@@ -2518,35 +2523,29 @@ def test_server_address_omitted_for_invalid_url():
     assert resolve_server_address_and_port(serialized) == (None, None)
 
 
-@pytest.mark.skipif(
-    "use_responses_api" not in ChatOpenAI.model_fields,
-    reason="Responses API unavailable",
-)
-@pytest.mark.parametrize("explicit", [True, None])
-def test_responses_endpoint_uses_root_client(
-    span_exporter, start_instrumentation, monkeypatch, explicit
+@pytest.mark.parametrize("model_class", [AzureChatOpenAI, AzureOpenAI])
+def test_server_address_of_azure_models(
+    span_exporter, start_instrumentation, monkeypatch, model_class
 ):
-    model = ChatOpenAI(
-        model="test-model",
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    model = model_class(
+        azure_deployment="test-deployment",
+        azure_endpoint="https://test-resource.openai.azure.com",
+        api_version="2024-10-21",
         api_key="test",
-        base_url="https://responses.example.com:8443/v1",
-        use_responses_api=explicit,
     )
-    other = ChatOpenAI(
-        model="test-model",
-        api_key="test",
-        base_url="https://chat.example.com:9443/v1",
-    )
-    model.client = other.client
-    monkeypatch.setattr(ChatOpenAI, "_generate", _raise_connection_error)
+    monkeypatch.setattr(model_class, "_generate", _raise_connection_error)
+
     with pytest.raises(ConnectionError):
-        model.invoke("hi", previous_response_id="resp_123")
+        model.invoke("hi")
+
     (span,) = span_exporter.get_finished_spans()
     assert (
         span.attributes[server_attributes.SERVER_ADDRESS]
-        == "responses.example.com"
+        == "test-resource.openai.azure.com"
     )
-    assert span.attributes[server_attributes.SERVER_PORT] == 8443
+    assert span.attributes[server_attributes.SERVER_PORT] == 443
 
 
 def test_inner_model_stream_does_not_inherit_outer_endpoint(

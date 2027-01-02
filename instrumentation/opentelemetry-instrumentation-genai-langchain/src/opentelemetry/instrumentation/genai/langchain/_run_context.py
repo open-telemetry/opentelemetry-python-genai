@@ -284,7 +284,7 @@ def _wrap_stream(
             # LangChain chooses the client on the first read, not at stream creation.
             @cache
             def endpoint() -> tuple[str | None, int | None] | None:
-                return model_endpoint(instance, asynchronous, kwargs)
+                return model_endpoint(instance, asynchronous)
 
             scope.endpoint = endpoint
         bound = parameters.bind(instance, *args, **kwargs)

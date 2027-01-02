@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, TypeGuard, cast
@@ -92,7 +93,6 @@ def normalize_provider(metadata: dict[str, Any] | None) -> str | None:
 
 # Constructor arguments that hold the endpoint in a serialized model.
 _ENDPOINT_KWARGS = ("openai_api_base", "anthropic_api_url")
-_OPENAI_MODEL_CLASSES = ("ChatOpenAI", "OpenAI")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -104,35 +104,27 @@ current_model_endpoint: ContextVar[tuple[str | None, int | None] | None] = (
 
 
 def model_endpoint(
-    model: Any, asynchronous: bool, kwargs: Mapping[str, Any]
+    model: Any, asynchronous: bool
 ) -> tuple[str | None, int | None] | None:
-    if not any(
-        cls.__name__ in _OPENAI_MODEL_CLASSES
-        and cls.__module__.startswith("langchain_openai.")
-        for cls in type(model).__mro__
-    ):
+    # A langchain-openai model can only exist once its package is loaded, so
+    # don't import it on behalf of models from other providers.
+    if "langchain_openai" not in sys.modules:
+        return None
+    try:
+        from langchain_openai.chat_models.base import (
+            BaseChatOpenAI,
+        )
+        from langchain_openai.llms.base import BaseOpenAI
+    except ImportError:
+        return None
+    if not isinstance(model, (BaseChatOpenAI, BaseOpenAI)):
         return None
 
-    responses = getattr(model, "use_responses_api", None)
-    if responses is None:
-        route = getattr(model, "_use_responses_api", None)
-        # Never consume a one-shot tools iterable on behalf of instrumentation.
-        if callable(route) and isinstance(
-            kwargs.get("tools", ()), (list, tuple)
-        ):
-            try:
-                responses = route(dict(kwargs))
-            except Exception:
-                # Older versions can have a different routing signature.
-                pass
-    if responses is True:
-        client = getattr(
-            model, "root_async_client" if asynchronous else "root_client", None
-        )
-    else:
-        resource = getattr(
-            model, "async_client" if asynchronous else "client", None
-        )
+    client = getattr(
+        model, "root_async_client" if asynchronous else "root_client", None
+    )
+    if client is None:
+        resource = model.async_client if asynchronous else model.client
         client = getattr(resource, "_client", None)
     base_url = getattr(client, "base_url", None)
     if base_url is None:

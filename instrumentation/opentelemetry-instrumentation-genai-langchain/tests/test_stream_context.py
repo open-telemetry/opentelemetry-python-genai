@@ -949,10 +949,12 @@ async def test_stream_endpoint_is_read_at_first_iteration(
     if asynchronous:
         stream = model.astream("hello")
         model.async_client = other.async_client
+        model.root_async_client = other.root_async_client
         assert [chunk async for chunk in stream]
     else:
         stream = model.stream("hello")
         model.client = other.client
+        model.root_client = other.root_client
         assert list(stream)
     (span,) = _spans(span_exporter, _LC_SCOPE)
     url = clients.requests[-1].url
