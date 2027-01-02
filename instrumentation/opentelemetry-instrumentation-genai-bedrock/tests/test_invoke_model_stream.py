@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -1213,29 +1214,18 @@ def test_invoke_model_with_response_stream_max_completion_tokens(
     assert span.attributes[GenAIAttributes.GEN_AI_REQUEST_MAX_TOKENS] == 50
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
 def test_invoke_model_with_response_stream_openai_tool_definitions(
     bedrock_client,
     content_capture,
     instrument_bedrock,
     span_exporter,
 ) -> None:
-    stubber = Stubber(bedrock_client)
-    stubber._validate_response = lambda *a, **kw: None
-    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
-    stubber.add_response(
-        "invoke_model_with_response_stream",
-        service_response={
-            "contentType": "application/json",
-            "body": [{"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}],
-        },
-        expected_params=invoke_params,
+    response = bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
     )
-
-    with stubber:
-        response = bedrock_client.invoke_model_with_response_stream(
-            **invoke_params
-        )
-        assert len(list(response["body"])) == 1
+    assert list(response["body"])
 
     (span,) = span_exporter.get_finished_spans()
     if content_capture.name == "SPAN_ONLY":
@@ -1247,6 +1237,8 @@ def test_invoke_model_with_response_stream_openai_tool_definitions(
         assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
 
 
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
 @pytest.mark.parametrize(
     "ending,error_type",
     [
@@ -1263,33 +1255,32 @@ def test_openai_tool_definitions_recorded_on_unfinished_stream(
     instrument_bedrock,
     span_exporter,
 ) -> None:
-    def events():
-        yield {"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}
-        raise ConnectionError("connection reset")
+    def reset_connection(response_dict, **_kwargs) -> None:
+        raw = response_dict["body"]
 
-    stubber = Stubber(bedrock_client)
-    stubber._validate_response = lambda *a, **kw: None
-    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
-    stubber.add_response(
-        "invoke_model_with_response_stream",
-        service_response={"contentType": "application/json", "body": events()},
-        expected_params=invoke_params,
-    )
+        def stream():
+            yield next(raw.stream())
+            raise ConnectionError("connection reset")
 
-    with stubber:
-        stream = bedrock_client.invoke_model_with_response_stream(
-            **invoke_params
-        )["body"]
-        if ending == "stream_error":
-            with pytest.raises(ConnectionError, match="connection reset"):
-                list(stream)
-        elif ending == "close":
-            with contextlib.closing(stream):
-                next(iter(stream))
-        else:
-            next(iter(stream))
-        del stream
-        gc.collect()
+        response_dict["body"] = SimpleNamespace(stream=stream, close=raw.close)
+
+    if ending == "stream_error":
+        bedrock_client.meta.events.register(
+            "before-parse.bedrock-runtime.InvokeModelWithResponseStream",
+            reset_connection,
+        )
+    stream = bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+    )["body"]
+    events = iter(stream)
+    assert next(events)
+    if ending == "stream_error":
+        with pytest.raises(ConnectionError, match="connection reset"):
+            list(events)
+    elif ending == "close":
+        stream.close()
+    del events, stream
+    gc.collect()
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type

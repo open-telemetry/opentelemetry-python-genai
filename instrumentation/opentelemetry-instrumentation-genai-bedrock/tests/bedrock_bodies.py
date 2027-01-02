@@ -59,7 +59,10 @@ TITAN_REQUEST = json.dumps(
 OPENAI_MODEL_ID = "openai.gpt-oss-20b-1:0"
 OPENAI_TOOLS_REQUEST = json.dumps(
     {
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "messages": [
+            {"role": "user", "content": "What is the weather in Paris?"}
+        ],
+        "max_completion_tokens": 200,
         "tools": [
             {
                 "type": "function",

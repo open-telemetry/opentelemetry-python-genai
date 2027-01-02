@@ -9,6 +9,7 @@ import gc
 import io
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
 
 import aiobotocore
@@ -1772,26 +1773,18 @@ async def test_async_invoke_model_openai_tool_definitions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
 async def test_async_invoke_model_stream_openai_tool_definitions(
     async_bedrock_client,
     content_capture,
     instrument_bedrock,
     span_exporter,
 ) -> None:
-    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
-    events = [{"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}]
-    with _stub(
-        async_bedrock_client,
-        "invoke_model_with_response_stream",
-        {"body": _MockAsyncEventStream(events)},
-        **invoke_params,
-    ):
-        response = (
-            await async_bedrock_client.invoke_model_with_response_stream(
-                **invoke_params
-            )
-        )
-        assert [chunk async for chunk in response["body"]] == events
+    response = await async_bedrock_client.invoke_model_with_response_stream(
+        modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+    )
+    assert [event async for event in response["body"]]
 
     (span,) = span_exporter.get_finished_spans()
     if content_capture.name == "SPAN_ONLY":
@@ -1838,10 +1831,12 @@ async def test_async_openai_tool_definitions_recorded_on_provider_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.vcr
+@pytest.mark.cassette("test_invoke_model_stream_openai_tools_conformance")
 @pytest.mark.parametrize(
     "ending,error_type",
     [
-        ("stream_error", "RuntimeError"),
+        ("stream_error", "ConnectionError"),
         ("close", None),
         ("drop", "_OTHER"),
     ],
@@ -1854,35 +1849,39 @@ async def test_async_openai_tool_definitions_recorded_on_unfinished_stream(
     instrument_bedrock,
     span_exporter,
 ) -> None:
-    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
-    events = [
-        {"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}},
-        {"fail": True},
-    ]
-    with _stub(
-        async_bedrock_client,
-        "invoke_model_with_response_stream",
-        {"body": _FailingAsyncEventStream(events)},
-        **invoke_params,
-    ):
-        stream = (
-            await async_bedrock_client.invoke_model_with_response_stream(
-                **invoke_params
-            )
-        )["body"]
-        if ending == "stream_error":
-            with pytest.raises(RuntimeError, match="Stream read failure"):
-                async for _ in stream:
-                    pass
-        elif ending == "close":
-            with contextlib.closing(stream):
-                async for _ in stream:
-                    break
-        else:
+    def reset_connection(response_dict, **_kwargs) -> None:
+        raw = response_dict["body"]
+
+        async def iter_chunks():
+            async for chunk in raw.content.iter_chunks():
+                yield chunk
+            raise ConnectionError("connection reset")
+
+        response_dict["body"] = SimpleNamespace(
+            content=SimpleNamespace(iter_chunks=iter_chunks), close=raw.close
+        )
+
+    if ending == "stream_error":
+        async_bedrock_client.meta.events.register(
+            "before-parse.bedrock-runtime.InvokeModelWithResponseStream",
+            reset_connection,
+        )
+    stream = (
+        await async_bedrock_client.invoke_model_with_response_stream(
+            modelId=OPENAI_MODEL_ID, body=OPENAI_TOOLS_REQUEST
+        )
+    )["body"]
+    async for event in stream:
+        assert event
+        break
+    if ending == "stream_error":
+        with pytest.raises(ConnectionError, match="connection reset"):
             async for _ in stream:
-                break
-        del stream
-        gc.collect()
+                pass
+    elif ending == "close":
+        stream.close()
+    del stream
+    gc.collect()
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes.get(ErrorAttributes.ERROR_TYPE) == error_type
