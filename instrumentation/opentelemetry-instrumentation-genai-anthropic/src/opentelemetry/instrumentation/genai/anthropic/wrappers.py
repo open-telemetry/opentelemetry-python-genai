@@ -21,8 +21,16 @@ try:
 except ImportError:
     import httpx as _http_lib
 
-from anthropic.types import RawMessageStartEvent
-from anthropic.types.beta import BetaRawMessageStartEvent
+from anthropic.types import (
+    InputJSONDelta,
+    RawContentBlockDeltaEvent,
+    RawMessageStartEvent,
+)
+from anthropic.types.beta import (
+    BetaInputJSONDelta,
+    BetaRawContentBlockDeltaEvent,
+    BetaRawMessageStartEvent,
+)
 
 from opentelemetry.util.genai.stream import (
     AsyncStreamManagerWrapper,
@@ -30,7 +38,12 @@ from opentelemetry.util.genai.stream import (
     SyncStreamManagerWrapper,
     SyncStreamWrapper,
 )
-from opentelemetry.util.genai.types import MessagePart, OutputMessage
+from opentelemetry.util.genai.types import (
+    MessagePart,
+    OutputMessage,
+    ServerToolCallPart,
+    ToolCallRequestPart,
+)
 
 from .messages_extractors import (
     get_input_messages,
@@ -43,6 +56,7 @@ from .utils import (
     StreamBlockState,
     _convert_content_block_to_part,
     create_stream_block_state,
+    stream_block_state_input,
     stream_block_state_to_part,
     update_stream_block_state,
 )
@@ -257,6 +271,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
     _self_capture_content: bool
     _self_message_telemetry_finalized: bool
     _self_json_bufs: dict[int, bytes]
+    _self_malformed_tool_inputs: set[int]
     _self_is_beta: bool
     _self_beta_accumulation_disabled: bool
     _self_block_states: dict[int, StreamBlockState]
@@ -324,6 +339,32 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 is not None
             ):
                 self._self_invocation.output_messages = output_messages
+        self._restore_malformed_tool_inputs()
+
+    def _restore_malformed_tool_inputs(self) -> None:
+        """Record what the model sent instead of a partially parsed input."""
+        if not self._self_malformed_tool_inputs:
+            return
+        inputs = {
+            state.tool_id: stream_block_state_input(state)
+            for index, state in self._self_block_states.items()
+            if index in self._self_malformed_tool_inputs
+        }
+        for message in self._self_invocation.output_messages:
+            for part in message.parts:
+                if (
+                    not isinstance(
+                        part, (ToolCallRequestPart, ServerToolCallPart)
+                    )
+                    or part.id not in inputs
+                ):
+                    continue
+                if isinstance(part, ToolCallRequestPart):
+                    part.arguments = inputs[part.id]
+                elif part.server_tool_call["type"] == "mcp_tool_use":
+                    part.server_tool_call["arguments"] = inputs[part.id]
+                else:
+                    part.server_tool_call["input"] = inputs[part.id]
 
     def _stop(self) -> None:
         if self._self_message_telemetry_finalized:
@@ -386,6 +427,18 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             )
         if self._adopt_sdk_snapshot():
             return
+        tool_input_index = (
+            chunk.index
+            if isinstance(
+                chunk,
+                (RawContentBlockDeltaEvent, BetaRawContentBlockDeltaEvent),
+            )
+            and isinstance(chunk.delta, (InputJSONDelta, BetaInputJSONDelta))
+            else None
+        )
+        if tool_input_index in self._self_malformed_tool_inputs:
+            return
+
         stream = cast(_StreamWrapperWithStream, self).stream
         is_beta = self._self_is_beta or getattr(
             chunk.__class__, "__module__", ""
@@ -413,6 +466,13 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
             except BaseException as exc:
                 if not isinstance(exc, Exception):
                     raise
+                if tool_input_index is not None and isinstance(
+                    exc, ValueError
+                ):
+                    # The model can stream invalid JSON as tool input; the SDK
+                    # version is supported. The raw input is recorded instead.
+                    self._self_malformed_tool_inputs.add(tool_input_index)
+                    return
                 self._self_beta_accumulation_disabled = True
                 _logger.debug(
                     "Failed to accumulate beta stream event", exc_info=True
@@ -435,6 +495,10 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
         try:
             self._self_message = accumulate_event(**kwargs)
         except BaseException as exc:
+            if tool_input_index is not None and isinstance(exc, ValueError):
+                # Invalid JSON from the model, as above.
+                self._self_malformed_tool_inputs.add(tool_input_index)
+                return
             _accumulation_disabled = True
             if not isinstance(exc, Exception):
                 raise
@@ -468,7 +532,7 @@ class _MessagesStreamMixin(Generic[ResponseFormatT]):
                 isinstance(index, int)
                 and content_block is not None
                 and getattr(content_block, "type", None)
-                in ("tool_use", "server_tool_use")
+                in ("tool_use", "server_tool_use", "mcp_tool_use")
             ):
                 self._self_block_states[index] = create_stream_block_state(
                     content_block
@@ -526,6 +590,7 @@ class MessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_malformed_tool_inputs = set()
         self._self_block_states = {}
         self._self_seen_message_stop = False
         self._self_stop_reason = None
@@ -587,6 +652,7 @@ class AsyncMessagesStreamWrapper(
         self._self_capture_content = capture_content
         self._self_message_telemetry_finalized = False
         self._self_json_bufs = {}
+        self._self_malformed_tool_inputs = set()
         self._self_block_states = {}
         self._self_seen_message_stop = False
         self._self_stop_reason = None

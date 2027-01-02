@@ -35,6 +35,7 @@ from opentelemetry.context import Context
 from opentelemetry.instrumentation.genai.anthropic import (
     AnthropicInstrumentor,
     _raw_response,
+    wrappers,
 )
 from opentelemetry.instrumentation.genai.anthropic._raw_response import (
     RawResponseProxy,
@@ -56,6 +57,14 @@ from opentelemetry.semconv._incubating.attributes import (
 )
 from opentelemetry.trace import StatusCode
 
+from ._malformed_tool_input import (
+    MALFORMED_TOOL_INPUT_REQUEST,
+    assert_arguments_recorded,
+    assert_malformed_and_next_recorded,
+    assert_malformed_server_tools_recorded,
+    assert_mcp_block_recorded,
+    requires_mcp_blocks,
+)
 from .conftest import (
     UNSET_SENTINELS,
     assert_multimodal_input,
@@ -3850,3 +3859,123 @@ async def test_async_raw_response_close_after_parse_runs_in_caller_context(
 
     assert closes
     assert set(closes) == {trace.INVALID_SPAN_ID}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+@pytest.mark.parametrize("with_content", [False, True])
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_messages_create_malformed_tool_input")
+async def test_async_messages_create_malformed_tool_input_keeps_recording(
+    span_exporter,
+    request,
+    monkeypatch,
+    async_anthropic_client,
+    with_content,
+    beta,
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    request.getfixturevalue(
+        "instrument_with_content" if with_content else "instrument_no_content"
+    )
+    malformed_api = (
+        async_anthropic_client.beta.messages
+        if beta
+        else async_anthropic_client.messages
+    )
+    for api in (malformed_api, async_anthropic_client.messages):
+        stream = await api.create(**MALFORMED_TOOL_INPUT_REQUEST)
+        events = [event async for event in stream]
+        assert events[-1].type == "message_stop"
+
+    assert_malformed_and_next_recorded(span_exporter, with_content)
+
+
+@requires_mcp_blocks
+@pytest.mark.asyncio
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_messages_create_malformed_tool_input_then_mcp")
+async def test_async_messages_create_malformed_tool_input_keeps_beta_only_blocks(
+    span_exporter, async_anthropic_client, instrument_with_content, monkeypatch
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    stream = await async_anthropic_client.beta.messages.create(
+        **MALFORMED_TOOL_INPUT_REQUEST
+    )
+    async for _ in stream:
+        pass
+
+    assert_mcp_block_recorded(span_exporter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_messages_create_null_delta")
+async def test_async_messages_create_null_delta_reaches_the_caller(
+    span_exporter,
+    async_anthropic_client,
+    instrument_with_content,
+    monkeypatch,
+    beta,
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    api = (
+        async_anthropic_client.beta.messages
+        if beta
+        else async_anthropic_client.messages
+    )
+    stream = await api.create(**MALFORMED_TOOL_INPUT_REQUEST)
+    events = [event async for event in stream]
+
+    assert events[-1].type == "message_stop"
+    assert [
+        event.delta for event in events if event.type == "content_block_delta"
+    ][-1] is None
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAIAttributes.GEN_AI_RESPONSE_ID] == "msg_null_delta"
+    )
+    assert ErrorAttributes.ERROR_TYPE not in span.attributes
+
+
+@requires_mcp_blocks
+@pytest.mark.asyncio
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_messages_create_malformed_server_tool_input")
+async def test_async_messages_create_malformed_server_tool_input_is_recorded_raw(
+    span_exporter, async_anthropic_client, instrument_with_content, monkeypatch
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    async for _ in await async_anthropic_client.beta.messages.create(
+        **MALFORMED_TOOL_INPUT_REQUEST
+    ):
+        pass
+
+    assert_malformed_server_tools_recorded(span_exporter)
+
+
+@pytest.mark.parametrize("beta", [False, True], ids=["standard", "beta"])
+@pytest.mark.asyncio
+@pytest.mark.vcr()
+@pytest.mark.cassette("test_messages_create_malformed_tool_input_cut_off")
+async def test_async_messages_create_malformed_tool_input_in_cut_off_response(
+    span_exporter,
+    async_anthropic_client,
+    instrument_with_content,
+    monkeypatch,
+    beta,
+):
+    monkeypatch.setattr(wrappers, "_accumulation_disabled", False)
+    api = (
+        async_anthropic_client.beta.messages
+        if beta
+        else async_anthropic_client.messages
+    )
+    async for _ in await api.create(**MALFORMED_TOOL_INPUT_REQUEST):
+        pass
+
+    assert_arguments_recorded(
+        span_exporter,
+        {"save_note": '{"note": "a",}', "add_tag": '{"tag": '},
+    )
