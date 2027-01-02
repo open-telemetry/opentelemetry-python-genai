@@ -515,7 +515,7 @@ def test_prompt_url_image(span_exporter, capture) -> None:
             "type": "image",
             "source": {
                 "type": "url",
-                "url": "@url:`https://example.com/cat.png`",
+                "url": "https://example.com/cat.png",
             },
         },
         {"type": "image", "source": {"type": "url", "url": ""}},
@@ -532,7 +532,7 @@ def test_prompt_url_image(span_exporter, capture) -> None:
         {
             "type": "uri",
             "modality": "image",
-            "uri": "@url:`https://example.com/cat.png`",
+            "uri": "https://example.com/cat.png",
         },
     ]
 
