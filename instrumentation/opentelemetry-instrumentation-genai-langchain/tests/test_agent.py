@@ -16,6 +16,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, Tool, tool
+from langchain_core.tools.base import ArgsSchema
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, create_react_agent
@@ -110,7 +111,9 @@ def test_agent_reports_tools_registered_on_the_graph(
     _assert_agent_tools(span, content_capture, ["echo"] if local else [])
 
 
-def test_agent_reuses_tool_definitions(
+@pytest.mark.parametrize("agent_factory", AGENT_FACTORIES)
+def test_agent_reuses_tool_definitions_per_graph(
+    agent_factory: Callable[..., Runnable],
     span_exporter: InMemorySpanExporter,
     content_capture: ContentCapturingMode,
     instrument_langchain: None,
@@ -119,7 +122,7 @@ def test_agent_reuses_tool_definitions(
 
     class CountingTool(StructuredTool):
         @property
-        def tool_call_schema(self) -> Any:
+        def tool_call_schema(self) -> ArgsSchema:
             nonlocal reads
             reads += 1
             return super().tool_call_schema
@@ -129,22 +132,24 @@ def test_agent_reuses_tool_definitions(
         return item
 
     model = FakeChatModel(responses=[AIMessage(content="done")])
-    agent = create_react_agent(model, [CountingTool.from_function(lookup)])
+    agent = agent_factory(model, [CountingTool.from_function(lookup)])
+    echo = Tool(name="echo", func=str, description="Echo text.")
+    other = agent_factory(model, [echo])
     inputs = {"messages": [("user", "hi")]}
     agent.invoke(inputs)
     first_reads = reads
-    assert (first_reads > 0) == (
-        content_capture == ContentCapturingMode.SPAN_ONLY
-    )
+    other.invoke(inputs)
     agent.invoke(inputs)
     assert reads == first_reads
-    first, second = (
-        span
-        for span in span_exporter.get_finished_spans()
-        if span.name == "invoke_agent"
+    assert (reads > 0) == (content_capture == ContentCapturingMode.SPAN_ONLY)
+
+    spans = (
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "invoke_agent"
     )
-    for span in (first, second):
-        _assert_agent_tools(span, content_capture, ["lookup"])
+    for span, name in zip(spans, ("lookup", "echo", "lookup"), strict=True):
+        _assert_agent_tools(span, content_capture, [name])
 
 
 class _StoreArgsV1(BaseModelV1):
