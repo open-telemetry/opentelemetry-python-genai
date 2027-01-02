@@ -1,0 +1,1 @@
+Record `max_completion_tokens` as `gen_ai.request.max_tokens` for `invoke_model` and `invoke_model_with_response_stream`.

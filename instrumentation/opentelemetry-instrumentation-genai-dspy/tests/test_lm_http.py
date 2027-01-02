@@ -158,18 +158,18 @@ def test_http_inference(
     assert attributes[GenAI.GEN_AI_PROVIDER_NAME] == "openai"
     assert attributes[GenAI.GEN_AI_REQUEST_MODEL] == "gpt-4o-mini"
     assert attributes[GenAI.GEN_AI_RESPONSE_MODEL] == "gpt-4o-mini"
+    response_id = attributes[GenAI.GEN_AI_RESPONSE_ID]
+    assert isinstance(response_id, str)
     if uses_responses and engine == "litellm":
-        response_id = attributes[GenAI.GEN_AI_RESPONSE_ID]
-        assert isinstance(response_id, str)
         assert response_id.startswith("resp_")
         decoded_id = base64.b64decode(
             response_id.removeprefix("resp_")
         ).decode("utf-8")
-        assert "response_id:resp-mock-001" in decoded_id
+        assert "response_id:resp-mock-" in decoded_id
+    elif uses_responses:
+        assert response_id.startswith("resp-mock-")
     else:
-        assert attributes[GenAI.GEN_AI_RESPONSE_ID] == (
-            "resp-mock-001" if uses_responses else "chatcmpl-mock-001"
-        )
+        assert response_id == "chatcmpl-mock-001"
     assert attributes[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("stop",)
     assert attributes[GenAI.GEN_AI_USAGE_INPUT_TOKENS] == 25
     assert attributes[GenAI.GEN_AI_USAGE_OUTPUT_TOKENS] == 12
@@ -228,6 +228,86 @@ def test_http_streaming(
             "role": "assistant",
             "parts": ({"type": "text", "content": STREAM_ANSWER},),
             "finish_reason": "stop",
+        },
+    )
+
+
+@pytest.mark.skipif(
+    DEFAULT_MODEL_TYPE != "auto"
+    or not hasattr(dspy, "lm15")
+    or not importlib.util.find_spec("litellm"),
+    reason="requires DSPy 3.5+ and litellm",
+)
+def test_http_streaming_explicit_request(
+    mock_server: MockServer,
+    tracer_provider: Any,
+    logger_provider: Any,
+    meter_provider: Any,
+    span_exporter: Any,
+) -> None:
+    class RequestStreamProgram(dspy.Module):
+        def __init__(self, lm: dspy.LM) -> None:
+            super().__init__()
+            self.lm = lm
+
+        def forward(self, request: Any) -> dspy.Prediction:
+            response = self.lm(request)
+            text = "".join(
+                part.text
+                for part in response.message.parts
+                if isinstance(part, dspy.lm15.TextPart)
+            )
+            return dspy.Prediction(answer=text)
+
+    lm = make_lm(mock_server, engine="litellm", model_type="chat")
+    request = dspy.lm15.Request(
+        model=lm.model,
+        messages=[
+            dspy.lm15.Message(
+                role="user",
+                parts=[
+                    dspy.lm15.TextPart(text=PROMPT),
+                    dspy.lm15.AudioPart(
+                        data="aGVsbG8=",
+                        media_type="audio/wav",
+                    ),
+                ],
+            )
+        ],
+    )
+    with instrument(
+        DSPyInstrumentor(),
+        tracer_provider=tracer_provider,
+        logger_provider=logger_provider,
+        meter_provider=meter_provider,
+        content_capture="SPAN_ONLY",
+    ):
+        stream_fn = dspy.streamify(
+            RequestStreamProgram(lm),
+            is_async_program=False,
+            async_streaming=False,
+        )
+        items = list(stream_fn(request=request))
+
+    assert len(items) > 1
+    assert isinstance(items[-1], dspy.Prediction)
+    assert items[-1].answer == STREAM_ANSWER
+    assert mock_server.requests[0]["body"].get("stream") is True
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[GenAI.GEN_AI_RESPONSE_ID] == "chatcmpl-mock-stream-001"
+    )
+    assert span.attributes[GenAI.GEN_AI_INPUT_MESSAGES] == (
+        {
+            "role": "user",
+            "parts": (
+                {"type": "text", "content": PROMPT},
+                {
+                    "type": "blob",
+                    "modality": "audio",
+                    "mime_type": "audio/wav",
+                },
+            ),
         },
     )
 

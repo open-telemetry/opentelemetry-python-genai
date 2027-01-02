@@ -1,0 +1,114 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+runner: genai-conformance
+instrumented_library: smolagents
+instrumentation_library: opentelemetry-instrumentation-genai-smolagents
+
+server:
+  run: genai-cassette-server --port ${PORT} --cassettes instrumentation/opentelemetry-instrumentation-genai-smolagents/tests/cassettes
+
+env:
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: SPAN_ONLY
+
+scenarios:
+  agent:
+    run: opentelemetry-instrument python agent.py
+    env: &agent_env
+      OPENAI_API_KEY: dummy
+      OPENAI_BASE_URL: ${MOCK_SERVER_URL}/cassettes/agent_with_image/v1
+    spans: &agent_spans
+      # The model call goes to the OpenAI SDK, whose instrumentation is not
+      # enabled here. Tool calls are not instrumented yet.
+      - match:
+          attributes:
+            gen_ai.operation.name: invoke_agent
+        expect:
+          count: 1
+    metrics: &agent_metrics
+      - gen_ai.invoke_agent.duration
+    events: []
+
+  streamed_agent:
+    run: opentelemetry-instrument python streamed_agent.py
+    env: *agent_env
+    spans: *agent_spans
+    metrics: *agent_metrics
+    events: []
+
+  chat:
+    run: opentelemetry-instrument python chat.py
+    expected_violations: &in_process_gaps
+      # In-process runtimes return only generated text and listen on no socket.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: server.address
+        reason: In-process smolagents model runtimes do not connect to a remote server.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.id
+        reason: In-process smolagents model runtimes do not return a response ID.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.model
+        reason: In-process smolagents model runtimes do not return a resolved response model name.
+      - id: genai_expected_attribute_missing
+        context:
+          operation: chat
+          missing_attribute: gen_ai.response.finish_reasons
+        reason: In-process smolagents model runtimes do not report finish reasons.
+    spans: &chat_spans
+      - match: &chat_match
+          attributes:
+            gen_ai.operation.name: chat
+        expect:
+          count: 1
+    metrics: &chat_metrics
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+    events: &chat_events
+      - gen_ai.client.inference.operation.details
+
+  streamed_chat:
+    run: opentelemetry-instrument python streamed_chat.py
+    expected_violations: *in_process_gaps
+    spans: *chat_spans
+    metrics:
+      - gen_ai.client.inference.duration
+      - gen_ai.client.inference.operation.input_tokens
+      - gen_ai.client.inference.operation.output_tokens
+      - gen_ai.client.inference.usage.input_tokens
+      - gen_ai.client.inference.usage.output_tokens
+      - gen_ai.client.inference.time_to_first_chunk
+      - gen_ai.client.inference.time_per_output_chunk
+    events: *chat_events
+
+  tool_definitions:
+    run: opentelemetry-instrument python tool_definitions.py
+    expected_violations: *in_process_gaps
+    spans:
+      - match: *chat_match
+        expect:
+          count: 1
+          attributes:
+            gen_ai.tool.definitions: {present: true}
+    metrics: *chat_metrics
+    events: *chat_events
+
+  multimodal:
+    run: opentelemetry-instrument python multimodal.py
+    expected_violations: *in_process_gaps
+    spans:
+      - match: *chat_match
+        expect:
+          count: 1
+          attributes:
+            gen_ai.input.messages: {present: true}
+    metrics: *chat_metrics
+    events: *chat_events

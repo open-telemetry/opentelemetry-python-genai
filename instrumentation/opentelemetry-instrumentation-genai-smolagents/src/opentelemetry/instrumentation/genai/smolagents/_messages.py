@@ -33,8 +33,8 @@ from opentelemetry.util.genai.types import (
     Role,
     TextPart,
     ToolDefinition,
-    UriPart,
 )
+from opentelemetry.util.genai.utils import image_from_url
 
 if TYPE_CHECKING:
     from smolagents.agents import MultiStepAgent
@@ -132,7 +132,7 @@ def _image_blob(image: Image | str) -> BlobPart | None:
 
 def _image_part_from_element(
     element: _ContentElement,
-) -> UriPart | BlobPart | None:
+) -> MessagePart | None:
     content_type = element.get("type")
     if content_type == "image_url":
         image_url = element.get("image_url")
@@ -142,7 +142,7 @@ def _image_part_from_element(
             else None
         )
         if isinstance(url, str) and url:
-            return UriPart(mime_type=None, modality=Modality.IMAGE, uri=url)
+            return image_from_url(url)
         return None
     if content_type == "image":
         image = element.get("image")

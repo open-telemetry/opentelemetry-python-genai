@@ -51,6 +51,7 @@ from .test_utils import (
     GetWeatherTool,
     attr,
     data_point_attributes,
+    fake_vllm_modules,
     metrics_by_name,
     mlx_model,
     parse_messages,
@@ -63,6 +64,27 @@ IMAGE_URL = (
     "https://fastly.picsum.photos/id/237/200/300.jpg"
     "?hmac=TmmQSbShHz9CdQm0NkEjx1Dyh_Y984R9LpNrpvH2D_U"
 )
+
+DATA_URL_IMAGE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Where is this?"},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/jpeg;base64,aVZCT1J3MEtHZ28="
+                },
+            },
+        ],
+    }
+]
+
+
+@pytest.fixture
+def fake_vllm() -> Generator[None, None, None]:
+    with fake_vllm_modules():
+        yield
 
 
 def test_transformers_generate_records_the_response(
@@ -134,14 +156,14 @@ def test_transformers_generate_records_the_response(
 def test_other_runtimes_record_the_response(
     instrument_with_content,
     span_exporter,
-    monkeypatch: pytest.MonkeyPatch,
+    fake_vllm,
     runtime: str,
     provider: str,
     request_model: str,
     input_tokens: int,
     output_tokens: int,
 ) -> None:
-    model = mlx_model() if runtime == "mlx" else vllm_model(monkeypatch)
+    model = mlx_model() if runtime == "mlx" else vllm_model()
 
     output = model.generate(messages=MESSAGES)
     assert output.content == "In Paris"
@@ -166,6 +188,63 @@ def test_no_content(instrument_no_content, span_exporter) -> None:
     assert attr(span, GenAI.GEN_AI_OUTPUT_MESSAGES) is None
     # Token usage is metadata, so it survives without the content.
     assert attr(span, GenAI.GEN_AI_USAGE_INPUT_TOKENS) == 3
+
+
+def test_generate_records_a_data_url_image_as_a_blob(
+    instrument_with_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"},
+        {
+            "type": "blob",
+            "mime_type": "image/jpeg",
+            "modality": "image",
+            "content": b"iVBORw0KGgo",
+        },
+    ]
+
+
+def test_generate_drops_a_malformed_data_url_image(
+    instrument_with_content, span_exporter
+) -> None:
+    output = transformers_model().generate(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where is this?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/jpeg;base64,not base64!!!!"
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    assert output.content == "In Paris"
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert span.status.status_code == StatusCode.UNSET
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    assert inputs[0]["parts"] == [
+        {"type": "text", "content": "Where is this?"}
+    ]
+
+
+def test_data_url_image_is_not_recorded_without_content(
+    instrument_no_content, span_exporter
+) -> None:
+    transformers_model().generate(messages=DATA_URL_IMAGE_MESSAGES)
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    assert attr(span, GenAI.GEN_AI_INPUT_MESSAGES) is None
+    assert "aVZCT1J3MEtHZ28=" not in span.to_json()
 
 
 def test_event_only_content_capture(
@@ -516,11 +595,11 @@ def test_max_tokens_covers_both_spellings(
 
 
 def test_output_type_recorded_for_a_structured_request(
-    instrument_with_content, span_exporter, monkeypatch: pytest.MonkeyPatch
+    instrument_with_content, span_exporter, fake_vllm
 ) -> None:
     # VLLMModel is the only instrumented runtime that accepts a
     # response_format; TransformersModel and MLXModel raise before generating.
-    model = vllm_model(monkeypatch)
+    model = vllm_model()
 
     model.generate(
         messages=MESSAGES,
@@ -1004,3 +1083,31 @@ def test_generate_stream_with_tuple_messages(
     assert inputs[0]["parts"] == [
         {"type": "text", "content": "Where is the Louvre?"}
     ]
+
+
+def test_vllm_multimodal_generate_records_image_uri_part(
+    instrument_with_content, span_exporter, fake_vllm
+) -> None:
+    model = vllm_model()
+    model._is_vlm = True
+    model.flatten_messages_as_text = False
+    model.generate(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What breed is this dog?"},
+                    {"type": "image_url", "image_url": {"url": IMAGE_URL}},
+                ],
+            }
+        ]
+    )
+
+    (span,) = spans_by_operation(span_exporter.get_finished_spans(), "chat")
+    inputs = parse_messages(span, GenAI.GEN_AI_INPUT_MESSAGES)
+    parts = [
+        (part["type"], part.get("modality"), part.get("uri"))
+        for message in inputs
+        for part in message["parts"]
+    ]
+    assert ("uri", "image", IMAGE_URL) in parts
