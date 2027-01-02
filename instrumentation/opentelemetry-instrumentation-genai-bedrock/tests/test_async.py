@@ -43,6 +43,9 @@ from .bedrock_bodies import (
     ANTHROPIC_REQUEST,
     LLAMA_MODEL_ID,
     LLAMA_REQUEST,
+    OPENAI_MODEL_ID,
+    OPENAI_TOOL_DEFINITIONS,
+    OPENAI_TOOLS_REQUEST,
     TITAN_MODEL_ID,
     TITAN_REQUEST,
 )
@@ -1736,6 +1739,68 @@ async def test_async_invoke_model_body_read_runs_under_the_span(
     assert seen == [span.context.span_id]
     assert content.seen
     assert set(content.seen) == {span.context.span_id}
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_openai_tool_definitions(
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    with _stub(
+        async_bedrock_client,
+        "invoke_model",
+        {
+            "contentType": "application/json",
+            "body": _streaming_body(b'{"id": "chatcmpl-123"}'),
+        },
+        **invoke_params,
+    ):
+        response = await async_bedrock_client.invoke_model(**invoke_params)
+        await response["body"].read()
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_async_invoke_model_stream_openai_tool_definitions(
+    async_bedrock_client,
+    content_capture,
+    instrument_bedrock,
+    span_exporter,
+) -> None:
+    invoke_params = {"modelId": OPENAI_MODEL_ID, "body": OPENAI_TOOLS_REQUEST}
+    events = [{"chunk": {"bytes": b'{"id": "chatcmpl-123"}'}}]
+    with _stub(
+        async_bedrock_client,
+        "invoke_model_with_response_stream",
+        {"body": _MockAsyncEventStream(events)},
+        **invoke_params,
+    ):
+        response = (
+            await async_bedrock_client.invoke_model_with_response_stream(
+                **invoke_params
+            )
+        )
+        assert [chunk async for chunk in response["body"]] == events
+
+    (span,) = span_exporter.get_finished_spans()
+    if content_capture.name == "SPAN_ONLY":
+        assert (
+            span.attributes[GenAIAttributes.GEN_AI_TOOL_DEFINITIONS]
+            == OPENAI_TOOL_DEFINITIONS
+        )
+    else:
+        assert GenAIAttributes.GEN_AI_TOOL_DEFINITIONS not in span.attributes
 
 
 @pytest.mark.asyncio
