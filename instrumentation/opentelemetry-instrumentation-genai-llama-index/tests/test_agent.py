@@ -24,6 +24,7 @@ from llama_index.core.base.llms.types import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    VideoBlock,
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
@@ -461,8 +462,35 @@ async def test_agent_history_tool_result_keeps_call_id(
                 },
             ),
         ),
+        (
+            [ImageBlock(image=b"fake image", image_mimetype="image/png")],
+            (
+                {
+                    "type": "blob",
+                    "content": b"fake image",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+            ),
+        ),
+        (
+            [
+                VideoBlock(
+                    url="https://example.com/clip.mp4",
+                    video_mimetype="video/mp4",
+                )
+            ],
+            (
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/clip.mp4",
+                    "mime_type": "video/mp4",
+                    "modality": "video",
+                },
+            ),
+        ),
     ],
-    ids=["text", "mixed", "image-only"],
+    ids=["text", "mixed", "image-only", "inline-image", "video"],
 )
 @pytest.mark.asyncio
 async def test_agent_chat_history_tool_result(

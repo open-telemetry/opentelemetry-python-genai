@@ -30,6 +30,7 @@ from llama_index.core.base.llms.types import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    VideoBlock,
 )
 from llama_index.core.instrumentation.span import BaseSpan
 from llama_index.core.instrumentation.span_handlers import BaseSpanHandler
@@ -167,6 +168,16 @@ def _chat_message_parts(message: ChatMessage) -> list[MessagePart]:
             )
             if part is not None:
                 parts.append(part)
+        elif isinstance(block, VideoBlock):
+            part = _media_part(
+                data=block.video,
+                path=block.path,
+                url=block.url,
+                mime_type=block.video_mimetype,
+                modality=Modality.VIDEO,
+            )
+            if part is not None:
+                parts.append(part)
     return parts
 
 
@@ -214,7 +225,7 @@ def _tool_message_parts(message: ChatMessage) -> list[MessagePart]:
     """Convert a tool result message, keeping the ID of the call it answers."""
     call_id = message.additional_kwargs.get("tool_call_id")
     parts = _chat_message_parts(message)
-    response: object = parts or message.content
+    response: str | list[MessagePart] | None = parts or message.content
     if len(parts) == 1 and isinstance(parts[0], TextPart):
         response = parts[0].content
     return [
