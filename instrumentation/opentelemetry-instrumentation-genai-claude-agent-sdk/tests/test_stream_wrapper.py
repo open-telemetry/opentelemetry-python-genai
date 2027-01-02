@@ -887,12 +887,21 @@ def test_caller_exception_inside_aclosing_ends_agent_span(
 
 
 @pytest.mark.parametrize("raise_error", [True, False])
+@pytest.mark.parametrize(
+    ("stop_after", "expected_calls"),
+    [
+        (sdk_types.SystemMessage, 0),
+        (sdk_types.AssistantMessage, 1),
+    ],
+)
 def test_dropped_stream_ends_agent_span_as_abandoned(
     span_exporter,
     metric_reader,
     tracer_provider,
     capture,
     raise_error,
+    stop_after,
+    expected_calls,
 ) -> None:
     tracer = tracer_provider.get_tracer("test")
 
@@ -903,7 +912,7 @@ def test_dropped_stream_ends_agent_span_as_abandoned(
             message = None
             try:
                 async for message in stream:
-                    if isinstance(message, sdk_types.AssistantMessage):
+                    if isinstance(message, stop_after):
                         if raise_error:
                             raise error
                         break
@@ -922,7 +931,11 @@ def test_dropped_stream_ends_agent_span_as_abandoned(
     (agent,) = agent_spans(span_exporter)
     assert agent.status.status_code.name == "ERROR"
     assert agent.attributes["error.type"] == "_OTHER"
-    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
+    _assert_call_counts(
+        metric_reader,
+        inference_calls=expected_calls,
+        tool_calls=expected_calls,
+    )
 
 
 def test_cancellation_marks_agent_span_failed(
@@ -1106,28 +1119,36 @@ def test_call_counts_recorded_on_stream_error(metric_reader, capture) -> None:
     _assert_call_counts(metric_reader, inference_calls=1, tool_calls=1)
 
 
+@pytest.mark.parametrize(
+    "message_ids",
+    [(None,), (None, "msg-2"), ("msg-1", None)],
+)
 def test_call_counts_inference_calls_unset_when_message_id_missing(
-    metric_reader, instrument_claude_agent_sdk
+    metric_reader, instrument_claude_agent_sdk, message_ids
 ) -> None:
-    run_query(
-        [
-            _message(),
+    messages: list[dict[str, Any]] = [_message()]
+    for index, message_id in enumerate(message_ids, start=1):
+        tool_id = f"toolu_{index}"
+        messages.append(
             assistant(
                 [
                     {
                         "type": "tool_use",
-                        "id": "toolu_1",
+                        "id": tool_id,
                         "name": "Read",
-                        "input": {"file_path": "/tmp/a.txt"},
+                        "input": {"file_path": f"/tmp/{index}.txt"},
                     }
                 ],
-                message_id=None,
-            ),
-            result(),
-        ]
-    )
+                message_id=message_id,
+            )
+        )
+        messages.append(tool_result(tool_id))
+    messages.append(result())
+    run_query(messages)
 
-    _assert_call_counts(metric_reader, inference_calls=None, tool_calls=1)
+    _assert_call_counts(
+        metric_reader, inference_calls=None, tool_calls=len(message_ids)
+    )
 
 
 def test_call_counts_inference_calls_unset_without_sdk_message_id_field(
