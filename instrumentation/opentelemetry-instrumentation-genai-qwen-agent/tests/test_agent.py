@@ -583,11 +583,13 @@ def test_agent_run_input_history_records_tool_call_parts(
             function_call=FunctionCall(
                 name="get_weather", arguments='{"city": "Beijing"}'
             ),
+            extra={"function_id": "call_1"},
         ),
         Message(
             role="function",
             name="get_weather",
             content="Sunny, 22 degrees Celsius.",
+            extra={"function_id": "call_1"},
         ),
     ]
 
@@ -605,6 +607,7 @@ def test_agent_run_input_history_records_tool_call_parts(
 
     tool_calls = [part for part in parts if part["type"] == "tool_call"]
     assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "call_1"
     assert tool_calls[0]["name"] == "get_weather"
     assert tool_calls[0]["arguments"] == {"city": "Beijing"}
 
@@ -612,6 +615,7 @@ def test_agent_run_input_history_records_tool_call_parts(
         part for part in parts if part["type"] == "tool_call_response"
     ]
     assert len(tool_call_responses) == 1
+    assert tool_call_responses[0]["id"] == "call_1"
     assert tool_call_responses[0]["response"] == "Sunny, 22 degrees Celsius."
 
 
