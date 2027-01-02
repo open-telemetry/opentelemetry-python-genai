@@ -8,7 +8,7 @@ from __future__ import annotations
 import io
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,6 +33,10 @@ class MockServer:
     base_url: str = ""
     port: int = 0
     requests: list[dict[str, Any]] = field(default_factory=list)
+    on_request: Callable[[dict[str, Any]], None] | None = None
+    response_factory: (
+        Callable[[dict[str, Any]], dict[str, Any] | None] | None
+    ) = None
 
     def __call__(self, environ: dict[str, Any], start_response: Any) -> Any:
         size = int(environ.get("CONTENT_LENGTH") or 0)
@@ -41,7 +45,22 @@ class MockServer:
         path = environ["PATH_INFO"]
         if environ["REQUEST_METHOD"] == "POST":
             body = json.loads(raw)
-            self.requests.append({"path": path, "body": body})
+            record = {"path": path, "body": body}
+            self.requests.append(record)
+            if self.on_request is not None:
+                self.on_request(record)
+            if self.response_factory is not None:
+                custom = self.response_factory(record)
+                if custom is not None:
+                    payload = json.dumps(custom).encode("utf-8")
+                    start_response(
+                        "200 OK",
+                        [
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", str(len(payload))),
+                        ],
+                    )
+                    return [payload]
             if (
                 path == "/v1/responses" or path.endswith("/embeddings")
             ) and "[MOCK_BAD_REQUEST]" in raw.decode("utf-8", errors="ignore"):
