@@ -1821,17 +1821,18 @@ async def test_agent_workflow_does_not_log_context_detach_failures(
     assert len(_spans_named(span_exporter, "invoke_agent worker")) == 1
 
 
-def _tool_then_answer(tool_name: str, value: str):
+def _tool_then_answer(tool_name: str, *values: str):
     def _generate(messages, **kwargs):
-        if any(message.role.value == "tool" for message in messages):
+        turn = sum(message.role.value == "tool" for message in messages)
+        if turn == len(values):
             return ChatMessage(role="assistant", content="done")
         return ChatMessage(
             role="assistant",
             blocks=[
                 ToolCallBlock(
-                    tool_call_id="tool-1",
+                    tool_call_id=f"tool-{turn + 1}",
                     tool_name=tool_name,
-                    tool_kwargs={"value": value},
+                    tool_kwargs={"value": values[turn]},
                 )
             ],
         )
@@ -1887,10 +1888,10 @@ def _answering_llm(content: str = "Done.") -> MockFunctionCallingLLM:
     )
 
 
-def _tool_calling_llm(tool_name: str, value: str) -> MockFunctionCallingLLM:
+def _tool_calling_llm(tool_name: str, *values: str) -> MockFunctionCallingLLM:
     return MockFunctionCallingLLM(
         is_chat_model=True,
-        response_generator=_tool_then_answer(tool_name, value),
+        response_generator=_tool_then_answer(tool_name, *values),
     )
 
 
@@ -1904,16 +1905,27 @@ async def test_agent_records_tool_call_count(
 
     await FunctionAgent(
         name="weather-agent",
-        llm=_tool_calling_llm("weather", "Paris"),
+        llm=_tool_calling_llm("weather", "Paris", "Tokyo"),
         tools=[weather],
         streaming=streaming,
     ).run(user_msg="Weather?")
+    member = FunctionAgent(
+        name="member-agent",
+        description="Reports the weather.",
+        llm=_tool_calling_llm("weather", "Paris", "Tokyo"),
+        tools=[weather],
+        streaming=streaming,
+    )
+    await AgentWorkflow(agents=[member], root_agent="member-agent").run(
+        user_msg="Weather?"
+    )
     await FunctionAgent(
         name="no-tool-agent", llm=_answering_llm(), streaming=streaming
     ).run(user_msg="2 + 2")
 
     assert _agent_tool_call_counts(metric_reader) == {
-        "weather-agent": [1],
+        "weather-agent": [2],
+        "member-agent": [2],
         "no-tool-agent": [0],
     }
 
@@ -2019,7 +2031,9 @@ async def test_agent_step_counts_direct_tool_call(
 
     class _DirectToolAgent(FunctionAgent):
         async def take_step(self, ctx, llm_input, tools, memory):
-            await direct_tool.acall(x="ok")
+            await asyncio.gather(
+                direct_tool.acall(x="a"), direct_tool.acall(x="b")
+            )
             _ToolCallingRetriever().retrieve("query")
             return await super().take_step(ctx, llm_input, tools, memory)
 
@@ -2036,6 +2050,6 @@ async def test_agent_step_counts_direct_tool_call(
     )
     await runner.run(user_msg="Run direct tool")
 
-    assert len(_spans_named(span_exporter, "execute_tool direct_tool")) == 1
-    assert len(_spans_named(span_exporter, "execute_tool inner_tool")) == 2
-    assert _agent_tool_call_counts(metric_reader) == {"direct-tool-agent": [1]}
+    assert len(_spans_named(span_exporter, "execute_tool direct_tool")) == 2
+    assert len(_spans_named(span_exporter, "execute_tool inner_tool")) == 3
+    assert _agent_tool_call_counts(metric_reader) == {"direct-tool-agent": [2]}
