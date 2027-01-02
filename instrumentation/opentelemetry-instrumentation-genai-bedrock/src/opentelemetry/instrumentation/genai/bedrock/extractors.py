@@ -541,6 +541,7 @@ def extract_invoke_model_request(
     # Max tokens
     invocation.max_tokens = _safe_int(
         _first_not_none(
+            body.get("max_completion_tokens"),
             body.get("max_tokens"),
             body.get("max_tokens_to_sample"),
             body.get("max_gen_len"),

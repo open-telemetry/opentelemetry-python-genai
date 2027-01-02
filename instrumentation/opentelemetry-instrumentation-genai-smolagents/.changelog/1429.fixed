@@ -1,0 +1,1 @@
+Record `data:` URL images in message content as blob parts with their MIME type and decoded content.
