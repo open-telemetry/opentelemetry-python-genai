@@ -1162,3 +1162,72 @@ def test_call_counts_inference_calls_unset_without_sdk_message_id_field(
     run_query(single_turn())
 
     _assert_call_counts(metric_reader, inference_calls=None, tool_calls=1)
+
+
+def test_call_counts_skips_synthetic_non_error_message(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "Total cost: $0.00"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id="msg-synthetic",
+            ),
+            result(),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=0, tool_calls=0)
+
+
+def test_call_counts_mixed_real_and_synthetic_messages(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "Notice"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id=None,
+            ),
+            assistant(
+                [{"type": "text", "text": "Hi"}],
+                stop_reason="end_turn",
+                message_id="msg-1",
+            ),
+            assistant(
+                [{"type": "text", "text": "Trailing"}],
+                model="<synthetic>",
+                stop_reason="end_turn",
+                message_id="msg-synthetic",
+            ),
+            result(),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=0)
+
+
+def test_call_counts_counts_synthetic_error_message(
+    metric_reader, instrument_claude_agent_sdk
+) -> None:
+    run_query(
+        [
+            _message(),
+            assistant(
+                [{"type": "text", "text": "API error: rate limited"}],
+                model="<synthetic>",
+                error="rate_limit",
+                stop_reason="end_turn",
+                message_id="msg-err",
+            ),
+            result(is_error=True),
+        ]
+    )
+
+    _assert_call_counts(metric_reader, inference_calls=1, tool_calls=0)

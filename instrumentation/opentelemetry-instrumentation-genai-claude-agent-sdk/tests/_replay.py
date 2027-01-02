@@ -42,6 +42,7 @@ def assistant(
     model: str = "claude-sonnet-4-5",
     stop_reason: str = "tool_use",
     message_id: str | None = "msg",
+    error: str | None = None,
 ) -> dict[str, Any]:
     tokens: dict[str, Any] = {
         "input_tokens": usage[0],
@@ -60,11 +61,14 @@ def assistant(
     }
     if message_id is not None:
         message["id"] = message_id
-    return {
+    payload: dict[str, Any] = {
         "type": "assistant",
         "session_id": session_id,
         "message": message,
     }
+    if error is not None:
+        payload["error"] = error
+    return payload
 
 
 def tool_result(

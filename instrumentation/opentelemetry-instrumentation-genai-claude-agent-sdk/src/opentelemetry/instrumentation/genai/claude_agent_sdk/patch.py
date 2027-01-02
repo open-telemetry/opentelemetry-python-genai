@@ -194,11 +194,16 @@ class ClaudeAgentStreamWrapper(AsyncStreamWrapper[Message]):
             self._set_conversation_id(session_id)
 
     def _handle_assistant(self, chunk: AssistantMessage) -> None:
-        message_id = chunk.message_id if _ASSISTANT_HAS_MESSAGE_ID else None
-        if message_id:
-            self._self_message_ids.add(message_id)
-        else:
-            self._self_missing_message_id = True
+        # Local CLI commands (/cost, etc.) emit synthetic messages without calling the API;
+        # failed API calls also use `<synthetic>` but set `error`.
+        if chunk.model != "<synthetic>" or chunk.error is not None:
+            message_id = (
+                chunk.message_id if _ASSISTANT_HAS_MESSAGE_ID else None
+            )
+            if message_id:
+                self._self_message_ids.add(message_id)
+            else:
+                self._self_missing_message_id = True
         parts: list[MessagePart] = []
         for block in chunk.content:
             if isinstance(block, TextBlock) and block.text:
