@@ -30,6 +30,7 @@ from llama_index.core.base.llms.types import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    VideoBlock,
 )
 from llama_index.core.instrumentation.span import BaseSpan
 from llama_index.core.instrumentation.span_handlers import BaseSpanHandler
@@ -68,6 +69,7 @@ from opentelemetry.util.genai.types import (
     SystemInstructionPart,
     TextPart,
     ToolCallRequestPart,
+    ToolCallResponsePart,
     ToolDefinition,
     UriPart,
 )
@@ -166,6 +168,16 @@ def _chat_message_parts(message: ChatMessage) -> list[MessagePart]:
             )
             if part is not None:
                 parts.append(part)
+        elif isinstance(block, VideoBlock):
+            part = _media_part(
+                data=block.video,
+                path=block.path,
+                url=block.url,
+                mime_type=block.video_mimetype,
+                modality=Modality.VIDEO,
+            )
+            if part is not None:
+                parts.append(part)
     return parts
 
 
@@ -209,11 +221,30 @@ def _audio_mime_type(format_: str | None) -> str | None:
     return guess_type(f"file.{format_}")[0] or f"audio/{format_}"
 
 
+def _tool_message_parts(message: ChatMessage) -> list[MessagePart]:
+    """Convert a tool result message, keeping the ID of the call it answers."""
+    call_id = message.additional_kwargs.get("tool_call_id")
+    parts = _chat_message_parts(message)
+    response: str | list[MessagePart] | None = parts or message.content
+    if len(parts) == 1 and isinstance(parts[0], TextPart):
+        response = parts[0].content
+    return [
+        ToolCallResponsePart(
+            response=response,
+            id=call_id if isinstance(call_id, str) else None,
+        )
+    ]
+
+
 def _input_message(message: ChatMessage) -> InputMessage:
     """Map a LlamaIndex chat message to a semconv input message."""
     return InputMessage(
         role=message.role.value,
-        parts=_chat_message_parts(message),
+        parts=(
+            _tool_message_parts(message)
+            if message.role.value == Role.TOOL.value
+            else _chat_message_parts(message)
+        ),
     )
 
 

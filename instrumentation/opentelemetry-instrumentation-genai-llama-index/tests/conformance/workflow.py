@@ -48,7 +48,28 @@ async def main() -> None:
         agents=[function_agent, react_agent],
         root_agent="function-member",
     )
-    await workflow.run(user_msg="Complete the request")
+    # An earlier turn that called a tool, replayed as history.
+    chat_history = [
+        ChatMessage(role="user", content="What is the weather?"),
+        ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="weather-call",
+                    tool_name="weather",
+                    tool_kwargs={"city": "Paris"},
+                )
+            ],
+        ),
+        ChatMessage(
+            role="tool",
+            content="Sunny in Paris",
+            additional_kwargs={"tool_call_id": "weather-call"},
+        ),
+    ]
+    await workflow.run(
+        user_msg="Complete the request", chat_history=chat_history
+    )
 
 
 asyncio.run(main())

@@ -24,9 +24,11 @@ from llama_index.core.base.llms.types import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    VideoBlock,
 )
 from llama_index.core.instrumentation.span_handlers import SimpleSpanHandler
 from llama_index.core.llms import ChatMessage, MockFunctionCallingLLM
+from llama_index.core.memory import Memory
 from llama_index.core.tools import (
     AsyncBaseTool,
     BaseTool,
@@ -374,6 +376,171 @@ async def test_agent_run_captures_chat_message_input(
             "role": "user",
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_agent_history_tool_result_keeps_call_id(
+    span_exporter, instrument_llama_index_with_content
+) -> None:
+    def echo(value: str) -> str:
+        return value
+
+    def respond(messages, **kwargs):
+        if messages[-1].role.value == "tool":
+            return ChatMessage(role="assistant", content="done")
+        return ChatMessage(
+            role="assistant",
+            blocks=[
+                ToolCallBlock(
+                    tool_call_id="tool-1",
+                    tool_name="echo",
+                    tool_kwargs={"value": "sunny"},
+                )
+            ],
+        )
+
+    agent = FunctionAgent(
+        name="history-agent",
+        tools=[FunctionTool.from_defaults(echo)],
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True, response_generator=respond
+        ),
+        streaming=False,
+    )
+    workflow = AgentWorkflow(agents=[agent])
+    memory = Memory.from_defaults()
+    await workflow.run(user_msg="first turn", memory=memory)
+    span_exporter.clear()
+
+    # The second run replays the first turn, tool result included, from memory.
+    await workflow.run(user_msg="second turn", memory=memory)
+
+    span = _spans_named(span_exporter, "invoke_agent history-agent")[0]
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        message["parts"] for message in messages if message["role"] == "tool"
+    ] == [
+        (
+            {
+                "type": "tool_call_response",
+                "id": "tool-1",
+                "response": "sunny",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocks, response",
+    [
+        ([TextBlock(text="22 degrees")], "22 degrees"),
+        (
+            [
+                TextBlock(text="before"),
+                ImageBlock(url="https://example.com/chart.png"),
+                TextBlock(text="after"),
+            ],
+            (
+                {"type": "text", "content": "before"},
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/chart.png",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+                {"type": "text", "content": "after"},
+            ),
+        ),
+        (
+            [ImageBlock(url="https://example.com/chart.png")],
+            (
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/chart.png",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+            ),
+        ),
+        (
+            [ImageBlock(image=b"fake image", image_mimetype="image/png")],
+            (
+                {
+                    "type": "blob",
+                    "content": b"fake image",
+                    "mime_type": "image/png",
+                    "modality": "image",
+                },
+            ),
+        ),
+        (
+            [
+                VideoBlock(
+                    url="https://example.com/clip.mp4",
+                    video_mimetype="video/mp4",
+                )
+            ],
+            (
+                {
+                    "type": "uri",
+                    "uri": "https://example.com/clip.mp4",
+                    "mime_type": "video/mp4",
+                    "modality": "video",
+                },
+            ),
+        ),
+    ],
+    ids=["text", "mixed", "image-only", "inline-image", "video"],
+)
+@pytest.mark.asyncio
+async def test_agent_chat_history_tool_result(
+    span_exporter, instrument_llama_index_with_content, blocks, response
+) -> None:
+    agent = FunctionAgent(
+        name="history-agent",
+        llm=MockFunctionCallingLLM(
+            is_chat_model=True,
+            response_generator=lambda messages, **kwargs: ChatMessage(
+                role="assistant", content="done"
+            ),
+        ),
+        streaming=False,
+    )
+
+    await agent.run(
+        chat_history=[
+            ChatMessage(role="user", content="Draw a chart"),
+            ChatMessage(
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(
+                        tool_call_id="chart-call",
+                        tool_name="chart",
+                        tool_kwargs={},
+                    )
+                ],
+            ),
+            ChatMessage(
+                role="tool",
+                blocks=blocks,
+                additional_kwargs={"tool_call_id": "chart-call"},
+            ),
+        ]
+    )
+
+    span = _spans_named(span_exporter, "invoke_agent history-agent")[0]
+    messages = span.attributes[GenAIAttributes.GEN_AI_INPUT_MESSAGES]
+    assert [
+        message["parts"] for message in messages if message["role"] == "tool"
+    ] == [
+        (
+            {
+                "type": "tool_call_response",
+                "id": "chart-call",
+                "response": response,
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
