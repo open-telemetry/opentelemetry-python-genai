@@ -4,6 +4,7 @@
 """Metric-recording tests for the Anthropic instrumentation."""
 
 import pytest
+from anthropic.types.beta import BetaUsage
 
 from opentelemetry.semconv._incubating.attributes import (
     gen_ai_attributes as GenAIAttributes,
@@ -83,3 +84,156 @@ async def test_async_messages_streaming_timing_metrics(
                 pass
 
     _assert_streaming_timing_metrics(metric_reader)
+
+
+_COMPACTION_REQUEST = {
+    "model": MODEL,
+    "messages": MESSAGES,
+    "max_tokens": 8192,
+    "betas": ["compact-2026-01-12"],
+    "context_management": {"edits": [{"type": "compact_20260112"}]},
+}
+
+
+def _assert_compaction_usage(span_exporter, metric_reader):
+    (span,) = span_exporter.get_finished_spans()
+    metrics = _metrics_by_name(metric_reader)
+    # Input includes 23k message tokens, 180k compaction tokens and 5k cache tokens.
+    for attribute, suffix, total in (
+        (GenAIAttributes.GEN_AI_USAGE_INPUT_TOKENS, "input_tokens", 208000),
+        (GenAIAttributes.GEN_AI_USAGE_OUTPUT_TOKENS, "output_tokens", 4500),
+        (
+            GenAIAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+            "cache_read.input_tokens",
+            3000,
+        ),
+        (
+            "gen_ai.usage.cache_write.input_tokens",
+            "cache_write.input_tokens",
+            2000,
+        ),
+    ):
+        assert span.attributes[attribute] == total
+        (point,) = metrics[
+            f"gen_ai.client.inference.usage.{suffix}"
+        ].data.data_points
+        assert point.value == total
+
+
+@pytest.mark.skipif(
+    "iterations" not in BetaUsage.__annotations__,
+    reason="SDK does not expose typed beta usage iterations",
+)
+class TestBetaCompaction:
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_create(
+        self,
+        anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+        stream,
+    ):
+        cassette = (
+            "beta_compaction_stream.yaml" if stream else "beta_compaction.yaml"
+        )
+        with vcr.use_cassette(cassette):
+            response = anthropic_client.beta.messages.create(
+                stream=stream, **_COMPACTION_REQUEST
+            )
+            if stream:
+                with response:
+                    for _ in response:
+                        pass
+        _assert_compaction_usage(span_exporter, metric_reader)
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_async_create(
+        self,
+        async_anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+        stream,
+    ):
+        cassette = (
+            "beta_compaction_stream.yaml" if stream else "beta_compaction.yaml"
+        )
+        with vcr.use_cassette(cassette):
+            response = await async_anthropic_client.beta.messages.create(
+                stream=stream, **_COMPACTION_REQUEST
+            )
+            if stream:
+                async with response:
+                    async for _ in response:
+                        pass
+        _assert_compaction_usage(span_exporter, metric_reader)
+
+    def test_stream(
+        self,
+        anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+    ):
+        with vcr.use_cassette("beta_compaction_stream.yaml"):
+            with anthropic_client.beta.messages.stream(
+                **_COMPACTION_REQUEST
+            ) as stream:
+                stream.get_final_message()
+        _assert_compaction_usage(span_exporter, metric_reader)
+
+    @pytest.mark.asyncio()
+    async def test_async_stream(
+        self,
+        async_anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+    ):
+        with vcr.use_cassette("beta_compaction_stream.yaml"):
+            async with async_anthropic_client.beta.messages.stream(
+                **_COMPACTION_REQUEST
+            ) as stream:
+                await stream.get_final_message()
+        _assert_compaction_usage(span_exporter, metric_reader)
+
+    def test_repeated_usage_before_read_error(
+        self,
+        anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+        monkeypatch,
+    ):
+        def interrupt(events):
+            for event in events:
+                yield event
+                if event.type == "message_delta":
+                    # A cumulative usage update can be repeated before message_stop.
+                    yield event
+                    raise ConnectionError("reset after usage")
+
+        with vcr.use_cassette("beta_compaction_stream.yaml"):
+            with anthropic_client.beta.messages.create(
+                stream=True, **_COMPACTION_REQUEST
+            ) as stream:
+                with monkeypatch.context() as patch:
+                    patch.setattr(stream, "stream", interrupt(stream.stream))
+                    with pytest.raises(
+                        ConnectionError, match="reset after usage"
+                    ):
+                        for _ in stream:
+                            pass
+
+        _assert_compaction_usage(span_exporter, metric_reader)
+        assert (
+            span_exporter.get_finished_spans()[0].attributes["error.type"]
+            == "ConnectionError"
+        )
