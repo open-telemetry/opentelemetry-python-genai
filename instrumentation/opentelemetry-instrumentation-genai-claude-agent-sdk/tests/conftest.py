@@ -39,3 +39,19 @@ def uninstrument_claude_agent_sdk():
     )
 
     ClaudeAgentSDKInstrumentor().uninstrument()
+
+
+@pytest.fixture(params=["NO_CONTENT", "SPAN_ONLY"])
+def capture(request, tracer_provider, monkeypatch):
+    monkeypatch.setenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", request.param
+    )
+    # pylint: disable=import-outside-toplevel
+    from opentelemetry.instrumentation.genai.claude_agent_sdk import (
+        ClaudeAgentSDKInstrumentor,
+    )
+
+    instrumentor = ClaudeAgentSDKInstrumentor()
+    instrumentor.instrument(tracer_provider=tracer_provider)
+    yield request.param != "NO_CONTENT"
+    instrumentor.uninstrument()

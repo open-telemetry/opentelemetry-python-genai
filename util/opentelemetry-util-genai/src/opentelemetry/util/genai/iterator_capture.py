@@ -6,7 +6,16 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    MutableMapping,
+    Sequence,
+)
+from functools import wraps
 from io import IOBase
 from typing import TYPE_CHECKING, TypeVar, cast
 
@@ -46,6 +55,14 @@ class _Node:
             return _Node(value)
         if isinstance(value, Iterator):
             return _IteratorNode(cast("Iterator[object]", value), depth)
+        if isinstance(value, AsyncIterator):
+            return _AsyncIteratorNode(
+                cast("AsyncIterator[object]", value), depth
+            )
+        if isinstance(value, AsyncIterable):
+            return _AsyncIterableNode(
+                cast("AsyncIterable[object]", value), depth
+            )
         if type(value) not in (dict, list, tuple):
             return _Node(value)
         value_id = id(value)
@@ -125,14 +142,15 @@ class _Node:
         return self.wrapped
 
 
-class _IteratorNode(_Node):
-    def __init__(self, iterator: Iterator[object], depth: int) -> None:
+class _ConsumedNode(_Node):
+    """Base for nodes that record the values an iterator yields."""
+
+    def __init__(self, iterator: object, depth: int) -> None:
         super().__init__(iterator)
         self.depth: int = depth
         self.items: list[_Node] = []
         self.started: bool = False
         self.exhausted: bool = False
-        self.wrapped = _RecordingIterator(iterator, self)
 
     @property
     def complete(self) -> bool:
@@ -142,6 +160,12 @@ class _IteratorNode(_Node):
         if not self.started:
             return unconsumed
         return [item.snapshot(unconsumed) for item in self.items]
+
+
+class _IteratorNode(_ConsumedNode):
+    def __init__(self, iterator: Iterator[object], depth: int) -> None:
+        super().__init__(iterator, depth)
+        self.wrapped = _RecordingIterator(iterator, self)
 
 
 class _RecordingIterator(_ObjectProxy):
@@ -187,13 +211,131 @@ class _RecordingIterator(_ObjectProxy):
         return captured.wrapped
 
 
+class _AsyncIteratorNode(_ConsumedNode):
+    def __init__(self, iterator: AsyncIterator[object], depth: int) -> None:
+        super().__init__(iterator, depth)
+        self.source: AsyncIterator[object] = iterator
+        self.wrapped = _RecordingAsyncIterator(iterator, self)
+
+
+class _RecordingAsyncIterator(_ObjectProxy):
+    _self_node: _AsyncIteratorNode
+
+    def __init__(
+        self, iterator: AsyncIterator[object], node: _AsyncIteratorNode
+    ) -> None:
+        super().__init__(iterator)
+        self._self_node = node
+
+    def __aiter__(self) -> _RecordingAsyncIterator:
+        # The source may set itself up here, or hand out another iterator.
+        source = cast("AsyncIterator[object]", self.__wrapped__)
+        iterator = aiter(source)
+        if iterator is source:
+            return self
+        return _RecordingAsyncIterator(iterator, self._self_node)
+
+    async def __anext__(self) -> object:
+        iterator = cast("AsyncIterator[object]", self.__wrapped__)
+        return await self._self_advance(lambda: anext(iterator))
+
+    if TYPE_CHECKING:
+        # Declared for type checkers only. Defining them for real would make
+        # every wrapped iterator advertise names that plain ones lack, and
+        # callers that pick a generator path from ``hasattr`` would then fail.
+        async def asend(self, value: object) -> object: ...
+
+        async def athrow(self, *args: object) -> object: ...
+
+    else:
+
+        def __getattr__(self, name: str) -> object:
+            # Forwards like ``wrapt.ObjectProxy.__getattr__``, except for the
+            # generator methods: those are served here, and only when the
+            # wrapped iterator has them, so a send or a throw is recorded too.
+            method = getattr(
+                object.__getattribute__(self, "__wrapped__"), name
+            )
+            if name not in ("asend", "athrow"):
+                return method
+
+            @wraps(method)
+            async def advance(*args: object, **kwargs: object) -> object:
+                return await self._self_advance(
+                    lambda: method(*args, **kwargs)
+                )
+
+            return advance
+
+    async def _self_advance(
+        self, advance: Callable[[], Awaitable[object]]
+    ) -> object:
+        node = self._self_node
+        node.started = True
+        try:
+            item = await advance()
+        except StopAsyncIteration:
+            node.exhausted = True
+            raise
+        # Snapshot before the next advance, for the same reason as the
+        # synchronous wrapper: a generator can yield the same dict twice.
+        captured = _Node.capture(item, set(), node.depth + 1)
+        node.items.append(captured)
+        return captured.wrapped
+
+
+class _AsyncIterableNode(_Node):
+    def __init__(self, iterable: AsyncIterable[object], depth: int) -> None:
+        super().__init__(iterable)
+        self.depth: int = depth
+        self.source: AsyncIterable[object] = iterable
+        self.iterator: _AsyncIteratorNode | None = None
+        self.wrapped = _RecordingAsyncIterable(iterable, self)
+
+    @property
+    def complete(self) -> bool:
+        return self.iterator is not None and self.iterator.complete
+
+    def snapshot(self, unconsumed: object) -> object:
+        if self.iterator is None:
+            return unconsumed
+        return self.iterator.snapshot(unconsumed)
+
+    def iterate(self) -> _RecordingAsyncIterator:
+        """Wrap the iterator the iterable hands out, once per iteration."""
+        # A fresh node per iterator: re-iterables keep yielding after one pass,
+        # and the last pass is the one the snapshot reports. A source that
+        # returns the same iterator again resumes it, so its node is kept.
+        iterator = aiter(self.source)
+        if self.iterator is None or self.iterator.source is not iterator:
+            self.iterator = _AsyncIteratorNode(iterator, self.depth)
+        return cast("_RecordingAsyncIterator", self.iterator.wrapped)
+
+
+class _RecordingAsyncIterable(_ObjectProxy):
+    _self_node: _AsyncIterableNode
+
+    def __init__(
+        self, iterable: AsyncIterable[object], node: _AsyncIterableNode
+    ) -> None:
+        super().__init__(iterable)
+        self._self_node = node
+
+    def __aiter__(self) -> _RecordingAsyncIterator:
+        # ``__aiter__`` is only called when the SDK starts reading, so nothing
+        # is pulled before that. No ``__anext__`` here: adding one would make
+        # the proxy look like an iterator its wrapped object is not.
+        return self._self_node.iterate()
+
+
 class IteratorCapture:
     """Capture input iterators as the SDK consumes them.
 
-    Wrap synchronous iterators in the input, including those
-    nested in built-in dicts, lists, and tuples. Copy containers that need
-    wrappers; leave the originals, files, and other objects untouched.
-    Store consumed values in memory, copying each yielded container.
+    Wrap iterators and async iterables in the input, synchronous or not,
+    including those nested in built-in dicts, lists, and tuples. Copy
+    containers that need wrappers; leave the originals, files, and other
+    objects untouched. Store consumed values in memory, copying each yielded
+    container.
 
     Read ``snapshot()`` or ``extract()`` after the SDK call, including on
     failure. Iterator exceptions propagate unchanged. Disabled captures pass
