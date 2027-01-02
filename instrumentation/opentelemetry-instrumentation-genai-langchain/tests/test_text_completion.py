@@ -12,8 +12,10 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.fake import FakeListLLM
 from langchain_core.language_models.llms import LLM, BaseLLM
 from langchain_core.outputs import Generation, GenerationChunk, LLMResult
+from langchain_core.prompts import PromptTemplate
 from langchain_openai import OpenAI
 from openai import AuthenticationError
+from tests._api import finished_span
 from tests.conformance.text_completion import completion_llm
 
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -308,16 +310,24 @@ def test_text_completion_with_error(
     vcr,
     asynchronous: bool,
 ):
+    prompt = PromptTemplate.from_template(
+        "{question}", name="capital", metadata={"prompt_version": "v1"}
+    )
+    chain = prompt | openai_llm
     with vcr.use_cassette("test_text_completion_with_error.yaml"):
         with pytest.raises(AuthenticationError):
             if asynchronous:
-                asyncio.run(openai_llm.ainvoke(_QUESTION))
+                asyncio.run(chain.ainvoke(_QUESTION))
             else:
-                openai_llm.invoke(_QUESTION)
+                chain.invoke(_QUESTION)
 
-    span = _completion_span(span_exporter)
+    span = finished_span(
+        span_exporter, "text_completion gpt-3.5-turbo-instruct"
+    )
     _assert_request_attributes(span)
     attributes = span.attributes
+    assert attributes[gen_ai_attributes.GEN_AI_PROMPT_NAME] == "capital"
+    assert attributes["gen_ai.prompt.version"] == "v1"
     assert (
         attributes[error_attributes.ERROR_TYPE] == "openai.AuthenticationError"
     )

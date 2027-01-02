@@ -3,7 +3,9 @@
 
 import sys
 
+from langchain_core.callbacks.manager import trace_as_chain_group
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 
 stream = "--stream" in sys.argv
@@ -24,6 +26,12 @@ messages = [
     HumanMessage(content="What is the capital of France?"),
 ]
 if stream:
-    list(llm.stream(messages))
+    template = ChatPromptTemplate(
+        messages, name="capital_chat", metadata={"prompt_version": "v1"}
+    )
+    with trace_as_chain_group("chat") as callbacks:
+        config = {"callbacks": callbacks}
+        value = template.invoke({}, config)
+        list(llm.stream(value, config))
 else:
     llm.invoke(messages)

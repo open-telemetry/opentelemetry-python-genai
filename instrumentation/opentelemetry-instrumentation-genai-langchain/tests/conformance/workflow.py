@@ -4,6 +4,7 @@
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -38,14 +39,17 @@ def researcher(state: GraphState) -> dict:
 
 
 def summariser(state: GraphState) -> dict:
-    response = llm.invoke(
+    prompt = ChatPromptTemplate(
         [
             SystemMessage(
                 content="You are an expert summariser. Condense the text below into one clear sentence."
             ),
-            HumanMessage(content=state["research"]),
-        ]
+            ("human", "{research}"),
+        ],
+        name="summary",
+        metadata={"prompt_version": "v1"},
     )
+    response = (prompt | llm).invoke({"research": state["research"]})
     return {"messages": [response]}
 
 

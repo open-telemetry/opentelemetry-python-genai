@@ -108,6 +108,16 @@ def _string_sequence(value: object) -> list[str]:
     ]
 
 
+def _prompt_version(metadata: Mapping[str, object]) -> str | None:
+    version = metadata.get("prompt_version")
+    if isinstance(version, str) and version:
+        return version
+    if isinstance(version, int) and not isinstance(version, bool):
+        return str(version)
+    hub_hash = metadata.get("lc_hub_commit_hash")
+    return hub_hash if isinstance(hub_hash, str) and hub_hash else None
+
+
 def _extract_prompt_context(
     runnable: Mapping[str, Any],
     inputs: object,
@@ -125,7 +135,8 @@ def _extract_prompt_context(
     else:
         template_kwargs = cast(Mapping[str, object], raw_template_kwargs)
 
-    name = (metadata or {}).get("prompt_name")
+    metadata = metadata or {}
+    name = metadata.get("prompt_name")
     if not isinstance(name, str):
         name = template_kwargs.get("name")
     if not isinstance(name, str):
@@ -137,8 +148,9 @@ def _extract_prompt_context(
             else None
         )
 
+    version = _prompt_version(metadata) if name else None
     if not capture_variables:
-        return _PromptContext(name=name, variables={})
+        return _PromptContext(name=name, variables={}, version=version)
 
     required_variables = _string_sequence(
         template_kwargs.get("input_variables")
@@ -186,7 +198,9 @@ def _extract_prompt_context(
                 continue
             effective_variables[key] = value
 
-    return _PromptContext(name=name, variables=effective_variables)
+    return _PromptContext(
+        name=name, variables=effective_variables, version=version
+    )
 
 
 def _service_tier(source: Mapping[str, Any] | None) -> str | None:
@@ -809,6 +823,7 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         )
         if prompt_context is not None:
             llm_invocation.prompt_name = prompt_context.name
+            llm_invocation.prompt_version = prompt_context.version
             llm_invocation.prompt_variables = prompt_context.variables
         llm_invocation.top_p = top_p
         llm_invocation.top_k = top_k

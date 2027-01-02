@@ -16,6 +16,7 @@ import httpx
 import langchain.agents
 import pytest
 from langchain_core.documents import Document
+from langchain_core.language_models.fake import FakeListLLM
 from langchain_core.language_models.fake_chat_models import (
     FakeListChatModel,
     FakeListChatModelError,
@@ -40,7 +41,7 @@ from langchain_core.outputs import (
     ChatGenerationChunk,
     LLMResult,
 )
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.runnables import (
     RunnableConfig,
     RunnableLambda,
@@ -308,6 +309,61 @@ class TestExtractPromptContext:
             )
             is None
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("name", "metadata", "expected_version"),
+    [
+        ("greet", {"prompt_version": "v2", "lc_hub_commit_hash": "abc"}, "v2"),
+        ("greet", {"prompt_version": 0}, "0"),
+        ("greet", {"lc_hub_commit_hash": "abc"}, "abc"),
+        ("greet", {"prompt_version": "", "lc_hub_commit_hash": "abc"}, "abc"),
+        ("greet", {"prompt_version": True}, None),
+        ("greet", {"lc_hub_commit_hash": 123}, None),
+        ("greet", {}, None),
+        (None, {"prompt_version": "v2"}, None),
+    ],
+)
+async def test_chat_prompt_version(
+    asynchronous: bool,
+    name: str | None,
+    metadata: dict[str, object],
+    expected_version: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    prompt = ChatPromptTemplate(
+        [("human", "Hello {name}")], name=name, metadata=metadata
+    )
+    model = FakeChatModel(responses=[AIMessage(content="Hello Ada")])
+    await invoke(prompt | model, {"name": "Ada"}, asynchronous)
+
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get(GenAI.GEN_AI_PROMPT_NAME) == name
+    assert attrs.get("gen_ai.prompt.version") == expected_version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_text_completion_prompt_version(
+    asynchronous: bool,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    prompt = PromptTemplate.from_template("Hello {name}")
+    chain = prompt | FakeListLLM(responses=["Hello Ada"])
+    await invoke(
+        chain,
+        {"name": "Ada"},
+        asynchronous,
+        config={"metadata": {"prompt_name": "greet", "prompt_version": 3}},
+    )
+
+    attrs = finished_span(span_exporter, "text_completion").attributes
+    assert attrs[GenAI.GEN_AI_PROMPT_NAME] == "greet"
+    assert attrs["gen_ai.prompt.version"] == "3"
 
 
 @pytest.mark.asyncio
@@ -1728,19 +1784,25 @@ async def test_chat_error(
         error=None if streaming else error,
         stream_error=error if streaming else None,
     )
+    prompt = PromptTemplate.from_template(
+        "{message}", name="greet", metadata={"prompt_version": "v2"}
+    )
+    chain = prompt | model
     with pytest.raises(ConnectionError) as raised:
         if streaming:
             if asynchronous:
-                async for _ in model.astream("Hello"):
+                async for _ in chain.astream("Hello"):
                     pass
             else:
-                list(model.stream("Hello"))
+                list(chain.stream("Hello"))
         else:
-            await invoke(model, "Hello", asynchronous)
+            await invoke(chain, "Hello", asynchronous)
     assert raised.value is error
     span = finished_span(span_exporter, "chat test-model")
     assert span.status.status_code == StatusCode.ERROR
     assert span.attributes[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert span.attributes[GenAI.GEN_AI_PROMPT_NAME] == "greet"
+    assert span.attributes["gen_ai.prompt.version"] == "v2"
 
 
 @pytest.mark.asyncio

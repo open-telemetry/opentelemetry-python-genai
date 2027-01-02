@@ -3,6 +3,8 @@
 
 import sys
 
+from langchain_core.callbacks.manager import trace_as_chain_group
+from langchain_core.prompts import PromptTemplate
 from langchain_openai import OpenAI
 
 
@@ -27,6 +29,12 @@ if __name__ == "__main__":
     llm = completion_llm()
     prompt = "What is the capital of France?"
     if "--stream" in sys.argv:
-        list(llm.stream(prompt))
+        template = PromptTemplate.from_template(
+            prompt, name="capital_text", metadata={"prompt_version": "v2"}
+        )
+        with trace_as_chain_group("completion") as callbacks:
+            config = {"callbacks": callbacks}
+            value = template.invoke({}, config)
+            list(llm.stream(value, config))
     else:
         llm.invoke(prompt)
