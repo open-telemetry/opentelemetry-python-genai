@@ -192,3 +192,38 @@ class TestBetaCompaction:
             ) as stream:
                 await stream.get_final_message()
         _assert_compaction_usage(span_exporter, metric_reader)
+
+    def test_repeated_usage_before_read_error(
+        self,
+        anthropic_client,
+        instrument_no_content,
+        span_exporter,
+        metric_reader,
+        vcr,
+        monkeypatch,
+    ):
+        def interrupt(events):
+            for event in events:
+                yield event
+                if event.type == "message_delta":
+                    # A cumulative usage update can be repeated before message_stop.
+                    yield event
+                    raise ConnectionError("reset after usage")
+
+        with vcr.use_cassette("beta_compaction_stream.yaml"):
+            with anthropic_client.beta.messages.create(
+                stream=True, **_COMPACTION_REQUEST
+            ) as stream:
+                with monkeypatch.context() as patch:
+                    patch.setattr(stream, "stream", interrupt(stream.stream))
+                    with pytest.raises(
+                        ConnectionError, match="reset after usage"
+                    ):
+                        for _ in stream:
+                            pass
+
+        _assert_compaction_usage(span_exporter, metric_reader)
+        assert (
+            span_exporter.get_finished_spans()[0].attributes["error.type"]
+            == "ConnectionError"
+        )
