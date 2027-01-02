@@ -47,6 +47,7 @@ from langchain_core.runnables import (
     RunnableParallel,
 )
 from langchain_openai import ChatOpenAI
+from openai import BadRequestError
 from tests._api import (
     FakeChatModel,
     FakeRetriever,
@@ -1691,7 +1692,7 @@ async def test_streamed_chat_response(
                 generation_info={"finish_reason": "stop", **generation_info},
             )
         ],
-    )
+    ).bind(response_format={"type": "json_object"})
     chunks = (
         [chunk async for chunk in model.astream("Hello")]
         if asynchronous
@@ -1699,6 +1700,7 @@ async def test_streamed_chat_response(
     )
     assert "".join(str(chunk.content) for chunk in chunks) == "hello"
     attrs = finished_chat(span_exporter).attributes
+    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == "json"
     assert attrs.get(GenAI.GEN_AI_RESPONSE_MODEL) == expected_model
     if expected_id is None:
         assert GenAI.GEN_AI_RESPONSE_ID not in attrs
@@ -1780,6 +1782,124 @@ async def test_chat_request_service_tier(
     await invoke(model.bind(**bound), "Hello", False)
     attrs = finished_chat(span_exporter).attributes
     assert attrs.get("gen_ai.request.service_tier") == expected
+
+
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        ({"response_format": {"type": "json_object"}}, "json"),
+        (
+            {
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "result",
+                        "schema": {"type": "object"},
+                    },
+                }
+            },
+            "json",
+        ),
+        ({"response_format": {"type": "text"}}, "text"),
+        ({"extra_body": {"response_format": {"type": "json_object"}}}, "json"),
+        ({"text": {"format": {"type": "json_object"}}}, "json"),
+        (
+            {
+                "response_format": {"type": "json_object"},
+                "text": {"format": {"type": "text"}},
+            },
+            "json",
+        ),
+        (
+            {
+                "text": {"format": {"type": "json_object"}},
+                "extra_body": {"text": {"verbosity": "low"}},
+            },
+            None,
+        ),
+        ({}, None),
+    ],
+)
+def test_chat_output_type(
+    bound: dict[str, object],
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="{}")])
+    model.bind(**bound).invoke("Return JSON")
+    attrs = finished_chat(span_exporter).attributes
+    assert attrs.get(GenAI.GEN_AI_OUTPUT_TYPE) == expected
+
+
+def test_chat_completions_output_type_override(
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        assert json.loads(request.content)["response_format"] == {
+            "type": "text"
+        }
+        message = {"role": "assistant", "content": "Paris"}
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [
+                    {"index": 0, "message": message, "finish_reason": "stop"}
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(
+            model="test-model", api_key="test", http_client=client
+        )
+        model.invoke(
+            "Return JSON",
+            response_format={"type": "json_object"},
+            extra_body={"response_format": {"type": "text"}},
+        )
+    assert (
+        finished_chat(span_exporter).attributes[GenAI.GEN_AI_OUTPUT_TYPE]
+        == "text"
+    )
+
+
+@pytest.mark.skipif(
+    "use_responses_api" not in ChatOpenAI.model_fields,
+    reason="Requires Responses API support",
+)
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [({"format": {"type": "text"}}, "text"), (None, None)],
+)
+def test_responses_output_type_override(
+    text: dict[str, object] | None,
+    expected: str | None,
+    span_exporter: InMemorySpanExporter,
+    instrument_langchain: None,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        assert json.loads(request.content)["text"] == text
+        return httpx.Response(
+            400, json={"error": {"message": "invalid request"}}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        # ChatOpenAI routes this model to Responses when tools are present.
+        model = ChatOpenAI(model="gpt-6", api_key="test", http_client=client)
+        with pytest.raises(BadRequestError):
+            model.invoke(
+                "Return JSON",
+                tools=[{"type": "function", "function": {"name": "lookup"}}],
+                response_format={"type": "json_object"},
+                extra_body={"text": text},
+            )
+    attrs = finished_span(span_exporter, "chat gpt-6").attributes
+    assert attrs.get(GenAI.GEN_AI_OUTPUT_TYPE) == expected
 
 
 @pytest.mark.asyncio
@@ -1923,7 +2043,7 @@ async def test_stream_error_records_partial_response(
             ChatGenerationChunk(message=AIMessageChunk(content="there")),
         ],
         stream_error=error,
-    )
+    ).bind(response_format={"type": "json_object"})
     with pytest.raises(ConnectionError) as raised:
         if asynchronous:
             async for _ in model.astream("Hello"):
@@ -1936,6 +2056,7 @@ async def test_stream_error_records_partial_response(
     assert span.status.status_code == StatusCode.ERROR
     attrs = span.attributes
     assert attrs[error_attributes.ERROR_TYPE] == "ConnectionError"
+    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == "json"
     assert attrs["gen_ai.response.service_tier"] == "default"
     assert attrs[GenAI.GEN_AI_RESPONSE_MODEL] == "served-model"
     assert attrs[GenAI.GEN_AI_RESPONSE_ID] == "resp_123"
@@ -1966,21 +2087,23 @@ async def test_stream_close_records_interrupted_finish_reason(
             ChatGenerationChunk(message=AIMessageChunk(content="!")),
         ],
     )
+    response_format = {"type": "json_object"}
     # langchain-core < 1 adds a chunk to the partial result only once the
     # next one is requested.
     if asynchronous:
-        stream = model.astream("Hello")
+        stream = model.astream("Hello", response_format=response_format)
         await anext(stream)
         await anext(stream)
         await stream.aclose()
     else:
-        stream = model.stream("Hello")
+        stream = model.stream("Hello", response_format=response_format)
         next(stream)
         next(stream)
         stream.close()
 
     attrs = finished_span(span_exporter, "chat test-model").attributes
     assert attrs[GenAI.GEN_AI_RESPONSE_FINISH_REASONS] == ("interrupted",)
+    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == "json"
 
 
 @pytest.mark.asyncio
