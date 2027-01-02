@@ -199,21 +199,17 @@ def _service_tier(source: Mapping[str, Any] | None) -> str | None:
 
 
 def _request_output_type(params: Mapping[str, object]) -> str | None:
+    # The SDK applies extra_body last, replacing the entire text object on Responses.
+    extra_body = params.get("extra_body")
+    if isinstance(extra_body, Mapping) and (
+        "text" in extra_body or "response_format" in extra_body
+    ):
+        params = cast(Mapping[str, object], extra_body)
+
     response_format = params.get("response_format")
     text = params.get("text")
     if response_format is None and isinstance(text, Mapping):
         response_format = cast(Mapping[str, object], text).get("format")
-
-    # The OpenAI SDK merges extra_body after LangChain translates response_format
-    # to text.format for Responses, replacing the entire text object.
-    extra_body = params.get("extra_body")
-    if isinstance(extra_body, Mapping):
-        overrides = cast(Mapping[str, object], extra_body)
-        text = overrides.get("text")
-        if isinstance(text, Mapping):
-            response_format = cast(Mapping[str, object], text).get("format")
-        elif "response_format" in overrides:
-            response_format = overrides["response_format"]
 
     match response_format:
         case {"type": "text"}:

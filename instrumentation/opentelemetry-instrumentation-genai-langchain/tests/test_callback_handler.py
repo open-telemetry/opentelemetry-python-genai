@@ -1871,15 +1871,19 @@ def test_chat_completions_output_type_override(
     "use_responses_api" not in ChatOpenAI.model_fields,
     reason="Requires Responses API support",
 )
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [({"format": {"type": "text"}}, "text"), (None, None)],
+)
 def test_responses_output_type_override(
+    text: dict[str, object] | None,
+    expected: str | None,
     span_exporter: InMemorySpanExporter,
     instrument_langchain: None,
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/responses"
-        assert json.loads(request.content)["text"]["format"] == {
-            "type": "text"
-        }
+        assert json.loads(request.content)["text"] == text
         return httpx.Response(
             400, json={"error": {"message": "invalid request"}}
         )
@@ -1892,10 +1896,10 @@ def test_responses_output_type_override(
                 "Return JSON",
                 tools=[{"type": "function", "function": {"name": "lookup"}}],
                 response_format={"type": "json_object"},
-                extra_body={"text": {"format": {"type": "text"}}},
+                extra_body={"text": text},
             )
     attrs = finished_span(span_exporter, "chat gpt-6").attributes
-    assert attrs[GenAI.GEN_AI_OUTPUT_TYPE] == "text"
+    assert attrs.get(GenAI.GEN_AI_OUTPUT_TYPE) == expected
 
 
 @pytest.mark.asyncio
