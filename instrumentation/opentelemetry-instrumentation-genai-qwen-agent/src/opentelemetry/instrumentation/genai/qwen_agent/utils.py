@@ -156,16 +156,13 @@ def _function_call_part(
     )
 
 
-def _tool_call_response_id(msg: Any) -> str:
+def _tool_call_response_id(msg: QwenMessage) -> str | None:
     """Extract a tool call id for a function/tool role message."""
-    tool_call_id = _field_value(msg, "id") or ""
-    if not tool_call_id:
-        extra = _field_value(msg, "extra")
-        if extra is not None:
-            tool_call_id = _field_value(extra, "function_id") or ""
-    if not tool_call_id:
-        tool_call_id = _field_value(msg, "name") or ""
-    return tool_call_id
+    return (
+        _field_value(msg, "id")
+        or _field_value(_field_value(msg, "extra"), "function_id")
+        or None
+    )
 
 
 def convert_to_input_messages(

@@ -619,6 +619,25 @@ def test_agent_run_input_history_records_tool_call_parts(
     assert tool_call_responses[0]["response"] == "Sunny, 22 degrees Celsius."
 
 
+def test_convert_to_input_messages_without_function_id():
+    """Older qwen-agent versions set no ``function_id``; the tool name is not
+    recorded in its place."""
+    result = convert_to_input_messages(
+        [
+            Message(
+                role="assistant",
+                content="",
+                function_call=FunctionCall(name="get_weather", arguments="{}"),
+            ),
+            Message(role="function", name="get_weather", content="Sunny"),
+        ]
+    )
+
+    assert result[0].parts[0].id is None
+    assert result[1].parts[0].id is None
+    assert result[1].parts[0].response == "Sunny"
+
+
 def test_nested_agent_runs_produce_nested_spans(
     span_exporter, instrument_no_content
 ):
