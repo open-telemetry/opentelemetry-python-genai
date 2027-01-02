@@ -619,23 +619,41 @@ def test_agent_run_input_history_records_tool_call_parts(
     assert tool_call_responses[0]["response"] == "Sunny, 22 degrees Celsius."
 
 
-def test_convert_to_input_messages_without_function_id():
+def test_agent_run_records_no_tool_call_id_without_function_id(
+    span_exporter, instrument_with_content
+):
     """Older qwen-agent versions set no ``function_id``; the tool name is not
     recorded in its place."""
-    result = convert_to_input_messages(
-        [
-            Message(
-                role="assistant",
-                content="",
-                function_call=FunctionCall(name="get_weather", arguments="{}"),
+    agent = _StubAgent.create(name="NoToolIdBot", llm=_StubLLM())
+    history = [
+        Message(
+            role="assistant",
+            content="",
+            function_call=FunctionCall(
+                name="get_weather", arguments='{"city": "Beijing"}'
             ),
-            Message(role="function", name="get_weather", content="Sunny"),
-        ]
-    )
+        ),
+        Message(role="function", name="get_weather", content="Sunny"),
+    ]
 
-    assert result[0].parts[0].id is None
-    assert result[1].parts[0].id is None
-    assert result[1].parts[0].response == "Sunny"
+    def fake_run(messages, **kwargs):
+        yield [Message(role="assistant", content="It is sunny.")]
+
+    with patch.object(_StubAgent, "_run", side_effect=fake_run):
+        list(agent.run(history))
+
+    (agent_span,) = _spans_named(span_exporter, "invoke_agent NoToolIdBot")
+    input_messages = agent_span.attributes[
+        GenAIAttributes.GEN_AI_INPUT_MESSAGES
+    ]
+    assert [dict(m["parts"][0]) for m in input_messages] == [
+        {
+            "arguments": {"city": "Beijing"},
+            "name": "get_weather",
+            "type": "tool_call",
+        },
+        {"response": "Sunny", "type": "tool_call_response"},
+    ]
 
 
 def test_nested_agent_runs_produce_nested_spans(
